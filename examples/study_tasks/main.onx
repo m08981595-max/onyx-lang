@@ -226,7 +226,8 @@ def run(argv: list[str]) -> int:
             if len(argv) <= at:
                 return fail("overdue needs today's date YYYY-MM-DD")
             if not tasks.valid_due(argv[at]):
-                return fail("today must look like YYYY-MM-DD")
+                return fail("today must be a real calendar date "
+                            "YYYY-MM-DD")
             shown = report.print_overdue(items, argv[at])
             return 0
         case "stats":
@@ -239,7 +240,14 @@ def run(argv: list[str]) -> int:
             return fail(f"unknown command: {command}")
 
 def main() -> None:
-    code = run(args())
+    # args() is a result: an argument that is not valid UTF-8
+    # is an error value to report, never a panic.
+    code = 1
+    match args():
+        case ok(argv):
+            code = run(argv.copy())
+        case err(e):
+            print(f"error: {e}")
     if code != 0:
         exit(code)
 

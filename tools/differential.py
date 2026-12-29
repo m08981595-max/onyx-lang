@@ -288,6 +288,37 @@ CASES += [
     ("float_format_tie_even", "print(622306952236839195 / 590)\n"),
     ("unsafe_brace_prints", "print(\"unsafe {\")\n"),
     ("reject_return_list_alias", "def f(xs: list[int]) -> list[int]:\n    return xs\nxs = [1]\nys = f(xs)\nys.append(2)\nprint(len(xs))\n"),
+    # --- Python whitespace: split()/strip() use the full
+    # str.isspace() set (incl. U+001C-U+001F, U+0085, U+000B,
+    # U+000C); int()/float() strip the narrower set without
+    # U+001C-U+001F ---
+    ("string_split_ws_python_ws",
+     "print(len('a\\x1cb'.split()))\n"
+     "print(len('a\\x1db'.split()))\n"
+     "print(len('a\\x1eb'.split()))\n"
+     "print(len('a\\x1fb'.split()))\n"
+     "print(len('a\\x85b'.split()))\n"
+     "print(len('a\\x0bb'.split()))\n"
+     "print(len('a\\x0cb'.split()))\n"
+     "print(len('a\\xa0b'.split()))\n"
+     "parts = 'a\\x1c\\x85\\x0b\\x0c\\u2003b'.split()\n"
+     "print(len(parts))\nprint(parts[0])\nprint(parts[1])\n"),
+    ("string_split_ws_edges_runs",
+     "parts = ' \\x1c\\x85 a \\x0b\\x0c b \\x1f '.split()\n"
+     "print(len(parts))\nprint(parts[0])\nprint(parts[1])\n"
+     "print(len(''.split()))\nprint(len(' \\x1c\\x85 '.split()))\n"),
+    ("string_strip_python_ws_all",
+     "print(len('\\x1c\\x85\\x0b x \\x0c\\x1f'.strip()))\n"
+     "print(len('\\u2003\\u2028x\\u3000'.strip()))\n"),
+    ("parse_python_ws",
+     "print(int('\\x85 12 \\x0b'))\n"
+     "print(float('\\x0c1.5\\xa0'))\n"
+     "print(int('\\u20037\\u202f'))\n"),
+    ("error_parse_fs_whitespace", "print(int('\\x1c12'))\n"),
+    ("reject_bool_dead_binding_case",
+     "x = True\nmatch x:\n    case True:\n        print(1)\n"
+     "    case False:\n        print(0)\n"
+     "    case y:\n        print(2)\n"),
 ]
 
 

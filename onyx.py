@@ -872,6 +872,23 @@ class Compiler:
                           f"التعريفات المشتركة لوحدة تالتة")
             if key in records:
                 return records[key]
+            if len(chain) > 500:
+                # Explicit cap instead of a RecursionError crash
+                # on an absurd import chain (module loading is
+                # recursive; type checks below are iterative).
+                raise err(importer_node,
+                          f'import chain is too deep (over 500 '
+                          f'modules) at "{modname}"; flatten the '
+                          f'chain by importing shared definitions '
+                          f'directly / سلسلة الاستيراد عميقة '
+                          f'زيادة (أكتر من 500 وحدة) عند '
+                          f'"{modname}"؛ قصّرها باستيراد '
+                          f'التعريفات المشتركة مباشرة',
+                          fix_en="import the shared module "
+                                 "directly instead of through a "
+                                 "long chain",
+                          fix_ar="استورد الوحدة المشتركة مباشرة "
+                                 "بدل سلسلة طويلة")
             if path is None:
                 tree, test_names, mod_dir = self.tree, self.test_names, \
                     self.base_dir
@@ -891,6 +908,13 @@ class Compiler:
                         f'({os.path.basename(path)}): {e.message}',
                         e.line, col=e.col, fix_en=e.fix_en,
                         fix_ar=e.fix_ar)
+                except (RecursionError, MemoryError):
+                    fix_en, fix_ar = _fix_for_ui_message(
+                        "nested too deeply")
+                    raise OnyxError(
+                        f'expression is nested too deeply in '
+                        f'module "{modname}"', 1, col=1,
+                        fix_en=fix_en, fix_ar=fix_ar)
                 self._check_tree_shape(tree)
                 mod_dir = os.path.dirname(path)
                 is_main = False
@@ -1020,12 +1044,165 @@ class Compiler:
             raise err(stmt, f'"{local}" is imported twice; keep one '
                             f'import or alias one with as')
 
+    def _reject_shadowing(self, record):
+        """Reject a parameter/local that shadows an imported name,
+        an imported module, or a definition in the same file.
+
+        Renaming below rewrites every Name that matches an imported
+        or own definition, without regard to local scope: a
+        parameter called ``qty`` after ``from helper import qty``
+        made ``qty()`` silently call the imported function instead
+        of the parameter, and a parameter called ``helper`` after
+        ``import helper`` made ``helper.qty()`` silently call the
+        module function instead of touching the parameter (its
+        type annotation ``helper.Item`` still meant the module).
+        Shadowing is therefore an explicit error with a fix, never
+        a silent resolution to the other meaning.  Struct field
+        names, enum variants, keyword-argument names and attribute
+        names are not variables and are not rejected.
+        """
+        shadowed = {}
+        kind_ar = {"function": "دالة", "struct": "struct",
+                   "enum": "enum"}
+        for name, kind in record["own"].items():
+            shadowed[name] = (
+                f'the {kind} "{name}" defined in this file',
+                f'الـ{kind_ar[kind]} "{name}" في الملف ده',
+                None)
+        for local, (target, orig) in record["from_map"].items():
+            modname = target["modname"]
+            origin = (f' (originally "{orig}")' if orig != local
+                      else "")
+            shadowed[local] = (
+                f'the imported name "{local}" from module '
+                f'"{modname}"{origin}',
+                f'الاسم المستورد "{local}" من وحدة "{modname}"',
+                (f"rename it, or alias the import: "
+                 f"from {modname} import {orig} as {orig}_value",
+                 f"غيّر اسمه، أو سمِّ الاستيراد باسم تاني: "
+                 f"from {modname} import {orig} as {orig}_value"))
+        for local, target in record["alias_map"].items():
+            modname = target["modname"]
+            origin = (f' (module "{modname}")' if modname != local
+                      else "")
+            shadowed[local] = (
+                f'the imported module "{local}"{origin}',
+                f'الوحدة المستوردة "{local}"',
+                (f"rename it, or alias the import: "
+                 f"import {modname} as {modname}_module",
+                 f"غيّر اسمه، أو سمِّ الاستيراد باسم تاني: "
+                 f"import {modname} as {modname}_module"))
+        if not shadowed:
+            return
+
+        def target_names(target):
+            out, stack = [], [target]
+            while stack:
+                node = stack.pop()
+                if isinstance(node, ir.Name):
+                    out.append((node.id, node))
+                elif isinstance(node, (ir.Tuple, ir.List)):
+                    stack.extend(reversed(node.elts))
+                elif isinstance(node, ir.Starred):
+                    stack.append(node.value)
+            return out
+
+        def pattern_names(pattern):
+            if isinstance(pattern, ir.Tuple):
+                out = []
+                for part in pattern.elts:
+                    out.extend(pattern_names(part))
+                return out
+            if isinstance(pattern, ir.Name) and pattern.id != "_":
+                return [(pattern.id, pattern)]
+            if isinstance(pattern, ir.Call) and pattern.args \
+                    and isinstance(pattern.args[0], ir.Name) \
+                    and pattern.args[0].id != "_":
+                return [(pattern.args[0].id, pattern.args[0])]
+            return []
+
+        def check(bindings, kind_en, kind_ar):
+            for name, node in bindings:
+                if name not in shadowed:
+                    continue
+                desc_en, desc_ar, fix = shadowed[name]
+                if fix is None:
+                    fix = (f"rename the {kind_en} to a name that "
+                           f"is not already defined or imported "
+                           f"in this file",
+                           "غيّر اسمه لاسم مش معرّف ولا مستورد "
+                           "في الملف ده")
+                raise err(
+                    node,
+                    f'{kind_en} "{name}" shadows {desc_en}; the '
+                    f'name would silently resolve to the other '
+                    f'meaning instead of the {kind_en} / '
+                    f'{kind_ar} "{name}" يظلّل {desc_ar}؛ الاسم '
+                    f'كان هيتحل بصمت للمعنى التاني بدل '
+                    f'{kind_ar}',
+                    fix_en=fix[0], fix_ar=fix[1])
+
+        stack = list(reversed(record["tree"].body))
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ir.StructDef, ir.EnumDef,
+                                 ir.Import, ir.ImportFrom)):
+                continue
+            if isinstance(node, (ir.FunctionDef,
+                                 ir.AsyncFunctionDef, ir.Lambda)):
+                args = node.args
+                params = list(args.posonlyargs or []) \
+                    + list(args.args or []) \
+                    + list(args.kwonlyargs or [])
+                for extra in (args.vararg, args.kwarg):
+                    if extra is not None:
+                        params.append(extra)
+                check([(a.arg[len("__onyx_mut_"):]
+                         if a.arg.startswith("__onyx_mut_")
+                         else a.arg, a) for a in params],
+                      "parameter", "الوسيط")
+            elif isinstance(node, ir.Assign):
+                for target in node.targets:
+                    check(target_names(target),
+                          "local variable", "المتغير المحلي")
+            elif isinstance(node, (ir.AnnAssign, ir.AugAssign,
+                                   ir.NamedExpr)):
+                check(target_names(node.target),
+                      "local variable", "المتغير المحلي")
+            elif isinstance(node, ir.For):
+                check(target_names(node.target),
+                      "loop variable", "متغير الحلقة")
+            elif isinstance(node, ir.MatchCase):
+                check(pattern_names(node.pattern),
+                      "match variable", "متغير الـmatch")
+            elif isinstance(node, ir.Delete):
+                for target in node.targets:
+                    check(target_names(target),
+                          "local variable", "المتغير المحلي")
+            elif isinstance(node, ir.comprehension):
+                check(target_names(node.target),
+                      "loop variable", "متغير الحلقة")
+            elif isinstance(node, ir.withitem) \
+                    and node.optional_vars is not None:
+                check(target_names(node.optional_vars),
+                      "local variable", "المتغير المحلي")
+            elif isinstance(node, ir.ExceptHandler) and node.name:
+                check([(node.name, node)],
+                      "local variable", "المتغير المحلي")
+            elif isinstance(node, (ir.Global, ir.Nonlocal)):
+                check([(name, node) for name in node.names],
+                      "local variable", "المتغير المحلي")
+            children = [child for child in ir.iter_child_nodes(node)
+                        if not isinstance(child, ir._Op)]
+            stack.extend(reversed(children))
+
     def _rename_module(self, record):
         prefix = record["prefix"]
         rename = {name: prefix + name for name in record["own"]}
         for local, (target, orig) in record["from_map"].items():
             rename[local] = target["prefix"] + orig
         alias_map = record["alias_map"]
+        self._reject_shadowing(record)
 
         def internal(target, orig):
             return target["prefix"] + orig
@@ -1381,36 +1558,75 @@ class Compiler:
     def _check_struct_recursion(self):
         # A struct containing itself directly (or through result)
         # would have infinite size in Rust; through list/dict it is
-        # indirect (Vec) and fine.
+        # indirect (Vec) and fine.  The walk is iterative with an
+        # explicit stack: a valid chain of 13000 structs defined
+        # in reverse order (S13000 contains S12999 contains ...)
+        # used to crash the compiler with RecursionError, and a
+        # cycle at that depth must still be an ONYX error at the
+        # struct's line, with a fix -- never a traceback.
         def direct_structs(t):
+            while _is_result(t):
+                t = _result_inner(t)
             if _is_struct(t):
                 return {_type_name(t)}
-            if _is_result(t):
-                return direct_structs(_result_inner(t))
             return set()
         graph = {name: set() for name in self.structs}
         for name, info in self.structs.items():
             for _fname, ftype in info["fields"]:
                 graph[name] |= direct_structs(ftype)
-        visiting, done = [], set()
-        def dfs(name):
-            if name in done:
-                return
-            if name in visiting:
-                cycle = " -> ".join(visiting[visiting.index(name):]
-                                     + [name])
-                raise err(self.structs[name]["node"],
-                          f"struct contains itself directly ({cycle}); "
-                          f"use list[...] for recursive data so the "
-                          f"size is finite")
-            visiting.append(name)
-            for nxt in graph.get(name, ()):
-                if nxt in graph:
-                    dfs(nxt)
-            visiting.pop()
-            done.add(name)
-        for name in list(graph):
-            dfs(name)
+        # state: absent = unvisited, 1 = on the current path,
+        # 2 = fully checked.
+        state = {}
+        for root in list(graph):
+            if state.get(root) == 2:
+                continue
+            path = [root]
+            position = {root: 0}
+            state[root] = 1
+            stack = [(root, iter(sorted(graph[root])))]
+            while stack:
+                name, edges = stack[-1]
+                descended = False
+                for nxt in edges:
+                    if nxt not in graph:
+                        continue
+                    if state.get(nxt) == 1:
+                        cycle_nodes = path[position[nxt]:] + [nxt]
+                        if len(cycle_nodes) > 12:
+                            cycle = " -> ".join(
+                                cycle_nodes[:6] + ["..."]
+                                + cycle_nodes[-3:]) \
+                                + f" ({len(cycle_nodes) - 1} " \
+                                  f"structs in the cycle)"
+                        else:
+                            cycle = " -> ".join(cycle_nodes)
+                        raise err(
+                            self.structs[nxt]["node"],
+                            f"struct contains itself directly "
+                            f"({cycle}); use list[...] for "
+                            f"recursive data so the size is "
+                            f"finite / الـstruct بيحتوي نفسه "
+                            f"مباشرة ({cycle})؛ استعمل "
+                            f"list[...] للبيانات المتكررة",
+                            fix_en="wrap the recursive field in "
+                                   "list[...] so the size is "
+                                   "finite",
+                            fix_ar="حط الحقل المتكرر جوّه "
+                                   "list[...] عشان الحجم يبقى "
+                                   "محدود")
+                    if state.get(nxt) is None:
+                        state[nxt] = 1
+                        position[nxt] = len(path)
+                        path.append(nxt)
+                        stack.append(
+                            (nxt, iter(sorted(graph[nxt]))))
+                        descended = True
+                        break
+                if not descended:
+                    stack.pop()
+                    path.pop()
+                    del position[name]
+                    state[name] = 2
 
     def _annotation(self, node, ctx, allow_void=False, _depth=0):
         if node is None:
@@ -1619,7 +1835,7 @@ class Compiler:
             if name == "file_exists":
                 return "bool"
             if name == "args":
-                return "list_str"
+                return "result<list_str>"
             if name == "exit":
                 return "void"
             return "unknown"
@@ -1911,37 +2127,55 @@ class Compiler:
         is the programmer's, as with all recursion here.
         """
         nodes = set(self._result_param_nodes)
-        # Tarjan SCC over the pass graph (small: one node per
-        # result parameter in the program).
-        index_of, low, on_stack, stack, counter = {}, {}, set(), [], [0]
+        # Tarjan SCC over the pass graph, iterative with an
+        # explicit stack: a pass chain through thousands of
+        # functions must not crash the compiler with
+        # RecursionError (same class of bug as the deep struct
+        # chain in _check_struct_recursion).
+        index_of, low, on_stack, stack = {}, {}, set(), []
         sccs = []
-
-        def visit(v):
-            index_of[v] = low[v] = counter[0]
-            counter[0] += 1
-            stack.append(v)
-            on_stack.add(v)
-            for w in self._result_pass_edges.get(v, ()):
-                if w not in nodes:
-                    continue
-                if w not in index_of:
-                    visit(w)
-                    low[v] = min(low[v], low[w])
-                elif w in on_stack:
-                    low[v] = min(low[v], index_of[w])
-            if low[v] == index_of[v]:
-                scc = []
-                while True:
-                    w = stack.pop()
-                    on_stack.discard(w)
-                    scc.append(w)
-                    if w == v:
+        counter = 0
+        for root in sorted(nodes):
+            if root in index_of:
+                continue
+            index_of[root] = low[root] = counter
+            counter += 1
+            stack.append(root)
+            on_stack.add(root)
+            work = [(root, iter(sorted(
+                self._result_pass_edges.get(root, ()))))]
+            while work:
+                v, edges = work[-1]
+                descended = False
+                for w in edges:
+                    if w not in nodes:
+                        continue
+                    if w not in index_of:
+                        index_of[w] = low[w] = counter
+                        counter += 1
+                        stack.append(w)
+                        on_stack.add(w)
+                        work.append((w, iter(sorted(
+                            self._result_pass_edges.get(w, ())))))
+                        descended = True
                         break
-                sccs.append(scc)
-
-        for v in sorted(nodes):
-            if v not in index_of:
-                visit(v)
+                    elif w in on_stack:
+                        low[v] = min(low[v], index_of[w])
+                if descended:
+                    continue
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[v])
+                if low[v] == index_of[v]:
+                    scc = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.discard(w)
+                        scc.append(w)
+                        if w == v:
+                            break
+                    sccs.append(scc)
         for scc in sccs:
             cyclic = len(scc) > 1 or any(
                 v in self._result_pass_edges.get(v, ()) for v in scc)
@@ -1950,9 +2184,17 @@ class Compiler:
             if any(v in self._result_genuine for v in scc):
                 continue
             fn_name, param_name = sorted(scc)[0]
-            cycle = ", ".join(
-                f'"{fn}" parameter "{param}"'
-                for fn, param in sorted(scc))
+            members = sorted(scc)
+            if len(members) > 12:
+                cycle = ", ".join(
+                    f'"{fn}" parameter "{param}"'
+                    for fn, param in members[:6]) \
+                    + f", ... ({len(members)} parameters " \
+                      f"in the cycle)"
+            else:
+                cycle = ", ".join(
+                    f'"{fn}" parameter "{param}"'
+                    for fn, param in members)
             raise err(self._result_param_nodes[(fn_name, param_name)],
                       f'the result parameter "{param_name}" of '
                       f'"{fn_name}" is only passed on in a cycle '
@@ -2984,7 +3226,18 @@ class Ctx:
             if binding is not None and not (
                     isinstance(patterns[0], ir.Call)):
                 # A plain binding name on a scalar catches every
-                # remaining value, like case _.
+                # remaining value, like case _.  After complete
+                # coverage (case True / case False, or
+                # case True | False) it is just as dead as a
+                # wildcard there, and is rejected the same way.
+                if self._match_already_exhaustive(t, covered):
+                    raise err(case, f"dead case {binding[0]}: "
+                                    f"every value is already "
+                                    f"covered by the cases above, "
+                                    f"so this binding case can "
+                                    f"never run; remove it / "
+                                    f"حالة {binding[0]} ميتة: كل "
+                                    f"القيم متغطية فوق؛ شيلها")
                 has_catchall = True
             self._assigned_restore(before)
             self.result_pending = dict(pending_before)
@@ -4135,13 +4388,26 @@ class Ctx:
 
     def _gen_result_construct(self, node, name, depth, expected):
         if len(node.args) != 1:
-            raise err(node, f"{name}(...) takes exactly one argument: "
-                            f"ok(value) or err(message)")
+            raise err(node, f"{name}(...) takes exactly one "
+                            f"argument: ok(value) or "
+                            f"err(message) / {name}(...) بياخد "
+                            f"وسيط واحد بس: ok(value) أو "
+                            f"err(message)",
+                      fix_en="write ok(value) for success or "
+                             'err("what went wrong") for failure',
+                      fix_ar="اكتب ok(value) للنجاح أو "
+                             'err("what went wrong") للفشل')
         if name == "err":
             code, t = self.gen_expr(node.args[0], depth)
             if t not in ("str", "str_ref"):
                 raise err(node, "err(...) takes a string message: "
-                                'err("what went wrong")')
+                                'err("what went wrong") / '
+                                "err(...) بياخد رسالة نصية: "
+                                'err("what went wrong")',
+                          fix_en="pass a string message, e.g. "
+                                 'err("file not found")',
+                          fix_ar="مرّر رسالة نصية، زي "
+                                 'err("file not found")')
             code = self.coerce(node, code, t, "str")
             if expected is None or not _is_result(expected):
                 raise err(node, "err(...) needs a declared result "
@@ -4149,14 +4415,27 @@ class Ctx:
                                 "annotate the function "
                                 "-> result[int] or the variable "
                                 "r: result[int] = err(...) / "
-                                "err محتاج نوع result معلن")
+                                "err محتاج نوع result معلن",
+                          fix_en="annotate the function "
+                                 "-> result[int] or the variable "
+                                 "r: result[int] = err(...)",
+                          fix_ar="اعلن نوع الدالة "
+                                 "-> result[int] أو المتغير "
+                                 "r: result[int] = err(...)")
             return f"Err({code})", expected
         inner_expected = _result_inner(expected) if expected and \
             _is_result(expected) else None
         code, t = self.gen_typed_value(node.args[0], depth,
                                        inner_expected)
         if t in ("void", "unknown"):
-            raise err(node, "ok(...) needs a value with a real type")
+            raise err(node, "ok(...) needs a value with a real "
+                            "type / ok(...) محتاج قيمة بنوع حقيقي",
+                      fix_en="write ok(value) with an int, float, "
+                             "bool, str, list, dict, struct or "
+                             "enum value",
+                      fix_ar="اكتب ok(value) بقيمة int أو float "
+                             "أو bool أو str أو list أو dict أو "
+                             "struct أو enum")
         self._check_list_value(node, node.args[0], t)
         if inner_expected is not None:
             code = self.coerce(node, code, t, inner_expected)
@@ -4168,25 +4447,34 @@ class Ctx:
     def _gen_struct_construct(self, node, name, depth):
         fields = self.c.structs[name]["fields"]
         display = name.replace("__", ".")
-        values = {}
+        field_types = dict(fields)
+        # Written order is evaluation order, like Python keyword
+        # arguments: P(b=trace(2), a=trace(1)) runs trace(2)
+        # first, even though a is declared before b.  Values are
+        # therefore evaluated into temps in written order and
+        # only then assembled in declaration order; generating
+        # the Rust struct literal directly in declaration order
+        # silently reversed the side effects.
+        written = []
         if node.args and node.keywords:
             raise err(node, f"construct {display} either by position "
                             f"or by field name, not both")
         if node.keywords:
-            known = {f for f, _ in fields}
+            seen = set()
             for kw in node.keywords:
                 if kw.arg is None:
                     raise err(node, "struct construction does not "
                                     "support ** unpacking; name each "
                                     "field")
-                if kw.arg not in known:
+                if kw.arg not in field_types:
                     raise err(node, f'struct {display} has no field '
                                     f'"{kw.arg}"; its fields are: '
                                     + ", ".join(f for f, _ in fields))
-                if kw.arg in values:
+                if kw.arg in seen:
                     raise err(node, f'field "{kw.arg}" is given twice')
-                values[kw.arg] = kw.value
-            missing = [f for f, _ in fields if f not in values]
+                seen.add(kw.arg)
+                written.append((kw.arg, kw.value))
+            missing = [f for f, _ in fields if f not in seen]
             if missing:
                 raise err(node, f"{display}(...) is missing field(s): "
                                 + ", ".join(missing)
@@ -4198,16 +4486,22 @@ class Ctx:
                                 f"field value(s) "
                                 f"({', '.join(f for f, _ in fields)}), "
                                 f"got {len(node.args)}")
-            for (fname, _ft), arg in zip(fields, node.args):
-                values[fname] = arg
-        parts = []
-        for fname, ftype in fields:
-            code, t = self.gen_typed_value(values[fname], depth, ftype)
+            written = [(fname, arg)
+                       for (fname, _ft), arg in zip(fields, node.args)]
+        lets = []
+        for fname, value_node in written:
+            ftype = field_types[fname]
+            code, t = self.gen_typed_value(value_node, depth, ftype)
             self._check_container_store(
                 node, t, f'in struct field "{fname}"')
-            self._check_list_value(node, values[fname], t)
-            parts.append(f"{fname}: {self.coerce(node, code, t, ftype)}")
-        return f"{name} {{ {', '.join(parts)} }}", "struct:" + name
+            self._check_list_value(node, value_node, t)
+            lets.append(f"let __onyx_field_{fname} = "
+                        f"{self.coerce(node, code, t, ftype)};")
+        parts = [f"{fname}: __onyx_field_{fname}"
+                 for fname, _ftype in fields]
+        return (f"{{ {' '.join(lets)} "
+                f"{name} {{ {', '.join(parts)} }} }}"), \
+            "struct:" + name
 
     def _gen_io_builtin(self, node, name, depth):
         def arg_str(index):
@@ -4219,9 +4513,15 @@ class Ctx:
         if name == "args":
             if node.args:
                 raise err(node, "args() takes no arguments; it "
-                                "returns the program arguments as "
-                                "list[str]")
-            return "__onyx_args()", "list_str"
+                                "returns the program arguments "
+                                "as result[list[str]] (without "
+                                "the program name), because an "
+                                "argument that is not valid "
+                                "UTF-8 is an err value, never a "
+                                "panic / args() بلا وسائط وبترجع "
+                                "result[list[str]]؛ الوسيط غير "
+                                "الصالح UTF-8 قيمة err مش انهيار")
+            return "__onyx_args()", "result<list_str>"
         if name == "input":
             if len(node.args) > 1:
                 raise err(node, "input() takes no argument or one "
@@ -4230,15 +4530,37 @@ class Ctx:
             return f"__onyx_input({prompt})", "result<str>"
         if name == "exit":
             if len(node.args) != 1:
-                raise err(node, "exit(code) takes one int exit code")
+                raise err(node, "exit(code) takes one int exit "
+                                "code in the range 0..=255 / "
+                                "exit(code) بياخد كود خروج int "
+                                "في المدى 0..=255")
             code, t = self.gen_expr(node.args[0], depth)
             if t != "int":
-                raise err(node, "exit(code) needs an int code")
+                raise err(node, "exit(code) needs an int code "
+                                "in the range 0..=255 / "
+                                "exit(code) محتاج كود int في "
+                                "المدى 0..=255")
+            const = _const_int_expr(node.args[0])
+            if const is not None and not 0 <= const <= 255:
+                # Declared range 0..=255 (the range every
+                # platform reports back unchanged): a larger
+                # code used to wrap silently through `as i32`
+                # and the OS (4294967296 exited as 0).
+                raise err(node, f"exit(code) code {const} is "
+                                f"outside the declared range "
+                                f"0..=255; exit codes never wrap "
+                                f"/ كود exit(code) ‏{const} برّه "
+                                f"المدى المعلن 0..=255؛ أكواد "
+                                f"الخروج لا تلف أبدًا",
+                          fix_en="use an exit code from 0 to 255 "
+                                 "(0 for success, 1 for failure)",
+                          fix_ar="استعمل كود خروج من 0 لـ255 "
+                                 "(0 للنجاح و1 للفشل)")
             if not self._dead and not self.in_contract:
                 # Exiting with a result still pending on this path
                 # ignores its error (checked in finish()).
                 self._exit_states.append(self._pending_snapshot())
-            return (f"{{ std::process::exit({code} as i32); }}", "void")
+            return (f"__onyx_exit({code}, {node.lineno})", "void")
         if name in ("read_file", "file_exists", "parse_int",
                     "parse_float"):
             if len(node.args) != 1:
@@ -5340,15 +5662,33 @@ fn __onyx_cmp_int_float(i: i64, f: f64) -> i64 {
         0
     }
 }
-fn __onyx_strip(s: &str) -> String {
-    // Python str.strip() whitespace set (includes \x1c-\x1f, unlike Rust trim).
-    s.trim_matches(|c: char| matches!(c,
+fn __onyx_is_python_ws(c: char) -> bool {
+    // The full CPython str.isspace() set, which is what
+    // str.strip() and str.split() (no argument) use.  It differs
+    // from Rust char::is_whitespace / split_whitespace by
+    // including the file/group/record/unit separators
+    // U+001C-U+001F; U+000B, U+000C and U+0085 are in both.
+    matches!(c,
         '\\t' | '\\n' | '\\u{b}' | '\\u{c}' | '\\r' | ' '
         | '\\u{1c}' | '\\u{1d}' | '\\u{1e}' | '\\u{1f}'
         | '\\u{85}' | '\\u{a0}' | '\\u{1680}'
         | '\\u{2000}'..='\\u{200a}'
-        | '\\u{2028}' | '\\u{2029}' | '\\u{202f}' | '\\u{205f}' | '\\u{3000}'
-    )).to_string()
+        | '\\u{2028}' | '\\u{2029}' | '\\u{202f}' | '\\u{205f}' | '\\u{3000}')
+}
+fn __onyx_strip(s: &str) -> String {
+    s.trim_matches(__onyx_is_python_ws).to_string()
+}
+fn __onyx_trim_for_parse(s: &str) -> &str {
+    // CPython int()/float() strip a narrower set than
+    // str.strip(): the same whitespace WITHOUT U+001C-U+001F
+    // (int with a leading U+001C is an error in CPython).
+    // That set is exactly Rust's char::is_whitespace, spelled
+    // out here so the two sets cannot drift into each other.
+    s.trim_matches(|c: char| matches!(c,
+        '\\t' | '\\n' | '\\u{b}' | '\\u{c}' | '\\r' | ' '
+        | '\\u{85}' | '\\u{a0}' | '\\u{1680}'
+        | '\\u{2000}'..='\\u{200a}'
+        | '\\u{2028}' | '\\u{2029}' | '\\u{202f}' | '\\u{205f}' | '\\u{3000}'))
 }
 fn __onyx_fmin(a: f64, b: f64) -> f64 {
     if b < a { b } else { a }
@@ -5393,7 +5733,7 @@ fn __onyx_valid_underscores(s: &str) -> bool {
     true
 }
 fn __onyx_parse_int(s: &str, line: i64) -> i64 {
-    let cleaned = __onyx_normalize_digits(s.trim());
+    let cleaned = __onyx_normalize_digits(__onyx_trim_for_parse(s));
     if !__onyx_valid_underscores(&cleaned) {
         __onyx_fail_line("invalid integer literal in int(...) conversion", line);
     }
@@ -5411,7 +5751,7 @@ fn __onyx_parse_int(s: &str, line: i64) -> i64 {
 }
 
 fn __onyx_parse_float(s: &str, line: i64) -> f64 {
-    let raw = __onyx_normalize_digits(s.trim());
+    let raw = __onyx_normalize_digits(__onyx_trim_for_parse(s));
     if !__onyx_valid_underscores(&raw) {
         __onyx_fail_line("invalid float literal in float(...) conversion", line);
     }
@@ -5555,12 +5895,36 @@ fn __onyx_input(prompt: &str) -> Result<String, String> {
         Err(e) => Err(format!("cannot read input: {}", e)),
     }
 }
-fn __onyx_args() -> Vec<String> {
-    std::env::args().skip(1).collect()
+fn __onyx_args() -> Result<Vec<String>, String> {
+    // Decision 5: an argument that is not valid UTF-8 is an
+    // error value the caller must handle, never a Rust panic
+    // (std::env::args() panics on invalid Unicode).  The
+    // program name (argv[0]) is skipped without conversion.
+    let mut out: Vec<String> = Vec::new();
+    for (i, arg) in std::env::args_os().skip(1).enumerate() {
+        match arg.into_string() {
+            Ok(text) => out.push(text),
+            Err(_) => return Err(format!(
+                "program argument {} is not valid UTF-8", i + 1)),
+        }
+    }
+    Ok(out)
+}
+fn __onyx_exit(code: i64, line: i64) -> ! {
+    // Declared exit-code range 0..=255: the range every
+    // platform reports back unchanged.  Outside it the program
+    // fails loudly with its ONYX line instead of wrapping
+    // through `as i32` / the OS (4294967296 used to exit as 0).
+    if !(0..=255).contains(&code) {
+        __onyx_fail_line(&format!(
+            "exit code {} is outside the declared range 0..=255",
+            code), line);
+    }
+    std::process::exit(code as i32)
 }
 fn __onyx_parse_int_result(s: &str) -> Result<i64, String> {
     let cleaned = __onyx_normalize_digits(
-        s.trim());
+        __onyx_trim_for_parse(s));
     if !__onyx_valid_underscores(&cleaned) {
         return Err(format!("cannot parse int from {:?}", s));
     }
@@ -5571,7 +5935,7 @@ fn __onyx_parse_int_result(s: &str) -> Result<i64, String> {
 }
 fn __onyx_parse_float_result(s: &str) -> Result<f64, String> {
     let cleaned = __onyx_normalize_digits(
-        s.trim());
+        __onyx_trim_for_parse(s));
     if !__onyx_valid_underscores(&cleaned) {
         return Err(format!("cannot parse float from {:?}", s));
     }
@@ -5597,7 +5961,14 @@ fn __onyx_split(s: &str, sep: &str, line: i64) -> Vec<String> {
     s.split(sep).map(|part| part.to_string()).collect()
 }
 fn __onyx_split_ws(s: &str) -> Vec<String> {
-    s.split_whitespace().map(|part| part.to_string()).collect()
+    // CPython str.split() with no argument: split on runs of
+    // the full Python whitespace set (see __onyx_is_python_ws,
+    // including U+001C-U+001F where Rust split_whitespace
+    // differs), dropping empty pieces at the edges.
+    s.split(__onyx_is_python_ws)
+        .filter(|part| !part.is_empty())
+        .map(|part| part.to_string())
+        .collect()
 }
 """.replace("__OVERFLOW_CHECKS__", "true" if overflow_checks else "false")
 
@@ -7565,7 +7936,8 @@ usage:
       keeps its overflow and contract checks.
   onx run <file.onx> [--unchecked-overflow] [-- <program args...>]
       Build (with mandatory tests) into a temp dir and run.
-      Everything after -- is passed to the program (args()).
+      Everything after -- is passed to the program (args(),
+      a result[list[str]] the program must match).
       stdin is inherited, so input() reads from the terminal/pipe.
   onx test <file.onx>
       Run only the embedded tests.

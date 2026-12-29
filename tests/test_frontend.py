@@ -115,8 +115,11 @@ class TreeEquivalenceTest(unittest.TestCase):
         compared = 0
         for name, src in differential.CASES:
             if any(k in src for k in ("requires ", "ensures ", 'test "',
-                                      "mut ", "ui ")):
-                continue  # ONYX-only syntax, covered natively below
+                                      "mut ", "ui ", "\nmatch ")):
+                # ONYX-only syntax (match has ONYX's own IR:
+                # cases/MatchCase, milestone 3), covered by the
+                # milestone-3 suite instead of tree equivalence.
+                continue
             try:
                 expected = _dump(ast.parse(src))
             except SyntaxError:

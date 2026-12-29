@@ -16,9 +16,11 @@ https://github.com/m08981595-max/onyx-lang
 الحالة الحالية: إنجازات 0 و1 و2 مقفلة `VERIFIED_SUCCESS`،
 و**إنجاز 3 «برنامج حقيقي» منفّذ** (`COMPLETED_UNVERIFIED` حتى
 مراجعة مستقلة وCI ويندوز أخضر): struct/enum/match/dict/import/
-ملفات/input/args وأخطاء قيم `result[T]` يرفض المترجم تجاهلها،
+ملفات/input وأخطاء قيم `result[T]` يرفض المترجم تجاهلها
+(و`args()` نفسها `result[list[str]]`: وسيط غير UTF-8 قيمة
+err تُعالج لا انهيار)،
 ومكتبة قياسية صغيرة بـONYX نفسها (22/22 دالة بعقد واختبار)، وبرنامج مدير مهام مذاكرة
-833 سطرًا في 4 ملفات (`examples/study_tasks/`). التفاصيل في
+912 سطرًا في 4 ملفات (`examples/study_tasks/`). التفاصيل في
 [`PLAN.md`](PLAN.md) و[`SPEC.md`](SPEC.md). الترخيص: [MIT](LICENSE)
 بحقوق Abdullah Mohamed 2026.
 
@@ -123,7 +125,7 @@ overflow) وRust يدوي وC++ ‏`-O3`، تسع تشغيلات وmedian وأر
 - `frontend.py` — lexer/parser/IR خاص بلا Python `ast` (إنجاز 1)
 - `verifier.py` — مُثبت العقود وقت الترجمة (إنجاز 2)
 - `GRAMMAR.md` — مرجع نحو اللغة
-- `examples/` — hello، fib، contracts، lists، counter (واجهة)، milestone3، و`study_tasks/` (برنامج حقيقي 833 سطرًا/4 ملفات)
+- `examples/` — hello، fib، contracts، lists، counter (واجهة)، milestone3، و`study_tasks/` (برنامج حقيقي 912 سطرًا/4 ملفات)
 - `stdlib/` — مكتبة قياسية صغيرة بـONYX: nums، text، lists (22/22 دالة بعقد واختبار، بفحص آلي دائم)
 - `tests/` — اختبارات المترجم والمقارنة وJavaScript الواجهة
 - `benchmarks/bench.py` — البنشمارك

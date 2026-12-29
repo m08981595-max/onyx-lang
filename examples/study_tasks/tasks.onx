@@ -5,9 +5,11 @@
 # Storage format is one task per line, tab separated:
 #   id <TAB> title <TAB> subject <TAB> priority <TAB> status
 #      <TAB> minutes <TAB> due (YYYY-MM-DD)
-# Titles and subjects therefore may not contain tabs or newlines;
+# Titles and subjects therefore may not contain tabs, newlines
+# or carriage returns (a \r would become a line break when the
+# data file is read back, poisoning every following field);
 # that is validated here and reported as an error value, never
-# silently mangled.
+# silently mangled.  Due dates must be real calendar dates.
 
 enum Status:
     todo
@@ -89,7 +91,30 @@ def valid_due(due: str) -> bool:
         return False
     if month < 1 or month > 12:
         return False
-    if day < 1 or day > 31:
+    # Canonical YYYY-MM-DD digits only: parse_int alone would
+    # also accept "+1", " 1" or non-ASCII digits, which would
+    # then sort wrongly as text.
+    month_text = str(month)
+    if month < 10:
+        month_text = "0" + month_text
+    day_text = str(day)
+    if day < 10:
+        day_text = "0" + day_text
+    if parts[0] != str(year) or parts[1] != month_text:
+        return False
+    if parts[2] != day_text:
+        return False
+    # A real calendar date: 2026-02-31 and 2026-04-31 do not
+    # exist, and February has 29 days only in a leap year
+    # (2000 was one; 2100 is not).
+    max_day = 31
+    if month == 4 or month == 6 or month == 9 or month == 11:
+        max_day = 30
+    if month == 2:
+        max_day = 28
+        if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0):
+            max_day = 29
+    if day < 1 or day > max_day:
         return False
     return True
 
@@ -103,6 +128,8 @@ def field_problem(name: str, text: str) -> str:
         return f"{name} must not contain a tab character"
     if "\n" in text:
         return f"{name} must not contain a newline"
+    if "\r" in text:
+        return f"{name} must not contain a carriage return"
     return ""
 
 def new_task(id: int, title: str, subject: str, priority: int,
@@ -119,7 +146,8 @@ def new_task(id: int, title: str, subject: str, priority: int,
     if minutes <= 0:
         return err("minutes must be positive")
     if not valid_due(due):
-        return err(f"due date must look like YYYY-MM-DD, got: {due}")
+        return err(f"due date must be a real calendar date "
+                   f"YYYY-MM-DD, got: {due}")
     return ok(Task(id=id, title=clean_field(title),
                    subject=clean_field(subject), priority=priority,
                    status=Status.todo, minutes=minutes, due=due))
@@ -196,6 +224,17 @@ test "due dates are validated":
     assert not valid_due("29-12-2026")
     assert not valid_due("2026-13-01")
     assert not valid_due("tomorrow")
+    # Real calendar dates only, leap years included.
+    assert not valid_due("2026-02-31")
+    assert not valid_due("2026-02-29")
+    assert valid_due("2024-02-29")
+    assert valid_due("2000-02-29")
+    assert not valid_due("2100-02-29")
+    assert not valid_due("2026-04-31")
+    assert valid_due("2026-04-30")
+    assert not valid_due("2026-01-32")
+    assert not valid_due("2026-01-00")
+    assert not valid_due("2026-+1-01")
 
 test "new_task validates its fields":
     match new_task(1, "  Arabic mission 3  ", "Arabic", 4, 90,
@@ -215,6 +254,25 @@ test "new_task validates its fields":
             assert False
         case err(e):
             assert len(e) > 0
+    # A carriage return in the title or subject would poison
+    # the data file (it reads back as a line break), so it is
+    # rejected at add time like a tab or newline.
+    match new_task(4, "bad\rtitle", "Arabic", 4, 90,
+                   "2026-12-30"):
+        case ok(task):
+            assert False
+        case err(e):
+            assert "carriage return" in e
+    match new_task(5, "x", "Ara\rbic", 4, 90, "2026-12-30"):
+        case ok(task):
+            assert False
+        case err(e):
+            assert "carriage return" in e
+    match new_task(6, "x", "Arabic", 4, 90, "2026-02-31"):
+        case ok(task):
+            assert False
+        case err(e):
+            assert "real calendar date" in e
 
 test "task lines round trip":
     match new_task(7, "English lecture", "English", 3, 60,

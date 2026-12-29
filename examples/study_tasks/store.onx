@@ -2,7 +2,9 @@
 #
 # File errors are error values the caller must handle.  A missing
 # data file is not an error: it means "no tasks yet".  A corrupt
-# line is an error naming the line, never a silent skip.
+# line is an error naming the line, never a silent skip -- and
+# so is a duplicate task id, which would make start/done/remove
+# silently act on only the first copy.
 
 import tasks
 
@@ -17,6 +19,7 @@ def load_tasks(path: str) -> result[list[tasks.Task]]:
         case err(e):
             return err(e)
     loaded: list[tasks.Task] = []
+    seen: dict[int, int] = {}
     lines = text.split("\n")
     i = 0
     while i < len(lines):
@@ -24,7 +27,17 @@ def load_tasks(path: str) -> result[list[tasks.Task]]:
         if len(line) > 0 and not line.starts_with("#"):
             match tasks.parse_task_line(line):
                 case ok(task):
-                    loaded.append(task.copy())
+                    match seen[task.id]:
+                        case ok(first_line):
+                            return err(
+                                f"{path} line {i + 1}: "
+                                f"duplicate task id {task.id} "
+                                f"(first seen on line "
+                                f"{first_line}); the data "
+                                f"file is corrupt")
+                        case err(e):
+                            seen[task.id] = i + 1
+                            loaded.append(task.copy())
                 case err(e):
                     return err(f"{path} line {i + 1}: {e}")
         i = i + 1

@@ -306,7 +306,9 @@ class TestImport(RejectMixin, unittest.TestCase):
 class TestFilesInputArgs(unittest.TestCase):
     def test_files_input_args(self):
         proc, tmp = run_source(
-            'a = args()\nprint(len(a), a[0])\n'
+            'match args():\n'
+            '    case ok(a):\n        print(len(a), a[0])\n'
+            '    case err(e):\n        print(e)\n'
             'match write_file("out.txt", "one\\ntwo\\n"):\n'
             '    case ok(n):\n        print("wrote", n)\n'
             '    case err(e):\n        print(e)\n'
@@ -845,6 +847,304 @@ class TestMilestone3Minors(RejectMixin, unittest.TestCase):
             ".copy() for an explicit copy")
 
 
+class TestReview2Fixes(RejectMixin, unittest.TestCase):
+    """Second independent review of milestone 3: shadowing an
+    imported name, dead bool binding cases, args() panicking on
+    non-UTF-8, Python whitespace in split(), deep struct chains
+    crashing the compiler, struct field evaluation order, and
+    the exit-code range / ok-err fixes."""
+
+    HELPER = (
+        'struct Item:\n    qty: int\n'
+        'enum Kind:\n    food\n    tool\n'
+        'def qty() -> int:\n    return 99\n')
+
+    def test_shadowing_imported_name_rejected(self):
+        cases = [
+            # from-imported function shadowed by a parameter:
+            # qty() used to call the imported function silently
+            'from helper import qty\n'
+            'def f(qty: int) -> int:\n    return qty()\n'
+            'print(f(1))\n',
+            'from helper import qty\n'
+            'def f(qty: int) -> int:\n    return qty\n'
+            'print(f(1))\n',
+            # from-imported struct / enum shadowed by a parameter
+            'from helper import Item\n'
+            'def f(Item: int) -> int:\n'
+            '    x = Item(qty=1)\n    return x.qty\nprint(f(1))\n',
+            'from helper import Kind\n'
+            'def f(Kind: int) -> int:\n    return Kind\n'
+            'print(f(1))\n',
+            # module name shadowed by a parameter, including
+            # when the parameter type names the module
+            'import helper\n'
+            'def f(helper: helper.Item) -> int:\n'
+            '    return helper.qty()\nprint(1)\n',
+            'import helper\n'
+            'def f(helper: int) -> int:\n'
+            '    return helper.qty()\nprint(f(1))\n',
+            # aliases are the imported names too
+            'from helper import qty as amount\n'
+            'def f(amount: int) -> int:\n    return amount()\n'
+            'print(f(1))\n',
+            'import helper as h\n'
+            'def f(h: int) -> int:\n    return h.qty()\n'
+            'print(f(1))\n',
+            # mut parameter
+            'from helper import qty\n'
+            'def f(mut qty: list[int]) -> int:\n'
+            '    return qty()\nprint(1)\n',
+            # locals of every binding form
+            'from helper import qty\n'
+            'def f() -> int:\n    qty = 5\n    return qty()\n'
+            'print(f())\n',
+            'import helper\n'
+            'def f() -> int:\n    helper = 5\n'
+            '    return helper.qty()\nprint(f())\n',
+            'from helper import qty\n'
+            'qty: int = 5\nprint(qty)\n',
+            'from helper import qty\n'
+            'for qty in [1, 2]:\n    print(qty)\n',
+            'from helper import qty\n'
+            'x = 3\nmatch x:\n    case qty:\n'
+            '        print(qty)\n',
+            'from helper import qty\n'
+            'def f() -> result[int]:\n    return ok(1)\n'
+            'match f():\n    case ok(qty):\n'
+            '        print(qty)\n    case err(e):\n'
+            '        print(e)\n',
+            'from helper import qty\nqty = 5\nprint(qty)\n',
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "helper.onx"), "wb") as f:
+                f.write(self.HELPER.encode("utf-8"))
+            for src in cases:
+                with self.subTest(src=src):
+                    with self.assertRaises(onyx.OnyxError) as ctx:
+                        onyx.Compiler(src, base_dir=tmp).generate()
+                    self.assertIn("shadows", str(ctx.exception))
+                    self.assertIn("fix:", str(ctx.exception))
+                    self.assertIn("إصلاح:", str(ctx.exception))
+            # Not shadowing: a parameter whose name is only a
+            # field, a name from a module this file did not
+            # import, and ordinary qualified use all still work.
+            onyx.Compiler(
+                'import helper\n'
+                'def f(qty: int, text: int) -> int:\n'
+                '    item = helper.Item(qty=qty)\n'
+                '    return item.qty + text + helper.qty()\n'
+                'print(f(1, 2))\n', base_dir=tmp).generate()
+
+    def test_shadowing_inside_imported_module_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = {
+                # parameter shadows the module's own function
+                "own.onx":
+                    'def qty() -> int:\n    return 99\n'
+                    'def f(qty: int) -> int:\n'
+                    '    return qty()\n',
+                # parameter shadows a module it imports
+                "base.onx":
+                    'def qty() -> int:\n    return 99\n',
+                "mid.onx":
+                    'import base\n'
+                    'def f(base: int) -> int:\n'
+                    '    return base.qty()\n',
+            }
+            for name, content in files.items():
+                with open(os.path.join(tmp, name), "wb") as f:
+                    f.write(content.encode("utf-8"))
+            self.assert_rejected("import own\nprint(1)\n",
+                                 "shadows", base_dir=tmp)
+            self.assert_rejected("import mid\nprint(1)\n",
+                                 "shadows", base_dir=tmp)
+
+    def test_dead_bool_binding_case_rejected(self):
+        cases = [
+            'x = True\nmatch x:\n    case True:\n'
+            '        print(1)\n    case False:\n'
+            '        print(0)\n    case y:\n        print(2)\n',
+            'x = True\nmatch x:\n    case True | False:\n'
+            '        print(1)\n    case y:\n        print(2)\n',
+            'x = False\nmatch x:\n    case False | True:\n'
+            '        print(1)\n    case y:\n        print(2)\n',
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                self.assert_rejected(src, "dead case y")
+        # A binding after only one bool value is still alive.
+        proc, _ = run_source(
+            'x = False\nmatch x:\n    case True:\n'
+            '        print(1)\n    case y:\n'
+            '        print(y)\n')
+        self.assertEqual(proc.stdout, "False\n", proc.stderr)
+
+    def test_args_is_a_handled_result(self):
+        self.assert_rejected("args()\nprint(1)\n", "is discarded")
+        self.assert_rejected("a = args()\nprint(1)\n",
+                             "never handled")
+        self.assert_rejected("print(args())\n",
+                             "print cannot print a "
+                             "result[list[str]]")
+
+    @unittest.skipIf(sys.platform == "win32",
+                     "argv is wide-char on Windows; a non-UTF-8 "
+                     "byte argument cannot be passed there")
+    def test_args_non_utf8_is_error_value_not_panic(self):
+        proc, tmp = run_source(
+            'match args():\n'
+            '    case ok(argv):\n'
+            '        print(len(argv), argv[0])\n'
+            '    case err(e):\n'
+            '        print(f"handled: {e}")\n',
+            args=["مرحبا"])
+        self.assertEqual(proc.stdout, "1 مرحبا\n", proc.stderr)
+        exe = os.path.join(tmp, "program")
+        for argv, needle in (
+                ([b"\xff"], "argument 1 is not valid UTF-8"),
+                ([b"ok", b"\xff"],
+                 "argument 2 is not valid UTF-8")):
+            bad = subprocess.run([exe] + argv, capture_output=True)
+            self.assertEqual(bad.returncode, 0, bad.stderr)
+            self.assertIn(needle, bad.stdout.decode("utf-8"))
+            self.assertNotIn(b"panic", bad.stderr)
+
+    def test_split_strip_parse_python_whitespace(self):
+        # Every CPython whitespace separator, including the
+        # U+001C-U+001F set Rust split_whitespace misses and
+        # U+000B/U+000C/U+0085.
+        proc, _ = run_source(
+            'for sep in ["\\x1c", "\\x1d", "\\x1e", "\\x1f", '
+            '"\\x85", "\\x0b", "\\x0c", "\\xa0", "\\u1680", '
+            '"\\u2003", "\\u2028", "\\u2029", "\\u202f", '
+            '"\\u205f", "\\u3000", "\\t", "\\n", "\\r", " "]:\n'
+            '    parts = ("a" + sep + "b").split()\n'
+            '    print(len(parts), parts[0], parts[1])\n'
+            'print(len(" \\x1c\\x85 a \\x0b\\x0c b \\x1f ".split()))\n'
+            'print(len("".split()), len(" \\x1c\\x85 ".split()))\n'
+            'print(len("\\x1c\\x85\\x0b x \\x0c\\x1f".strip()))\n'
+            'print(int("\\x85 12 \\x0b"))\n'
+            'print(float("\\x0c1.5\\xa0"))\n'
+            'match parse_int("\\x1c12"):\n'
+            '    case ok(v):\n        print(v)\n'
+            '    case err(e):\n        print("parse rejected")\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout,
+                         "2 a b\n" * 19
+                         + "2\n0 0\n1\n12\n1.5\nparse rejected\n")
+
+    def test_deep_struct_chain_and_cycle(self):
+        n = 13000
+        lines = []
+        for i in range(n, 0, -1):
+            if i == 1:
+                lines.append("struct S1:\n    v: int\n")
+            else:
+                lines.append(f"struct S{i}:\n    x: S{i - 1}\n")
+        lines.append("print(1)\n")
+        # Valid chain in reverse definition order: no
+        # RecursionError, generated Rust names every struct.
+        rust = onyx.Compiler("".join(lines)).generate()
+        self.assertIn(f"struct S{n} ", rust)
+        # The same chain closed into a cycle is an ONYX error
+        # at a line, with a fix -- not a traceback.
+        lines[lines.index("struct S1:\n    v: int\n")] = \
+            f"struct S1:\n    x: S{n}\n"
+        with self.assertRaises(onyx.OnyxError) as ctx:
+            onyx.Compiler("".join(lines)).generate()
+        self.assertIn("contains itself directly",
+                      str(ctx.exception))
+        self.assertIn("fix:", str(ctx.exception))
+
+    def test_deep_result_pass_chain(self):
+        n = 13000
+        lines = []
+        for i in range(n - 1):
+            lines.append(
+                f"def f{i}(r: result[int]) -> None:\n"
+                f"    f{i + 1}(r)\n")
+        lines.append(
+            f"def f{n - 1}(r: result[int]) -> None:\n"
+            "    match r:\n        case ok(v):\n"
+            "            print(v)\n        case err(e):\n"
+            "            print(e)\nprint(1)\n")
+        onyx.Compiler("".join(lines)).generate()
+
+    def test_import_chain_cap_is_explicit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            count = 505
+            for i in range(count):
+                if i + 1 < count:
+                    content = f"import m{i + 1}\n"
+                else:
+                    content = ""
+                content += "def f() -> int:\n    return 1\n"
+                with open(os.path.join(tmp, f"m{i}.onx"),
+                          "wb") as fh:
+                    fh.write(content.encode("utf-8"))
+            self.assert_rejected("import m0\nprint(m0.f())\n",
+                                 "import chain is too deep",
+                                 base_dir=tmp)
+
+    def test_struct_field_evaluation_order_is_written_order(self):
+        proc, _ = run_source(
+            'struct P:\n    a: int\n    b: int\n    c: int\n'
+            'struct Inner:\n    x: int\n    y: int\n'
+            'struct Outer:\n    inner: Inner\n    z: int\n'
+            'def trace(v: int) -> int:\n'
+            '    print(v)\n    return v\n'
+            'p = P(c=trace(3), a=trace(1), b=trace(2))\n'
+            'print(p.a, p.b, p.c)\n'
+            'q = P(trace(4), trace(5), trace(6))\n'
+            'print(q.a, q.b, q.c)\n'
+            'o = Outer(z=trace(9), '
+            'inner=Inner(y=trace(8), x=trace(7)))\n'
+            'print(o.inner.x, o.inner.y, o.z)\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            proc.stdout,
+            "3\n1\n2\n1 2 3\n4\n5\n6\n4 5 6\n"
+            "9\n8\n7\n7 8 9\n")
+
+    def test_exit_code_range(self):
+        for src in ("exit(256)\n", "exit(-1)\n",
+                    "exit(4294967296)\n", "exit(200 + 100)\n"):
+            with self.subTest(src=src):
+                with self.assertRaises(onyx.OnyxError) as ctx:
+                    onyx.Compiler(src).generate()
+                self.assertIn("0..=255", str(ctx.exception))
+                self.assertIn("fix:", str(ctx.exception))
+                self.assertIn("إصلاح:", str(ctx.exception))
+        proc, _ = run_source("print(1)\nexit(255)\nprint(2)\n")
+        self.assertEqual(proc.returncode, 255)
+        self.assertEqual(proc.stdout, "1\n")
+        proc, _ = run_source(
+            "code = 256\nprint(1)\nexit(code)\nprint(2)\n")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "1\n")
+        self.assertIn("outside the declared range 0..=255",
+                      proc.stderr)
+        self.assertIn("line 3", proc.stderr)
+
+    def test_ok_err_errors_carry_bilingual_fix(self):
+        cases = [
+            'def f() -> result[int]:\n    return ok()\nprint(1)\n',
+            'def f() -> result[int]:\n    return ok(1, 2)\n'
+            'print(1)\n',
+            'def f() -> result[int]:\n    return err()\nprint(1)\n',
+            'def f() -> result[int]:\n    return err(1)\n'
+            'print(1)\n',
+            'r = err("boom")\nprint(1)\n',
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                with self.assertRaises(onyx.OnyxError) as ctx:
+                    onyx.Compiler(src).generate()
+                self.assertIn("fix:", str(ctx.exception))
+                self.assertIn("إصلاح:", str(ctx.exception))
+
+
 class TestStudyTasksProgram(unittest.TestCase):
     def test_program_is_500_plus_lines_in_3_plus_files(self):
         folder = os.path.join(ROOT, "examples", "study_tasks")
@@ -916,6 +1216,39 @@ class TestStudyTasksProgram(unittest.TestCase):
             self.assertNotIn("\r", saved)
             self.assertIn("1\tArabic mission 3\tArabic\t5\tdone\t90",
                           saved)
+            # A carriage return in the title is rejected at add
+            # time (it would poison the data file), and an
+            # impossible calendar date is rejected too; neither
+            # writes anything.
+            proc = run("add", "Arabic", "5", "90", "2026-12-30",
+                       "bad\rtitle")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("carriage return", proc.stdout)
+            proc = run("add", "Arabic", "5", "90", "2026-02-31",
+                       "impossible")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("real calendar date", proc.stdout)
+            with open(os.path.join(tmp, "study_tasks.txt"),
+                      "rb") as f:
+                self.assertEqual(f.read().decode("utf-8"), saved)
+            # Duplicate ids in the data file are corruption,
+            # reported with the line of the second copy.
+            with open(os.path.join(tmp, "dup.txt"), "wb") as f:
+                f.write(b"# study-tasks v1\n"
+                        b"1\tA\tArabic\t5\ttodo\t90\t2026-12-30\n"
+                        b"1\tB\tEnglish\t3\ttodo\t60\t2026-12-31\n")
+            proc = run("--file", "dup.txt", "list")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("dup.txt line 3: duplicate task id 1",
+                          proc.stdout)
+            if sys.platform != "win32":
+                # A non-UTF-8 argument is a handled error value
+                # with exit 1, never a Rust panic.
+                bad = subprocess.run([exe, b"\xff"],
+                                     capture_output=True, cwd=tmp)
+                self.assertEqual(bad.returncode, 1)
+                self.assertIn(b"not valid UTF-8", bad.stdout)
+                self.assertNotIn(b"panic", bad.stderr)
 
 
 if __name__ == "__main__":
