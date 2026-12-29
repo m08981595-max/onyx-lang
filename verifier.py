@@ -55,6 +55,16 @@ is re-checked by concretely executing the caller context up to the
 call.  If any of that cannot be established, the contract degrades
 to `unproven`, never to a phantom `broken`.
 
+Safety is three-valued throughout: a formula, or None for "not
+known" (a user call, whose failure modes are not modeled -- e.g.
+the condition of `1 if f(x) > 0 else 2`).  Every combination of
+safety values goes through `_and_safety` / `_conditional_safety`,
+which propagate None; unknown safety degrades the affected contract
+to declared `unproven` with its runtime check kept.  It is never
+passed to the formula combinators (that was a raw `TypeError` crash
+on conditional expressions whose condition contained a call) and
+never silently dropped (that would be a false proof).
+
 Constant folding is size-capped before any big arithmetic happens
 (a nested `2**64` tower degrades to `unproven` / an explicit
 constant-overflow rejection, never a hang), and the whole verifier
@@ -137,6 +147,14 @@ F_TRUE = ("true",)
 F_FALSE = ("false",)
 
 
+# f_and/f_or/f_not/f_implies take formulas only, never None.  A
+# safety value may be None ("not known": a user call can fail in
+# ways the prover does not model); safety values are combined only
+# through _and_safety / _conditional_safety below, which propagate
+# None as unknown safety.  Unknown safety degrades the affected
+# contract to declared *unproven* (runtime check kept) downstream --
+# it must never reach f_and (a raw TypeError crash) and never be
+# silently dropped (that would be a false proof).
 def f_and(parts):
     flat = []
     for part in parts:
@@ -522,6 +540,23 @@ def _and_safety(a, b):
     return f_and([a, b])
 
 
+def _conditional_safety(cond, cond_safety, a_safety, b_safety):
+    """Safety of `a if cond else b` from the parts' safeties.
+
+    The condition always evaluates, so its safety is unconditional;
+    each branch's safety is conditional on that branch being taken.
+    If any part's safety is unknown (None -- e.g. the condition
+    contains a user call, `1 if f(x) > 0 else 2`), the whole
+    conditional's safety is unknown: None, which callers turn into
+    declared unproven, never a crash and never a false proof.
+    """
+    if cond_safety is None or a_safety is None or b_safety is None:
+        return None
+    return f_and([cond_safety,
+                  f_implies(cond, a_safety),
+                  f_implies(f_not(cond), b_safety)])
+
+
 class Translator:
     def __init__(self, verifier, scope, allow_calls):
         self.v = verifier
@@ -603,13 +638,8 @@ class Translator:
                            f_and([b_defs,
                                   compare_formula(ir.Eq(), result, b)])),
             ])
-            safety = cond_safety
-            if a_safety is None or b_safety is None:
-                safety = None
-            else:
-                safety = f_and([cond_safety,
-                                f_implies(cond, a_safety),
-                                f_implies(f_not(cond), b_safety)])
+            safety = _conditional_safety(cond, cond_safety,
+                                         a_safety, b_safety)
             return result, safety, defs
         if isinstance(node, ir.Call):
             return self._call_int(node, env)
@@ -909,11 +939,8 @@ class Translator:
             a, a_safety, a_defs = self.bool_expr(node.body, env)
             b, b_safety, b_defs = self.bool_expr(node.orelse, env)
             result = f_or([f_and([cond, a]), f_and([f_not(cond), b])])
-            if a_safety is None or b_safety is None:
-                safety = None
-            else:
-                safety = f_and([cond_safety, f_implies(cond, a_safety),
-                                f_implies(f_not(cond), b_safety)])
+            safety = _conditional_safety(cond, cond_safety,
+                                         a_safety, b_safety)
             defs = f_and([cond_defs, f_implies(cond, a_defs),
                           f_implies(f_not(cond), b_defs)])
             return result, safety, defs
@@ -1187,8 +1214,8 @@ def expr_safety(translator, node, env):
             cond, _s, defs = translator.bool_expr(node.test, env)
         except Unsupported:
             return None, F_TRUE
-        return (f_and([cond_safety, f_implies(cond, a_safety),
-                       f_implies(f_not(cond), b_safety)]),
+        return (_conditional_safety(cond, cond_safety,
+                                    a_safety, b_safety),
                 f_and([cond_defs, defs,
                        f_implies(cond, a_defs),
                        f_implies(f_not(cond), b_defs)]))
@@ -1716,6 +1743,13 @@ class Verifier:
                 formula, cond_safety, defs = translator.bool_expr(cond, env)
             except Unsupported as e:
                 return "unproven", str(e)
+            if path.safety is None or cond_safety is None:
+                # Unknown safety (a nested call): neither proven nor
+                # broken can be established; declared unproven with
+                # the runtime check kept, never a crash in f_and.
+                return ("unproven",
+                        "safety is not known (nested call), so the "
+                        "ensures is not proven")
             context = f_and([path.assumptions, defs])
             # Broken: a real execution returns and violates the contract.
             query = f_and([context, path.safety, cond_safety,

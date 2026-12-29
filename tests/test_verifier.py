@@ -682,5 +682,244 @@ class TestMilestone2ReviewBreaks(VerifierTestCase):
         self.assertFalse(os.path.exists(out))
 
 
+class TestMilestone2SecondReviewBreaks(VerifierTestCase):
+    """Permanent cases for the second independent milestone-2 review.
+
+    The fatal break: a conditional expression whose condition
+    contains a user call (``x = 1 if f(-1) > 0 else 2`` with a
+    ``requires`` anywhere in the file) crashed the verifier with a
+    raw TypeError, because the condition's unknown safety (None)
+    reached ``f_and`` unchecked in int_expr/bool_expr.  Unknown
+    safety must degrade to declared unproven -- never a crash,
+    never a false proof -- while a call that itself exactly
+    violates its requires is still broken with a counterexample.
+    """
+
+    F = ("def f(n: int) -> int:\n"
+         "    requires n > 0\n"
+         "    return n\n")
+
+    def assert_no_crash(self, proc):
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertNotIn("TypeError", proc.stderr)
+
+    def test_conditional_condition_call_variants(self):
+        # (source, expected report fragment, expected last stdout)
+        ok_variants = {
+            "int ifexp, valid call": (
+                self.F + "x = 1 if f(1) > 0 else 2\nprint(x)\n",
+                "f requires n > 0 (line 2): proven", "1\n"),
+            "call without contract, requires elsewhere": (
+                self.F
+                + "def g(n: int) -> int:\n    return n + 1\n"
+                + "x = 1 if g(1) > 0 else 2\nprint(x)\n",
+                "f requires n > 0 (line 2):", "1\n"),
+            "bool ifexp": (
+                self.F + "b = True if f(1) > 0 else False\nprint(b)\n",
+                "f requires n > 0 (line 2): proven", "True\n"),
+            "inside print": (
+                self.F + "print(1 if f(1) > 0 else 2)\n",
+                "f requires n > 0 (line 2): proven", "1\n"),
+            "inside function": (
+                self.F
+                + "def h() -> int:\n"
+                + "    x = 1 if f(1) > 0 else 2\n    return x\n"
+                + "print(h())\n",
+                "f requires n > 0 (line 2): proven", "1\n"),
+            "inside embedded test": (
+                self.F
+                + "test \"t\":\n"
+                + "    x = 1 if f(1) > 0 else 2\n    assert x == 1\n"
+                + "print(7)\n",
+                "f requires n > 0 (line 2): proven", "7\n"),
+            "nested conditional": (
+                self.F
+                + "x = (1 if f(1) > 0 else 2) if f(2) > 0 else 3\n"
+                + "print(x)\n",
+                "f requires n > 0 (line 2): proven", "1\n"),
+            "min() in condition": (
+                self.F + "x = 1 if min(f(1), 2) > 0 else 2\nprint(x)\n",
+                "f requires n > 0 (line 2): proven", "1\n"),
+            "and in condition": (
+                self.F
+                + "x = 1 if f(1) > 0 and True else 2\nprint(x)\n",
+                "f requires n > 0 (line 2): proven", "1\n"),
+            "bool-returning call as condition": (
+                "def fb(n: int) -> bool:\n"
+                "    requires n > 0\n"
+                "    return n > 1\n"
+                "x = 1 if fb(2) else 2\nprint(x)\n",
+                "fb requires n > 0 (line 2): proven", "1\n"),
+            "short-circuited call is unproven, not broken": (
+                self.F
+                + "x = 1 if True or f(-1) > 0 else 2\nprint(x)\n",
+                "f requires n > 0 (line 2): unproven", "1\n"),
+        }
+        for name, (source, fragment, tail) in ok_variants.items():
+            with self.subTest(variant=name):
+                report = "\n".join(self.report(source))
+                self.assertIn(fragment, report)
+                proc = self.run_source(source)
+                self.assert_no_crash(proc)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(proc.stdout.endswith(tail), proc.stdout)
+
+    def test_conditional_condition_violating_call_is_broken(self):
+        # The call in the condition itself violates requires in an
+        # exact context: broken with a verified counterexample,
+        # not a crash and not quietly unproven.
+        broken_variants = {
+            "int ifexp": self.F + "x = 1 if f(-1) > 0 else 2\nprint(x)\n",
+            "bool ifexp": self.F
+            + "b = True if f(-1) > 0 else False\nprint(b)\n",
+            "inside print": self.F + "print(1 if f(-1) > 0 else 2)\n",
+            "inside function": self.F
+            + "def h() -> int:\n"
+            + "    x = 1 if f(-1) > 0 else 2\n    return x\n"
+            + "print(h())\n",
+            "nested conditional": self.F
+            + "x = (1 if f(1) > 0 else 2) if f(-2) > 0 else 3\nprint(x)\n",
+            "min() in condition": self.F
+            + "x = 1 if min(f(-1), 2) > 0 else 2\nprint(x)\n",
+            "and in condition": self.F
+            + "x = 1 if f(-1) > 0 and True else 2\nprint(x)\n",
+        }
+        for name, source in broken_variants.items():
+            with self.subTest(variant=name):
+                proc = self.run_source(source)
+                self.assert_no_crash(proc)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("contract broken: requires n > 0",
+                              proc.stderr)
+
+    def test_ensures_body_and_condition_with_conditional_call(self):
+        # Body returns a conditional whose condition calls f: the
+        # ensures is unproven (call inside a verified body), f's
+        # requires is proven from h's own requires, program runs.
+        source = (
+            self.F
+            + "def h(n: int) -> int:\n"
+            + "    requires n > 0\n"
+            + "    ensures result >= 0\n"
+            + "    return 1 if f(n) > 0 else 2\n"
+            + "print(h(1))\n")
+        report = "\n".join(self.report(source))
+        self.assertIn("f requires n > 0 (line 2): proven", report)
+        self.assertIn("h ensures result >= 0 (line 6): unproven", report)
+        proc = self.run_source(source)
+        self.assert_no_crash(proc)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.endswith("1\n"), proc.stdout)
+        # The ensures condition itself contains the conditional call.
+        source = (
+            self.F
+            + "def h(n: int) -> int:\n"
+            + "    requires n > 0\n"
+            + "    ensures (1 if f(n) > 0 else 2) >= 0\n"
+            + "    return n\n"
+            + "print(h(1))\n")
+        report = "\n".join(self.report(source))
+        self.assertIn("h ensures (1 if f(n) > 0 else 2) >= 0 "
+                      "(line 6): unproven", report)
+        proc = self.run_source(source)
+        self.assert_no_crash(proc)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.endswith("1\n"), proc.stdout)
+
+    def test_unknown_safety_is_declared_unproven_not_proven(self):
+        # A preceding conditional-with-call makes the safety of the
+        # context unknown: the later violating call must be declared
+        # unproven with its runtime check kept (and the check really
+        # fires), never proven and never declared broken.
+        source = (
+            self.F
+            + "def g(n: int) -> int:\n    return n + 1\n"
+            + "x = 1 if g(1) > 0 else 2\n"
+            + "print(f(-1))\n")
+        report = "\n".join(self.report(source))
+        self.assertIn("f requires n > 0 (line 2): unproven", report)
+        self.assertIn("runtime check kept", report)
+        self.assertIn("contract violated: requires n > 0",
+                      self.emit_rust(source))
+        proc = self.run_source(source)
+        self.assert_no_crash(proc)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("contract violated: requires n > 0", proc.stderr)
+        self.assertNotIn("contract broken", proc.stderr)
+
+    def test_conditional_call_in_ui_action(self):
+        source = (
+            self.F
+            + "\nui App:\n"
+            + "    window title=\"t\"\n"
+            + "    state count = 0\n"
+            + "    column:\n"
+            + "        text f\"{count}\"\n"
+            + "        button \"go\" on_click=go\n"
+            + "    action go:\n"
+            + "        count = 1 if f(count + 1) > 0 else 2\n")
+        compiler = onyx.Compiler(source)
+        report = "\n".join(compiler.contract_report)
+        self.assertIn("f requires n > 0 (line 2): unproven", report)
+        html = onyx.generate_ui_html(compiler)
+        self.assertIn("contract violated: requires n > 0", html)
+
+    def test_contract_fuzz_seeded_zero_crashes(self):
+        # Permanent generated-program fuzz (contracts + calls +
+        # conditionals), fixed seed; the full gate runs the tool
+        # with a larger count.
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import fuzz_contracts
+        result = fuzz_contracts.run(500, seed=20261229)
+        self.assertEqual(result["count"], 500)
+        self.assertEqual(result["crashes"], [],
+                         result["crashes"][:1])
+
+    # Secondary note: --unchecked-overflow on a ui file printed
+    # "runtime check kept" while the JS removed the proven check.
+    UI_PROVEN = (
+        "def inc(n: int) -> int:\n"
+        "    requires n >= 0\n"
+        "    requires n < 100\n"
+        "    ensures result == n + 1\n"
+        "    return n + 1\n"
+        "\n"
+        "ui App:\n"
+        "    window title=\"t\"\n"
+        "    state count = 0\n"
+        "    column:\n"
+        "        text f\"{count}\"\n"
+        "        button \"go\" on_click=go\n"
+        "    action go:\n"
+        "        count = inc(41)\n")
+
+    def test_unchecked_overflow_rejected_for_ui_files(self):
+        proc, out = self.build_source(
+            self.UI_PROVEN, extra=["--unchecked-overflow"])
+        self.assert_no_crash(proc)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--unchecked-overflow is not valid for ui files",
+                      proc.stderr)
+        self.assertNotIn("contract report", proc.stdout)
+        self.assertNotIn("proven", proc.stdout)
+        self.assertFalse(os.path.exists(out))
+
+    def test_unchecked_overflow_js_keeps_proven_check(self):
+        # Even constructed programmatically, the JS backend mirrors
+        # Rust: in unchecked mode the proven check stays, matching
+        # the report's "runtime check kept".
+        compiler = onyx.Compiler(self.UI_PROVEN, overflow_checks=False)
+        report = "\n".join(compiler.contract_report)
+        self.assertIn("runtime check kept in --unchecked-overflow mode",
+                      report)
+        html = onyx.generate_ui_html(compiler)
+        self.assertIn("contract violated: requires n >= 0", html)
+        self.assertIn("contract violated: ensures result == n + 1", html)
+        # And in safe mode the proven check is still removed.
+        compiler = onyx.Compiler(self.UI_PROVEN)
+        html = onyx.generate_ui_html(compiler)
+        self.assertNotIn("contract violated", html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

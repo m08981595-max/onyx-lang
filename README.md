@@ -96,6 +96,7 @@ python3 tests/test_ui_js.py       # تنفيذ JavaScript الواجهة في No
 python3 tests/test_frontend.py    # frontend خاص: مكافأة شجرة + fuzz مصغر
 python3 tests/test_verifier.py    # إثبات العقود: مثبت/غير مثبت/مكسور
 python3 tools/fuzz_frontend.py    # بوابة fuzz: 100 ألف مدخل مشوّه
+python3 tools/fuzz_contracts.py   # fuzz عقود: برامج مولّدة بعقود واستدعاءات وشرطيات
 python3 benchmarks/bench.py       # بنشمارك عادل -> BENCHMARK.md
 ```
 
@@ -117,5 +118,6 @@ overflow) وRust يدوي وC++ ‏`-O3`، تسع تشغيلات وmedian وأر
 - `PLAN.md` — خطة الإنجازات الحاكمة والقرارات الستة وتدقيق v0.1
 - `tools/differential.py` — مقارنة تفاضلية مع CPython (إنجاز 0)
 - `tools/fuzz_frontend.py` — fuzz الـfrontend (إنجاز 1)
+- `tools/fuzz_contracts.py` — fuzz مُثبت العقود ببرامج مولّدة (إنجاز 2)
 - `SPEC.md` — المواصفة والمقايضات وNOT YET
 - `BENCHMARK.md` — القياس بأرقامه الخام وقبل/بعد

@@ -4062,8 +4062,16 @@ class JsGen:
         lines, ensures = [], []
         for contract_index, (kind, stmt) in enumerate(contracts):
             cond, text = self.c._contract_parts(stmt)
-            if self.c.contract_verifier.is_proven(sig.name, contract_index):
-                # Proven at compile time: no runtime check in JS either.
+            if self.c.overflow_checks and \
+                    self.c.contract_verifier.is_proven(sig.name,
+                                                       contract_index):
+                # Proven at compile time under i64 semantics: no
+                # runtime check in JS either.  In
+                # --unchecked-overflow mode it stays, exactly like
+                # the Rust backend, because the proof assumes
+                # overflow fails loudly instead of wrapping; the
+                # contract report says "runtime check kept" there,
+                # so the JS must really keep it.
                 continue
             if kind == "requires":
                 code, t = self._gen_expr_t(cond, locals_, 0)
@@ -4804,6 +4812,18 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
             source, include_tests=False,
             overflow_checks=overflow_checks)
     if compiler.ui is not None:
+        if not overflow_checks:
+            # The generated JavaScript has no unchecked mode: its
+            # integer arithmetic and contract checks always stay.
+            # Accepting the flag would print a report claiming
+            # checks are kept while silently changing nothing (or,
+            # worse, removing a proven contract check the report
+            # said was kept), so reject it explicitly for ui files.
+            print("error: --unchecked-overflow is not valid for ui "
+                  "files: the generated JavaScript always keeps its "
+                  "overflow and contract checks; build without the "
+                  "flag", file=sys.stderr)
+            return 1
         if output is None:
             output = os.path.splitext(os.path.basename(path))[0] + ".html"
         if _same_path(output, path):
@@ -4923,7 +4943,9 @@ usage:
       a broken contract fails the build with a counterexample, and
       asserts always stay. In --unchecked-overflow mode proven
       contracts keep their check, because the proof assumes overflow
-      fails instead of wrapping.
+      fails instead of wrapping. The flag is rejected for ui files:
+      the generated JavaScript has no unchecked mode and always
+      keeps its overflow and contract checks.
   onx run <file.onx> [--unchecked-overflow]
       Build (with mandatory tests) into a temp dir and run.
   onx test <file.onx>
