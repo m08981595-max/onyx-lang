@@ -235,6 +235,8 @@ CASES += [
     ("int_float_compare_nan", "print(1 != float('nan'))\nprint(float('nan') < 5)\nprint(float('nan') != 1)\nprint(1 == float('nan'))\n"),
     ("reject_augassign_unassigned_str", "s: str\ns += \"a\"\nprint(s)\n"),
     ("reject_augassign_unassigned_int", "x: int\nx += 1\nprint(x)\n"),
+    ("reject_nan_in_float_list", "x = float('nan')\nxs = [x]\nprint(x in xs)\n"),
+    ("reject_duplicate_param", "def f(n: int, n: int) -> int:\n    return n\nprint(f(1, 2))\n"),
     ("reject_return_list_alias", "def f(xs: list[int]) -> list[int]:\n    return xs\nxs = [1]\nys = f(xs)\nys.append(2)\nprint(len(xs))\n"),
 ]
 

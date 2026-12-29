@@ -372,7 +372,12 @@ class Compiler:
                     raise err(stmt, "*args/**kwargs are not supported in v0.1")
                 if args.defaults:
                     raise err(stmt, "default argument values are not supported in v0.1")
+                seen_params = set()
                 for a in args.args:
+                    if a.arg in seen_params:
+                        raise err(stmt, f'duplicate parameter "{a.arg}" in '
+                                        f'function "{stmt.name}"')
+                    seen_params.add(a.arg)
                     is_mut = a.arg.startswith("__onyx_mut_")
                     pname = a.arg[len("__onyx_mut_"):] if is_mut else a.arg
                     if pname in RESERVED_NAMES or pname.startswith("__onyx_"):
@@ -1470,6 +1475,10 @@ class Ctx:
             neg = "!" if isinstance(op, ast.NotIn) else ""
             if rt.startswith("list_"):
                 elem = rt[5:]
+                if elem == "float":
+                    raise err(node, "in on a list[float] is not supported "
+                                    "(NaN identity semantics); loop and "
+                                    "compare with == explicitly")
                 lc = self.coerce(node, lc, lt, elem)
                 return f"({neg}({rc}).contains(&({lc})))", "bool"
             if rt in ("str", "str_ref") and lt in ("str", "str_ref"):
@@ -2526,6 +2535,16 @@ function __onyxPow(a, b, line) {
   }
   return v;
 }
+function __onyxBit(op, a, b, line) {
+  const x = BigInt(a), y = BigInt(b);
+  let v;
+  if (op === "&") v = x & y;
+  else if (op === "|") v = x | y;
+  else if (op === "^") v = x ^ y;
+  else if (op === "<<") { if (b < 0) __onyxFail("negative shift count (line " + line + ")"); v = x << y; }
+  else { if (b < 0) __onyxFail("negative shift count (line " + line + ")"); v = x >> y; }
+  return __onyxCheckInt(Number(v), line);
+}
 function __onyxFMin(a, b) { return b < a ? b : a; }
 function __onyxFMax(a, b) { return b > a ? b : a; }
 function __onyxMod(a, b, line) { return __onyxFDivMod(a, b, line)[1]; }
@@ -2848,7 +2867,7 @@ class JsGen:
                     raise self._err(node, offset, "bitwise/shift operators need int")
                 sym = {ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^",
                        ast.LShift: "<<", ast.RShift: ">>"}[type(node.op)]
-                return f"__onyxCheckInt({lc} {sym} {rc}, {line})", "int"
+                return f'__onyxBit("{sym}", {lc}, {rc}, {line})', "int"
             if isinstance(node.op, ast.Div):
                 return f"__onyxDiv({lc}, {rc}, {line})", "float"
             result_t = "float" if "float" in (lt, rt) else "int"
@@ -2880,7 +2899,7 @@ class JsGen:
             if isinstance(node.op, ast.UAdd):
                 return f"({code})", t
             if isinstance(node.op, ast.Invert) and t == "int":
-                return f"__onyxCheckInt(~({code}), {line})", "int"
+                return f"__onyxCheckInt(Number(~BigInt({code})), {line})", "int"
             raise self._err(node, offset, "unsupported unary operator in ui code")
         if isinstance(node, ast.BoolOp):
             parts = []

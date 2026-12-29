@@ -166,6 +166,24 @@ class TestUiJsSemantics(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("float overflow", err)
 
+    def test_js_bitwise_beyond_32_bit(self):
+        source = (
+            "ui App:\n"
+            "    window title=\"فحص\"\n"
+            "    state value = 0\n"
+            "    column:\n"
+            "        text f\"{value}\"\n"
+            "        button \"احسب\" on_click=go\n"
+            "    action go:\n"
+            "        value = 1 << 40\n"
+        )
+        rc, out, err = run_js(
+            source,
+            "el('onyx-button-1')._click();\n"
+            "console.log(el('onyx-text-1').textContent);")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "1099511627776\n")
+
     def test_silent_int_float_in_ui_rejected_at_build(self):
         source = (
             "ui App:\n"
