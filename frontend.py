@@ -1673,12 +1673,16 @@ class Parser:
 
     def _parse_small_statement(self):
         tok = self.peek()
+        # contract := ("requires" | "ensures") expression -- so a
+        # parenthesized start is a contract too: `ensures (a) < b`
+        # and `requires (x > 0)` are contracts, not calls.  Only
+        # assignment/annotation/attribute shapes (`requires = ...`,
+        # `requires: int`, `requires.x`, `requires += ...`) fall
+        # through, to be rejected as reserved-name misuse.
         if self.onyx_syntax and self.at_name("requires", "ensures") and \
-                self.peek(1).kind not in ("OP",) or \
-                (self.onyx_syntax and self.at_name("requires", "ensures")
-                 and self.peek(1).kind == "OP"
-                 and self.peek(1).value not in ("=", "(", ".", ":")
-                 and self.peek(1).value not in _AUG_OPS):
+                (self.peek(1).kind != "OP"
+                 or (self.peek(1).value not in ("=", ".", ":")
+                     and self.peek(1).value not in _AUG_OPS)):
             return self._parse_contract(tok)
         if self.at_name("return"):
             self.advance()

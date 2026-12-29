@@ -423,5 +423,264 @@ class TestReportAndUi(VerifierTestCase):
         self.assertIn("contract violated: ensures result == n + 1", html)
 
 
+class TestMilestone2ReviewBreaks(VerifierTestCase):
+    """Permanent cases for the independent milestone-2 review."""
+
+    # 1) Phantom broken: execution never reaches the call.
+    def test_unmentioned_arg_failure_is_not_broken(self):
+        # g(y) requires y == 0 and calls f(-1, 10 // y): the
+        # division fails before the call in every valid execution,
+        # so f's requires must not be declared broken.
+        source = (
+            "def f(a: int, b: int) -> int:\n"
+            "    requires a > 0\n"
+            "    return a\n"
+            "def g(y: int) -> int:\n"
+            "    requires y == 0\n"
+            "    return f(-1, 10 // y)\n"
+            "print(g(0))\n")
+        report = "\n".join(self.report(source))
+        self.assertIn("f requires a > 0 (line 2): unproven", report)
+        self.assertIn("not reachable", report)
+        proc = self.run_source(source)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("contract broken", proc.stderr)
+        self.assertIn("division by zero", proc.stderr)
+
+    def test_preceding_sibling_failure_is_not_broken(self):
+        source = (
+            "def f(a: int) -> int:\n"
+            "    requires a > 0\n"
+            "    return a\n"
+            "def g(y: int) -> int:\n"
+            "    requires y == 0\n"
+            "    return (10 // y) + f(-1)\n"
+            "print(g(0))\n")
+        report = "\n".join(self.report(source))
+        self.assertIn("f requires a > 0 (line 2): unproven", report)
+        self.assertIn("not reachable", report)
+        proc = self.run_source(source)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("contract broken", proc.stderr)
+
+    def test_overflowing_unmentioned_arg_is_not_broken(self):
+        # Variable overflow in an unmentioned argument.
+        source = (
+            "def f(a: int, b: int) -> int:\n"
+            "    requires a > 0\n"
+            "    return a\n"
+            "def g(y: int) -> int:\n"
+            "    requires y == 9223372036854775807\n"
+            "    return f(-1, y + 1)\n"
+            "print(g(9223372036854775807))\n")
+        report = "\n".join(self.report(source))
+        self.assertIn("f requires a > 0 (line 2): unproven", report)
+        proc = self.run_source(source)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("contract broken", proc.stderr)
+        self.assertIn("overflow", proc.stderr)
+        # Constant overflow variant: explicit rejection, not broken.
+        const_source = (
+            "def f(a: int, b: int) -> int:\n"
+            "    requires a > 0\n"
+            "    return a\n"
+            "def g(y: int) -> int:\n"
+            "    return f(-1, 9223372036854775807 + 1)\n"
+            "print(g(0))\n")
+        report = "\n".join(self.report(const_source))
+        self.assertIn("f requires a > 0 (line 2): unproven", report)
+        proc = self.run_source(const_source)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("contract broken", proc.stderr)
+        self.assertIn("constant integer overflow", proc.stderr)
+
+    def test_reachable_call_is_still_broken(self):
+        # Positive control: when the preceding evaluation really
+        # succeeds, the same shapes are still broken, with a
+        # counterexample validated by executing the caller.
+        for source in (
+                "def f(a: int, b: int) -> int:\n"
+                "    requires a > 0\n"
+                "    return a\n"
+                "def g(y: int) -> int:\n"
+                "    requires y > 0\n"
+                "    return f(-1, 10 // y)\n"
+                "print(g(1))\n",
+                "def f(a: int) -> int:\n"
+                "    requires a > 0\n"
+                "    return a\n"
+                "def g(y: int) -> int:\n"
+                "    requires y > 0\n"
+                "    return (10 // y) + f(-1)\n"
+                "print(g(1))\n"):
+            proc = self.run_source(source)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("contract broken: requires a > 0", proc.stderr)
+
+    # 2) def main() with a contract must not crash the compiler.
+    def test_main_with_requires_and_ensures(self):
+        proc = self.run_source(
+            "def main() -> int:\n"
+            "    requires True\n"
+            "    print(1)\n"
+            "    return 0\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("main requires True (line 2): proven", proc.stdout)
+        self.assertTrue(proc.stdout.endswith("1\n"), proc.stdout)
+        report = "\n".join(self.report(
+            "def main() -> int:\n"
+            "    ensures result == 0\n"
+            "    return 0\n"))
+        self.assertIn("main ensures result == 0 (line 2): proven", report)
+
+    def test_main_with_false_requires_is_broken_not_a_crash(self):
+        proc = self.run_source(
+            "def main() -> int:\n"
+            "    requires False\n"
+            "    print(1)\n"
+            "    return 0\n")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("contract broken: requires False", proc.stderr)
+        self.assertIn("no arguments", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertNotIn("TypeError", proc.stderr)
+
+    # 3) Constant folding is size-capped before the arithmetic.
+    def test_power_tower_does_not_hang(self):
+        import time
+        tower = "2"
+        for _ in range(6):
+            tower = f"({tower} ** 64)"
+        for source in (
+                f"def f(x: int) -> int:\n"
+                f"    ensures result == {tower}\n"
+                f"    return x\n"
+                f"print(f(1))\n",
+                f"def f(x: int) -> int:\n"
+                f"    ensures result > 0\n"
+                f"    return {tower}\n"
+                f"print(f(1))\n",
+                # Multiplication / addition towers are capped too.
+                "def f(x: int) -> int:\n"
+                "    ensures result == ((2 ** 64) * (2 ** 64)) + "
+                "((2 ** 64) * (2 ** 64))\n"
+                "    return x\n"
+                "print(f(1))\n"):
+            start = time.monotonic()
+            report = "\n".join(self.report(source))
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertIn("unproven", report)
+            proc = self.run_source(source)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("constant integer overflow", proc.stderr)
+        # Without a contract the same tower is rejected explicitly
+        # and immediately, as before.
+        start = time.monotonic()
+        proc = self.run_source(
+            f"def f(x: int) -> int:\n"
+            f"    return {tower}\n"
+            f"print(f(1))\n")
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("constant integer overflow", proc.stderr)
+
+    # 4) One total prover budget per build.
+    def test_total_time_budget_caps_many_hard_contracts(self):
+        import random
+        import time
+        from unittest import mock
+        rng = random.Random(1)
+        parts = []
+        for fi in range(4):
+            coeffs = [rng.randint(1, 100000) for _ in range(16)]
+            target = sum(coeffs) // 2
+            params = ", ".join(f"x{i}: int" for i in range(16))
+            expr = " + ".join(f"{c} * x{i}"
+                               for i, c in enumerate(coeffs))
+            req = "\n".join(
+                f"    requires x{i} >= 0\n    requires x{i} <= 1"
+                for i in range(16))
+            parts.append(
+                f"def f{fi}({params}) -> int:\n{req}\n"
+                f"    ensures result != {target}\n"
+                f"    return {expr}\n")
+        parts.append("print(1)\n")
+        source = "".join(parts)
+        with mock.patch.object(verifier, "_TOTAL_TIME_BUDGET", 1.5):
+            start = time.monotonic()
+            report = "\n".join(self.report(source))
+            elapsed = time.monotonic() - start
+        # Four subset-sum contracts at ~2s each would accumulate
+        # linearly without the total budget.
+        self.assertLess(elapsed, 7)
+        self.assertIn("prover time budget for this build exceeded",
+                      report)
+        self.assertIn("unproven", report)
+
+    # 5) Parenthesized contract conditions are contracts.
+    def test_parenthesized_contract_condition(self):
+        source = (
+            "def f(a: int, b: int) -> int:\n"
+            "    requires a < b\n"
+            "    ensures (a) < b\n"
+            "    return a\n"
+            "def g(x: int) -> int:\n"
+            "    requires (x > 0)\n"
+            "    ensures (result) > 0\n"
+            "    return x\n"
+            "print(f(1, 2))\n"
+            "print(g(3))\n")
+        report = "\n".join(self.report(source))
+        self.assertIn("f ensures (a) < b (line 3): proven", report)
+        self.assertIn("g requires (x > 0) (line 6): proven", report)
+        self.assertNotIn("unproven", report, report)
+        proc = self.run_source(source)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.endswith("1\n3\n"), proc.stdout)
+
+    # 6) No proven report before a later generation rejection.
+    def test_no_report_when_ui_generation_rejects(self):
+        source = (
+            "def inc(x: int) -> int:\n"
+            "    requires x >= 0\n"
+            "    requires x < 100\n"
+            "    ensures result == x + 1\n"
+            "    return x + 1\n"
+            "\n"
+            "ui App:\n"
+            "    window title=\"t\"\n"
+            "    state count = 0\n"
+            "    column:\n"
+            "        text f\"{count}\"\n"
+            "        button \"go\" on_click=go\n"
+            "    action go:\n"
+            "        i = 0\n"
+            "        while i < 2:\n"
+            "            count = other = inc(count)\n"
+            "            i += 1\n")
+        proc, out = self.build_source(source)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("contract report", proc.stdout)
+        self.assertNotIn("proven", proc.stdout)
+        self.assertIn("only simple assignment", proc.stderr)
+        self.assertFalse(os.path.exists(out))
+
+    def test_no_report_when_embedded_tests_fail(self):
+        source = (
+            "def inc(x: int) -> int:\n"
+            "    requires x >= 0\n"
+            "    requires x < 100\n"
+            "    ensures result == x + 1\n"
+            "    return x + 1\n"
+            "test \"deliberately wrong\":\n"
+            "    assert inc(1) == 3\n"
+            "print(inc(1))\n")
+        proc, out = self.build_source(source)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("contract report", proc.stdout)
+        self.assertNotIn("proven", proc.stdout)
+        self.assertFalse(os.path.exists(out))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

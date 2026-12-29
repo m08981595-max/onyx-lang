@@ -45,6 +45,22 @@ every call site given the caller's own `requires`, branch conditions
 and preceding assignments.  A call site whose context is not exact
 (inside a loop, ui state, result of another call, ...) can still be
 proven, but a counterexample there is not trusted as `broken`.
+
+A `requires` counterexample is only `broken` when execution really
+reaches the call: the safety (no overflow / division by zero) of
+*every* argument -- including arguments the condition does not
+mention -- and of every preceding sibling expression in the same
+expression is part of the counterexample query, and the candidate
+is re-checked by concretely executing the caller context up to the
+call.  If any of that cannot be established, the contract degrades
+to `unproven`, never to a phantom `broken`.
+
+Constant folding is size-capped before any big arithmetic happens
+(a nested `2**64` tower degrades to `unproven` / an explicit
+constant-overflow rejection, never a hang), and the whole verifier
+runs under one total time budget per build: when it is exhausted
+the remaining contracts degrade to `unproven` with that reason
+instead of accumulating per-query time without bound.
 """
 
 from fractions import Fraction
@@ -234,9 +250,12 @@ def formula_eval(formula, model):
 
 _MAX_CONSTRAINTS = 600
 _MAX_COEFF_BITS = 256
+# Constant folding cap: folded constants stay below this many bits,
+# checked before the arithmetic, in **, * and + alike.
+_MAX_CONST_BITS = 256
 
 
-def _fm_rational_model(atoms, bounds):
+def _fm_rational_model(atoms, bounds, deadline=None):
     """Rational model for a conjunction of atoms, or None if unsat.
 
     Raises _SolverLimit when the problem grows past the caps; the
@@ -261,6 +280,9 @@ def _fm_rational_model(atoms, bounds):
                 if rhs < 0:
                     return None
                 continue
+            if rhs.numerator.bit_length() > _MAX_COEFF_BITS * 4 or \
+                    rhs.denominator.bit_length() > _MAX_COEFF_BITS * 4:
+                raise _SolverLimit()
             for c in coeffs.values():
                 if c.numerator.bit_length() > _MAX_COEFF_BITS or \
                         c.denominator.bit_length() > _MAX_COEFF_BITS:
@@ -281,6 +303,8 @@ def _fm_rational_model(atoms, bounds):
     for coeffs, _rhs in constraints:
         remaining.update(coeffs)
     while remaining:
+        if deadline is not None and time.monotonic() > deadline:
+            raise _SolverLimit()
         # Eliminate the variable whose combination grows least.
         best, best_cost = None, None
         for var in remaining:
@@ -360,7 +384,7 @@ def _solve_atoms(atoms, bounds, budget):
     if budget[0] < 0 or time.monotonic() > budget[1]:
         return ("unknown", None)
     try:
-        model = _fm_rational_model(atoms, bounds)
+        model = _fm_rational_model(atoms, bounds, deadline=budget[1])
     except _SolverLimit:
         return ("unknown", None)
     if model is None:
@@ -391,10 +415,18 @@ def _solve_atoms(atoms, bounds, budget):
     return ("unsat", None)
 
 
+_QUERY_NODE_BUDGET = 4000
+_QUERY_TIME_BUDGET = 2.0
+# One total budget for the whole verifier run (one build), not per
+# query: many hard contracts must not accumulate time linearly.
+_TOTAL_TIME_BUDGET = 10.0
+
+
 def solve(formula, bounds, budget=None):
     """Decide a formula; bounds maps var -> (lo, hi) inclusive."""
     if budget is None:
-        budget = [4000, time.monotonic() + 2.0]
+        budget = [_QUERY_NODE_BUDGET,
+                  time.monotonic() + _QUERY_TIME_BUDGET]
     budget[0] -= 1
     if budget[0] < 0 or time.monotonic() > budget[1]:
         return ("unknown", None)
@@ -535,6 +567,8 @@ class Translator:
     def int_expr(self, node, env):
         lit = _int_literal(node)
         if lit is not None:
+            if abs(lit).bit_length() > _MAX_CONST_BITS:
+                raise Unsupported("constant is too large to prove")
             value = lin_const(lit)
             return value, safety_i64(value), F_TRUE
         if isinstance(node, ir.Name):
@@ -594,11 +628,21 @@ class Translator:
         defs = f_and([l_defs, r_defs])
         if lin_is_const(left) and lin_is_const(right):
             a, b = left[1], right[1]
-            if isinstance(op, ir.Add):
-                value = a + b
-            elif isinstance(op, ir.Sub):
-                value = a - b
+            # Size cap BEFORE folding: a nested 2**64 tower (or a
+            # huge literal product) must degrade to unproven, never
+            # compute giant integers and hang the build.
+            if abs(a).bit_length() > _MAX_CONST_BITS or \
+                    abs(b).bit_length() > _MAX_CONST_BITS:
+                raise Unsupported("constant is too large to prove")
+            if isinstance(op, (ir.Add, ir.Sub)):
+                if max(abs(a).bit_length(),
+                       abs(b).bit_length()) + 1 > _MAX_CONST_BITS:
+                    raise Unsupported("constant is too large to prove")
+                value = a + b if isinstance(op, ir.Add) else a - b
             elif isinstance(op, ir.Mult):
+                if a and b and abs(a).bit_length() + \
+                        abs(b).bit_length() > _MAX_CONST_BITS:
+                    raise Unsupported("constant is too large to prove")
                 value = a * b
             elif isinstance(op, (ir.FloorDiv, ir.Mod)):
                 if b == 0:
@@ -607,6 +651,9 @@ class Translator:
             elif isinstance(op, ir.Pow):
                 if b < 0 or b > 64:
                     raise Unsupported("power is out of proof scope")
+                if abs(a) > 1 and b * abs(a).bit_length() > \
+                        _MAX_CONST_BITS:
+                    raise Unsupported("constant is too large to prove")
                 value = a ** b
             else:
                 raise Unsupported("operator is out of proof scope")
@@ -617,6 +664,11 @@ class Translator:
         elif isinstance(op, ir.Sub):
             result = lin_sub(left, right)
         elif isinstance(op, ir.Mult):
+            const_side = left if lin_is_const(left) else \
+                right if lin_is_const(right) else None
+            if const_side is not None and \
+                    abs(const_side[1]).bit_length() > 72:
+                raise Unsupported("coefficients grew too large to prove")
             if lin_is_const(left):
                 result = lin_scale(right, left[1])
             elif lin_is_const(right):
@@ -643,6 +695,8 @@ class Translator:
             raise Unsupported("// and % by a non-constant are out of "
                               "proof scope")
         d = right[1]
+        if abs(d).bit_length() > _MAX_CONST_BITS:
+            raise Unsupported("constant is too large to prove")
         if d == 0:
             return lin_const(0), F_FALSE, defs
         q_var = self.scope.fresh("aux")
@@ -934,6 +988,8 @@ def concrete_int(node, env):
         if isinstance(op, ir.Pow):
             if b < 0 or b > 64:
                 raise _ConcreteFail("power")
+            if abs(a) > 1 and b * abs(a).bit_length() > _MAX_CONST_BITS:
+                raise _ConcreteFail("overflow")
             return _check_i64(a ** b)
         raise _ConcreteFail("binop")
     if isinstance(node, ir.IfExp):
@@ -1056,6 +1112,374 @@ def concrete_run_function(sig, body, values):
 
 
 # ---------------------------------------------------------------------------
+# Reachability: safety of expressions whose value is out of proof
+# scope, and concrete execution of a caller context up to a call.
+# A `requires` counterexample is only broken when execution really
+# reaches the call, so every argument and every preceding sibling
+# must be shown safe in the query and re-checked concretely.
+# ---------------------------------------------------------------------------
+
+def expr_safety(translator, node, env):
+    """(safety formula or None, definitions) for evaluating `node`.
+
+    The value itself may be out of proof scope (a list, a string,
+    `10 // y`); what matters here is only whether evaluating it can
+    fail (overflow / division by zero / ...).  None means "not
+    known", which makes a later call's context inexact: it can
+    still be proven, but never declared broken.
+    """
+    kind = translator.kind_of(node, env)
+    try:
+        if kind == "int":
+            _value, safety, defs = translator.int_expr(node, env)
+            return safety, defs
+        if kind == "bool":
+            _formula, safety, defs = translator.bool_expr(node, env)
+            return safety, defs
+    except Unsupported:
+        pass
+    if isinstance(node, ir.Constant):
+        if isinstance(node.value, int) \
+                and not isinstance(node.value, bool):
+            return safety_i64(lin_const(node.value)), F_TRUE
+        return F_TRUE, F_TRUE
+    if isinstance(node, ir.Name):
+        if node.id in env:
+            return F_TRUE, F_TRUE
+        if not isinstance(node.ctx, ir.Load):
+            return F_TRUE, F_TRUE  # a store target is not evaluated
+        if node.id in ("print", "len", "abs", "min", "max", "int",
+                       "float", "str", "bool", "range", "list") \
+                or node.id in translator.v.functions:
+            return F_TRUE, F_TRUE  # a builtin/function reference
+        return None, F_TRUE
+    if isinstance(node, (ir.List, ir.Tuple)):
+        return _combine_safety(translator, node.elts, env)
+    if isinstance(node, ir.JoinedStr):
+        return _combine_safety(translator, node.values, env)
+    if isinstance(node, ir.FormattedValue):
+        return expr_safety(translator, node.value, env)
+    if isinstance(node, ir.Starred):
+        return expr_safety(translator, node.value, env)
+    if isinstance(node, ir.keyword):
+        return expr_safety(translator, node.value, env)
+    if isinstance(node, ir.UnaryOp):
+        # -float / not bool / ~int are handled above when typed;
+        # here only the operand can fail.
+        return expr_safety(translator, node.operand, env)
+    if isinstance(node, ir.BinOp):
+        return _binop_safety(translator, node, env)
+    if isinstance(node, ir.Compare):
+        parts = [node.left] + list(node.comparators)
+        return _combine_safety(translator, parts, env)
+    if isinstance(node, ir.BoolOp):
+        # Later operands are conditional, but requiring every
+        # operand safe is sound for reachability (it can only
+        # downgrade a broken verdict to unproven).
+        return _combine_safety(translator, node.values, env)
+    if isinstance(node, ir.IfExp):
+        cond_safety, cond_defs = expr_safety(translator, node.test, env)
+        a_safety, a_defs = expr_safety(translator, node.body, env)
+        b_safety, b_defs = expr_safety(translator, node.orelse, env)
+        if cond_safety is None or a_safety is None or b_safety is None:
+            return None, F_TRUE
+        try:
+            cond, _s, defs = translator.bool_expr(node.test, env)
+        except Unsupported:
+            return None, F_TRUE
+        return (f_and([cond_safety, f_implies(cond, a_safety),
+                       f_implies(f_not(cond), b_safety)]),
+                f_and([cond_defs, defs,
+                       f_implies(cond, a_defs),
+                       f_implies(f_not(cond), b_defs)]))
+    if isinstance(node, ir.Call) and isinstance(node.func, ir.Name):
+        name = node.func.id
+        if name in ("print", "len", "str"):
+            return _combine_safety(translator, node.args, env)
+        if name == "float" and len(node.args) == 1:
+            if translator.kind_of(node.args[0], env) in ("int", "bool"):
+                return expr_safety(translator, node.args[0], env)
+            return None, F_TRUE
+        # abs/min/max/int/bool were handled by translation above;
+        # a user call (or anything else) has unknown safety here.
+        return None, F_TRUE
+    # Subscript (index can fail), Attribute, and everything else:
+    # safety not known.
+    return None, F_TRUE
+
+
+def _combine_safety(translator, nodes, env):
+    safety, defs = F_TRUE, []
+    for node in nodes:
+        part, part_defs = expr_safety(translator, node, env)
+        safety = _and_safety(safety, part)
+        defs.append(part_defs)
+    return safety, f_and(defs)
+
+
+def _binop_safety(translator, node, env):
+    op = node.op
+    left_kind = translator.kind_of(node.left, env)
+    right_kind = translator.kind_of(node.right, env)
+    if isinstance(op, (ir.FloorDiv, ir.Mod, ir.Div)) \
+            and left_kind == "int" and right_kind == "int":
+        # The quotient/remainder value is out of scope when the
+        # divisor is not constant, but its safety is expressible:
+        # divisor non-zero, and no i64::MIN // -1 overflow.
+        try:
+            left, l_safety, l_defs = translator.int_expr(node.left, env)
+            right, r_safety, r_defs = translator.int_expr(node.right, env)
+        except Unsupported:
+            return None, F_TRUE
+        nonzero = compare_formula(ir.NotEq(), right, lin_const(0))
+        parts = [l_safety, r_safety, nonzero]
+        if isinstance(op, ir.FloorDiv):
+            parts.append(f_not(f_and([
+                compare_formula(ir.Eq(), left, lin_const(I64_MIN)),
+                compare_formula(ir.Eq(), right, lin_const(-1))])))
+        safety = F_TRUE
+        for part in parts:
+            safety = _and_safety(safety, part)
+        return safety, f_and([l_defs, r_defs])
+    if isinstance(op, ir.Pow):
+        # Overflow of a general power is not expressible here.
+        return None, F_TRUE
+    # Float/string/list arithmetic: only the operands can fail
+    # (float overflow is inf, string/list concat is safe), except
+    # float division by zero, handled by the int case above and
+    # unknown here.
+    if isinstance(op, (ir.FloorDiv, ir.Mod, ir.Div)):
+        return None, F_TRUE
+    return _combine_safety(translator, [node.left, node.right], env)
+
+
+class _ReachedCall(Exception):
+    def __init__(self, arg_values):
+        self.arg_values = arg_values
+
+
+def _concrete_value(node, env, target=None):
+    """Evaluate an expression concretely, in evaluation order.
+
+    Raises _ReachedCall (with the evaluated argument values) when
+    the target call node is reached, _ConcreteFail when evaluation
+    fails or is unsupported.  Used to re-check that a `requires`
+    counterexample really reaches the call.
+    """
+    if node is target:
+        values = [_concrete_value(arg, env, target)
+                  for arg in node.args]
+        raise _ReachedCall(values)
+    if isinstance(node, ir.Constant):
+        if isinstance(node.value, int) \
+                and not isinstance(node.value, bool):
+            return _check_i64(node.value)
+        return node.value
+    if isinstance(node, ir.Name):
+        if node.id in env:
+            return env[node.id]
+        raise _ConcreteFail("unknown name")
+    if isinstance(node, ir.BoolOp):
+        result = None
+        for value in node.values:
+            result = _concrete_value(value, env, target)
+            if not isinstance(result, bool):
+                raise _ConcreteFail("bool operand")
+            if isinstance(node.op, ir.And) and not result:
+                return False
+            if isinstance(node.op, ir.Or) and result:
+                return True
+        return result
+    if isinstance(node, ir.IfExp):
+        cond = _concrete_value(node.test, env, target)
+        branch = node.body if cond else node.orelse
+        return _concrete_value(branch, env, target)
+    if isinstance(node, ir.Compare):
+        left = _concrete_value(node.left, env, target)
+        for op, comparator in zip(node.ops, node.comparators):
+            right = _concrete_value(comparator, env, target)
+            if isinstance(op, ir.Eq):
+                ok = left == right
+            elif isinstance(op, ir.NotEq):
+                ok = left != right
+            elif isinstance(op, ir.Lt):
+                ok = left < right
+            elif isinstance(op, ir.LtE):
+                ok = left <= right
+            elif isinstance(op, ir.Gt):
+                ok = left > right
+            elif isinstance(op, ir.GtE):
+                ok = left >= right
+            else:
+                raise _ConcreteFail("compare")
+            if not ok:
+                return False
+            left = right
+        return True
+    if isinstance(node, ir.UnaryOp):
+        value = _concrete_value(node.operand, env, target)
+        if isinstance(node.op, ir.Not):
+            return not value
+        if isinstance(node.op, ir.USub):
+            if isinstance(value, int) and not isinstance(value, bool):
+                return _check_i64(-value)
+            return -value
+        if isinstance(node.op, ir.UAdd):
+            return value
+        if isinstance(node.op, ir.Invert):
+            return _check_i64(~value)
+        raise _ConcreteFail("unary")
+    if isinstance(node, ir.BinOp):
+        a = _concrete_value(node.left, env, target)
+        b = _concrete_value(node.right, env, target)
+        return _concrete_binop(node.op, a, b)
+    if isinstance(node, (ir.List, ir.Tuple)):
+        return [_concrete_value(elt, env, target) for elt in node.elts]
+    if isinstance(node, ir.JoinedStr):
+        return "".join(str(_concrete_value(v, env, target))
+                       for v in node.values)
+    if isinstance(node, ir.FormattedValue):
+        return _concrete_value(node.value, env, target)
+    if isinstance(node, ir.Subscript):
+        value = _concrete_value(node.value, env, target)
+        index = _concrete_value(node.slice, env, target)
+        try:
+            return value[index]
+        except Exception:
+            raise _ConcreteFail("subscript")
+    if isinstance(node, ir.Call) and isinstance(node.func, ir.Name):
+        name = node.func.id
+        values = [_concrete_value(arg, env, target)
+                  for arg in node.args]
+        if name == "abs" and len(values) == 1:
+            return _check_i64(abs(values[0]))
+        if name in ("min", "max") and len(values) >= 2:
+            return min(values) if name == "min" else max(values)
+        if name == "int" and len(values) == 1:
+            return _check_i64(int(values[0]))
+        if name == "bool" and len(values) == 1:
+            return bool(values[0])
+        if name == "len" and len(values) == 1:
+            return len(values[0])
+        if name == "print":
+            return None
+        if name == "str" and len(values) == 1:
+            return str(values[0])
+        if name == "float" and len(values) == 1:
+            return float(values[0])
+        raise _ConcreteFail("call")
+    raise _ConcreteFail("unsupported expression")
+
+
+def _concrete_binop(op, a, b):
+    both_int = isinstance(a, int) and isinstance(b, int) \
+        and not isinstance(a, bool) and not isinstance(b, bool)
+    try:
+        if isinstance(op, ir.Add):
+            return _check_i64(a + b) if both_int else a + b
+        if isinstance(op, ir.Sub):
+            return _check_i64(a - b) if both_int else a - b
+        if isinstance(op, ir.Mult):
+            return _check_i64(a * b) if both_int else a * b
+        if isinstance(op, ir.FloorDiv):
+            if b == 0:
+                raise _ConcreteFail("division by zero")
+            return _check_i64(a // b) if both_int else a // b
+        if isinstance(op, ir.Mod):
+            if b == 0:
+                raise _ConcreteFail("division by zero")
+            return _check_i64(a % b) if both_int else a % b
+        if isinstance(op, ir.Div):
+            if b == 0:
+                raise _ConcreteFail("division by zero")
+            return a / b
+        if isinstance(op, ir.Pow):
+            if both_int:
+                if b < 0 or b > 64:
+                    raise _ConcreteFail("power")
+                if abs(a) > 1 and b * abs(a).bit_length() > \
+                        _MAX_CONST_BITS:
+                    raise _ConcreteFail("overflow")
+                return _check_i64(a ** b)
+            return a ** b
+        if isinstance(op, ir.BitAnd):
+            return _check_i64(a & b)
+        if isinstance(op, ir.BitOr):
+            return _check_i64(a | b)
+        if isinstance(op, ir.BitXor):
+            return _check_i64(a ^ b)
+        if isinstance(op, ir.LShift):
+            if b < 0 or b > 63:
+                raise _ConcreteFail("shift")
+            return _check_i64(a << b)
+        if isinstance(op, ir.RShift):
+            if b < 0:
+                raise _ConcreteFail("shift")
+            return a >> b
+    except _ConcreteFail:
+        raise
+    except Exception:
+        raise _ConcreteFail("binop")
+    raise _ConcreteFail("binop")
+
+
+def concrete_reach_call(body, env, target):
+    """Execute caller statements until `target` is reached.
+
+    Returns the target's concrete argument values, or raises
+    _ConcreteFail when execution fails, returns, or finishes
+    before reaching the call (so the call is never made).
+    """
+    env = dict(env)
+
+    def run(stmts):
+        for stmt in stmts:
+            if isinstance(stmt, ir.Pass):
+                continue
+            if isinstance(stmt, ir.Return):
+                if stmt.value is not None:
+                    _concrete_value(stmt.value, env, target)
+                raise _ConcreteFail("returned before the call")
+            if isinstance(stmt, ir.Assign) \
+                    and len(stmt.targets) == 1 \
+                    and isinstance(stmt.targets[0], ir.Name):
+                env[stmt.targets[0].id] = _concrete_value(
+                    stmt.value, env, target)
+                continue
+            if isinstance(stmt, ir.AnnAssign) \
+                    and isinstance(stmt.target, ir.Name) \
+                    and stmt.value is not None:
+                env[stmt.target.id] = _concrete_value(
+                    stmt.value, env, target)
+                continue
+            if isinstance(stmt, ir.AugAssign) \
+                    and isinstance(stmt.target, ir.Name):
+                fake = ir.BinOp(
+                    left=ir.Name(id=stmt.target.id, ctx=ir.Load()),
+                    op=stmt.op, right=stmt.value)
+                env[stmt.target.id] = _concrete_value(fake, env, target)
+                continue
+            if isinstance(stmt, ir.If):
+                cond = _concrete_value(stmt.test, env, target)
+                run(stmt.body if cond else stmt.orelse)
+                continue
+            if isinstance(stmt, ir.Assert):
+                if not _concrete_value(stmt.test, env, target):
+                    raise _ConcreteFail("assert failed before the call")
+                continue
+            if isinstance(stmt, ir.Expr):
+                _concrete_value(stmt.value, env, target)
+                continue
+            raise _ConcreteFail("unsupported statement")
+
+    try:
+        run(body)
+    except _ReachedCall as reached:
+        return reached.arg_values
+    raise _ConcreteFail("call not reached")
+
+
+# ---------------------------------------------------------------------------
 # Symbolic execution paths
 # ---------------------------------------------------------------------------
 
@@ -1080,7 +1504,7 @@ class Path:
 
 
 class Verifier:
-    def __init__(self, compiler):
+    def __init__(self, compiler, time_budget=None):
         self.c = compiler
         self.functions = compiler.functions
         self._contracts = {}
@@ -1088,6 +1512,35 @@ class Verifier:
         self.site_results = {}  # id(call node) -> list of per-path results
         self.broken = []     # BrokenContract candidates
         self._path_overflow = False
+        # One total deadline for this whole verifier run (one
+        # build).  Per-query budgets are capped by what remains,
+        # so many hard contracts cannot accumulate time linearly;
+        # whatever is left when the budget runs out degrades to
+        # unproven with the time-budget reason.
+        self.time_budget = _TOTAL_TIME_BUDGET if time_budget is None \
+            else time_budget
+        self.deadline = time.monotonic() + self.time_budget
+        self._timed_out = False
+
+    def _timeout_reason(self):
+        return (f"prover time budget for this build exceeded "
+                f"({self.time_budget:g}s total); not proven")
+
+    def _deadline_exceeded(self):
+        if time.monotonic() > self.deadline:
+            self._timed_out = True
+        return self._timed_out
+
+    def _solve(self, formula, bounds):
+        if self._deadline_exceeded():
+            return ("unknown", None)
+        budget = [_QUERY_NODE_BUDGET,
+                  min(self.deadline,
+                      time.monotonic() + _QUERY_TIME_BUDGET)]
+        status, model = solve(formula, bounds, budget)
+        if status == "unknown":
+            self._deadline_exceeded()
+        return status, model
 
     def contracts_of(self, name):
         if name not in self._contracts:
@@ -1161,6 +1614,11 @@ class Verifier:
                    if kind == "ensures"]
         if not ensures:
             return
+        if self._deadline_exceeded():
+            for index, _stmt, _cond, _text in ensures:
+                self.statuses[(name, index)] = (
+                    "unproven", self._timeout_reason())
+            return
         try:
             paths, scope, reason = self._ensures_paths(name)
         except Unsupported as e:
@@ -1177,6 +1635,10 @@ class Verifier:
                 self.statuses[(name, index)] = ("unproven", reason)
             return
         for index, stmt, cond, text in ensures:
+            if self._deadline_exceeded():
+                self.statuses[(name, index)] = (
+                    "unproven", self._timeout_reason())
+                continue
             try:
                 status, why = self._check_ensures_one(
                     name, sig, stmt, cond, text, paths, scope)
@@ -1258,7 +1720,7 @@ class Verifier:
             # Broken: a real execution returns and violates the contract.
             query = f_and([context, path.safety, cond_safety,
                            f_not(formula)])
-            status, model = solve(query, scope.bounds)
+            status, model = self._solve(query, scope.bounds)
             if status == "sat":
                 values = {}
                 for pname, ptype, _mut in sig.params:
@@ -1284,8 +1746,8 @@ class Verifier:
             # overflow anywhere in the body, on every path.
             for obligation in (f_not(formula), f_not(cond_safety),
                                f_not(path.safety)):
-                status, _model = solve(f_and([context, obligation]),
-                                       scope.bounds)
+                status, _model = self._solve(
+                    f_and([context, obligation]), scope.bounds)
                 if status == "sat":
                     if obligation is not f_not(formula):
                         overflow_possible = True
@@ -1297,6 +1759,8 @@ class Verifier:
                 elif status == "unknown":
                     solver_unknown = True
         if solver_unknown:
+            if self._deadline_exceeded():
+                return "unproven", self._timeout_reason()
             return "unproven", "prover limit reached"
         if overflow_possible:
             return "unproven", ("overflow is possible for some input "
@@ -1320,6 +1784,8 @@ class Verifier:
     def _collect_call_sites(self):
         # Function bodies (modular context: own requires assumed).
         for name, sig in self.functions.items():
+            if self._deadline_exceeded():
+                return
             scope = Scope()
             env = {}
             for pname, ptype, _mut in sig.params:
@@ -1352,6 +1818,8 @@ class Verifier:
                              mode="caller",
                              caller=(name, sig, scope))
         # Top-level code and embedded tests.
+        if self._deadline_exceeded():
+            return
         for stmts in [self.c.top_stmts] + [
                 self.c.test_nodes[key].body
                 for key in sorted(self.c.test_nodes)]:
@@ -1369,7 +1837,7 @@ class Verifier:
                            lineno=self.functions["main"].node.lineno)
             self._analyze_call(fake, Path({}, F_TRUE, F_TRUE, exact=True),
                                translator, (None, None, scope), F_TRUE,
-                               F_TRUE, True)
+                               F_TRUE, F_TRUE, (), True)
         # ui actions and element expressions: state values are not
         # exact, so these sites can be proven but never declared broken.
         ui = getattr(self.c, "ui", None)
@@ -1461,6 +1929,11 @@ class Verifier:
                     f"المثال المضاد: {shown}", stmt.lineno,
                     getattr(stmt, "col_offset", 0) + 1))
                 self.statuses[(name, index)] = ("broken", "counterexample")
+            elif self._timed_out:
+                # Collection/analysis stopped at the total budget:
+                # unanalyzed call sites must not read as proven.
+                self.statuses[(name, index)] = (
+                    "unproven", self._timeout_reason())
             elif all(s[0] == "proven" for s in per_site) \
                     and not self._path_overflow:
                 self.statuses[(name, index)] = ("proven", "")
@@ -1746,66 +2219,115 @@ class Verifier:
             self._mark_unanalyzed_calls(stmt, "call inside an unsupported "
                                         "statement")
             return
+        if isinstance(stmt, ir.Assert) and stmt.msg is not None:
+            # The message only evaluates when the assert fails, so a
+            # call there is guarded by the negated test.
+            self._analyze_expr_calls(stmt.test, path, translator, caller)
+            try:
+                formula, safety, defs = translator.bool_expr(
+                    stmt.test, path.env)
+                guard = f_not(formula)
+            except Unsupported:
+                guard, safety, defs = None, None, F_TRUE
+            self._analyze_expr_calls(
+                stmt.msg, path, translator, caller, guard=guard,
+                reach_safety=safety, reach_defs=defs,
+                reach_exprs=(stmt.test,),
+                preceded_by_call=self._contains_user_call(stmt.test))
+            return
         # Simple statements: analyze calls in their expressions.
+        # Children are visited in evaluation order and each earlier
+        # child is a preceding sibling of the later ones.
+        reach_safety, reach_defs, reach_exprs = F_TRUE, F_TRUE, ()
+        preceded = False
         for child in ir.iter_child_nodes(stmt):
             if isinstance(child, ir._Op):
                 continue
-            self._analyze_expr_calls(child, path, translator, caller)
+            self._analyze_expr_calls(
+                child, path, translator, caller,
+                reach_safety=reach_safety, reach_defs=reach_defs,
+                reach_exprs=reach_exprs, preceded_by_call=preceded)
+            part, part_defs = expr_safety(translator, child, path.env)
+            reach_safety = _and_safety(reach_safety, part)
+            reach_defs = f_and([reach_defs, part_defs])
+            reach_exprs = reach_exprs + (child,)
+            if self._contains_user_call(child):
+                preceded = True
 
     def _analyze_expr_calls(self, node, path, translator, caller,
-                            guard=F_TRUE, guard_safety=F_TRUE,
-                            guard_defs=F_TRUE, preceded_by_call=False):
-        """Find user calls in an expression, with evaluation guards."""
+                            guard=F_TRUE, reach_safety=F_TRUE,
+                            reach_defs=F_TRUE, reach_exprs=(),
+                            preceded_by_call=False):
+        """Find user calls in an expression, with evaluation guards.
+
+        `reach_*` describes everything evaluated before this node in
+        the same statement expression (preceding siblings): its
+        safety formula, definitions, and the expressions themselves
+        for concrete re-checking.  A call is only declared broken
+        when that preceding evaluation is known to succeed.
+        """
         if isinstance(node, ir.Call) and isinstance(node.func, ir.Name) \
                 and node.func.id in self.functions:
-            # Inner calls in the arguments evaluate first.
+            # Inner calls in the arguments evaluate first, each with
+            # the earlier arguments as preceding siblings.
             inner_preceded = preceded_by_call
+            arg_safety, arg_defs, arg_exprs = \
+                reach_safety, reach_defs, reach_exprs
             for arg in node.args:
-                self._analyze_expr_calls(arg, path, translator, caller,
-                                         guard, guard_safety, guard_defs,
-                                         inner_preceded)
+                self._analyze_expr_calls(
+                    arg, path, translator, caller, guard,
+                    arg_safety, arg_defs, arg_exprs, inner_preceded)
+                part, part_defs = expr_safety(translator, arg, path.env)
+                arg_safety = _and_safety(arg_safety, part)
+                arg_defs = f_and([arg_defs, part_defs])
+                arg_exprs = arg_exprs + (arg,)
                 if self._contains_user_call(arg):
                     inner_preceded = True
             for keyword in node.keywords:
-                self._analyze_expr_calls(keyword.value, path, translator,
-                                         caller, guard, guard_safety,
-                                         guard_defs, True)
+                self._analyze_expr_calls(
+                    keyword.value, path, translator, caller, guard,
+                    arg_safety, arg_defs, arg_exprs, True)
             exact = path.exact and not inner_preceded \
-                and not node.keywords
+                and not node.keywords and reach_safety is not None
             self._analyze_call(node, path, translator, caller, guard,
-                               guard_safety, guard_defs, exact)
+                               reach_safety, reach_defs, reach_exprs,
+                               exact)
             return
         if isinstance(node, ir.BoolOp):
             reached = guard
-            reached_safety = guard_safety
-            reached_defs = guard_defs
+            reached_safety = reach_safety
+            reached_defs = reach_defs
+            reached_exprs = reach_exprs
             preceded = preceded_by_call
             for value in node.values:
-                self._analyze_expr_calls(value, path, translator, caller,
-                                         reached, reached_safety,
-                                         reached_defs, preceded)
+                self._analyze_expr_calls(
+                    value, path, translator, caller, reached,
+                    reached_safety, reached_defs, reached_exprs, preceded)
                 if self._contains_user_call(value):
                     preceded = True
                 try:
                     formula, safety, defs = translator.bool_expr(
                         value, path.env)
                 except Unsupported:
-                    # Guard unknown: later calls get an inexact context
-                    # via a false guard marker handled by exact flag.
+                    # Guard unknown: later calls get an inexact
+                    # context (guard None) and unknown reach safety.
                     reached = None
+                    reached_safety = None
+                    reached_exprs = reached_exprs + (value,)
                     continue
                 if reached is not None:
                     if isinstance(node.op, ir.And):
                         reached = f_and([reached, formula])
                     else:
                         reached = f_and([reached, f_not(formula)])
-                    reached_safety = _and_safety(reached_safety, safety)
-                    reached_defs = f_and([reached_defs, defs])
+                reached_safety = _and_safety(reached_safety, safety)
+                reached_defs = f_and([reached_defs, defs])
+                reached_exprs = reached_exprs + (value,)
             return
         if isinstance(node, ir.IfExp):
-            self._analyze_expr_calls(node.test, path, translator, caller,
-                                     guard, guard_safety, guard_defs,
-                                     preceded_by_call)
+            self._analyze_expr_calls(
+                node.test, path, translator, caller, guard,
+                reach_safety, reach_defs, reach_exprs, preceded_by_call)
             try:
                 cond, cond_safety, cond_defs = translator.bool_expr(
                     node.test, path.env)
@@ -1815,28 +2337,44 @@ class Verifier:
                 if cond is None or guard is None:
                     self._analyze_expr_calls(
                         branch, path, translator, caller, None, None,
-                        guard_defs, True)
+                        reach_defs, reach_exprs + (node.test,), True)
                 else:
                     self._analyze_expr_calls(
                         branch, path, translator, caller,
                         f_and([guard, cond if taken else f_not(cond)]),
-                        _and_safety(guard_safety, cond_safety),
-                        f_and([guard_defs, cond_defs]),
+                        _and_safety(reach_safety, cond_safety),
+                        f_and([reach_defs, cond_defs]),
+                        reach_exprs + (node.test,),
                         preceded_by_call
                         or self._contains_user_call(node.test))
             return
-        preceded = preceded_by_call
+        # Generic expression: children in evaluation order, each
+        # earlier child a preceding sibling of the later ones.
+        # Constructs whose evaluation order / failure modes are not
+        # modeled make nested calls inexact (never broken).
+        modeled = isinstance(node, (
+            ir.BinOp, ir.UnaryOp, ir.Compare, ir.Call, ir.Name,
+            ir.Constant, ir.List, ir.Tuple, ir.JoinedStr,
+            ir.FormattedValue, ir.Subscript, ir.Attribute,
+            ir.Starred, ir.keyword, ir.Slice))
+        preceded = preceded_by_call or not modeled
+        child_safety, child_defs, child_exprs = \
+            reach_safety, reach_defs, reach_exprs
         for child in ir.iter_child_nodes(node):
             if isinstance(child, ir._Op):
                 continue
-            self._analyze_expr_calls(child, path, translator, caller,
-                                     guard, guard_safety, guard_defs,
-                                     preceded)
+            self._analyze_expr_calls(
+                child, path, translator, caller, guard,
+                child_safety, child_defs, child_exprs, preceded)
+            part, part_defs = expr_safety(translator, child, path.env)
+            child_safety = _and_safety(child_safety, part)
+            child_defs = f_and([child_defs, part_defs])
+            child_exprs = child_exprs + (child,)
             if self._contains_user_call(child):
                 preceded = True
 
     def _analyze_call(self, node, path, translator, caller, guard,
-                      guard_safety, guard_defs, exact):
+                      reach_safety, reach_defs, reach_exprs, exact):
         name = node.func.id
         sig = self.functions[name]
         contracts = self.contracts_of(name)
@@ -1846,7 +2384,12 @@ class Verifier:
         if not requires:
             return
         results = {}
-        scope = translator.scope
+        if self._deadline_exceeded():
+            for index, _stmt, _cond, _text in requires:
+                results[index] = ("unproven", self._timeout_reason(), None)
+            self.site_results.setdefault(id(node), []).append(
+                (name, "site", "", results))
+            return
         if len(node.args) != len(sig.params) or node.keywords:
             for index, _stmt, _cond, _text in requires:
                 results[index] = ("unproven",
@@ -1856,31 +2399,48 @@ class Verifier:
             return
         if guard is None:
             exact = False
-            guard, guard_safety = F_TRUE, None
-        context = f_and([path.assumptions, guard_defs, guard])
-        preceding_safety = _and_safety(path.safety, guard_safety)
+            guard, reach_safety = F_TRUE, None
+        context = f_and([path.assumptions, reach_defs, guard])
+        preceding_safety = _and_safety(path.safety, reach_safety)
         for index, _stmt, cond, _text in requires:
             try:
                 results[index] = self._check_requires_one(
                     name, sig, cond, node, path, translator, caller,
-                    context, preceding_safety, exact)
+                    context, preceding_safety, reach_exprs, exact)
             except Exception:
-                results[index] = ("unproven", "prover limit reached", None)
+                if self._deadline_exceeded():
+                    results[index] = ("unproven",
+                                      self._timeout_reason(), None)
+                else:
+                    results[index] = ("unproven",
+                                      "prover limit reached", None)
         self.site_results.setdefault(id(node), []).append(
             (name, "site", "", results))
 
     def _check_requires_one(self, name, sig, cond, node, path, translator,
-                            caller, context, preceding_safety, exact):
+                            caller, context, preceding_safety,
+                            reach_exprs, exact):
         referenced = {sub.id for sub in ir.walk(cond)
                       if isinstance(sub, ir.Name)}
         env = {}
         arg_values = {}   # pname -> (kind, lin-or-formula)
-        safety_parts = []
+        safety_parts = []       # referenced arguments + contract
+        all_safety_parts = []   # every argument, referenced or not
         defs = []
         for (pname, ptype, _mut), arg in zip(sig.params, node.args):
+            if self._contains_user_call(arg):
+                exact = False
             if pname not in referenced:
-                if self._contains_user_call(arg):
+                # An unmentioned argument still evaluates before the
+                # call: if it can fail (10 // y with y == 0, an
+                # overflowing sum), execution may never reach the
+                # call, so its safety is part of the broken query
+                # and unknown safety makes the context inexact.
+                part, part_defs = expr_safety(translator, arg, path.env)
+                if part is None:
                     exact = False
+                all_safety_parts.append(part)
+                defs.append(part_defs)
                 continue
             if ptype not in ("int", "bool"):
                 return ("unproven",
@@ -1900,9 +2460,8 @@ class Verifier:
             except Unsupported as e:
                 return ("unproven", f"call at line {node.lineno}: {e}", None)
             safety_parts.append(arg_safety)
+            all_safety_parts.append(arg_safety)
             defs.append(arg_defs)
-            if self._contains_user_call(arg):
-                exact = False
         try:
             formula, cond_safety, cond_defs = translator.bool_expr(cond, env)
         except Unsupported as e:
@@ -1911,28 +2470,24 @@ class Verifier:
         safety = cond_safety
         for part in safety_parts:
             safety = _and_safety(safety, part)
+        all_safety = cond_safety
+        for part in all_safety_parts:
+            all_safety = _and_safety(all_safety, part)
         full_context = f_and([context] + defs)
         assumed_safety = preceding_safety if preceding_safety is not None \
             else F_TRUE
-        # Broken: exact context, everything evaluates safely, and the
-        # requires condition is false.
-        if exact and safety is not None and preceding_safety is not None:
-            query = f_and([full_context, preceding_safety, safety,
+        # Broken: exact context, preceding siblings and *every*
+        # argument evaluate safely (execution really reaches the
+        # call), and the requires condition is false.
+        if exact and all_safety is not None \
+                and preceding_safety is not None:
+            query = f_and([full_context, preceding_safety, all_safety,
                            f_not(formula)])
-            status, model = solve(query, translator.scope.bounds)
+            status, model = self._solve(query, translator.scope.bounds)
             if status == "sat":
-                shown_values = {}
-                for pname, (kind, value) in arg_values.items():
-                    if kind == "int":
-                        shown_values[pname] = lin_eval(value, model)
-                    else:
-                        shown_values[pname] = formula_eval(value, model)
-                # Re-check by evaluating the contract on those values.
-                try:
-                    violated = not concrete_bool(cond, shown_values)
-                except _ConcreteFail:
-                    violated = False
-                if violated:
+                validated = self._validate_requires_counterexample(
+                    sig, cond, node, path, caller, model, reach_exprs)
+                if validated is not None:
                     caller_name, caller_sig, scope = caller
                     parts = []
                     if caller_sig is not None:
@@ -1942,26 +2497,51 @@ class Verifier:
                                     scope.param_var(pname, ptype), 0)
                                 shown = bool(raw) if ptype == "bool" else raw
                                 parts.append(f"{pname}={shown!r}")
-                    for pname, _ptype, _mut in sig.params:
-                        if pname in shown_values and \
-                                f"{pname}=" not in " ".join(parts):
-                            parts.append(
-                                f"{pname}={shown_values[pname]!r}")
-                    return ("broken", "", (node.lineno, ", ".join(parts)))
+                    for (pname, _ptype, _mut), value in zip(
+                            sig.params, validated):
+                        if f"{pname}=" not in " ".join(parts):
+                            parts.append(f"{pname}={value!r}")
+                    shown = ", ".join(parts) or "no arguments"
+                    return ("broken", "", (node.lineno, shown))
+                return ("unproven",
+                        f"call at line {node.lineno}: a counterexample "
+                        "could not be validated by executing the "
+                        "context up to the call, so it is not declared "
+                        "broken", None)
+            if status == "unknown" and self._deadline_exceeded():
+                return ("unproven", self._timeout_reason(), None)
+        # Unreachable call: no execution satisfying the context
+        # gets safely to this call (a preceding sibling or an
+        # argument always fails first, e.g. 10 // y with y == 0).
+        # That is neither broken nor proven -- it is unproven, with
+        # the runtime check kept.
+        if preceding_safety is not None and all_safety is not None:
+            reach_status, _ = self._solve(
+                f_and([full_context, preceding_safety, all_safety]),
+                translator.scope.bounds)
+            if reach_status == "unsat":
+                return ("unproven",
+                        f"call at line {node.lineno} is not reachable: "
+                        "no execution satisfying the context evaluates "
+                        "the preceding expressions and arguments "
+                        "safely, so the contract is not proven there",
+                        None)
         # Proven: contract and safety hold under the context.
         if safety is None:
             return ("unproven",
                     f"call at line {node.lineno}: argument evaluation "
                     "safety is not known (nested call)", None)
-        cond_status, _ = solve(
+        cond_status, _ = self._solve(
             f_and([full_context, assumed_safety, f_not(formula)]),
             translator.scope.bounds)
-        safety_status, _ = solve(
+        safety_status, _ = self._solve(
             f_and([full_context, assumed_safety, f_not(safety)]),
             translator.scope.bounds)
         if cond_status == "unsat" and safety_status == "unsat":
             return ("proven", "", None)
         if cond_status == "unknown" or safety_status == "unknown":
+            if self._deadline_exceeded():
+                return ("unproven", self._timeout_reason(), None)
             return ("unproven", "prover limit reached", None)
         if cond_status == "unsat":
             return ("unproven",
@@ -1971,11 +2551,76 @@ class Verifier:
         if not exact:
             return ("unproven",
                     f"call at line {node.lineno}: context is not exact "
-                    "(loop, ui state or another call), so the contract "
-                    "is not proven there", None)
+                    "(loop, ui state, another call, or a preceding "
+                    "expression whose safety is not known), so the "
+                    "contract is not proven there", None)
         return ("unproven",
                 f"call at line {node.lineno} is not proven", None)
 
+    def _validate_requires_counterexample(self, sig, cond, node, path,
+                                          caller, model, reach_exprs):
+        """Concretely execute the context up to the call.
+
+        Returns the concrete argument values when execution really
+        reaches the call and the contract is violated there, else
+        None (the candidate is not trusted as broken).
+        """
+        caller_name, caller_sig, scope = caller
+        env = {}
+        if caller_sig is not None:
+            for pname, ptype, _mut in caller_sig.params:
+                if ptype in ("int", "bool"):
+                    raw = model.get(scope.param_var(pname, ptype), 0)
+                    env[pname] = bool(raw) if ptype == "bool" else raw
+            # The caller's own requires must hold for these values.
+            try:
+                for kind, _stmt, req_cond, _text in \
+                        self.contracts_of(caller_name):
+                    if kind == "requires" and not concrete_bool(
+                            req_cond, env):
+                        return None
+            except _ConcreteFail:
+                return None
+        try:
+            if caller_name is not None:
+                # Execute the caller body statement by statement
+                # until the target call is reached; any failure,
+                # return, or unsupported step before it means this
+                # execution never makes the call.
+                values = concrete_reach_call(
+                    self.body_of(caller_name), env, node)
+            else:
+                # Top level / test / implicit main: locals from the
+                # symbolic path, then preceding siblings and every
+                # argument evaluated concretely in order.
+                for local, (kind, value) in path.env.items():
+                    if kind == "int":
+                        env[local] = lin_eval(value, model)
+                    elif kind == "bool":
+                        env[local] = formula_eval(value, model)
+                for expr in reach_exprs:
+                    if isinstance(expr, ir.Name) and (
+                            not isinstance(expr.ctx, ir.Load)
+                            or expr.id in ("print", "len", "abs", "min",
+                                           "max", "int", "float", "str",
+                                           "bool", "range", "list")
+                            or expr.id in self.functions):
+                        continue  # a reference/target, not evaluated
+                    _concrete_value(expr, env)
+                values = [_concrete_value(arg, env)
+                          for arg in node.args]
+        except _ConcreteFail:
+            return None
+        if len(values) != len(sig.params):
+            return None
+        arg_env = {pname: value for (pname, _t, _m), value
+                   in zip(sig.params, values)}
+        try:
+            if concrete_bool(cond, arg_env):
+                return None
+        except _ConcreteFail:
+            return None
+        return values
 
 def verify_contracts(compiler):
     """Run verification; returns (report_lines, verifier).

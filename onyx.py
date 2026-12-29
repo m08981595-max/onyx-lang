@@ -4657,13 +4657,17 @@ def generate_ui_html(compiler):
 # --------------------------------------------------------------------------
 # Build driver
 # --------------------------------------------------------------------------
-def compile_source(source, include_tests=False, overflow_checks=True):
-    compiler = Compiler(source, overflow_checks=overflow_checks)
-    rust = compiler.generate(include_tests=include_tests)
+def _assert_no_unsafe(rust):
     rust_no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', rust)
     assert not re.search(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)",
                          rust_no_strings), \
         "internal error: generated Rust contains unsafe"
+
+
+def compile_source(source, include_tests=False, overflow_checks=True):
+    compiler = Compiler(source, overflow_checks=overflow_checks)
+    rust = compiler.generate(include_tests=include_tests)
+    _assert_no_unsafe(rust)
     return rust, compiler
 
 
@@ -4706,7 +4710,17 @@ def run_embedded_tests(compiler, source, quiet=False):
         print("warning: no embedded tests in this file "
               '(add  test "name":  blocks; see SPEC.md)', file=sys.stderr)
         return True
-    rust, _ = compile_source(source, include_tests=True)
+    # Reuse this build's compiler: re-compiling the source would
+    # re-run contract verification (and its total time budget)
+    # a second time for the same build.  Tests always run safe,
+    # so generate with overflow checks on whatever the build mode.
+    saved = compiler.overflow_checks
+    compiler.overflow_checks = True
+    try:
+        rust = compiler.generate(include_tests=True)
+    finally:
+        compiler.overflow_checks = saved
+    _assert_no_unsafe(rust)
     with tempfile.TemporaryDirectory(prefix="onyx-tests-") as tmp:
         exe = os.path.join(tmp, "onyx-tests.exe" if sys.platform == "win32" else "onyx-tests")
         rustc_build(rust, exe, overflow_checks=True)  # tests always run safe
@@ -4768,15 +4782,27 @@ def read_source(path):
     return source.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def cmd_build(path, output, overflow_checks=True, quiet=False):
-    source = read_source(path)
-    rust, compiler = compile_source(source, include_tests=False,
-                                    overflow_checks=overflow_checks)
+def _print_contract_report(compiler, quiet=False):
     if not quiet:
         for line in compiler.contract_report:
             print(line)
-    if not run_embedded_tests(compiler, source, quiet=quiet):
-        return 1
+
+
+def cmd_build(path, output, overflow_checks=True, quiet=False,
+              _source=None, _compiler=None):
+    # The contract report is printed only after the build has
+    # actually succeeded (generation, embedded tests, and the
+    # binary/HTML write): a "proven" report must never precede a
+    # later generation rejection or a failed build.
+    source = _source if _source is not None else read_source(path)
+    if _compiler is not None:
+        compiler = _compiler
+        rust = compiler.generate(include_tests=False)
+        _assert_no_unsafe(rust)
+    else:
+        rust, compiler = compile_source(
+            source, include_tests=False,
+            overflow_checks=overflow_checks)
     if compiler.ui is not None:
         if output is None:
             output = os.path.splitext(os.path.basename(path))[0] + ".html"
@@ -4784,7 +4810,11 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
             print("error: output path is the source file itself; use -o",
                   file=sys.stderr)
             return 1
+        # Generate the UI before the report (and before writing):
+        # a JS-generation rejection is a failed build, no report.
         html = generate_ui_html(compiler)
+        if not run_embedded_tests(compiler, source, quiet=quiet):
+            return 1
         out_dir = os.path.dirname(os.path.abspath(output))
         fd, tmp_out = tempfile.mkstemp(prefix=".onx-ui-", dir=out_dir)
         try:
@@ -4795,6 +4825,7 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
             if os.path.exists(tmp_out):
                 os.remove(tmp_out)
             raise
+        _print_contract_report(compiler, quiet)
         if not quiet:
             print(f"built {output} ({os.path.getsize(output)} bytes, single-file UI; "
                 f"HTML/CSS/JS generated mechanically — transitional stage, "
@@ -4807,6 +4838,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
     if _same_path(output, path):
         print("error: output path is the source file itself; use -o",
               file=sys.stderr)
+        return 1
+    if not run_embedded_tests(compiler, source, quiet=quiet):
         return 1
     out_dir = os.path.dirname(os.path.abspath(output))
     fd, tmp_out = tempfile.mkstemp(prefix=".onx-out-", dir=out_dir)
@@ -4821,19 +4854,24 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
     size = os.path.getsize(output)
     mode = "safe (overflow-checks on)" if overflow_checks else \
         "unchecked-overflow (overflow-checks OFF)"
+    _print_contract_report(compiler, quiet)
     if not quiet:
         print(f"built {output} ({size} bytes, {mode})")
     return 0
 
 
 def cmd_run(path, overflow_checks=True, quiet=False):
-    if Compiler(read_source(path)).ui is not None:
+    source = read_source(path)
+    # One compiler (one verifier run) for the ui check and the build.
+    compiler = Compiler(source, overflow_checks=overflow_checks)
+    if compiler.ui is not None:
         print("error: this file has a ui block; build it and open the "
               "generated HTML file:  onx build " + path, file=sys.stderr)
         return 1
     with tempfile.TemporaryDirectory(prefix="onyx-run-") as tmp:
         exe = os.path.join(tmp, "program.exe" if sys.platform == "win32" else "program")
-        rc = cmd_build(path, exe, overflow_checks=overflow_checks, quiet=quiet)
+        rc = cmd_build(path, exe, overflow_checks=overflow_checks,
+                       quiet=quiet, _source=source, _compiler=compiler)
         if rc != 0:
             return rc
         sys.stdout.flush()
@@ -4844,13 +4882,13 @@ def cmd_run(path, overflow_checks=True, quiet=False):
 def cmd_test(path):
     source = read_source(path)
     _rust, compiler = compile_source(source, include_tests=False)
-    for line in compiler.contract_report:
-        print(line)
     if not compiler.test_names:
         print("error: no embedded tests in this file", file=sys.stderr)
         return 1
-    return 0 if run_embedded_tests(compiler, source) else 1
-
+    if not run_embedded_tests(compiler, source):
+        return 1
+    _print_contract_report(compiler)
+    return 0
 
 def cmd_emit_ui(path):
     source = read_source(path)
