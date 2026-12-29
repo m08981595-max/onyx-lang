@@ -91,19 +91,23 @@ class LiveCasesTest(unittest.TestCase):
                 r = self.run_named(name)
                 self.assertEqual(r["kind"], "match", r)
 
-    def test_known_silent_diffs_are_detected(self):
-        # Remaining known silent differences until the mut/copy slice.
-        for name in ("plan_append_param_len",):
+    def test_list_decisions_are_explicit_rejects(self):
+        # Decisions 1-2: formerly silent differences are now loud rejects.
+        for name in ("plan_append_param_len", "list_alias_assign"):
             with self.subTest(name=name):
                 r = self.run_named(name)
-                self.assertEqual(r["kind"], "silent_diff", r)
+                self.assertEqual(r["kind"], "explicit_reject", r)
+        for name in ("list_mut_param", "list_copy_explicit"):
+            with self.subTest(name=name):
+                r = self.run_named(name)
+                self.assertEqual(r["kind"], "match", r)
 
     def test_unsupported_is_explicit_reject(self):
         r = self.run_named("unsupported_try")
         self.assertEqual(r["kind"], "explicit_reject", r)
 
     def test_case_count_at_least_first_slice(self):
-        self.assertGreaterEqual(len(diff.CASES), 26)
+        self.assertGreaterEqual(len(diff.CASES), 100)
 
 
 if __name__ == "__main__":

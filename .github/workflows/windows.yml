@@ -26,6 +26,8 @@ jobs:
         run: python tests/test_onyx.py
       - name: Differential tool tests
         run: python tests/test_differential.py
+      - name: Generated UI JavaScript tests (Node)
+        run: python tests/test_ui_js.py
       - name: Run examples
         shell: pwsh
         run: |

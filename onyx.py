@@ -2268,11 +2268,78 @@ def _parse_ui_element(entries, i, indent):
 
 
 # -- JavaScript generation for actions and the functions they call ----------
+JS_HELPERS = r"""
+function __onyxFail(msg) { throw new Error(msg); }
+function __onyxFmtBool(v) { return v ? "True" : "False"; }
+function __onyxFmtFloat(v) {
+  if (Number.isNaN(v)) return "nan";
+  if (v === Infinity) return "inf";
+  if (v === -Infinity) return "-inf";
+  if (Object.is(v, -0)) return "-0.0";
+  if (v === 0) return "0.0";
+  const sign = v < 0 ? "-" : "";
+  const exp = Math.abs(v).toExponential();
+  const parts = exp.split("e");
+  const digits = parts[0].replace(".", "").replace(/0+$/, "") || "0";
+  const e = parseInt(parts[1], 10);
+  if (e < -4 || e >= 16) {
+    const mant = digits.length > 1 ? digits[0] + "." + digits.slice(1) : digits;
+    return sign + mant + "e" + (e < 0 ? "-" : "+") + String(Math.abs(e)).padStart(2, "0");
+  }
+  let out;
+  if (e >= digits.length - 1) out = digits + "0".repeat(e - digits.length + 1) + ".0";
+  else if (e >= 0) out = digits.slice(0, e + 1) + "." + digits.slice(e + 1);
+  else out = "0." + "0".repeat(-e - 1) + digits;
+  return sign + out;
+}
+function __onyxCheckInt(v, line) {
+  if (!Number.isSafeInteger(v)) __onyxFail("integer overflow beyond exact JS range (line " + line + ")");
+  return v;
+}
+function __onyxDiv(a, b, line) { if (b === 0) __onyxFail("division by zero (line " + line + ")"); return a / b; }
+function __onyxFloorDiv(a, b, line) { if (b === 0) __onyxFail("division by zero (line " + line + ")"); return Math.floor(a / b); }
+function __onyxMod(a, b, line) {
+  if (b === 0) __onyxFail("division by zero (line " + line + ")");
+  const r = a % b; return r !== 0 && ((r < 0) !== (b < 0)) ? r + b : r;
+}
+function __onyxParseInt(s, line) {
+  const t = String(s).trim().replace(/_/g, "");
+  if (!/^[+-]?\d+$/.test(t)) __onyxFail("invalid int literal (line " + line + ")");
+  const v = Number(t); return __onyxCheckInt(v, line);
+}
+function __onyxParseFloat(s, line) {
+  const t = String(s).trim().replace(/_/g, "");
+  const low = t.toLowerCase();
+  if (low === "inf" || low === "+inf" || low === "infinity" || low === "+infinity") return Infinity;
+  if (low === "-inf" || low === "-infinity") return -Infinity;
+  if (low === "nan" || low === "+nan" || low === "-nan") return NaN;
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(t)) __onyxFail("invalid float literal (line " + line + ")");
+  return Number(t);
+}
+""".strip()
+
+
 class JsGen:
+    """Typed JS generation: no silent bool/float/len/divergence from Python."""
+
     def __init__(self, compiler):
         self.c = compiler
         self.ui = compiler.ui
         self.states = set(self.ui["states"])
+        self.state_types = {}
+        for name, value in self.ui["states"].items():
+            if isinstance(value, bool):
+                t = "bool"
+            elif isinstance(value, int):
+                if abs(value) > 2**53 - 1:
+                    raise OnyxError("ui state int is beyond the exact JS "
+                                    "integer range", self.ui["line"])
+                t = "int"
+            elif isinstance(value, float):
+                t = "float"
+            else:
+                t = "str"
+            self.state_types[name] = t
         self.reachable = []
         seen = set()
 
@@ -2287,6 +2354,16 @@ class JsGen:
 
         for action in self.ui["actions"].values():
             visit_stmts(action["stmts"])
+        for name in self.reachable:
+            sig = compiler.functions[name]
+            for pname, ptype, is_mut in sig.params:
+                if is_mut or ptype.startswith("list_"):
+                    raise OnyxError(f'function "{name}" uses lists, which ui '
+                                    f'code does not support in v0.1; keep list '
+                                    f'logic out of actions', sig.node.lineno)
+            if sig.ret and sig.ret.startswith("list_"):
+                raise OnyxError(f'function "{name}" returns a list, which ui '
+                                f'code does not support in v0.1', sig.node.lineno)
 
     def _err(self, node, offset, message):
         return OnyxError(message, getattr(node, "lineno", 1) + offset)
@@ -2296,20 +2373,21 @@ class JsGen:
         for name in self.reachable:
             parts.append(self._gen_function(self.c.functions[name]))
         for action_name, action in self.ui["actions"].items():
-            lines = self._gen_stmts(action["stmts"], set(), [], action["line_offset"])
+            lines = self._gen_stmts(action["stmts"], {}, [], action["line_offset"], "void")
             body = "\n".join("  " + ln for ln in lines)
             parts.append(f"function __action_{action_name}() {{\n{body}\n}}")
         return "\n".join(parts)
 
     def _gen_function(self, sig):
         contracts, body = self.c._split_contracts(sig.node.body, sig.name)
-        locals_ = {name for name, _t, _m in sig.params}
-        lines = []
-        ensures = []
+        locals_ = {name: t for name, t, _m in sig.params}
+        lines, ensures = [], []
         for kind, stmt in contracts:
             cond, text = self.c._contract_parts(stmt)
             if kind == "requires":
-                code = self._gen_expr(cond, locals_, 0)
+                code, t = self._gen_expr_t(cond, locals_, 0)
+                if t != "bool":
+                    raise self._err(stmt, 0, "a requires condition must be bool")
                 msg = (f'contract violated: requires {text} '
                        f'in function "{sig.name}" (line {stmt.lineno})')
                 lines.append(f"if (!({code})) {{ throw new Error({json.dumps(msg, ensure_ascii=False)}); }}")
@@ -2317,67 +2395,105 @@ class JsGen:
                 ensures.append((cond, text, stmt))
         ensures_js = []
         for cond, text, stmt in ensures:
-            code = self._gen_expr(cond, locals_ | {"result"}, 0)
+            env = dict(locals_); env["result"] = sig.ret
+            code, t = self._gen_expr_t(cond, env, 0)
+            if t != "bool":
+                raise self._err(stmt, 0, "an ensures condition must be bool")
             msg = (f'contract violated: ensures {text} '
                    f'in function "{sig.name}" (line {stmt.lineno})')
             ensures_js.append((code, msg))
-        lines.extend(self._gen_stmts(body, locals_, ensures_js, 0))
+        lines.extend(self._gen_stmts(body, locals_, ensures_js, 0, sig.ret))
         params = ", ".join(name for name, _t, _m in sig.params)
         body_js = "\n".join("  " + ln for ln in lines)
         return f"function {sig.name}({params}) {{\n{body_js}\n}}"
 
-    def _gen_stmts(self, stmts, locals_, ensures, offset):
+    def _gen_stmts(self, stmts, locals_, ensures, offset, ret_type):
         lines = []
         for stmt in stmts:
-            lines.extend(self._gen_stmt(stmt, locals_, ensures, offset))
+            lines.extend(self._gen_stmt(stmt, locals_, ensures, offset, ret_type))
         return lines
 
-    def _gen_stmt(self, stmt, locals_, ensures, offset):
+    def _check_assign_type(self, stmt, offset, name, expected, got):
+        if expected != got:
+            if expected == "float" and got == "int":
+                raise self._err(stmt, offset, "no silent int-to-float conversion: "
+                                "write a float literal like 2.0 or float(...) / "
+                                "لا تحويل صامت من int إلى float")
+            raise self._err(stmt, offset, f'type mismatch for "{name}": '
+                            f'expected {expected}, got {got}')
+
+    def _gen_stmt(self, stmt, locals_, ensures, offset, ret_type):
         if isinstance(stmt, ast.Assign):
             if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
                 raise self._err(stmt, offset, "only simple assignment is supported in ui actions/functions")
             name = stmt.targets[0].id
-            code = self._gen_expr(stmt.value, locals_, offset)
+            code, t = self._gen_expr_t(stmt.value, locals_, offset)
+            if t == "void" or t.startswith("list_"):
+                raise self._err(stmt, offset, f"cannot assign a {t} in ui code")
+            if name in self.states:
+                self._check_assign_type(stmt, offset, name, self.state_types[name], t)
+                return [f"state.{name} = {code};"]
+            if name in locals_:
+                self._check_assign_type(stmt, offset, name, locals_[name], t)
+                return [f"{name} = {code};"]
+            locals_[name] = t
+            return [f"let {name} = {code};"]
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            name = stmt.target.id
+            declared = self.c._annotation(stmt.annotation, stmt)
+            if stmt.value is None:
+                locals_[name] = declared
+                return [f"let {name};"]
+            code, t = self._gen_expr_t(stmt.value, locals_, offset)
+            self._check_assign_type(stmt, offset, name, declared, t)
             if name in self.states:
                 return [f"state.{name} = {code};"]
             if name in locals_:
                 return [f"{name} = {code};"]
-            locals_.add(name)
+            locals_[name] = declared
             return [f"let {name} = {code};"]
         if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
-            target = f"state.{name}" if name in self.states else name
-            if name not in self.states and name not in locals_:
+            if name in self.states:
+                expected = self.state_types[name]
+            elif name in locals_:
+                expected = locals_[name]
+            else:
                 raise self._err(stmt, offset, f'undefined variable "{name}" in ui code')
             fake = ast.BinOp(left=ast.Name(id=name, ctx=ast.Load()), op=stmt.op,
                              right=stmt.value)
             fake.lineno = stmt.lineno
-            return [f"{target} = {self._gen_expr(fake, locals_, offset)};"]
+            code, t = self._gen_expr_t(fake, locals_, offset)
+            self._check_assign_type(stmt, offset, name, expected, t)
+            target = f"state.{name}" if name in self.states else name
+            return [f"{target} = {code};"]
         if isinstance(stmt, ast.Return):
             if stmt.value is None:
+                if ret_type not in ("void", None):
+                    raise self._err(stmt, offset, "return needs a value")
                 return ["return;"]
-            code = self._gen_expr(stmt.value, locals_, offset)
+            code, t = self._gen_expr_t(stmt.value, locals_, offset)
+            if ret_type and ret_type != "void":
+                self._check_assign_type(stmt, offset, "result", ret_type, t)
             if not ensures:
                 return [f"return {code};"]
             lines = ["{", f"  const result = {code};"]
             for cond_code, msg in ensures:
                 lines.append(f"  if (!({cond_code})) {{ throw new Error({json.dumps(msg, ensure_ascii=False)}); }}")
-            lines.append("  return result;")
-            lines.append("}")
+            lines += ["  return result;", "}"]
             return lines
-        if isinstance(stmt, ast.If):
-            cond = self._gen_expr(stmt.test, locals_, offset)
-            lines = [f"if ({cond}) {{"]
-            lines += ["  " + ln for ln in self._gen_stmts(stmt.body, locals_, ensures, offset)]
-            if stmt.orelse:
+        if isinstance(stmt, (ast.If, ast.While)):
+            cond, t = self._gen_expr_t(stmt.test, locals_, offset)
+            if t != "bool":
+                raise self._err(stmt, offset, "a condition must be bool in ui code")
+            kw = "if" if isinstance(stmt, ast.If) else "while"
+            lines = [f"{kw} ({cond}) {{"]
+            lines += ["  " + ln for ln in self._gen_stmts(stmt.body, locals_, ensures, offset, ret_type)]
+            if isinstance(stmt, ast.If) and stmt.orelse:
                 lines.append("} else {")
-                lines += ["  " + ln for ln in self._gen_stmts(stmt.orelse, locals_, ensures, offset)]
-            lines.append("}")
-            return lines
-        if isinstance(stmt, ast.While):
-            cond = self._gen_expr(stmt.test, locals_, offset)
-            lines = [f"while ({cond}) {{"]
-            lines += ["  " + ln for ln in self._gen_stmts(stmt.body, locals_, ensures, offset)]
+                lines += ["  " + ln for ln in self._gen_stmts(stmt.orelse, locals_, ensures, offset, ret_type)]
+            if isinstance(stmt, ast.While) and stmt.orelse:
+                raise self._err(stmt, offset, "while/else is not supported in ui code")
             lines.append("}")
             return lines
         if isinstance(stmt, ast.For):
@@ -2385,17 +2501,35 @@ class JsGen:
                     and isinstance(stmt.iter, ast.Call)
                     and isinstance(stmt.iter.func, ast.Name)
                     and stmt.iter.func.id == "range"
-                    and 1 <= len(stmt.iter.args) <= 2):
-                raise self._err(stmt, offset, "ui code supports for over range(end) or range(start, end)")
+                    and 1 <= len(stmt.iter.args) <= 3):
+                raise self._err(stmt, offset, "ui code supports for over range(...)")
             var = stmt.target.id
-            args = [self._gen_expr(a, locals_, offset) for a in stmt.iter.args]
-            start, end = ("0", args[0]) if len(args) == 1 else (args[0], args[1])
-            lines = [f"for (let {var} = {start}; {var} < {end}; {var}++) {{"]
-            lines += ["  " + ln for ln in self._gen_stmts(stmt.body, locals_ | {var}, ensures, offset)]
+            args = []
+            for a in stmt.iter.args:
+                code, t = self._gen_expr_t(a, locals_, offset)
+                if t != "int":
+                    raise self._err(stmt, offset, "range arguments must be int")
+                args.append(code)
+            if len(args) == 1:
+                start, end, step = "0", args[0], "1"
+            elif len(args) == 2:
+                start, end, step = args[0], args[1], "1"
+            else:
+                step_node = stmt.iter.args[2]
+                if not (isinstance(step_node, ast.Constant)
+                        and isinstance(step_node.value, int)
+                        and step_node.value > 0):
+                    raise self._err(stmt, offset, "range step must be a positive int literal")
+                start, end, step = args[0], args[1], str(step_node.value)
+            env = dict(locals_); env[var] = "int"
+            lines = [f"for (let {var} = {start}; {var} < {end}; {var} += {step}) {{"]
+            lines += ["  " + ln for ln in self._gen_stmts(stmt.body, env, ensures, offset, ret_type)]
             lines.append("}")
             return lines
         if isinstance(stmt, ast.Assert):
-            cond = self._gen_expr(stmt.test, locals_, offset)
+            cond, t = self._gen_expr_t(stmt.test, locals_, offset)
+            if t != "bool":
+                raise self._err(stmt, offset, "assert needs a bool condition")
             msg = f"assertion failed (line {stmt.lineno + offset})"
             return [f"if (!({cond})) {{ throw new Error({json.dumps(msg)}); }}"]
         if isinstance(stmt, (ast.Break, ast.Continue)):
@@ -2403,100 +2537,191 @@ class JsGen:
         if isinstance(stmt, ast.Pass):
             return []
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-            return [self._gen_expr(stmt.value, locals_, offset) + ";"]
+            return [self._gen_expr_t(stmt.value, locals_, offset)[0] + ";"]
         raise self._err(stmt, offset,
                         f"unsupported in ui actions/functions in v0.1: {_friendly(stmt)}")
 
+    def _format(self, code, t):
+        if t == "bool":
+            return f"__onyxFmtBool({code})"
+        if t == "float":
+            return f"__onyxFmtFloat({code})"
+        return f"String({code})"
+
     def _gen_expr(self, node, locals_, offset):
+        if isinstance(locals_, set):
+            locals_ = {name: "unknown" for name in locals_}
+        code, t = self._gen_expr_t(node, locals_, offset)
+        return self._format(code, t) if t in ("bool", "float") else code
+
+    def _gen_expr_t(self, node, locals_, offset):
+        line = getattr(node, "lineno", 1) + offset
         if isinstance(node, ast.Constant):
-            if isinstance(node.value, bool):
-                return "true" if node.value else "false"
-            if isinstance(node.value, (int, float, str)):
-                return json.dumps(node.value, ensure_ascii=False)
-            raise self._err(node, offset, f"unsupported literal in ui code: {node.value!r}")
+            v = node.value
+            if isinstance(v, bool):
+                return ("true" if v else "false"), "bool"
+            if isinstance(v, int):
+                if abs(v) > 2**53 - 1:
+                    raise self._err(node, offset, "int literal is beyond the exact JS integer range in ui code")
+                return json.dumps(v), "int"
+            if isinstance(v, float):
+                return json.dumps(v), "float"
+            if isinstance(v, str):
+                return json.dumps(v, ensure_ascii=False), "str"
+            raise self._err(node, offset, f"unsupported literal in ui code: {v!r}")
         if isinstance(node, ast.Name):
             if node.id in self.states:
-                return f"state.{node.id}"
-            if node.id in locals_ or node.id == "result":
-                return node.id
+                return f"state.{node.id}", self.state_types[node.id]
+            if node.id in locals_:
+                return node.id, locals_[node.id]
             raise self._err(node, offset, f'undefined name "{node.id}" in ui code '
                                           f'(declare it with state, or assign it first)')
         if isinstance(node, ast.BinOp):
-            lc = self._gen_expr(node.left, locals_, offset)
-            rc = self._gen_expr(node.right, locals_, offset)
-            if isinstance(node.op, ast.Mod):
-                return f"__onyxMod({lc}, {rc})"
+            lc, lt = self._gen_expr_t(node.left, locals_, offset)
+            rc, rt = self._gen_expr_t(node.right, locals_, offset)
+            if isinstance(node.op, ast.Add) and lt == "str" and rt == "str":
+                return f"({lc} + {rc})", "str"
+            if lt == "bool" or rt == "bool" or lt not in ("int", "float") or rt not in ("int", "float"):
+                raise self._err(node, offset, f"arithmetic needs numbers, got {lt} and {rt}")
+            if isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)):
+                if lt != "int" or rt != "int":
+                    raise self._err(node, offset, "bitwise/shift operators need int")
+                sym = {ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^",
+                       ast.LShift: "<<", ast.RShift: ">>"}[type(node.op)]
+                return f"__onyxCheckInt({lc} {sym} {rc}, {line})", "int"
+            if isinstance(node.op, ast.Div):
+                return f"__onyxDiv({lc}, {rc}, {line})", "float"
+            result_t = "float" if "float" in (lt, rt) else "int"
             if isinstance(node.op, ast.FloorDiv):
-                return f"Math.floor(({lc}) / ({rc}))"
-            sym = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/",
-                   ast.Pow: "**", ast.BitAnd: "&", ast.BitOr: "|",
-                   ast.BitXor: "^", ast.LShift: "<<", ast.RShift: ">>"}.get(type(node.op))
-            if sym is None:
-                raise self._err(node, offset, "unsupported operator in ui code")
-            return f"({lc} {sym} {rc})"
+                code = f"__onyxFloorDiv({lc}, {rc}, {line})"
+            elif isinstance(node.op, ast.Mod):
+                code = f"__onyxMod({lc}, {rc}, {line})"
+            else:
+                sym = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*",
+                       ast.Pow: "**"}.get(type(node.op))
+                if sym is None:
+                    raise self._err(node, offset, "unsupported operator in ui code")
+                code = f"({lc} {sym} {rc})"
+            if result_t == "int":
+                code = f"__onyxCheckInt({code}, {line})"
+            return code, result_t
         if isinstance(node, ast.UnaryOp):
-            code = self._gen_expr(node.operand, locals_, offset)
+            code, t = self._gen_expr_t(node.operand, locals_, offset)
             if isinstance(node.op, ast.Not):
-                return f"(!({code}))"
+                if t != "bool":
+                    raise self._err(node, offset, "not needs a bool operand")
+                return f"(!({code}))", "bool"
+            if t not in ("int", "float"):
+                raise self._err(node, offset, "unary +/- needs a number")
             if isinstance(node.op, ast.USub):
-                return f"(-({code}))"
+                out = f"(-({code}))"
+                return (f"__onyxCheckInt({out}, {line})" if t == "int" else out), t
             if isinstance(node.op, ast.UAdd):
-                return f"({code})"
+                return f"({code})", t
+            if isinstance(node.op, ast.Invert) and t == "int":
+                return f"__onyxCheckInt(~({code}), {line})", "int"
             raise self._err(node, offset, "unsupported unary operator in ui code")
         if isinstance(node, ast.BoolOp):
+            parts = []
+            for v in node.values:
+                code, t = self._gen_expr_t(v, locals_, offset)
+                if t != "bool":
+                    raise self._err(node, offset, "and/or need bool operands")
+                parts.append(f"({code})")
             joiner = " && " if isinstance(node.op, ast.And) else " || "
-            return "(" + joiner.join(self._gen_expr(v, locals_, offset)
-                                     for v in node.values) + ")"
+            return "(" + joiner.join(parts) + ")", "bool"
         if isinstance(node, ast.Compare):
             if len(node.ops) != 1:
                 raise self._err(node, offset, "chained comparisons are not supported in ui code")
+            lc, lt = self._gen_expr_t(node.left, locals_, offset)
+            rc, rt = self._gen_expr_t(node.comparators[0], locals_, offset)
+            numeric = lt in ("int", "float") and rt in ("int", "float")
+            if not (numeric or lt == rt):
+                raise self._err(node, offset, f"cannot compare {lt} with {rt}")
             sym = {ast.Eq: "===", ast.NotEq: "!==", ast.Lt: "<", ast.LtE: "<=",
                    ast.Gt: ">", ast.GtE: ">="}.get(type(node.ops[0]))
             if sym is None:
                 raise self._err(node, offset, "unsupported comparison in ui code")
-            return (f"({self._gen_expr(node.left, locals_, offset)} {sym} "
-                    f"{self._gen_expr(node.comparators[0], locals_, offset)})")
+            return f"({lc} {sym} {rc})", "bool"
         if isinstance(node, ast.IfExp):
-            return (f"({self._gen_expr(node.test, locals_, offset)} ? "
-                    f"{self._gen_expr(node.body, locals_, offset)} : "
-                    f"{self._gen_expr(node.orelse, locals_, offset)})")
+            cond, ct = self._gen_expr_t(node.test, locals_, offset)
+            if ct != "bool":
+                raise self._err(node, offset, "a conditional expression needs a bool condition")
+            ac, at = self._gen_expr_t(node.body, locals_, offset)
+            bc, bt = self._gen_expr_t(node.orelse, locals_, offset)
+            if at != bt:
+                raise self._err(node, offset, f"conditional branches have different types: {at} and {bt}")
+            return f"({cond} ? {ac} : {bc})", at
         if isinstance(node, ast.JoinedStr):
             parts = []
             for part in node.values:
                 if isinstance(part, ast.Constant):
-                    parts.append(str(part.value).replace("\\", "\\\\")
-                                 .replace("`", "\\`").replace("${", "\\${"))
+                    parts.append(json.dumps(str(part.value), ensure_ascii=False))
                 elif isinstance(part, ast.FormattedValue):
                     if part.format_spec is not None or part.conversion != -1:
                         raise self._err(node, offset, "f-string format specs are not supported in v0.1")
-                    parts.append("${" + self._gen_expr(part.value, locals_, offset) + "}")
+                    code, t = self._gen_expr_t(part.value, locals_, offset)
+                    parts.append(self._format(code, t))
                 else:
                     raise self._err(node, offset, "unsupported f-string part in ui code")
-            return "`" + "".join(parts) + "`"
+            return "(" + " + ".join(parts or ['""']) + ")", "str"
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
             name = node.func.id
-            args = [self._gen_expr(a, locals_, offset) for a in node.args]
             if name in self.c.functions:
-                if name not in self.reachable:
-                    raise self._err(node, offset, f'function "{name}" is not reachable from ui code')
-                return f"{name}({', '.join(args)})"
+                sig = self.c.functions[name]
+                if len(node.args) != len(sig.params):
+                    raise self._err(node, offset, f'"{name}" takes {len(sig.params)} argument(s)')
+                codes = []
+                for (pname, ptype, _m), arg in zip(sig.params, node.args):
+                    code, t = self._gen_expr_t(arg, locals_, offset)
+                    self._check_assign_type(arg, offset, pname, ptype, t)
+                    codes.append(code)
+                return f"{name}({', '.join(codes)})", sig.ret
+            args = [self._gen_expr_t(a, locals_, offset) for a in node.args]
             if name == "print":
-                return f"console.log({', '.join(args)})"
-            if name == "int" and len(args) == 1:
-                return f"Math.trunc({args[0]})"
-            if name == "float" and len(args) == 1:
-                return f"Number({args[0]})"
-            if name == "str" and len(args) == 1:
-                return f"String({args[0]})"
-            if name == "abs" and len(args) == 1:
-                return f"Math.abs({args[0]})"
-            if name in ("min", "max") and len(args) == 2:
-                return f"Math.{name}({args[0]}, {args[1]})"
+                inner = " + \" \" + ".join(self._format(c, t) for c, t in args) or '""'
+                return f"console.log({inner})", "void"
             if name == "len" and len(args) == 1:
-                return f"({args[0]}).length"
+                if args[0][1] != "str":
+                    raise self._err(node, offset, "len in ui code needs a string (lists are not supported)")
+                return f"[...({args[0][0]})].length", "int"
+            if name == "int" and len(args) == 1:
+                code, t = args[0]
+                if t == "int":
+                    return code, "int"
+                if t == "float":
+                    return f"__onyxCheckInt(Math.trunc({code}), {line})", "int"
+                if t == "bool":
+                    return f"({code} ? 1 : 0)", "int"
+                if t == "str":
+                    return f"__onyxParseInt({code}, {line})", "int"
+            if name == "float" and len(args) == 1:
+                code, t = args[0]
+                if t in ("int", "float"):
+                    return f"Number({code})", "float"
+                if t == "str":
+                    return f"__onyxParseFloat({code}, {line})", "float"
+            if name == "str" and len(args) == 1:
+                return self._format(args[0][0], args[0][1]), "str"
+            if name == "bool" and len(args) == 1:
+                code, t = args[0]
+                if t == "bool":
+                    return code, "bool"
+                if t in ("int", "float"):
+                    return f"({code} !== 0)", "bool"
+            if name == "abs" and len(args) == 1 and args[0][1] in ("int", "float"):
+                code = f"Math.abs({args[0][0]})"
+                if args[0][1] == "int":
+                    code = f"__onyxCheckInt({code}, {line})"
+                return code, args[0][1]
+            if name in ("min", "max") and len(args) == 2:
+                if args[0][1] != args[1][1] or args[0][1] not in ("int", "float"):
+                    raise self._err(node, offset, f"{name} needs two numbers of the same type")
+                return f"Math.{name}({args[0][0]}, {args[1][0]})", args[0][1]
             raise self._err(node, offset, f'unknown function "{name}" in ui code')
         raise self._err(node, offset,
                         f"unsupported in ui code in v0.1: {_friendly(node)}")
+
 
 
 def _html_escape(s):
@@ -2574,8 +2799,7 @@ def generate_ui_html(compiler):
     script = "\n".join([
         '"use strict";',
         f"const state = {state_js};",
-        "function __onyxMod(a, b) { if ((a >= 0 && b > 0) || (a <= 0 && b < 0)) return a % b; "
-        "const r = a % b; return r !== 0 ? r + b : r; }",
+        JS_HELPERS,
         js.gen_program(),
         "function render() {",
         *render_lines,

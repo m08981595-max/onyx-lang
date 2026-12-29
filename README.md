@@ -87,6 +87,8 @@ print(f"balance = {balance}")
 
 ```bash
 python3 tests/test_onyx.py        # اختبارات آلية للمترجم نفسه
+python3 tests/test_differential.py # مقارنة مع CPython (إنجاز 0)
+python3 tests/test_ui_js.py       # تنفيذ JavaScript الواجهة في Node
 python3 benchmarks/bench.py       # بنشمارك عادل -> BENCHMARK.md
 ```
 
@@ -100,7 +102,7 @@ overflow) وRust يدوي وC++ ‏`-O3`، تسع تشغيلات وmedian وأر
 - `LICENSE` — رخصة MIT
 - `onyx.py` — المترجم الداخلي (bootstrap) اللي `onx` بيندهه
 - `examples/` — hello، fib، contracts، lists، counter (واجهة)
-- `tests/test_onyx.py` — اختبارات آلية
+- `tests/` — اختبارات المترجم والمقارنة وJavaScript الواجهة
 - `benchmarks/bench.py` — البنشمارك
 - `PLAN.md` — خطة الإنجازات الحاكمة والقرارات الستة وتدقيق v0.1
 - `tools/differential.py` — مقارنة تفاضلية مع CPython (إنجاز 0)

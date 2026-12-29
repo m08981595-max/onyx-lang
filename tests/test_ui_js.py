@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Milestone 0 slice 5: run the generated UI JavaScript for real (Node).
+
+The Rust path being correct does not prove the shipped JS is. These tests
+build UI sources, extract the <script>, execute it in Node with a DOM stub,
+simulate clicks, and assert the rendered text matches Python semantics
+(bool/float formatting, Arabic len by characters, contract/div-zero errors
+carrying the ONYX line).
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ONYX = os.path.join(ROOT, "onyx.py")
+NODE = shutil.which("node")
+
+HARNESS = (
+    "const els = {};\n"
+    "function el(id){ if(!els[id]) els[id] = {id, textContent:'', _click:null,"
+    " addEventListener(ev, fn){ this._click = fn; }}; return els[id]; }\n"
+    "global.document = { getElementById: el };\n"
+)
+
+
+def build_html(source):
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "app.onx")
+        out = os.path.join(tmp, "app.html")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(source)
+        proc = subprocess.run([sys.executable, ONYX, "build", src, "-o", out],
+                              capture_output=True, text=True)
+        html = ""
+        if os.path.exists(out):
+            with open(out, encoding="utf-8") as f:
+                html = f.read()
+        return proc, html
+
+
+def run_js(source, driver):
+    """Build UI, run its script + driver in Node, return (rc, stdout, stderr)."""
+    proc, html = build_html(source)
+    if proc.returncode != 0:
+        return proc.returncode, proc.stdout, proc.stderr
+    script = re.search(r"<script>\n(.*)\n</script>", html, re.DOTALL).group(1)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "run.js")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(HARNESS + script + "\n" + driver + "\n")
+        run = subprocess.run([NODE, path], capture_output=True, text=True)
+        return run.returncode, run.stdout, run.stderr
+
+
+@unittest.skipUnless(NODE, "node not available")
+class TestUiJsSemantics(unittest.TestCase):
+    def test_bool_float_arabic_len_render_like_python(self):
+        source = (
+            "ui App:\n"
+            "    window title=\"فحص\"\n"
+            "    state flag = True\n"
+            "    state ratio = 1.0\n"
+            "    state word = \"مرحبا\"\n"
+            "    column:\n"
+            "        text f\"{flag} {ratio} {len(word)}\"\n"
+            "        button \"بدّل\" on_click=toggle\n"
+            "    action toggle:\n"
+            "        flag = False\n"
+            "        ratio = 0.5\n"
+        )
+        rc, out, err = run_js(
+            source,
+            "console.log(el('onyx-text-1').textContent);\n"
+            "el('onyx-button-1')._click();\n"
+            "console.log(el('onyx-text-1').textContent);")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "True 1.0 5\nFalse 0.5 5\n")
+
+    def test_contract_violation_throws_with_onyx_line(self):
+        source = (
+            "def guarded(n: int) -> int:\n"
+            "    requires n >= 0\n"
+            "    return n + 1\n"
+            "\n"
+            "ui App:\n"
+            "    window title=\"فحص\"\n"
+            "    state count = 0\n"
+            "    column:\n"
+            "        text f\"{count}\"\n"
+            "        button \"شغّل\" on_click=go\n"
+            "    action go:\n"
+            "        count = guarded(-1)\n"
+        )
+        rc, _out, err = run_js(source, "el('onyx-button-1')._click();")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("contract violated: requires n >= 0", err)
+        self.assertIn("(line 2)", err)
+
+    def test_division_by_zero_throws_not_infinity(self):
+        source = (
+            "ui App:\n"
+            "    window title=\"فحص\"\n"
+            "    state value = 1.0\n"
+            "    column:\n"
+            "        text f\"{value}\"\n"
+            "        button \"اقسم\" on_click=go\n"
+            "    action go:\n"
+            "        value = 1.0 / 0.0\n"
+        )
+        rc, _out, err = run_js(source, "el('onyx-button-1')._click();")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("division by zero (line 8)", err)
+
+    def test_loop_function_and_secondary_button(self):
+        source = (
+            "def total_upto(n: int) -> int:\n"
+            "    total = 0\n"
+            "    for i in range(1, n + 1):\n"
+            "        total += i\n"
+            "    return total\n"
+            "\n"
+            "ui App:\n"
+            "    window title=\"فحص\"\n"
+            "    state total = 0\n"
+            "    column:\n"
+            "        text f\"{total}\"\n"
+            "        button \"احسب\" on_click=calc\n"
+            "        button \"صفّر\" style=secondary on_click=reset\n"
+            "    action calc:\n"
+            "        total = total_upto(10)\n"
+            "    action reset:\n"
+            "        total = 0\n"
+        )
+        rc, out, err = run_js(
+            source,
+            "el('onyx-button-1')._click();\n"
+            "console.log(el('onyx-text-1').textContent);\n"
+            "el('onyx-button-2')._click();\n"
+            "console.log(el('onyx-text-1').textContent);")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "55\n0\n")
+
+    def test_silent_int_float_in_ui_rejected_at_build(self):
+        source = (
+            "ui App:\n"
+            "    window title=\"فحص\"\n"
+            "    state ratio = 1.0\n"
+            "    column:\n"
+            "        text f\"{ratio}\"\n"
+            "        button \"عيّن\" on_click=go\n"
+            "    action go:\n"
+            "        ratio = 2\n"
+        )
+        proc, _html = build_html(source)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("no silent int-to-float", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

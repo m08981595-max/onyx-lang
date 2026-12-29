@@ -53,12 +53,58 @@
 <script>
 "use strict";
 const state = {"count": 0};
-function __onyxMod(a, b) { if ((a >= 0 && b > 0) || (a <= 0 && b < 0)) return a % b; const r = a % b; return r !== 0 ? r + b : r; }
+function __onyxFail(msg) { throw new Error(msg); }
+function __onyxFmtBool(v) { return v ? "True" : "False"; }
+function __onyxFmtFloat(v) {
+  if (Number.isNaN(v)) return "nan";
+  if (v === Infinity) return "inf";
+  if (v === -Infinity) return "-inf";
+  if (Object.is(v, -0)) return "-0.0";
+  if (v === 0) return "0.0";
+  const sign = v < 0 ? "-" : "";
+  const exp = Math.abs(v).toExponential();
+  const parts = exp.split("e");
+  const digits = parts[0].replace(".", "").replace(/0+$/, "") || "0";
+  const e = parseInt(parts[1], 10);
+  if (e < -4 || e >= 16) {
+    const mant = digits.length > 1 ? digits[0] + "." + digits.slice(1) : digits;
+    return sign + mant + "e" + (e < 0 ? "-" : "+") + String(Math.abs(e)).padStart(2, "0");
+  }
+  let out;
+  if (e >= digits.length - 1) out = digits + "0".repeat(e - digits.length + 1) + ".0";
+  else if (e >= 0) out = digits.slice(0, e + 1) + "." + digits.slice(e + 1);
+  else out = "0." + "0".repeat(-e - 1) + digits;
+  return sign + out;
+}
+function __onyxCheckInt(v, line) {
+  if (!Number.isSafeInteger(v)) __onyxFail("integer overflow beyond exact JS range (line " + line + ")");
+  return v;
+}
+function __onyxDiv(a, b, line) { if (b === 0) __onyxFail("division by zero (line " + line + ")"); return a / b; }
+function __onyxFloorDiv(a, b, line) { if (b === 0) __onyxFail("division by zero (line " + line + ")"); return Math.floor(a / b); }
+function __onyxMod(a, b, line) {
+  if (b === 0) __onyxFail("division by zero (line " + line + ")");
+  const r = a % b; return r !== 0 && ((r < 0) !== (b < 0)) ? r + b : r;
+}
+function __onyxParseInt(s, line) {
+  const t = String(s).trim().replace(/_/g, "");
+  if (!/^[+-]?\d+$/.test(t)) __onyxFail("invalid int literal (line " + line + ")");
+  const v = Number(t); return __onyxCheckInt(v, line);
+}
+function __onyxParseFloat(s, line) {
+  const t = String(s).trim().replace(/_/g, "");
+  const low = t.toLowerCase();
+  if (low === "inf" || low === "+inf" || low === "infinity" || low === "+infinity") return Infinity;
+  if (low === "-inf" || low === "-infinity") return -Infinity;
+  if (low === "nan" || low === "+nan" || low === "-nan") return NaN;
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(t)) __onyxFail("invalid float literal (line " + line + ")");
+  return Number(t);
+}
 function next_count(n) {
   if (!((n >= 0))) { throw new Error("contract violated: requires n >= 0 in function \"next_count\" (line 11)"); }
   {
-    const result = (n + 1);
-    if (!((result === (n + 1)))) { throw new Error("contract violated: ensures result == n + 1 in function \"next_count\" (line 12)"); }
+    const result = __onyxCheckInt((n + 1), 13);
+    if (!((result === __onyxCheckInt((n + 1), 12)))) { throw new Error("contract violated: ensures result == n + 1 in function \"next_count\" (line 12)"); }
     return result;
   }
 }
@@ -69,7 +115,7 @@ function __action_reset() {
   state.count = 0;
 }
 function render() {
-  document.getElementById("onyx-text-1").textContent = String(`العداد الآن: ${state.count}`);
+  document.getElementById("onyx-text-1").textContent = String(("العداد الآن: " + String(state.count)));
 }
 document.getElementById("onyx-button-1").addEventListener("click", function () { __action_increment(); render(); });
 document.getElementById("onyx-button-2").addEventListener("click", function () { __action_reset(); render(); });
