@@ -237,6 +237,10 @@ CASES += [
     ("reject_augassign_unassigned_int", "x: int\nx += 1\nprint(x)\n"),
     ("reject_nan_in_float_list", "x = float('nan')\nxs = [x]\nprint(x in xs)\n"),
     ("reject_duplicate_param", "def f(n: int, n: int) -> int:\n    return n\nprint(f(1, 2))\n"),
+    ("string_strip_python_ws", "print(len('\\x1cx\\x1c'.strip()))\n"),
+    ("return_in_while_true", "def f(n: int) -> int:\n    while True:\n        return n\nprint(f(3))\n"),
+    ("reject_duplicate_mut_param", "def f(mut xs: list[int], xs: list[int]) -> int:\n    return len(xs)\nprint(1)\n"),
+    ("string_loop_vars_compare", "xs = ['a', 'Z']\nfor a in xs:\n    for b in xs:\n        print(a < b)\n"),
     ("reject_return_list_alias", "def f(xs: list[int]) -> list[int]:\n    return xs\nxs = [1]\nys = f(xs)\nys.append(2)\nprint(len(xs))\n"),
 ]
 

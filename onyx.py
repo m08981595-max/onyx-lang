@@ -374,12 +374,12 @@ class Compiler:
                     raise err(stmt, "default argument values are not supported in v0.1")
                 seen_params = set()
                 for a in args.args:
-                    if a.arg in seen_params:
-                        raise err(stmt, f'duplicate parameter "{a.arg}" in '
-                                        f'function "{stmt.name}"')
-                    seen_params.add(a.arg)
                     is_mut = a.arg.startswith("__onyx_mut_")
                     pname = a.arg[len("__onyx_mut_"):] if is_mut else a.arg
+                    if pname in seen_params:
+                        raise err(stmt, f'duplicate parameter "{pname}" in '
+                                        f'function "{stmt.name}"')
+                    seen_params.add(pname)
                     if pname in RESERVED_NAMES or pname.startswith("__onyx_"):
                         raise err(stmt, f'"{pname}" is a reserved name in ONYX')
                     ptype = self._annotation(a.annotation, stmt)
@@ -866,6 +866,8 @@ class Compiler:
                       f'function "{sig.name}" must return a {sig.ret} on every path')
         for stmt in body:
             lines.extend(ctx.gen_stmt(stmt, 0))
+        if sig.ret != "void":
+            lines.append('    __onyx_fail("missing return");')
         lines.insert(0, f'    let _onyx_guard = __onyx_guard('
                         f'{rust_str_literal(sig.name)}, {sig.node.lineno});')
         params = ", ".join(
@@ -1482,7 +1484,8 @@ class Ctx:
                 lc = self.coerce(node, lc, lt, elem)
                 return f"({neg}({rc}).contains(&({lc})))", "bool"
             if rt in ("str", "str_ref") and lt in ("str", "str_ref"):
-                return f"({neg}({rc}).contains(&*({lc})))", "bool"
+                needle = lc if lt == "str_ref" else f"&*({lc})"
+                return f"({neg}({rc}).contains({needle}))", "bool"
             raise err(node, "in works on a list or a string in v0.1")
         if isinstance(op, (ast.Is, ast.IsNot)):
             raise err(node, "is/is not are not supported; use == / !=")
@@ -1506,7 +1509,9 @@ class Ctx:
                 return f"({{ let __c = {cmp_code}; {expr} }})", "bool"
             return f"({lc} {sym} {rc})", "bool"
         if lt in ("str", "str_ref") and rt in ("str", "str_ref"):
-            return f"(({lc}).as_str() {sym} ({rc}).as_str())", "bool"
+            lref = lc if lt == "str_ref" else f"({lc}).as_str()"
+            rref = rc if rt == "str_ref" else f"({rc}).as_str()"
+            return f"({lref} {sym} {rref})", "bool"
         if lt == "bool" and rt == "bool" and isinstance(op, (ast.Eq, ast.NotEq)):
             return f"({lc} {sym} {rc})", "bool"
         raise err(node, f"cannot compare {lt} with {rt}")
@@ -1766,10 +1771,10 @@ class Ctx:
             code, t = self.gen_expr(target, depth)
             if t not in ("str", "str_ref"):
                 raise err(node, f"{method}() needs a string")
-            rust = {"upper": "to_uppercase", "lower": "to_lowercase",
-                    "strip": "trim"}[method]
-            suffix = "().to_string()" if method == "strip" else "()"
-            return f"({code}).{rust}{suffix}", "str"
+            if method == "strip":
+                return f"__onyx_strip(&({code}))", "str"
+            rust = {"upper": "to_uppercase", "lower": "to_lowercase"}[method]
+            return f"({code}).{rust}()", "str"
         raise err(node, f'method ".{method}()" is not supported in v0.1')
 
 
@@ -2141,6 +2146,16 @@ fn __onyx_cmp_int_float(i: i64, f: f64) -> i64 {
     } else {
         0
     }
+}
+fn __onyx_strip(s: &str) -> String {
+    // Python str.strip() whitespace set (includes \x1c-\x1f, unlike Rust trim).
+    s.trim_matches(|c: char| matches!(c,
+        '\\t' | '\\n' | '\\u{b}' | '\\u{c}' | '\\r' | ' '
+        | '\\u{1c}' | '\\u{1d}' | '\\u{1e}' | '\\u{1f}'
+        | '\\u{85}' | '\\u{a0}' | '\\u{1680}'
+        | '\\u{2000}'..='\\u{200a}'
+        | '\\u{2028}' | '\\u{2029}' | '\\u{202f}' | '\\u{205f}' | '\\u{3000}'
+    )).to_string()
 }
 fn __onyx_fmin(a: f64, b: f64) -> f64 {
     if b < a { b } else { a }
@@ -2545,6 +2560,15 @@ function __onyxBit(op, a, b, line) {
   else { if (b < 0) __onyxFail("negative shift count (line " + line + ")"); v = x >> y; }
   return __onyxCheckInt(Number(v), line);
 }
+function __onyxStrCmp(a, b) {
+  const x = [...a], y = [...b];
+  const n = Math.min(x.length, y.length);
+  for (let i = 0; i < n; i++) {
+    const d = x[i].codePointAt(0) - y[i].codePointAt(0);
+    if (d !== 0) return d < 0 ? -1 : 1;
+  }
+  return x.length === y.length ? 0 : (x.length < y.length ? -1 : 1);
+}
 function __onyxFMin(a, b) { return b < a ? b : a; }
 function __onyxFMax(a, b) { return b > a ? b : a; }
 function __onyxMod(a, b, line) { return __onyxFDivMod(a, b, line)[1]; }
@@ -2922,6 +2946,8 @@ class JsGen:
                    ast.Gt: ">", ast.GtE: ">="}.get(type(node.ops[0]))
             if sym is None:
                 raise self._err(node, offset, "unsupported comparison in ui code")
+            if lt == "str" and rt == "str":
+                return f"(__onyxStrCmp({lc}, {rc}) {sym} 0)", "bool"
             return f"({lc} {sym} {rc})", "bool"
         if isinstance(node, ast.IfExp):
             cond, ct = self._gen_expr_t(node.test, locals_, offset)
