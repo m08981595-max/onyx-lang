@@ -71,6 +71,24 @@ constant-overflow rejection, never a hang), and the whole verifier
 runs under one total time budget per build: when it is exhausted
 the remaining contracts degrade to `unproven` with that reason
 instead of accumulating per-query time without bound.
+
+Translation itself never duplicates a subformula exponentially.
+Any formula that a construction would mention more than once (the
+condition of a conditional expression, both sides of a bool
+equality, `and`/`or` operands and their short-circuit reachability
+guards, `int(bool)`, branch guards, ...) is first *shared*: above a
+small size threshold it is replaced by a fresh bool variable with
+one shared equivalence definition, so nesting a conditional inside
+its own condition (or reusing a bool local twice per assignment,
+or chaining bool equalities) grows the formula linearly, not by
+doubling per level.  On top of that, every translation entry point
+(`int_expr` / `bool_expr` / `expr_safety` and the formula-building
+sites around them) checks a formula-size cap, a total translation
+work cap and the build deadline; exceeding any of them degrades
+the affected contract to declared `unproven` (size/time reason,
+runtime check kept), never a hang and never a false proof.  The
+concrete counterexample evaluator likewise evaluates each
+subexpression exactly once.
 """
 
 from fractions import Fraction
@@ -97,6 +115,19 @@ class BrokenContract(Exception):
 
 class _SolverLimit(Exception):
     pass
+
+
+class _ProverLimit(Exception):
+    """Whole-build prover limit (deadline / translation work cap).
+
+    Unlike `Unsupported` (one expression out of scope, other
+    contracts may still prove), this aborts the current phase:
+    whatever is left degrades to declared unproven with this
+    reason.  It is deliberately not an `Unsupported` subclass, so
+    the many `except Unsupported` sites that mark a context
+    inexact and continue cannot swallow it and keep translating
+    past the budget.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +268,14 @@ def compare_formula(op, a, b):
     raise Unsupported("comparison operator is out of proof scope")
 
 
+def bool_var_formula(var):
+    """Formula `var is true` for a bool variable bounded to 0..1
+    in its scope: one atom (var >= 1) instead of an equality
+    conjunction, so mentioning/negating a bool variable is O(1)
+    and the solver branches on single atoms."""
+    return ("le", {var: -1}, -1)
+
+
 def safety_i64(lin):
     """Formula: the mathematical value fits in i64 (no overflow)."""
     if lin_is_const(lin):
@@ -259,6 +298,81 @@ def formula_eval(formula, model):
     if kind == "or":
         return any(formula_eval(p, model) for p in formula[1])
     raise AssertionError(kind)
+
+
+# Translation size/work caps.  A formula above the share threshold
+# is never mentioned twice by a construction: it is replaced by a
+# fresh bool variable with one shared definition (Translator._share),
+# so nested conditionals / bool equalities / reused bool locals grow
+# linearly.  A single translated formula above the node cap, or a
+# whole build above the translation work cap, degrades to declared
+# unproven instead of hanging the build.
+_SHARE_THRESHOLD = 32
+_MAX_FORMULA_NODES = 16384
+_MAX_TRANSLATION_WORK = 300000
+_MAX_LIN_VARS = 4096
+_MAX_LIN_BITS = 1024
+_MAX_CALL_INLINE_DEPTH = 32
+
+_SIZE_REASON = ("formula too large to prove (prover size limit); "
+                "not proven")
+_WORK_REASON = ("prover size limit for this build exceeded "
+                "(translation work cap); not proven")
+
+
+def _formula_size(formula, cap=_MAX_FORMULA_NODES, cache=None):
+    """Tree-unfolding node count of a formula, capped at cap + 1.
+
+    Shared subformulas (the same object mentioned twice, e.g. a
+    bool local's formula reused by name) count once per mention --
+    that unfolding is what the solver and `f_not` would traverse --
+    but the measurement itself visits each distinct node once
+    (memoized by identity; every node stays reachable from the
+    root while measuring, so identities are stable), reuses the
+    caller's cache of already-measured subformulas (so checking
+    every translation result stays linear, not quadratic in the
+    nesting depth), and stops early once the cap is exceeded.
+    Returns (size, visited).
+    """
+    memo = {}
+    stack = [(formula, False)]
+    visited = 0
+    while stack:
+        node, expanded = stack.pop()
+        nid = id(node)
+        if nid in memo:
+            continue
+        if cache is not None:
+            cached = cache.get(nid)
+            if cached is not None and cached[0] is node:
+                memo[nid] = cached[1]
+                continue
+        visited += 1
+        if visited > 2 * (cap + 1):
+            # Distinct nodes alone already exceed the cap (each
+            # distinct node contributes at least one to the
+            # unfolding), so the size is over the cap.
+            return cap + 1, visited
+        kind = node[0]
+        if kind in ("true", "false"):
+            memo[nid] = 1
+        elif kind == "le":
+            memo[nid] = min(1 + len(node[1]), cap + 1)
+        elif not expanded:
+            stack.append((node, True))
+            for part in node[1]:
+                if id(part) not in memo:
+                    stack.append((part, False))
+        else:
+            total = 1
+            for part in node[1]:
+                total += memo[id(part)]
+                if total > cap:
+                    break
+            memo[nid] = min(total, cap + 1)
+        if cache is not None and nid in memo:
+            cache[nid] = (node, memo[nid])
+    return memo[id(formula)], visited
 
 
 # ---------------------------------------------------------------------------
@@ -502,6 +616,12 @@ class Scope:
     def __init__(self):
         self.bounds = {}
         self.counter = 0
+        # id(formula) -> (formula, shared atom, shared definition):
+        # sharing the same large formula object again (a reused
+        # bool local) reuses the one definition instead of copying
+        # the formula into a new equivalence every time.  The
+        # formula reference is kept so its id cannot be recycled.
+        self.shared = {}
 
     def fresh(self, kind="int"):
         self.counter += 1
@@ -549,6 +669,10 @@ def _conditional_safety(cond, cond_safety, a_safety, b_safety):
     contains a user call, `1 if f(x) > 0 else 2`), the whole
     conditional's safety is unknown: None, which callers turn into
     declared unproven, never a crash and never a false proof.
+
+    `cond` is mentioned twice here (once negated), so callers must
+    pass it through `Translator._share` first: a large condition
+    arrives as a small shared atom, never duplicated.
     """
     if cond_safety is None or a_safety is None or b_safety is None:
         return None
@@ -562,9 +686,80 @@ class Translator:
         self.v = verifier
         self.scope = scope
         self.allow_calls = allow_calls
+        self.inline_depth = 0
+
+    # -- size / sharing guards ----------------------------------------------
+    # Every construction that would mention a subformula more than
+    # once goes through _share first, and every translation result
+    # is size-checked by the int_expr/bool_expr wrappers.  Together
+    # with the verifier's work/deadline accounting at each entry
+    # point, translation is linear in the source, never exponential.
+    def _size(self, formula):
+        return self.v._formula_size(formula)
+
+    def _share(self, formula):
+        """(small formula, definition) equivalent to `formula`.
+
+        Small formulas pass through unchanged (small contracts keep
+        exactly the formulas they had).  A large formula is replaced
+        by a fresh bool variable with one shared equivalence
+        definition, so mentioning the result any number of times
+        costs O(1) each instead of duplicating -- and negating --
+        the whole subformula per mention.  Sharing the same formula
+        object again reuses the cached definition.
+        """
+        if formula[0] in ("true", "false", "le"):
+            return formula, F_TRUE
+        if self._size(formula) <= _SHARE_THRESHOLD:
+            return formula, F_TRUE
+        cached = self.scope.shared.get(id(formula))
+        if cached is not None and cached[0] is formula:
+            return cached[1], cached[2]
+        if self._size(formula) > _MAX_FORMULA_NODES:
+            raise _ProverLimit(_SIZE_REASON)
+        # The equivalence mentions the formula twice, once negated:
+        # account that traversal against the work cap.
+        self.v._account_work(self._size(formula))
+        var = self.scope.fresh("bool")
+        atom = bool_var_formula(var)
+        defs = f_and([f_implies(atom, formula),
+                      f_implies(formula, atom)])
+        self.scope.shared[id(formula)] = (formula, atom, defs)
+        return atom, defs
+
+    def _neg(self, formula):
+        """f_not with its traversal accounted against the work cap."""
+        self.v._account_work(min(self._size(formula),
+                                 _MAX_FORMULA_NODES))
+        return f_not(formula)
+
+    def _check_result(self, result, is_int):
+        value, safety, defs = result
+        if is_int:
+            coeffs, const = value
+            if len(coeffs) > _MAX_LIN_VARS or \
+                    abs(const).bit_length() > _MAX_LIN_BITS or \
+                    any(abs(c).bit_length() > _MAX_LIN_BITS
+                        for c in coeffs.values()):
+                raise Unsupported("coefficients grew too large to prove")
+            self.v._account_work(len(coeffs))
+        elif self._size(value) > _MAX_FORMULA_NODES:
+            raise Unsupported(_SIZE_REASON)
+        for formula in (safety, defs):
+            if formula is not None and \
+                    self._size(formula) > _MAX_FORMULA_NODES:
+                raise Unsupported(_SIZE_REASON)
+        # Flattening copies in the constructions above are
+        # proportional to the top-level part counts.
+        if not is_int:
+            self.v._account_join(value)
+        self.v._account_join(safety)
+        self.v._account_join(defs)
+        return result
 
     # -- kind inference ----------------------------------------------------
     def kind_of(self, node, env):
+        self.v._account_work(1)
         if isinstance(node, ir.Constant):
             if isinstance(node.value, bool):
                 return "bool"
@@ -600,6 +795,14 @@ class Translator:
 
     # -- int expressions ----------------------------------------------------
     def int_expr(self, node, env):
+        # Deadline/work accounting at every translation entry, and
+        # a size check on every result: no translation path (this
+        # one, bool_expr, expr_safety) can run past the build
+        # budget or build an unbounded formula.
+        self.v._account_work(1)
+        return self._check_result(self._int_expr(node, env), True)
+
+    def _int_expr(self, node, env):
         lit = _int_literal(node)
         if lit is not None:
             if abs(lit).bit_length() > _MAX_CONST_BITS:
@@ -626,15 +829,19 @@ class Translator:
             return self._binop(node, env)
         if isinstance(node, ir.IfExp):
             cond, cond_safety, cond_defs = self.bool_expr(node.test, env)
+            # The condition is mentioned in both implications and
+            # twice in the safety: share it so a conditional nested
+            # in its own condition stays linear.
+            cond, share_defs = self._share(cond)
             a, a_safety, a_defs = self.int_expr(node.body, env)
             b, b_safety, b_defs = self.int_expr(node.orelse, env)
             var = self.scope.fresh("int")
             result = lin_var(var)
             defs = f_and([
-                cond_defs,
+                cond_defs, share_defs,
                 f_implies(cond, f_and([a_defs,
                                        compare_formula(ir.Eq(), result, a)])),
-                f_implies(f_not(cond),
+                f_implies(self._neg(cond),
                            f_and([b_defs,
                                   compare_formula(ir.Eq(), result, b)])),
             ])
@@ -654,6 +861,10 @@ class Translator:
                               "out of proof scope")
         left, l_safety, l_defs = self.int_expr(node.left, env)
         right, r_safety, r_defs = self.int_expr(node.right, env)
+        # Linear-expression dict copies below are proportional to
+        # the operand sizes; account them so repeated reuse of a
+        # wide linear expression cannot accumulate unbounded work.
+        self.v._account_work(len(left[0]) + len(right[0]))
         safety = _and_safety(l_safety, r_safety)
         defs = f_and([l_defs, r_defs])
         if lin_is_const(left) and lin_is_const(right):
@@ -729,6 +940,7 @@ class Translator:
             raise Unsupported("constant is too large to prove")
         if d == 0:
             return lin_const(0), F_FALSE, defs
+        self.v._account_work(len(left[0]))
         q_var = self.scope.fresh("aux")
         r_var = self.scope.fresh("int")
         q, r = lin_var(q_var), lin_var(r_var)
@@ -762,6 +974,11 @@ class Translator:
             for arg in node.args:
                 value, arg_safety, arg_defs = self.int_expr(arg, env)
                 values.append(value)
+                # abs/min/max mention each argument's linear
+                # expression a constant number of times (the result
+                # is a fresh variable, so nesting stays linear);
+                # account the dict copies.
+                self.v._account_work(len(value[0]))
                 safety = _and_safety(safety, arg_safety)
                 defs.append(arg_defs)
             result = values[0]
@@ -804,13 +1021,14 @@ class Translator:
                 return self.int_expr(node.args[0], env)
             if kind == "bool":
                 formula, safety, defs = self.bool_expr(node.args[0], env)
+                formula, share_defs = self._share(formula)
                 var = self.scope.fresh("bool")
                 result = lin_var(var)
-                defs = f_and([defs,
+                defs = f_and([defs, share_defs,
                               f_implies(formula,
                                         compare_formula(ir.Eq(), result,
                                                         lin_const(1))),
-                              f_implies(f_not(formula),
+                              f_implies(self._neg(formula),
                                         compare_formula(ir.Eq(), result,
                                                         lin_const(0)))])
                 return result, safety, defs
@@ -834,6 +1052,21 @@ class Translator:
         sig = self.v.functions[node.func.id]
         if sig.ret != want_kind or len(node.args) != len(sig.params):
             raise Unsupported("call result is out of proof scope")
+        # Inlining a callee's ensures per call site can multiply:
+        # f_n's ensures mentioning f_{n-1} twice re-translates
+        # f_{n-1}'s ensures twice, and so on.  The work cap bounds
+        # the total, and this depth cap bounds the recursion; past
+        # it the ensures is simply not inlined (weaker definitions,
+        # declared unproven downstream), never a hang or a crash.
+        if self.inline_depth >= _MAX_CALL_INLINE_DEPTH:
+            raise Unsupported("call nesting is too deep to prove")
+        self.inline_depth += 1
+        try:
+            return self._user_call_inner(node, env, want_kind, sig)
+        finally:
+            self.inline_depth -= 1
+
+    def _user_call_inner(self, node, env, want_kind, sig):
         var = self.scope.fresh("bool" if want_kind == "bool" else "result")
         result_lin = lin_var(var)
         defs = []
@@ -857,8 +1090,7 @@ class Translator:
         if ok:
             callee_env["result"] = (
                 ("int", result_lin) if want_kind == "int"
-                else ("bool", compare_formula(ir.Eq(), result_lin,
-                                              lin_const(1))))
+                else ("bool", bool_var_formula(var)))
             for kind, _stmt, cond, _text in self.v.contracts_of(sig.name):
                 if kind != "ensures":
                     continue
@@ -870,10 +1102,14 @@ class Translator:
                     pass
         if want_kind == "int":
             return result_lin, f_and(defs)
-        return compare_formula(ir.Eq(), result_lin, lin_const(1)), f_and(defs)
+        return bool_var_formula(var), f_and(defs)
 
     # -- bool expressions ---------------------------------------------------
     def bool_expr(self, node, env):
+        self.v._account_work(1)
+        return self._check_result(self._bool_expr(node, env), False)
+
+    def _bool_expr(self, node, env):
         if isinstance(node, ir.Constant) and isinstance(node.value, bool):
             return (F_TRUE if node.value else F_FALSE), F_TRUE, F_TRUE
         if isinstance(node, ir.Name):
@@ -883,24 +1119,38 @@ class Translator:
             return entry[1], F_TRUE, F_TRUE
         if isinstance(node, ir.UnaryOp) and isinstance(node.op, ir.Not):
             formula, safety, defs = self.bool_expr(node.operand, env)
-            return f_not(formula), safety, defs
+            return self._neg(formula), safety, defs
         if isinstance(node, ir.BoolOp):
             formulas, safeties, defs_list = [], [], []
+            share_defs_list = []
             for value in node.values:
                 formula, safety, defs = self.bool_expr(value, env)
+                # Each operand is mentioned in the result and again
+                # in the reachability guard of every later operand:
+                # share large operands (e.g. a reused bool local,
+                # `b and b` chained through assignments) so that
+                # stays linear instead of doubling per assignment.
+                formula, share_defs = self._share(formula)
                 formulas.append(formula)
                 safeties.append(safety)
                 defs_list.append(defs)
+                share_defs_list.append(share_defs)
             is_and = isinstance(node.op, ir.And)
             result = f_and(formulas) if is_and else f_or(formulas)
             # Later operands only evaluate when the earlier ones do
             # not decide the result: their safety/definitions are
-            # conditional on being reached.
+            # conditional on being reached.  The shared definitions
+            # are pure equivalences for fresh variables, so they
+            # hold unconditionally.  The guard itself is shared
+            # whenever it grows large, so mentioning it in every
+            # later implication stays O(1) per operand.
             safety_parts = []
-            def_parts = []
+            def_parts = list(share_defs_list)
             reached = F_TRUE
             safety_unknown = False
             for formula, safety, defs in zip(formulas, safeties, defs_list):
+                reached, reached_defs = self._share(reached)
+                def_parts.append(reached_defs)
                 if safety is None:
                     safety_unknown = True
                 else:
@@ -909,7 +1159,7 @@ class Translator:
                 if is_and:
                     reached = f_and([reached, formula])
                 else:
-                    reached = f_and([reached, f_not(formula)])
+                    reached = f_and([reached, self._neg(formula)])
             return (result,
                     None if safety_unknown else f_and(safety_parts),
                     f_and(def_parts))
@@ -922,6 +1172,7 @@ class Translator:
             if left_kind == "int" and right_kind == "int":
                 a, a_safety, a_defs = self.int_expr(node.left, env)
                 b, b_safety, b_defs = self.int_expr(node.comparators[0], env)
+                self.v._account_work(len(a[0]) + len(b[0]))
                 return (compare_formula(op, a, b),
                         _and_safety(a_safety, b_safety),
                         f_and([a_defs, b_defs]))
@@ -929,20 +1180,32 @@ class Translator:
                     and isinstance(op, (ir.Eq, ir.NotEq)):
                 a, a_safety, a_defs = self.bool_expr(node.left, env)
                 b, b_safety, b_defs = self.bool_expr(node.comparators[0], env)
+                # Equivalence mentions both sides twice (once
+                # negated): share large sides so chained bool
+                # equalities stay linear.
+                a, a_share = self._share(a)
+                b, b_share = self._share(b)
                 equal = f_and([f_implies(a, b), f_implies(b, a)])
-                return (equal if isinstance(op, ir.Eq) else f_not(equal),
+                return (equal if isinstance(op, ir.Eq)
+                        else self._neg(equal),
                         _and_safety(a_safety, b_safety),
-                        f_and([a_defs, b_defs]))
+                        f_and([a_defs, b_defs, a_share, b_share]))
             raise Unsupported("comparison is out of proof scope")
         if isinstance(node, ir.IfExp):
             cond, cond_safety, cond_defs = self.bool_expr(node.test, env)
+            # The condition is mentioned in the result, the safety
+            # and the definitions, each time once positively and
+            # once negated: share it (fresh bool variable + one
+            # definition) so a conditional nested in its own
+            # condition grows linearly, not by doubling per level.
+            cond, share_defs = self._share(cond)
             a, a_safety, a_defs = self.bool_expr(node.body, env)
             b, b_safety, b_defs = self.bool_expr(node.orelse, env)
-            result = f_or([f_and([cond, a]), f_and([f_not(cond), b])])
+            result = f_or([f_and([cond, a]), f_and([self._neg(cond), b])])
             safety = _conditional_safety(cond, cond_safety,
                                          a_safety, b_safety)
-            defs = f_and([cond_defs, f_implies(cond, a_defs),
-                          f_implies(f_not(cond), b_defs)])
+            defs = f_and([cond_defs, share_defs, f_implies(cond, a_defs),
+                          f_implies(self._neg(cond), b_defs)])
             return result, safety, defs
         if isinstance(node, ir.Call) and isinstance(node.func, ir.Name):
             name = node.func.id
@@ -979,17 +1242,34 @@ def _check_i64(value):
     return value
 
 
-def concrete_int(node, env):
+def _concrete_typed(node, env):
+    """Evaluate an int/bool expression concretely, exactly once.
+
+    Returns an int (never bool) or a bool.  Each subexpression is
+    evaluated a single time: the previous try-int-then-bool
+    dispatch re-evaluated a conditional's test on the second
+    attempt, which doubles per nesting level for a bool conditional
+    nested in its own condition -- the same exponential shape as
+    the translator duplication, in counterexample validation.
+    """
     lit = _int_literal(node)
     if lit is not None:
         return _check_i64(lit)
+    if isinstance(node, ir.Constant) and isinstance(node.value, bool):
+        return node.value
     if isinstance(node, ir.Name):
         value = env.get(node.id)
-        if not isinstance(value, int) or isinstance(value, bool):
-            raise _ConcreteFail("not an int")
-        return value
+        if isinstance(value, bool) or isinstance(value, int):
+            return value
+        raise _ConcreteFail("not an int/bool")
     if isinstance(node, ir.UnaryOp):
-        value = concrete_int(node.operand, env)
+        value = _concrete_typed(node.operand, env)
+        if isinstance(node.op, ir.Not):
+            if not isinstance(value, bool):
+                raise _ConcreteFail("not a bool")
+            return not value
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise _ConcreteFail("not an int")
         if isinstance(node.op, ir.USub):
             return _check_i64(-value)
         if isinstance(node.op, ir.UAdd):
@@ -998,8 +1278,10 @@ def concrete_int(node, env):
             return _check_i64(~value)
         raise _ConcreteFail("unary")
     if isinstance(node, ir.BinOp):
-        a = concrete_int(node.left, env)
-        b = concrete_int(node.right, env)
+        a = _concrete_typed(node.left, env)
+        b = _concrete_typed(node.right, env)
+        if isinstance(a, bool) or isinstance(b, bool):
+            raise _ConcreteFail("not an int")
         op = node.op
         if isinstance(op, ir.Add):
             return _check_i64(a + b)
@@ -1019,47 +1301,25 @@ def concrete_int(node, env):
                 raise _ConcreteFail("overflow")
             return _check_i64(a ** b)
         raise _ConcreteFail("binop")
-    if isinstance(node, ir.IfExp):
-        branch = node.body if concrete_bool(node.test, env) else node.orelse
-        return concrete_int(branch, env)
-    if isinstance(node, ir.Call) and isinstance(node.func, ir.Name):
-        name = node.func.id
-        if name == "abs" and len(node.args) == 1:
-            return _check_i64(abs(concrete_int(node.args[0], env)))
-        if name in ("min", "max") and len(node.args) >= 2:
-            values = [concrete_int(arg, env) for arg in node.args]
-            return min(values) if name == "min" else max(values)
-        if name == "int" and len(node.args) == 1:
-            arg = node.args[0]
-            try:
-                return concrete_int(arg, env)
-            except _ConcreteFail:
-                return 1 if concrete_bool(arg, env) else 0
-    raise _ConcreteFail("unsupported")
-
-
-def concrete_bool(node, env):
-    if isinstance(node, ir.Constant) and isinstance(node.value, bool):
-        return node.value
-    if isinstance(node, ir.Name):
-        value = env.get(node.id)
-        if not isinstance(value, bool):
-            raise _ConcreteFail("not a bool")
-        return value
-    if isinstance(node, ir.UnaryOp) and isinstance(node.op, ir.Not):
-        return not concrete_bool(node.operand, env)
     if isinstance(node, ir.BoolOp):
-        if isinstance(node.op, ir.And):
-            return all(concrete_bool(v, env) for v in node.values)
-        return any(concrete_bool(v, env) for v in node.values)
+        is_and = isinstance(node.op, ir.And)
+        result = is_and
+        for value_node in node.values:
+            value = _concrete_typed(value_node, env)
+            if not isinstance(value, bool):
+                raise _ConcreteFail("not a bool")
+            result = value
+            if is_and and not value:
+                return False
+            if not is_and and value:
+                return True
+        return result
     if isinstance(node, ir.Compare) and len(node.ops) == 1:
+        a = _concrete_typed(node.left, env)
+        b = _concrete_typed(node.comparators[0], env)
+        if isinstance(a, bool) != isinstance(b, bool):
+            raise _ConcreteFail("compare types differ")
         op = node.ops[0]
-        try:
-            a = concrete_int(node.left, env)
-            b = concrete_int(node.comparators[0], env)
-        except _ConcreteFail:
-            a = concrete_bool(node.left, env)
-            b = concrete_bool(node.comparators[0], env)
         if isinstance(op, ir.Eq):
             return a == b
         if isinstance(op, ir.NotEq):
@@ -1074,15 +1334,39 @@ def concrete_bool(node, env):
             return a >= b
         raise _ConcreteFail("compare")
     if isinstance(node, ir.IfExp):
-        branch = node.body if concrete_bool(node.test, env) else node.orelse
-        return concrete_bool(branch, env)
-    if isinstance(node, ir.Call) and isinstance(node.func, ir.Name) \
-            and node.func.id == "bool" and len(node.args) == 1:
-        try:
-            return concrete_bool(node.args[0], env)
-        except _ConcreteFail:
-            return concrete_int(node.args[0], env) != 0
+        cond = _concrete_typed(node.test, env)
+        if not isinstance(cond, bool):
+            raise _ConcreteFail("not a bool")
+        branch = node.body if cond else node.orelse
+        return _concrete_typed(branch, env)
+    if isinstance(node, ir.Call) and isinstance(node.func, ir.Name):
+        name = node.func.id
+        if name == "abs" and len(node.args) == 1:
+            return _check_i64(abs(concrete_int(node.args[0], env)))
+        if name in ("min", "max") and len(node.args) >= 2:
+            values = [concrete_int(arg, env) for arg in node.args]
+            return min(values) if name == "min" else max(values)
+        if name == "int" and len(node.args) == 1:
+            value = _concrete_typed(node.args[0], env)
+            return (1 if value else 0) if isinstance(value, bool) else value
+        if name == "bool" and len(node.args) == 1:
+            value = _concrete_typed(node.args[0], env)
+            return value if isinstance(value, bool) else value != 0
     raise _ConcreteFail("unsupported")
+
+
+def concrete_int(node, env):
+    value = _concrete_typed(node, env)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _ConcreteFail("not an int")
+    return value
+
+
+def concrete_bool(node, env):
+    value = _concrete_typed(node, env)
+    if not isinstance(value, bool):
+        raise _ConcreteFail("not a bool")
+    return value
 
 
 def concrete_run_function(sig, body, values):
@@ -1096,24 +1380,15 @@ def concrete_run_function(sig, body, values):
             if isinstance(stmt, ir.Return):
                 if stmt.value is None:
                     return ("return", None)
-                try:
-                    return ("return", concrete_int(stmt.value, env))
-                except _ConcreteFail:
-                    return ("return", concrete_bool(stmt.value, env))
+                return ("return", _concrete_typed(stmt.value, env))
             if isinstance(stmt, ir.Assign) and len(stmt.targets) == 1 \
                     and isinstance(stmt.targets[0], ir.Name):
-                try:
-                    env[stmt.targets[0].id] = concrete_int(stmt.value, env)
-                except _ConcreteFail:
-                    env[stmt.targets[0].id] = concrete_bool(stmt.value, env)
+                env[stmt.targets[0].id] = _concrete_typed(stmt.value, env)
                 continue
             if isinstance(stmt, ir.AnnAssign) \
                     and isinstance(stmt.target, ir.Name) \
                     and stmt.value is not None:
-                try:
-                    env[stmt.target.id] = concrete_int(stmt.value, env)
-                except _ConcreteFail:
-                    env[stmt.target.id] = concrete_bool(stmt.value, env)
+                env[stmt.target.id] = _concrete_typed(stmt.value, env)
                 continue
             if isinstance(stmt, ir.AugAssign) \
                     and isinstance(stmt.target, ir.Name):
@@ -1154,7 +1429,26 @@ def expr_safety(translator, node, env):
     fail (overflow / division by zero / ...).  None means "not
     known", which makes a later call's context inexact: it can
     still be proven, but never declared broken.
+
+    Like int_expr/bool_expr, every entry is accounted against the
+    build deadline/work cap (a _ProverLimit propagates and degrades
+    the remaining contracts to declared unproven), and an over-cap
+    safety/definition formula degrades to unknown safety here
+    rather than raising into callers that do not expect it.
     """
+    translator.v._account_work(1)
+    safety, defs = _expr_safety(translator, node, env)
+    for formula in (safety, defs):
+        if formula is not None and \
+                translator._size(formula) > _MAX_FORMULA_NODES:
+            translator.v._size_limit_hit = True
+            return None, F_TRUE
+    translator.v._account_join(safety)
+    translator.v._account_join(defs)
+    return safety, defs
+
+
+def _expr_safety(translator, node, env):
     kind = translator.kind_of(node, env)
     try:
         if kind == "int":
@@ -1163,8 +1457,9 @@ def expr_safety(translator, node, env):
         if kind == "bool":
             _formula, safety, defs = translator.bool_expr(node, env)
             return safety, defs
-    except Unsupported:
-        pass
+    except Unsupported as e:
+        if str(e) == _SIZE_REASON:
+            translator.v._size_limit_hit = True
     if isinstance(node, ir.Constant):
         if isinstance(node.value, int) \
                 and not isinstance(node.value, bool):
@@ -1212,13 +1507,18 @@ def expr_safety(translator, node, env):
             return None, F_TRUE
         try:
             cond, _s, defs = translator.bool_expr(node.test, env)
-        except Unsupported:
+        except Unsupported as e:
+            if str(e) == _SIZE_REASON:
+                translator.v._size_limit_hit = True
             return None, F_TRUE
+        # The condition is mentioned four times below (safety and
+        # definitions, positively and negated): share it first.
+        cond, share_defs = translator._share(cond)
         return (_conditional_safety(cond, cond_safety,
                                     a_safety, b_safety),
-                f_and([cond_defs, defs,
+                f_and([cond_defs, defs, share_defs,
                        f_implies(cond, a_defs),
-                       f_implies(f_not(cond), b_defs)]))
+                       f_implies(translator._neg(cond), b_defs)]))
     if isinstance(node, ir.Call) and isinstance(node.func, ir.Name):
         name = node.func.id
         if name in ("print", "len", "str"):
@@ -1256,8 +1556,11 @@ def _binop_safety(translator, node, env):
         try:
             left, l_safety, l_defs = translator.int_expr(node.left, env)
             right, r_safety, r_defs = translator.int_expr(node.right, env)
-        except Unsupported:
+        except Unsupported as e:
+            if str(e) == _SIZE_REASON:
+                translator.v._size_limit_hit = True
             return None, F_TRUE
+        translator.v._account_work(len(left[0]) + len(right[0]))
         nonzero = compare_formula(ir.NotEq(), right, lin_const(0))
         parts = [l_safety, r_safety, nonzero]
         if isinstance(op, ir.FloorDiv):
@@ -1548,6 +1851,22 @@ class Verifier:
             else time_budget
         self.deadline = time.monotonic() + self.time_budget
         self._timed_out = False
+        # Translation accounting for the whole build: entry points,
+        # formula-size traversals, linear-expression copies and
+        # path-formula joins all charge here, and the deadline is
+        # checked on every charge.  Translation therefore cannot
+        # run past the budget the way it could when only solve()
+        # checked the clock (a nested bool conditional used to
+        # double its formula per level during translation, before
+        # any query existed).  Exceeding either cap raises
+        # _ProverLimit and degrades the rest to declared unproven.
+        self._work = 0
+        self._size_limit_hit = False
+        self._collection_limit_reason = None
+        # id(formula) -> (formula, capped size); formulas are
+        # immutable once built, and the reference keeps the id
+        # from being recycled.
+        self._formula_sizes = {}
 
     def _timeout_reason(self):
         return (f"prover time budget for this build exceeded "
@@ -1558,8 +1877,34 @@ class Verifier:
             self._timed_out = True
         return self._timed_out
 
+    def _account_work(self, units):
+        self._work += units
+        if self._work > _MAX_TRANSLATION_WORK:
+            raise _ProverLimit(_WORK_REASON)
+        if self._deadline_exceeded():
+            raise _ProverLimit(self._timeout_reason())
+
+    def _account_join(self, formula):
+        """Charge an f_and/f_or flattening copy (part-list length)."""
+        if formula is not None and formula[0] in ("and", "or"):
+            self._account_work(len(formula[1]))
+
+    def _formula_size(self, formula):
+        cached = self._formula_sizes.get(id(formula))
+        if cached is not None and cached[0] is formula:
+            return cached[1]
+        size, visited = _formula_size(formula,
+                                      cache=self._formula_sizes)
+        self._formula_sizes[id(formula)] = (formula, size)
+        self._account_work(visited)
+        return size
+
     def _solve(self, formula, bounds):
         if self._deadline_exceeded():
+            return ("unknown", None)
+        self._account_join(formula)
+        if self._formula_size(formula) > _MAX_FORMULA_NODES:
+            self._size_limit_hit = True
             return ("unknown", None)
         budget = [_QUERY_NODE_BUDGET,
                   min(self.deadline,
@@ -1601,7 +1946,14 @@ class Verifier:
         if any(kind == "requires"
                for name in self.functions
                for kind, *_ in self.contracts_of(name)):
-            self._collect_call_sites()
+            try:
+                self._collect_call_sites()
+            except _ProverLimit as e:
+                # Deadline/work cap during translation or call-site
+                # analysis: sites not yet analyzed must not read as
+                # proven; aggregation degrades every requires that
+                # is not already broken to unproven with this reason.
+                self._collection_limit_reason = str(e)
         for name in self.functions:
             self._aggregate_requires(name)
         if self.broken:
@@ -1648,6 +2000,10 @@ class Verifier:
             return
         try:
             paths, scope, reason = self._ensures_paths(name)
+        except _ProverLimit as e:
+            for index, _stmt, _cond, _text in ensures:
+                self.statuses[(name, index)] = ("unproven", str(e))
+            return
         except Unsupported as e:
             for index, _stmt, _cond, _text in ensures:
                 self.statuses[(name, index)] = ("unproven", str(e))
@@ -1669,6 +2025,8 @@ class Verifier:
             try:
                 status, why = self._check_ensures_one(
                     name, sig, stmt, cond, text, paths, scope)
+            except _ProverLimit as e:
+                status, why = "unproven", str(e)
             except Exception:
                 status, why = "unproven", "prover limit reached"
             self.statuses[(name, index)] = (status, why)
@@ -1704,8 +2062,7 @@ class Verifier:
             if ptype == "int":
                 env[pname] = ("int", lin_var(var))
             else:
-                env[pname] = ("bool", compare_formula(
-                    ir.Eq(), lin_var(var), lin_const(1)))
+                env[pname] = ("bool", bool_var_formula(var))
         translator = Translator(self, scope, allow_calls=False)
         assumptions = []
         for kind, _stmt, cond, _text in self.contracts_of(name):
@@ -1751,9 +2108,13 @@ class Verifier:
                         "safety is not known (nested call), so the "
                         "ensures is not proven")
             context = f_and([path.assumptions, defs])
+            if self._formula_size(context) > _MAX_FORMULA_NODES or \
+                    self._formula_size(path.safety) > _MAX_FORMULA_NODES:
+                return "unproven", _SIZE_REASON
             # Broken: a real execution returns and violates the contract.
+            neg_formula = translator._neg(formula)
             query = f_and([context, path.safety, cond_safety,
-                           f_not(formula)])
+                           neg_formula])
             status, model = self._solve(query, scope.bounds)
             if status == "sat":
                 values = {}
@@ -1778,12 +2139,12 @@ class Verifier:
                 solver_unknown = True
             # Proven needs the contract, its own safety, and no
             # overflow anywhere in the body, on every path.
-            for obligation in (f_not(formula), f_not(cond_safety),
-                               f_not(path.safety)):
+            for obligation in (neg_formula, translator._neg(cond_safety),
+                               translator._neg(path.safety)):
                 status, _model = self._solve(
                     f_and([context, obligation]), scope.bounds)
                 if status == "sat":
-                    if obligation is not f_not(formula):
+                    if obligation is not neg_formula:
                         overflow_possible = True
                     else:
                         # Negation satisfiable but no validated
@@ -1795,6 +2156,8 @@ class Verifier:
         if solver_unknown:
             if self._deadline_exceeded():
                 return "unproven", self._timeout_reason()
+            if self._size_limit_hit:
+                return "unproven", _SIZE_REASON
             return "unproven", "prover limit reached"
         if overflow_possible:
             return "unproven", ("overflow is possible for some input "
@@ -1826,8 +2189,7 @@ class Verifier:
                 if ptype in ("int", "bool"):
                     var = scope.param_var(pname, ptype)
                     env[pname] = ("int", lin_var(var)) if ptype == "int" \
-                        else ("bool", compare_formula(
-                            ir.Eq(), lin_var(var), lin_const(1)))
+                        else ("bool", bool_var_formula(var))
                 else:
                     env[pname] = ("unknown", None)
             translator = Translator(self, scope, allow_calls=True)
@@ -1897,8 +2259,7 @@ class Verifier:
         for state_name, value in ui.get("states", {}).items():
             if isinstance(value, bool):
                 var = scope.fresh("bool")
-                env[state_name] = ("bool", compare_formula(
-                    ir.Eq(), lin_var(var), lin_const(1)))
+                env[state_name] = ("bool", bool_var_formula(var))
             elif isinstance(value, int):
                 env[state_name] = ("int", lin_var(scope.fresh("int")))
             else:
@@ -1963,6 +2324,11 @@ class Verifier:
                     f"المثال المضاد: {shown}", stmt.lineno,
                     getattr(stmt, "col_offset", 0) + 1))
                 self.statuses[(name, index)] = ("broken", "counterexample")
+            elif self._collection_limit_reason is not None:
+                # Collection/analysis stopped at the deadline/work
+                # cap: unanalyzed call sites must not read as proven.
+                self.statuses[(name, index)] = (
+                    "unproven", self._collection_limit_reason)
             elif self._timed_out:
                 # Collection/analysis stopped at the total budget:
                 # unanalyzed call sites must not read as proven.
@@ -1977,13 +2343,33 @@ class Verifier:
                     "every call site")
             else:
                 reason = next(s[1] for s in per_site if s[0] != "proven")
+                if self._size_limit_hit and (
+                        reason == "prover limit reached"
+                        or "context is not exact" in reason):
+                    reason = _SIZE_REASON
                 self.statuses[(name, index)] = ("unproven", reason)
 
     # -- symbolic execution ---------------------------------------------------
+    def _account_path(self, path):
+        """Charge a path-formula join against the work cap.
+
+        f_and flattening copies the accumulated assumptions/safety
+        part lists on every assignment/branch, so a long assignment
+        chain is quadratic in list copies unless charged: charging
+        the part counts makes the work cap (and deadline) stop it
+        as declared unproven instead.
+        """
+        units = 1
+        for formula in (path.assumptions, path.safety):
+            if formula is not None and formula[0] == "and":
+                units += len(formula[1])
+        self._account_work(units)
+
     def _exec_block(self, stmts, paths, translator, mode, caller):
         finished = []
         active = paths
         for stmt in stmts:
+            self._account_work(1)
             next_active = []
             for path in active:
                 if path.returned is not None:
@@ -2030,6 +2416,7 @@ class Verifier:
                     raise Unsupported("return value is out of proof scope")
                 path.assumptions = f_and([path.assumptions, defs])
                 path.safety = _and_safety(path.safety, safety)
+                self._account_path(path)
                 path.returned = (kind, value)
             else:
                 path.returned = ("void", None)
@@ -2038,14 +2425,18 @@ class Verifier:
             if mode == "ensures":
                 cond, cond_safety, cond_defs = translator.bool_expr(
                     stmt.test, path.env)
+                # Both branches mention the condition, one negated:
+                # share a large condition instead of duplicating it.
+                cond, share_defs = translator._share(cond)
                 branches = []
                 for taken, block in ((True, stmt.body),
                                      (False, stmt.orelse)):
                     branch = path.copy()
                     branch.assumptions = f_and([
-                        branch.assumptions, cond_defs,
-                        cond if taken else f_not(cond)])
+                        branch.assumptions, cond_defs, share_defs,
+                        cond if taken else translator._neg(cond)])
                     branch.safety = _and_safety(branch.safety, cond_safety)
+                    self._account_path(branch)
                     branches.extend(self._exec_block(
                         block, [branch], translator, mode, caller))
                     if len(branches) > _MAX_PATHS:
@@ -2055,9 +2446,11 @@ class Verifier:
                         self._path_overflow = True
                         branches = branches[:_MAX_PATHS]
                 return branches
+            share_defs = F_TRUE
             try:
                 cond, cond_safety, cond_defs = translator.bool_expr(
                     stmt.test, path.env)
+                cond, share_defs = translator._share(cond)
             except Unsupported:
                 cond, cond_safety, cond_defs = None, None, F_TRUE
                 path.exact = False
@@ -2068,9 +2461,10 @@ class Verifier:
                     branch.exact = False
                 if cond is not None:
                     branch.assumptions = f_and([
-                        branch.assumptions, cond_defs,
-                        cond if taken else f_not(cond)])
+                        branch.assumptions, cond_defs, share_defs,
+                        cond if taken else translator._neg(cond)])
                     branch.safety = _and_safety(branch.safety, cond_safety)
+                    self._account_path(branch)
                 else:
                     branch.safety = None
                 branches.extend(self._exec_block(
@@ -2090,6 +2484,7 @@ class Verifier:
                     stmt.test, path.env)
                 path.assumptions = f_and([path.assumptions, cond_defs, cond])
                 path.safety = _and_safety(path.safety, cond_safety)
+                self._account_path(path)
                 if self._contains_user_call(stmt.test):
                     path.exact = False
             except Unsupported:
@@ -2185,6 +2580,7 @@ class Verifier:
             return path
         path.assumptions = f_and([path.assumptions, defs])
         path.safety = _and_safety(path.safety, safety)
+        self._account_path(path)
         if self._contains_user_call(value_node):
             path.exact = False
         return path
@@ -2216,6 +2612,7 @@ class Verifier:
                         continue
                     safety = _and_safety(safety, arg_safety)
                     defs = f_and([defs, arg_defs])
+                    self._account_join(defs)
             else:
                 path.exact = False
                 return
@@ -2224,6 +2621,7 @@ class Verifier:
             return
         path.assumptions = f_and([path.assumptions, defs])
         path.safety = _and_safety(path.safety, safety)
+        self._account_path(path)
 
     def _contains_user_call(self, node):
         return any(isinstance(sub, ir.Call)
@@ -2233,6 +2631,7 @@ class Verifier:
 
     # -- call-site analysis ---------------------------------------------------
     def _analyze_stmt_calls(self, stmt, path, translator, caller):
+        self._account_work(1)
         if isinstance(stmt, (ir.While,)):
             self._mark_unanalyzed_calls(stmt, "call inside a loop")
             return
@@ -2260,7 +2659,9 @@ class Verifier:
             try:
                 formula, safety, defs = translator.bool_expr(
                     stmt.test, path.env)
-                guard = f_not(formula)
+                formula, share_defs = translator._share(formula)
+                defs = f_and([defs, share_defs])
+                guard = translator._neg(formula)
             except Unsupported:
                 guard, safety, defs = None, None, F_TRUE
             self._analyze_expr_calls(
@@ -2284,6 +2685,8 @@ class Verifier:
             part, part_defs = expr_safety(translator, child, path.env)
             reach_safety = _and_safety(reach_safety, part)
             reach_defs = f_and([reach_defs, part_defs])
+            self._account_join(reach_defs)
+            self._account_join(reach_safety)
             reach_exprs = reach_exprs + (child,)
             if self._contains_user_call(child):
                 preceded = True
@@ -2300,6 +2703,7 @@ class Verifier:
         for concrete re-checking.  A call is only declared broken
         when that preceding evaluation is known to succeed.
         """
+        self._account_work(1)
         if isinstance(node, ir.Call) and isinstance(node.func, ir.Name) \
                 and node.func.id in self.functions:
             # Inner calls in the arguments evaluate first, each with
@@ -2314,6 +2718,8 @@ class Verifier:
                 part, part_defs = expr_safety(translator, arg, path.env)
                 arg_safety = _and_safety(arg_safety, part)
                 arg_defs = f_and([arg_defs, part_defs])
+                self._account_join(arg_defs)
+                self._account_join(arg_safety)
                 arg_exprs = arg_exprs + (arg,)
                 if self._contains_user_call(arg):
                     inner_preceded = True
@@ -2334,6 +2740,12 @@ class Verifier:
             reached_exprs = reach_exprs
             preceded = preceded_by_call
             for value in node.values:
+                if reached is not None:
+                    # The guard is mentioned for every later operand:
+                    # share it when large instead of copying it into
+                    # each implication/context.
+                    reached, share_defs = translator._share(reached)
+                    reached_defs = f_and([reached_defs, share_defs])
                 self._analyze_expr_calls(
                     value, path, translator, caller, reached,
                     reached_safety, reached_defs, reached_exprs, preceded)
@@ -2342,6 +2754,8 @@ class Verifier:
                 try:
                     formula, safety, defs = translator.bool_expr(
                         value, path.env)
+                    formula, share_defs = translator._share(formula)
+                    defs = f_and([defs, share_defs])
                 except Unsupported:
                     # Guard unknown: later calls get an inexact
                     # context (guard None) and unknown reach safety.
@@ -2353,18 +2767,27 @@ class Verifier:
                     if isinstance(node.op, ir.And):
                         reached = f_and([reached, formula])
                     else:
-                        reached = f_and([reached, f_not(formula)])
+                        reached = f_and([reached, translator._neg(formula)])
                 reached_safety = _and_safety(reached_safety, safety)
                 reached_defs = f_and([reached_defs, defs])
+                self._account_work(
+                    len(reached_defs[1]) if reached_defs[0] == "and" else 1)
                 reached_exprs = reached_exprs + (value,)
             return
         if isinstance(node, ir.IfExp):
             self._analyze_expr_calls(
                 node.test, path, translator, caller, guard,
                 reach_safety, reach_defs, reach_exprs, preceded_by_call)
+            share_defs = F_TRUE
             try:
                 cond, cond_safety, cond_defs = translator.bool_expr(
                     node.test, path.env)
+                # Both branch guards mention the condition (one
+                # negated) and the outer guard: share large ones.
+                cond, share_defs = translator._share(cond)
+                if guard is not None:
+                    guard, guard_defs = translator._share(guard)
+                    share_defs = f_and([share_defs, guard_defs])
             except Unsupported:
                 cond = None
             for branch, taken in ((node.body, True), (node.orelse, False)):
@@ -2375,9 +2798,10 @@ class Verifier:
                 else:
                     self._analyze_expr_calls(
                         branch, path, translator, caller,
-                        f_and([guard, cond if taken else f_not(cond)]),
+                        f_and([guard,
+                               cond if taken else translator._neg(cond)]),
                         _and_safety(reach_safety, cond_safety),
-                        f_and([reach_defs, cond_defs]),
+                        f_and([reach_defs, cond_defs, share_defs]),
                         reach_exprs + (node.test,),
                         preceded_by_call
                         or self._contains_user_call(node.test))
@@ -2403,6 +2827,8 @@ class Verifier:
             part, part_defs = expr_safety(translator, child, path.env)
             child_safety = _and_safety(child_safety, part)
             child_defs = f_and([child_defs, part_defs])
+            self._account_join(child_defs)
+            self._account_join(child_safety)
             child_exprs = child_exprs + (child,)
             if self._contains_user_call(child):
                 preceded = True
@@ -2441,10 +2867,14 @@ class Verifier:
                 results[index] = self._check_requires_one(
                     name, sig, cond, node, path, translator, caller,
                     context, preceding_safety, reach_exprs, exact)
+            except _ProverLimit as e:
+                results[index] = ("unproven", str(e), None)
             except Exception:
                 if self._deadline_exceeded():
                     results[index] = ("unproven",
                                       self._timeout_reason(), None)
+                elif self._size_limit_hit:
+                    results[index] = ("unproven", _SIZE_REASON, None)
                 else:
                     results[index] = ("unproven",
                                       "prover limit reached", None)
@@ -2508,6 +2938,10 @@ class Verifier:
         for part in all_safety_parts:
             all_safety = _and_safety(all_safety, part)
         full_context = f_and([context] + defs)
+        if self._formula_size(full_context) > _MAX_FORMULA_NODES:
+            return ("unproven",
+                    f"call at line {node.lineno}: {_SIZE_REASON}", None)
+        neg_formula = translator._neg(formula)
         assumed_safety = preceding_safety if preceding_safety is not None \
             else F_TRUE
         # Broken: exact context, preceding siblings and *every*
@@ -2516,7 +2950,7 @@ class Verifier:
         if exact and all_safety is not None \
                 and preceding_safety is not None:
             query = f_and([full_context, preceding_safety, all_safety,
-                           f_not(formula)])
+                           neg_formula])
             status, model = self._solve(query, translator.scope.bounds)
             if status == "sat":
                 validated = self._validate_requires_counterexample(
@@ -2544,6 +2978,10 @@ class Verifier:
                         "broken", None)
             if status == "unknown" and self._deadline_exceeded():
                 return ("unproven", self._timeout_reason(), None)
+            if status == "unknown" and self._size_limit_hit:
+                return ("unproven",
+                        f"call at line {node.lineno}: {_SIZE_REASON}",
+                        None)
         # Unreachable call: no execution satisfying the context
         # gets safely to this call (a preceding sibling or an
         # argument always fails first, e.g. 10 // y with y == 0).
@@ -2566,16 +3004,20 @@ class Verifier:
                     f"call at line {node.lineno}: argument evaluation "
                     "safety is not known (nested call)", None)
         cond_status, _ = self._solve(
-            f_and([full_context, assumed_safety, f_not(formula)]),
+            f_and([full_context, assumed_safety, neg_formula]),
             translator.scope.bounds)
         safety_status, _ = self._solve(
-            f_and([full_context, assumed_safety, f_not(safety)]),
+            f_and([full_context, assumed_safety, translator._neg(safety)]),
             translator.scope.bounds)
         if cond_status == "unsat" and safety_status == "unsat":
             return ("proven", "", None)
         if cond_status == "unknown" or safety_status == "unknown":
             if self._deadline_exceeded():
                 return ("unproven", self._timeout_reason(), None)
+            if self._size_limit_hit:
+                return ("unproven",
+                        f"call at line {node.lineno}: {_SIZE_REASON}",
+                        None)
             return ("unproven", "prover limit reached", None)
         if cond_status == "unsat":
             return ("unproven",
@@ -2628,6 +3070,7 @@ class Verifier:
                 # symbolic path, then preceding siblings and every
                 # argument evaluated concretely in order.
                 for local, (kind, value) in path.env.items():
+                    self._account_work(1)
                     if kind == "int":
                         env[local] = lin_eval(value, model)
                     elif kind == "bool":

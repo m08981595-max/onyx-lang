@@ -921,5 +921,217 @@ class TestMilestone2SecondReviewBreaks(VerifierTestCase):
         self.assertNotIn("contract violated", html)
 
 
+class TestMilestone2ThirdReviewBreaks(VerifierTestCase):
+    """Permanent cases for the third independent milestone-2 review.
+
+    The break: exponential hang in translation.  A bool conditional
+    nested in its own condition --
+    ``ensures result == (p if (p if ... x > 0 ... else q) else q)``
+    -- doubled its formula per level (the condition was mentioned
+    positively and negated in the result, the safety and the
+    definitions, and ``f_not`` traversed the whole copy), so depth
+    14 took 11.56s, depth 16 took 23.98s and depth 18 hung past
+    30s, outside the declared 10s build budget, because the
+    deadline was only checked inside solve(), never during
+    translation.  The same shape in the return body hung the same
+    way.  Fix: any subformula a construction would mention more
+    than once is shared through a fresh bool variable with one
+    definition above a small threshold, and every translation
+    entry point (int_expr/bool_expr/expr_safety and the
+    formula-building sites around them) checks a formula-size cap,
+    a total work cap and the build deadline, degrading to declared
+    unproven (size/time reason, runtime check kept).  The time
+    assertions below use a generous cap: they exist to catch a
+    return of the exponential hang (depth 18 was >30s), not to
+    benchmark the solver, whose own node/time budgets still bound
+    each query inside the 10s build budget.
+    """
+
+    TIME_CAP = 20.0
+
+    @staticmethod
+    def nested_bool(depth):
+        expr = "x > 0"
+        for _ in range(depth):
+            expr = f"(p if ({expr}) else q)"
+        return expr
+
+    def timed_report(self, source):
+        import time
+        start = time.monotonic()
+        compiler = onyx.Compiler(source)
+        elapsed = time.monotonic() - start
+        self.assertLess(
+            elapsed, self.TIME_CAP,
+            f"compilation took {elapsed:.1f}s; the exponential "
+            "translation hang is back")
+        return "\n".join(compiler.contract_report)
+
+    def assert_proven_or_declared_unproven(self, report, fragment):
+        line = next(l for l in report.splitlines() if fragment in l)
+        self.assertTrue(
+            "proven — runtime check removed" in line
+            or "unproven (" in line
+            and "runtime check kept" in line,
+            line)
+        self.assertNotIn("broken", line)
+
+    def test_nested_bool_conditional_depth24_ensures_and_body(self):
+        nested = self.nested_bool(24)
+        source = (
+            "def f(p: bool, q: bool, x: int) -> bool:\n"
+            f"    ensures result == {nested}\n"
+            f"    return {nested}\n"
+            "print(f(True, False, 1))\n")
+        report = self.timed_report(source)
+        self.assert_proven_or_declared_unproven(
+            report, "f ensures result ==")
+
+    def test_nested_bool_conditional_in_int_body(self):
+        nested = self.nested_bool(18)
+        source = (
+            "def f(p: bool, q: bool, x: int) -> int:\n"
+            "    ensures result >= 0\n"
+            "    ensures result <= 1\n"
+            f"    return 1 if {nested} else 0\n"
+            "print(f(True, False, 1))\n")
+        report = self.timed_report(source)
+        self.assert_proven_or_declared_unproven(
+            report, "f ensures result >= 0")
+
+    def test_small_conditional_still_proven(self):
+        # No mass downgrade: the small shape proves exactly as
+        # before, with its runtime check removed.
+        nested = self.nested_bool(2)
+        source = (
+            "def f(p: bool, q: bool, x: int) -> bool:\n"
+            f"    ensures result == {nested}\n"
+            f"    return {nested}\n"
+            "print(f(True, False, 1))\n")
+        report = self.timed_report(source)
+        self.assertIn("proven — runtime check removed", report)
+
+    def test_other_duplication_shapes_do_not_hang(self):
+        # Bool equality chain: equivalence mentions both sides
+        # twice, so chaining it used to double per level.
+        eq = "p"
+        for _ in range(18):
+            eq = f"({eq} == q)"
+        # Bool local reused twice per assignment: the stored
+        # formula used to double per assignment.
+        env_lines = [
+            "def f(p: bool, q: bool) -> bool:",
+            "    ensures result == (p and q)",
+            "    b0 = p and q"]
+        for i in range(1, 19):
+            env_lines.append(f"    b{i} = b{i - 1} and b{i - 1}")
+        env_lines += ["    return b18", "print(f(True, True))"]
+        # Long and-chain: the short-circuit reachability guard is
+        # mentioned for every later operand.
+        chain = " and ".join(["p"] * 50)
+        # abs/min/max/divmod nesting (fresh-variable results) and
+        # coefficient doubling through assignments.
+        abs_expr = "x"
+        for _ in range(12):
+            abs_expr = f"abs({abs_expr})"
+        minmax_expr = "x"
+        for i in range(12):
+            minmax_expr = (f"min(x, max(x, {minmax_expr}))" if i % 2
+                           else f"max(x, min(x, {minmax_expr}))")
+        divmod_expr = "x"
+        for _ in range(12):
+            divmod_expr = f"({divmod_expr} // 2)"
+        coeff_lines = [
+            "def f(x: int) -> int:",
+            "    requires x >= 0",
+            "    requires x <= 1",
+            "    ensures result >= 0",
+            "    a0 = x"]
+        for i in range(1, 40):
+            coeff_lines.append(f"    a{i} = a{i - 1} + a{i - 1}")
+        coeff_lines += ["    return a39", "print(f(1))"]
+        shapes = {
+            "bool equality chain": (
+                "def f(p: bool, q: bool) -> bool:\n"
+                f"    ensures result == {eq}\n"
+                f"    return {eq}\n"
+                "print(f(True, True))\n",
+                "f ensures result =="),
+            "bool local reuse": (
+                "\n".join(env_lines) + "\n",
+                "f ensures result =="),
+            "long and chain": (
+                "def f(p: bool) -> bool:\n"
+                f"    ensures result == ({chain})\n"
+                f"    return {chain}\n"
+                "print(f(True))\n",
+                "f ensures result =="),
+            "nested abs": (
+                "def f(x: int) -> int:\n"
+                "    requires x >= -100\n"
+                "    ensures result >= 0\n"
+                f"    return {abs_expr}\n"
+                "print(f(-5))\n",
+                "f ensures result >= 0"),
+            "nested min/max": (
+                "def f(x: int) -> int:\n"
+                "    ensures result == x\n"
+                f"    return {minmax_expr}\n"
+                "print(f(5))\n",
+                "f ensures result == x"),
+            "nested divmod": (
+                "def f(x: int) -> int:\n"
+                f"    ensures result == {divmod_expr}\n"
+                f"    return {divmod_expr}\n"
+                "print(f(100))\n",
+                "f ensures result =="),
+            "coefficient doubling": (
+                "\n".join(coeff_lines) + "\n",
+                "f ensures result >= 0"),
+        }
+        for label, (source, fragment) in shapes.items():
+            with self.subTest(shape=label):
+                report = self.timed_report(source)
+                self.assert_proven_or_declared_unproven(report, fragment)
+
+    def test_call_ensures_inlining_chain_degrades_declared(self):
+        # Each callee's ensures mentions the previous function
+        # twice; inlining ensures per call site used to multiply
+        # the translation work per level.  It now stops at the
+        # declared size/work cap, with the reason in the report.
+        lines = ["def f0(x: int) -> int:",
+                 "    requires x >= 0",
+                 "    ensures result >= 0",
+                 "    return x"]
+        for i in range(1, 21):
+            lines += [f"def f{i}(x: int) -> int:",
+                      "    requires x >= 0",
+                      f"    ensures result >= 0 and f{i - 1}(x) >= 0"
+                      f" and f{i - 1}(x) >= 0",
+                      "    return x"]
+        lines += ["y = f20(1)", "print(y)"]
+        report = self.timed_report("\n".join(lines) + "\n")
+        self.assertIn("prover size limit", report)
+        self.assertIn("runtime check kept", report)
+
+    def test_concrete_evaluation_is_single_pass(self):
+        # Counterexample validation used to try int evaluation and
+        # then bool evaluation, re-evaluating a nested conditional's
+        # test on the second attempt -- doubling per level.  Depth
+        # 60 must now evaluate in well under the generous cap.
+        import time
+        import frontend as ir
+        source = ("def f(p: bool, q: bool, x: int) -> bool:\n"
+                  f"    return {self.nested_bool(60)}\n")
+        tree, _tests = ir.parse_module(source)
+        return_node = tree.body[0].body[0]
+        start = time.monotonic()
+        value = verifier.concrete_bool(
+            return_node.value, {"p": True, "q": False, "x": 1})
+        elapsed = time.monotonic() - start
+        self.assertTrue(value)
+        self.assertLess(elapsed, 5.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
