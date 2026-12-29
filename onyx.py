@@ -427,11 +427,11 @@ class Compiler:
         try:
             try:
                 self.tree = ast.parse(py_source)
-            except RecursionError:
+            except (RecursionError, MemoryError, ValueError):
                 raise OnyxError("expression is nested too deeply; split it "
                                 "into smaller steps", 1)
         except SyntaxError as e:
-            raise OnyxError(f"syntax error: {e.msg}", e.lineno)
+            raise OnyxError(f"syntax error: {e.msg}", e.lineno or 1)
         # Reject absurd expression depth with an ONYX error, not RecursionError.
         stack = [(self.tree, 0)]
         while stack:
@@ -2972,6 +2972,20 @@ def _ui_entries(block, first_line):
     return entries
 
 
+def _safe_literal(raw, line):
+    try:
+        return ast.literal_eval(raw)
+    except (RecursionError, MemoryError, ValueError, SyntaxError) as e:
+        raise OnyxError(f"invalid literal: {e}", line)
+
+
+def _safe_int(value, line):
+    try:
+        return int(value)
+    except (ValueError, MemoryError):
+        raise OnyxError("invalid integer value", line)
+
+
 def _parse_props(text, kind, line):
     props = {}
     rest = text.strip()
@@ -2988,11 +3002,11 @@ def _parse_props(text, kind, line):
             raise OnyxError(f'duplicate {kind} property "{key}"', line)
         if raw_value[:1] in ("\"", "'"):
             try:
-                value = ast.literal_eval(raw_value)
+                value = _safe_literal(raw_value, line)
             except (ValueError, SyntaxError):
                 raise OnyxError(f"bad string value for {key}", line)
         elif re.fullmatch(r"-?\d+", raw_value):
-            value = int(raw_value)
+            value = _safe_int(raw_value, line)
         elif re.fullmatch(r"-?\d+\.\d+", raw_value):
             value = float(raw_value)
         else:
@@ -3047,7 +3061,7 @@ def _parse_ui_block(name, block, first_line):
             if var in spec["states"]:
                 raise OnyxError(f'duplicate state "{var}"', line)
             try:
-                value = ast.literal_eval(raw_value)
+                value = _safe_literal(raw_value, line)
             except (ValueError, SyntaxError):
                 raise OnyxError("a state initial value must be a literal "
                                 "(int, float, bool or string) in v0.1", line)
@@ -3119,6 +3133,8 @@ def _parse_action_body(body, action_line):
     src = "\n".join(" " * (e[0] - min_indent) + e[1] for e in body)
     try:
         tree = ast.parse(src)
+    except (RecursionError, MemoryError, ValueError):
+        raise OnyxError("expression is nested too deeply", action_line)
     except SyntaxError as e:
         raise OnyxError(f"syntax error in action: {e.msg}",
                         body[0][2] + (e.lineno or 1) - 1)
@@ -3342,6 +3358,26 @@ class JsGen:
                         if isinstance(node, ast.Constant) and isinstance(node.value, str):
                             _scan(node.value, el.get("line"))
                 _scan_elements(el.get("children", []))
+        def _depth_check(node, line):
+            stack = [(node, 0)]
+            while stack:
+                n, d = stack.pop()
+                if d > 200:
+                    raise OnyxError("expression is nested too deeply", line)
+                for ch in ast.iter_child_nodes(n):
+                    stack.append((ch, d + 1))
+        def _el_depth(elements, d=0):
+            if d > 100:
+                raise OnyxError("ui elements nested too deeply",
+                                compiler.ui.get("line", 1))
+            for el in elements:
+                if "expr" in el:
+                    _depth_check(el["expr"], el.get("line", 1))
+                _el_depth(el.get("children", []), d + 1)
+        _el_depth(compiler.ui.get("elements", []))
+        for _act in compiler.ui.get("actions", {}).values():
+            for _st in _act["stmts"]:
+                _depth_check(_st, _act.get("line", 1))
         _scan_elements(compiler.ui.get("elements", []))
         for action in compiler.ui.get("actions", {}).values():
             for node in ast.walk(ast.Module(body=action["stmts"],
@@ -4095,6 +4131,15 @@ def run_embedded_tests(compiler, source, quiet=False):
     return True
 
 
+def _same_path(a, b):
+    if os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b)):
+        return True
+    try:
+        return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def cmd_build(path, output, overflow_checks=True, quiet=False):
     with open(path, encoding="utf-8") as f:
         source = f.read()
@@ -4105,7 +4150,7 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
     if compiler.ui is not None:
         if output is None:
             output = os.path.splitext(os.path.basename(path))[0] + ".html"
-        if os.path.normcase(os.path.abspath(output)) == os.path.normcase(os.path.abspath(path)):
+        if _same_path(output, path):
             print("error: output path is the source file itself; use -o",
                   file=sys.stderr)
             return 1
@@ -4129,7 +4174,7 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
         output = os.path.splitext(os.path.basename(path))[0]
         if sys.platform == "win32":
             output += ".exe"
-    if os.path.normcase(os.path.abspath(output)) == os.path.normcase(os.path.abspath(path)):
+    if _same_path(output, path):
         print("error: output path is the source file itself; use -o",
               file=sys.stderr)
         return 1
@@ -4275,7 +4320,7 @@ def main(argv):
             print(f"error: output path is not a regular file: {output}",
                   file=sys.stderr)
             return 1
-        if os.path.normcase(os.path.abspath(output)) == os.path.normcase(os.path.abspath(rest[0])):
+        if _same_path(output, rest[0]):
             print("error: output path is the source file itself",
                   file=sys.stderr)
             return 1
