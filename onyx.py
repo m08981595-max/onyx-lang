@@ -772,6 +772,13 @@ class Compiler:
         # instead of leaving an artifact that no longer matches
         # the source on disk.
         self._module_files = {}
+        # Real module path -> the named candidate path(s) it was
+        # found through (before realpath).  The snapshot records
+        # each named path's link state, so a module reached
+        # through a file/dir symlink keeps that link intact and
+        # a link planted or retargeted during the test run is
+        # detected and undone, exactly like the main source.
+        self._module_named_paths = {}
         self._load_modules()
         self._collect()
         self._check_ui_scope()
@@ -835,7 +842,11 @@ class Compiler:
         candidates.append(stdlib)
         for path in candidates:
             if os.path.isfile(path):
-                return os.path.realpath(path)
+                real = os.path.realpath(path)
+                named = self._module_named_paths.setdefault(real, [])
+                if path not in named:
+                    named.append(path)
+                return real
         raise err(node, f'cannot find module "{modname}": no {modname}.onx '
                         f'next to this file and no stdlib module with '
                         f'that name / مش لاقي وحدة "{modname}"؛ اعمل ملف '
@@ -7889,9 +7900,25 @@ def _run_capped(argv, cwd=None, stdin=None, timeout=None,
                 # next chunk; wait for it before counting.
                 del pending[:idx]
                 return
+            # The line may end "\r\n": a child writing the
+            # marker in text mode on Windows has its "\n"
+            # translated to "\r\n" by the CRT (the generated
+            # Rust runner writes "\n" only, but the counter
+            # must not depend on that -- Windows CI run
+            # 52554925125 counted [] for a marker that arrived
+            # as "...12\r\n").  A trailing "\r" at the chunk
+            # end may be half of a split "\r\n"; wait for the
+            # next chunk instead of dropping the marker.
+            if 0 < i <= 20 and rest[i:] == b"\r":
+                del pending[:idx]
+                return
             if 0 < i <= 20 and rest[i:i + 1] == b"\n":
                 completed.append(int(bytes(rest[:i])))
                 del pending[:idx + len(marker) + i + 1]
+                continue
+            if 0 < i <= 20 and rest[i:i + 2] == b"\r\n":
+                completed.append(int(bytes(rest[:i])))
+                del pending[:idx + len(marker) + i + 2]
                 continue
             # Not a complete marker; drop through the prefix.
             del pending[:idx + len(marker)]
@@ -8005,13 +8032,17 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     bound is killed at the cap and fails explicitly with the
     completed count, instead of inflating the compiler parent's
     memory until the timeout.  The source file plus every
-    imported module are snapshotted before the run and restored
-    afterwards if anything rewrote them (an absolute-path
-    write_file from a test included), and the build fails
-    explicitly: no artifact that no longer matches the disk,
-    and no destroyed module.  This is build safety, not a
-    sandbox -- the test is the user's code with the user's
-    permissions (see SPEC.md).
+    imported module are snapshotted before the run (bytes at
+    the realpath plus the link state of every named path they
+    were reached through) and restored afterwards if anything
+    rewrote them (an absolute-path write_file from a test
+    included) -- an original symlink stays a symlink, only a
+    link planted or retargeted during the run is undone, and
+    "restored" is claimed only after re-verification.  The
+    build fails explicitly either way: no artifact that no
+    longer matches the disk, and no destroyed module.  This
+    is build safety, not a sandbox -- the test is the user's
+    code with the user's permissions (see SPEC.md).
     """
     if not compiler.test_names:
         print("warning: no embedded tests in this file "
@@ -8033,7 +8064,7 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     _assert_no_unsafe(rust)
     limit = TEST_RUNNER_TIMEOUT_SECONDS if timeout is None else timeout
     result = None
-    snapshot = {}
+    snapshot = []
     stale = []
     with tempfile.TemporaryDirectory(prefix="onyx-tests-") as tmp, \
             tempfile.TemporaryDirectory(prefix="onyx-test-work-") as work:
@@ -8062,7 +8093,8 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     # Restore before reporting anything: a test that rewrote
     # the source or a module by absolute path must not leave
     # it destroyed, whatever the test outcome was.
-    changed, restore_failed = _restore_snapshot(snapshot)
+    changed, restored, restore_failed = \
+        _restore_snapshot(snapshot)
     timed_out = result.timed_out
     returncode = result.returncode
     completed = result.completed
@@ -8143,12 +8175,22 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
             detail += ("; the source changed while the tests "
                        "were running ("
                        + ", ".join(changed) + ")")
-            if restore_failed:
+            # "Restored" is claimed only for entries the
+            # restore re-verified against the snapshot
+            # (bytes + link states + identity); anything
+            # else is named as not restored, never folded
+            # into a blanket success claim.
+            if restored and not restore_failed:
+                detail += (" and was restored to its pre-test "
+                           "content")
+            elif restore_failed and not restored:
                 detail += (" and could not be restored ("
                            + ", ".join(restore_failed) + ")")
             else:
-                detail += (" and was restored to its pre-test "
-                           "content")
+                detail += ("; restored to pre-test content: "
+                           + ", ".join(restored)
+                           + "; could not be fully restored: "
+                           + ", ".join(restore_failed))
             detail += ("; tests must not rewrite their own "
                        "source")
             if completed == list(range(declared)) \
@@ -8165,75 +8207,335 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     return True
 
 
-def _snapshot_sources(compiler, source, source_path):
-    """Exact bytes of the source + every imported module.
+def _link_state(path):
+    """('link', target) / ('plain',) / ('missing',) for one path.
 
-    Returns (snapshot, stale): snapshot maps path -> raw bytes
-    as they are now; stale lists files whose current content no
-    longer matches what was compiled (edited between compile
-    and test run).  A stale file is never restored over -- its
-    newer content is the user's -- the build fails before the
-    tests run instead.
+    Junctions count as links where the platform reports them:
+    realpath resolves them, so a junction retargeted during the
+    test run is the same tamper as a retargeted symlink.
     """
-    paths = []
-    if source_path is not None:
-        paths.append(source_path)
-    for path in compiler._module_files:
-        if path not in paths:
-            paths.append(path)
-    snapshot = {}
-    stale = []
-    for path in paths:
+    is_junction = getattr(os.path, "isjunction", None)
+    if os.path.islink(path) or (is_junction is not None
+                                and is_junction(path)):
         try:
-            with open(path, "rb") as f:
+            return ("link", os.readlink(path))
+        except OSError:
+            return ("link", None)
+    if os.path.lexists(path):
+        return ("plain",)
+    return ("missing",)
+
+
+def _path_components(path):
+    """[(prefix, link_state, is_dir)] for each component.
+
+    The root/drive is skipped (it cannot be a planted link in
+    any way a restore could undo).  is_dir follows links: it
+    says what the component pointed at when recorded, which is
+    what recreating a link needs on Windows
+    (target_is_directory).
+    """
+    absolute = os.path.abspath(path)
+    drive, rest = os.path.splitdrive(absolute)
+    parts = [p for p in rest.split(os.sep) if p not in ("", ".")]
+    components = []
+    prefix = drive + os.sep
+    for part in parts:
+        prefix = os.path.join(prefix, part)
+        components.append((prefix, _link_state(prefix),
+                           os.path.isdir(prefix)))
+    return components
+
+
+def _snapshot_sources(compiler, source, source_path):
+    """Snapshot the source + every imported module before tests.
+
+    Returns (snapshot, stale).  Each entry is keyed by the
+    file's realpath -- the source exactly like imported modules
+    (which _resolve_module already realpaths) -- and records
+    the exact bytes there plus, for every named path the file
+    was reached through (the source path as given, each module
+    candidate before realpath), the link state of every path
+    component at snapshot time.  That distinction is the whole
+    point: building through a symlink (file or parent dir) and
+    a test rewriting the real file by absolute path used to
+    "restore" by unlinking the user's original symlink and
+    writing a regular file in its place, leaving the real
+    source destroyed as junk behind a "restored" message.
+    Now the real target is restored byte-for-byte, an original
+    link stays a link, and only a link planted or retargeted
+    during the run is unlinked/recreated.  A hardlinked file
+    (nlink > 1) also records its inode: writing the bytes back
+    into the same inode restores every alias, while a replaced
+    inode cannot be relinked and is reported as not restored
+    instead of silently diverging from its aliases.
+
+    stale lists files whose current content no longer matches
+    what was compiled (edited between compile and test run).
+    A stale file is never restored over -- its newer content
+    is the user's -- the build fails before the tests run.
+    """
+    # (display path, named path, expected check) per logical
+    # file; entries merge when two named paths are one real
+    # file (source also imported, module reached two ways).
+    logical = []
+    if source_path is not None:
+        logical.append((source_path, source_path,
+                        ("source", source)))
+    for real, digest in compiler._module_files.items():
+        named_paths = compiler._module_named_paths.get(real) \
+            or [real]
+        for named in named_paths:
+            logical.append((real, named, ("module", digest)))
+    entries = {}
+    order = []
+    for display, named, check in logical:
+        real = os.path.realpath(named)
+        key = os.path.normcase(real)
+        entry = entries.get(key)
+        if entry is None:
+            entry = {"display": display, "real": real,
+                     "named": [], "checks": []}
+            entries[key] = entry
+            order.append(entry)
+        if check[0] == "source":
+            entry["display"] = display
+        if check not in entry["checks"]:
+            entry["checks"].append(check)
+        absolute = os.path.abspath(named)
+        if all(os.path.normcase(n["path"])
+               != os.path.normcase(absolute)
+               for n in entry["named"]):
+            entry["named"].append(
+                {"path": absolute,
+                 "components": _path_components(absolute)})
+    stale = []
+    for entry in order:
+        real = entry["real"]
+        entry["real_components"] = _path_components(real)
+        try:
+            with open(real, "rb") as f:
                 raw = f.read()
         except OSError:
             raw = None
-        snapshot[path] = raw
+        entry["data"] = raw
+        try:
+            st = os.stat(real)
+            entry["inode"] = (st.st_dev, st.st_ino)
+            entry["nlink"] = st.st_nlink
+            entry["mode"] = st.st_mode
+        except OSError:
+            entry["inode"] = (0, 0)
+            entry["nlink"] = 1
+            entry["mode"] = None
         try:
             normalized = raw.decode("utf-8") \
                 .replace("\r\n", "\n").replace("\r", "\n")
         except (AttributeError, UnicodeDecodeError):
             normalized = None
-        if path == source_path:
-            matches = normalized == source
-        else:
-            matches = normalized is not None and hashlib.sha256(
-                normalized.encode("utf-8")).hexdigest() \
-                == compiler._module_files[path]
-        if not matches:
-            stale.append(path)
-    return snapshot, stale
+        for kind, expected in entry["checks"]:
+            if kind == "source":
+                matches = normalized == expected
+            else:
+                matches = normalized is not None and \
+                    hashlib.sha256(
+                        normalized.encode("utf-8")).hexdigest() \
+                    == expected
+            if not matches:
+                if entry["display"] not in stale:
+                    stale.append(entry["display"])
+                break
+    return order, stale
+
+
+def _components_match(components):
+    return all(_link_state(prefix) == state
+               for prefix, state, _is_dir in components)
+
+
+def _snapshot_entry_intact(entry):
+    """True when nothing about the entry changed since snapshot.
+
+    Bytes at the real path, every recorded component link
+    state (original links still links to the same target, no
+    planted link where a plain file/dir was), every named path
+    still resolving to the real file, and -- for a hardlinked
+    file -- the same inode, so its aliases still share it.
+    An identical rewrite (same bytes, same inode) is intact.
+    """
+    real = entry["real"]
+    if _link_state(real)[0] != "plain" \
+            or not os.path.isfile(real):
+        return False
+    try:
+        with open(real, "rb") as f:
+            if f.read() != entry["data"]:
+                return False
+    except OSError:
+        return False
+    if entry["nlink"] > 1 and entry["inode"][1]:
+        try:
+            st = os.stat(real)
+        except OSError:
+            return False
+        if (st.st_dev, st.st_ino) != entry["inode"]:
+            return False
+    if not _components_match(entry["real_components"]):
+        return False
+    for named in entry["named"]:
+        if not _components_match(named["components"]):
+            return False
+        if os.path.normcase(os.path.realpath(named["path"])) \
+                != os.path.normcase(real):
+            return False
+    return True
+
+
+def _restore_component(prefix, recorded_state, recorded_is_dir,
+                       is_final):
+    """Undo one component's tamper; raise OSError if impossible.
+
+    Only called when the current state differs from the
+    recorded one, so an original link is never unlinked --
+    only what was planted, retargeted, or replaced during the
+    run.  A directory standing where a link/file was is
+    removed only when empty (rmdir): restore never deletes
+    contents it did not snapshot.
+    """
+    current = _link_state(prefix)
+    if current == recorded_state:
+        return
+    if recorded_state[0] == "link":
+        if current[0] == "link":
+            os.unlink(prefix)
+        elif current[0] == "plain":
+            if os.path.isdir(prefix):
+                os.rmdir(prefix)
+            else:
+                os.unlink(prefix)
+        os.symlink(recorded_state[1], prefix,
+                   target_is_directory=recorded_is_dir)
+    elif recorded_state[0] == "plain":
+        if current[0] == "link":
+            os.unlink(prefix)
+            if not is_final:
+                os.mkdir(prefix)
+            # A final plain file is recreated by the byte
+            # restore at the real path (same directory entry).
+        elif current[0] == "missing":
+            if not is_final:
+                os.mkdir(prefix)
+        elif not is_final and not os.path.isdir(prefix):
+            # A regular file planted where a directory was.
+            os.unlink(prefix)
+            os.mkdir(prefix)
+        elif is_final and os.path.isdir(prefix):
+            # An (empty) directory planted where the file was;
+            # a non-empty one raises and is left alone.
+            os.rmdir(prefix)
 
 
 def _restore_snapshot(snapshot):
     """Restore any snapshotted file that changed during tests.
 
-    Returns (changed, restore_failed).  A symlink planted at a
-    module path is unlinked, never written through, so the
-    restore cannot destroy the link's target.
+    Returns (changed, restored, restore_failed) as display
+    paths.  A file counts as restored only after re-verifying
+    bytes, link states, resolution, and hardlink identity
+    against the snapshot; anything else is restore_failed, so
+    the caller never claims a restore that did not happen.
+    Restore writes bytes only at the real path, only after
+    its parent components match the snapshot (never through a
+    planted directory link into someone else's directory),
+    and unlinks a planted final link instead of writing
+    through it into its target.
     """
     changed = []
+    restored = []
     restore_failed = []
-    for path, original in snapshot.items():
-        if original is None:
+    for entry in snapshot:
+        if entry["data"] is None:
             continue
+        if _snapshot_entry_intact(entry):
+            continue
+        changed.append(entry["display"])
+
+        def restore_parents(components):
+            # Shallow to deep, stopping at the first component
+            # that cannot be put back: descending further
+            # would touch files under a directory that is not
+            # the snapshot's.  A failure here does not stop
+            # the independent byte restore below.
+            for prefix, state, is_dir in components[:-1]:
+                try:
+                    _restore_component(prefix, state, is_dir,
+                                       is_final=False)
+                except OSError:
+                    return False
+                if _link_state(prefix) != state:
+                    return False
+            return True
+
         try:
-            with open(path, "rb") as f:
-                current = f.read()
-        except OSError:
+            # Named paths first: intermediate components, then
+            # the final component only once its parents match
+            # the snapshot again -- replacing a final component
+            # under a still-retargeted directory would touch a
+            # file in the wrong directory.
+            for named in entry["named"]:
+                components = named["components"]
+                if restore_parents(components):
+                    prefix, state, is_dir = components[-1]
+                    try:
+                        _restore_component(prefix, state, is_dir,
+                                           is_final=True)
+                    except OSError:
+                        pass
+            # The real path's own parents: undo a planted
+            # directory link before writing anything there.
+            # If they cannot be put back, write nothing --
+            # writing through a planted directory link would
+            # land in someone else's directory.
+            if not restore_parents(entry["real_components"]):
+                raise OSError(
+                    "parent directory of " + entry["real"]
+                    + " no longer matches the snapshot")
+            real = entry["real"]
+            if _link_state(real)[0] == "link":
+                os.unlink(real)  # planted; never write through
+            if os.path.isdir(real):
+                os.rmdir(real)  # empty only; else OSError
             current = None
-        if current == original:
-            continue
-        changed.append(path)
-        try:
-            if os.path.islink(path):
-                os.unlink(path)
-            with open(path, "wb") as f:
-                f.write(original)
+            if os.path.isfile(real):
+                try:
+                    with open(real, "rb") as f:
+                        current = f.read()
+                except OSError:
+                    current = None
+            if current != entry["data"]:
+                try:
+                    with open(real, "wb") as f:
+                        f.write(entry["data"])
+                except OSError:
+                    # A test may have made it read-only before
+                    # junking it; put the recorded mode back
+                    # and retry once.
+                    if entry["mode"] is None:
+                        raise
+                    os.chmod(real, entry["mode"])
+                    with open(real, "wb") as f:
+                        f.write(entry["data"])
+            if entry["mode"] is not None:
+                try:
+                    os.chmod(real, entry["mode"])
+                except OSError:
+                    pass  # mode is not part of the verdict
         except OSError:
-            restore_failed.append(path)
-    return changed, restore_failed
+            pass  # verdict below is by re-verification
+        if _snapshot_entry_intact(entry):
+            restored.append(entry["display"])
+        else:
+            restore_failed.append(entry["display"])
+    return changed, restored, restore_failed
 
 
 def _same_path(a, b):

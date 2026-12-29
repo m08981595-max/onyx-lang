@@ -1768,15 +1768,26 @@ class TestReview4OutputClashAndFlood(unittest.TestCase):
     def test_capped_runner_stderr_flood_and_markers(self):
         # stderr floods while a stdout marker arrives split
         # across writes: overflow is stderr, retained bytes are
-        # capped, and the marker still counts exactly.
+        # capped, and the marker still counts exactly.  The
+        # marker line ends "\r\n", split between the "\r" and
+        # the "\n": a child writing it in text mode on Windows
+        # has "\n" translated to "\r\n" by the CRT, and the
+        # counter used to drop such a marker entirely
+        # (completed [] != [12], Windows CI run 52554925125).
+        # Buffer writes make the exact bytes identical on
+        # every platform, so this locks the CRLF case on
+        # Linux too instead of only where text mode creates it.
         script = (
             "import sys, time\n"
-            "sys.stdout.write('__ONYX_TEST_DONE__ tok ')\n"
-            "sys.stdout.flush(); time.sleep(0.05)\n"
-            "sys.stdout.write('1')\n"
-            "sys.stdout.flush(); time.sleep(0.05)\n"
-            "sys.stdout.write('2\\n')\n"
-            "sys.stdout.flush()\n"
+            "out = sys.stdout.buffer\n"
+            "out.write(b'__ONYX_TEST_DONE__ tok ')\n"
+            "out.flush(); time.sleep(0.05)\n"
+            "out.write(b'1')\n"
+            "out.flush(); time.sleep(0.05)\n"
+            "out.write(b'2\\r')\n"
+            "out.flush(); time.sleep(0.05)\n"
+            "out.write(b'\\n')\n"
+            "out.flush()\n"
             "while True:\n"
             "    sys.stderr.write('e' * 4096)\n")
         start = time.monotonic()
@@ -1808,6 +1819,633 @@ class TestReview4OutputClashAndFlood(unittest.TestCase):
             output_limit=limit)
         self.assertEqual(result.overflow, ("stdout",))
         self.assertEqual(len(result.stdout), limit)
+
+
+    def test_capped_runner_marker_line_endings(self):
+        # LF, CRLF, and digits split across writes all count;
+        # a marker with no line ending yet does not.
+        script = (
+            "import sys, time\n"
+            "out = sys.stdout.buffer\n"
+            "out.write(b'__ONYX_TEST_DONE__ tok 0\\n')\n"
+            "out.write(b'__ONYX_TEST_DONE__ tok 1\\r\\n')\n"
+            "out.flush(); time.sleep(0.05)\n"
+            "out.write(b'__ONYX_TEST_DONE__ tok ')\n"
+            "out.flush(); time.sleep(0.05)\n"
+            "out.write(b'2\\r')\n"
+            "out.flush(); time.sleep(0.05)\n"
+            "out.write(b'\\n')\n"
+            "out.flush()\n")
+        result = onyx._run_capped(
+            [sys.executable, "-c", script], timeout=10,
+            output_limit=65536,
+            marker_prefix="__ONYX_TEST_DONE__ tok ")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.overflow, ())
+        self.assertEqual(result.completed, [0, 1, 2])
+
+
+class TestReview5SymlinkSnapshot(unittest.TestCase):
+    """Review 5 break: building a source through a file symlink
+    while a test rewrote the real file by absolute path left
+    the real source destroyed as junk, unlinked the user's
+    symlink into a regular file, and still claimed "restored"
+    -- the snapshot keyed the source by its unresolved path
+    and restore unlinked any symlink found there.  Now the
+    snapshot keys every file by realpath (source like modules)
+    and records each named path's component link states, so
+    the real target is restored byte-for-byte, an original
+    link stays a link, only a link planted/retargeted during
+    the run is undone, and "restored" is claimed only after
+    re-verification.  Directory symlinks, modules through a
+    symlink, hardlinks, and UI sources follow the same rule.
+    """
+
+    HELPER = ('def value() -> int:\n'
+              '    return 1\n'
+              'test "helper value":\n'
+              '    assert value() == 1\n')
+
+    def make_tmp(self):
+        return tempfile.mkdtemp(prefix="onyx-m3-r5-")
+
+    def write(self, path, content):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(content.encode("utf-8"))
+
+    def bytes_of(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def link(self, target, path, directory=False):
+        try:
+            os.symlink(target, path, target_is_directory=directory)
+        except OSError:
+            self.skipTest("symlinks not available here")
+
+    def build(self, tmp, source_path, output="program"):
+        out = os.path.join(tmp, output)
+        proc = _Proc(subprocess.run(
+            [sys.executable, ONYX, "build", source_path,
+             "-o", out, "--quiet"],
+            capture_output=True, cwd=tmp))
+        return proc, out
+
+    def rewriting_main(self, target):
+        shown = target.replace("\\", "/")
+        return ('test "rewrites":\n'
+                f'    match write_file("{shown}", "junk"):\n'
+                '        case ok(v):\n'
+                '            assert True\n'
+                '        case err(e):\n'
+                '            assert False\n'
+                'def main():\n'
+                '    print("m")\n')
+
+    def assert_restored_build_failed(self, proc, exe):
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("source changed", proc.stderr)
+        self.assertIn("was restored", proc.stderr)
+        self.assertFalse(os.path.exists(exe))
+
+    def test_source_file_symlink_real_path_rewrite(self):
+        # The review break itself, plus writing via the link.
+        for via in ("real", "link"):
+            with self.subTest(via=via):
+                tmp = self.make_tmp()
+                real = os.path.join(tmp, "real", "main.onx")
+                link = os.path.join(tmp, "link.onx")
+                source = self.rewriting_main(
+                    real if via == "real" else link)
+                self.write(real, source)
+                self.link(real, link)
+                proc, exe = self.build(tmp, link)
+                self.assert_restored_build_failed(proc, exe)
+                self.assertEqual(self.bytes_of(real),
+                                 source.encode("utf-8"))
+                self.assertTrue(os.path.islink(link))
+                self.assertEqual(os.readlink(link), real)
+
+    def test_source_dir_symlink_real_path_rewrite(self):
+        for via in ("real", "link"):
+            with self.subTest(via=via):
+                tmp = self.make_tmp()
+                realdir = os.path.join(tmp, "realdir")
+                real = os.path.join(realdir, "main.onx")
+                linkdir = os.path.join(tmp, "linkdir")
+                source = self.rewriting_main(
+                    real if via == "real"
+                    else os.path.join(linkdir, "main.onx"))
+                self.write(real, source)
+                self.link(realdir, linkdir, directory=True)
+                proc, exe = self.build(
+                    tmp, os.path.join(linkdir, "main.onx"))
+                self.assert_restored_build_failed(proc, exe)
+                self.assertEqual(self.bytes_of(real),
+                                 source.encode("utf-8"))
+                self.assertTrue(os.path.islink(linkdir))
+                self.assertEqual(os.readlink(linkdir), realdir)
+
+    def test_module_symlink_real_path_rewrite(self):
+        for via in ("real", "link"):
+            with self.subTest(via=via):
+                tmp = self.make_tmp()
+                impl = os.path.join(tmp, "real", "helper_impl.onx")
+                helper_link = os.path.join(tmp, "helper.onx")
+                target = impl if via == "real" else helper_link
+                shown = target.replace("\\", "/")
+                main = ('import helper\n'
+                        'test "rewrites helper":\n'
+                        f'    match write_file("{shown}", "junk"):\n'
+                        '        case ok(v):\n'
+                        '            assert True\n'
+                        '        case err(e):\n'
+                        '            assert False\n'
+                        'def main():\n'
+                        '    print(helper.value())\n')
+                self.write(os.path.join(tmp, "main.onx"), main)
+                self.write(impl, self.HELPER)
+                self.link(impl, helper_link)
+                proc, exe = self.build(
+                    tmp, os.path.join(tmp, "main.onx"))
+                self.assert_restored_build_failed(proc, exe)
+                self.assertEqual(self.bytes_of(impl),
+                                 self.HELPER.encode("utf-8"))
+                self.assertTrue(os.path.islink(helper_link))
+                self.assertEqual(os.readlink(helper_link), impl)
+
+    def test_ui_source_symlink_real_path_rewrite(self):
+        # A ui file cannot call write_file itself (milestone-3
+        # builtins are rejected there), so the rewrite is the
+        # concurrent-editor case against the same snapshot the
+        # UI build path takes; the control build through the
+        # link proves that path leaves the link a link.
+        tmp = self.make_tmp()
+        real = os.path.join(tmp, "real", "app.onx")
+        link = os.path.join(tmp, "app_link.onx")
+        ui = ('def next_count(n: int) -> int:\n'
+              '    return n + 1\n'
+              'test "next":\n'
+              '    assert next_count(0) == 1\n'
+              'ui App:\n'
+              '    window title="T"\n'
+              '    state count = 0\n'
+              '    column padding=28 gap=16 align=center:\n'
+              '        text f"count: {count}" size=40 weight=bold\n'
+              '        button "go" on_click=increment\n'
+              '    action increment:\n'
+              '        count = next_count(count)\n')
+        self.write(real, ui)
+        self.link(real, link)
+        proc, html = self.build(tmp, link, output="app.html")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(b"<html", self.bytes_of(html))
+        self.assertTrue(os.path.islink(link))
+        compiler = onyx.Compiler(ui, base_dir=tmp)
+        snapshot, stale = onyx._snapshot_sources(
+            compiler, ui, link)
+        self.assertEqual(stale, [])
+        self.write(real, "junk")
+        changed, restored, failed = onyx._restore_snapshot(snapshot)
+        self.assertEqual((changed, restored, failed),
+                         ([link], [link], []))
+        self.assertEqual(self.bytes_of(real), ui.encode("utf-8"))
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.readlink(link), real)
+
+    def test_hardlinked_source_alias_rewrite(self):
+        tmp = self.make_tmp()
+        main = os.path.join(tmp, "main.onx")
+        alias = os.path.join(tmp, "alias.onx")
+        source = self.rewriting_main(alias)
+        self.write(main, source)
+        try:
+            os.link(main, alias)
+        except OSError:
+            self.skipTest("hardlinks not available here")
+        proc, exe = self.build(tmp, main)
+        self.assert_restored_build_failed(proc, exe)
+        self.assertEqual(self.bytes_of(main),
+                         source.encode("utf-8"))
+        self.assertEqual(self.bytes_of(alias),
+                         source.encode("utf-8"))
+        self.assertTrue(os.path.samefile(main, alias))
+
+    def test_identical_rewrite_control_passes(self):
+        # Rewriting a module (and, through a symlink, the
+        # source) with byte-identical content is not a change:
+        # the build passes and the link stays a link.
+        tmp = self.make_tmp()
+        helper = os.path.join(tmp, "helper.onx")
+        shown = helper.replace("\\", "/")
+        helper_literal = self.HELPER.replace("\\", "\\\\") \
+            .replace('"', '\\"').replace("\n", "\\n")
+        main = ('import helper\n'
+                'test "identical rewrite":\n'
+                f'    match write_file("{shown}", '
+                f'"{helper_literal}"):\n'
+                '        case ok(v):\n'
+                '            assert True\n'
+                '        case err(e):\n'
+                '            assert False\n'
+                'def main():\n'
+                '    print(helper.value())\n')
+        self.write(os.path.join(tmp, "main.onx"), main)
+        self.write(helper, self.HELPER)
+        proc, exe = self.build(tmp, os.path.join(tmp, "main.onx"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.path.exists(exe))
+        self.assertEqual(self.bytes_of(helper),
+                         self.HELPER.encode("utf-8"))
+
+    # -- direct snapshot/restore tamper cases ----------------
+    # ONYX test code can only write/append; planting,
+    # retargeting, or deleting links during the run is what a
+    # concurrent editor/process could do, so those states are
+    # exercised against the snapshot/restore pair directly.
+
+    MAIN = ('import helper\n'
+            'test "main value":\n'
+            '    assert helper.value() == 1\n'
+            'def main():\n'
+            '    print(helper.value())\n')
+
+    def snapshot(self, tmp, source=None, source_name="main.onx"):
+        source = self.MAIN if source is None else source
+        compiler = onyx.Compiler(source, base_dir=tmp)
+        snapshot, stale = onyx._snapshot_sources(
+            compiler, source, os.path.join(tmp, source_name))
+        self.assertEqual(stale, [])
+        return snapshot
+
+    def plain_project(self, tmp):
+        self.write(os.path.join(tmp, "main.onx"), self.MAIN)
+        self.write(os.path.join(tmp, "helper.onx"), self.HELPER)
+
+    def test_planted_symlink_over_regular_source(self):
+        for victim_content in ("victim\n", self.MAIN):
+            with self.subTest(identical=victim_content == self.MAIN):
+                tmp = self.make_tmp()
+                self.plain_project(tmp)
+                main = os.path.join(tmp, "main.onx")
+                victim = os.path.join(tmp, "victim.txt")
+                self.write(victim, victim_content)
+                snapshot = self.snapshot(tmp)
+                os.unlink(main)
+                self.link(victim, main)
+                changed, restored, failed = \
+                    onyx._restore_snapshot(snapshot)
+                self.assertEqual(changed, [main])
+                self.assertEqual(restored, [main])
+                self.assertEqual(failed, [])
+                self.assertFalse(os.path.islink(main))
+                self.assertEqual(self.bytes_of(main),
+                                 self.MAIN.encode("utf-8"))
+                self.assertEqual(self.bytes_of(victim),
+                                 victim_content.encode("utf-8"))
+
+    def test_planted_symlink_over_regular_module(self):
+        tmp = self.make_tmp()
+        self.plain_project(tmp)
+        helper = os.path.join(tmp, "helper.onx")
+        victim = os.path.join(tmp, "victim.txt")
+        self.write(victim, self.HELPER)  # identical bytes
+        snapshot = self.snapshot(tmp)
+        os.unlink(helper)
+        self.link(victim, helper)
+        changed, restored, failed = onyx._restore_snapshot(snapshot)
+        self.assertEqual(len(changed), 1)
+        self.assertEqual(restored, changed)
+        self.assertEqual(failed, [])
+        self.assertFalse(os.path.islink(helper))
+        self.assertEqual(self.bytes_of(helper),
+                         self.HELPER.encode("utf-8"))
+        self.assertEqual(self.bytes_of(victim),
+                         self.HELPER.encode("utf-8"))
+
+    def test_original_symlink_replaced_or_deleted(self):
+        for tamper in ("regular-identical", "regular-junk",
+                       "deleted", "retargeted"):
+            with self.subTest(tamper=tamper):
+                tmp = self.make_tmp()
+                real = os.path.join(tmp, "real", "main.onx")
+                link = os.path.join(tmp, "link.onx")
+                victim = os.path.join(tmp, "victim.txt")
+                self.write(real, self.MAIN)
+                self.write(os.path.join(tmp, "real", "helper.onx"),
+                           self.HELPER)
+                self.write(victim, "victim\n")
+                self.link(real, link)
+                # Imports resolve next to the named source path.
+                self.link(os.path.join(tmp, "real", "helper.onx"),
+                          os.path.join(tmp, "helper.onx"))
+                compiler = onyx.Compiler(self.MAIN, base_dir=tmp)
+                snapshot, stale = onyx._snapshot_sources(
+                    compiler, self.MAIN, link)
+                self.assertEqual(stale, [])
+                if tamper == "deleted":
+                    os.unlink(link)
+                elif tamper == "retargeted":
+                    os.unlink(link)
+                    self.link(victim, link)
+                    self.write(real, "junk")
+                else:
+                    os.unlink(link)
+                    self.write(link, self.MAIN
+                               if tamper == "regular-identical"
+                               else "junk")
+                changed, restored, failed = \
+                    onyx._restore_snapshot(snapshot)
+                self.assertEqual(changed, [link])
+                self.assertEqual(restored, [link])
+                self.assertEqual(failed, [])
+                self.assertTrue(os.path.islink(link))
+                self.assertEqual(os.readlink(link), real)
+                self.assertEqual(self.bytes_of(real),
+                                 self.MAIN.encode("utf-8"))
+                self.assertEqual(self.bytes_of(victim),
+                                 b"victim\n")
+
+    def test_dir_symlink_retargeted(self):
+        tmp = self.make_tmp()
+        realdir = os.path.join(tmp, "realdir")
+        otherdir = os.path.join(tmp, "otherdir")
+        linkdir = os.path.join(tmp, "linkdir")
+        self.write(os.path.join(realdir, "main.onx"), self.MAIN)
+        self.write(os.path.join(realdir, "helper.onx"), self.HELPER)
+        self.write(os.path.join(otherdir, "main.onx"), self.MAIN)
+        self.link(realdir, linkdir, directory=True)
+        compiler = onyx.Compiler(self.MAIN, base_dir=linkdir)
+        snapshot, stale = onyx._snapshot_sources(
+            compiler, self.MAIN,
+            os.path.join(linkdir, "main.onx"))
+        self.assertEqual(stale, [])
+        os.unlink(linkdir)
+        self.link(otherdir, linkdir, directory=True)
+        changed, restored, failed = onyx._restore_snapshot(snapshot)
+        self.assertEqual(len(changed), 1)
+        self.assertEqual(restored, changed)
+        self.assertEqual(failed, [])
+        self.assertTrue(os.path.islink(linkdir))
+        self.assertEqual(os.readlink(linkdir), realdir)
+        self.assertEqual(
+            self.bytes_of(os.path.join(otherdir, "main.onx")),
+            self.MAIN.encode("utf-8"))
+
+    def test_deleted_source_restored(self):
+        tmp = self.make_tmp()
+        self.plain_project(tmp)
+        main = os.path.join(tmp, "main.onx")
+        snapshot = self.snapshot(tmp)
+        os.unlink(main)
+        changed, restored, failed = onyx._restore_snapshot(snapshot)
+        self.assertEqual((changed, restored, failed),
+                         ([main], [main], []))
+        self.assertEqual(self.bytes_of(main),
+                         self.MAIN.encode("utf-8"))
+
+    def test_hardlink_identity_loss_reported_not_restored(self):
+        # Replacing a hardlinked source with an identical
+        # regular file keeps the bytes but breaks the alias;
+        # that cannot be relinked, so it is reported as not
+        # restored instead of a silent pass or a false claim.
+        tmp = self.make_tmp()
+        self.plain_project(tmp)
+        main = os.path.join(tmp, "main.onx")
+        alias = os.path.join(tmp, "alias.onx")
+        try:
+            os.link(main, alias)
+        except OSError:
+            self.skipTest("hardlinks not available here")
+        snapshot = self.snapshot(tmp)
+        os.unlink(main)
+        self.write(main, self.MAIN)
+        changed, restored, failed = onyx._restore_snapshot(snapshot)
+        self.assertEqual(changed, [main])
+        self.assertEqual(restored, [])
+        self.assertEqual(failed, [main])
+        self.assertEqual(self.bytes_of(main),
+                         self.MAIN.encode("utf-8"))
+        self.assertEqual(self.bytes_of(alias),
+                         self.MAIN.encode("utf-8"))
+
+    def test_unrestorable_source_reported(self):
+        # A non-empty directory where the source was: restore
+        # must not delete its contents, and must say so.
+        tmp = self.make_tmp()
+        self.plain_project(tmp)
+        main = os.path.join(tmp, "main.onx")
+        snapshot = self.snapshot(tmp)
+        os.unlink(main)
+        os.mkdir(main)
+        self.write(os.path.join(main, "keep.txt"), "keep\n")
+        changed, restored, failed = onyx._restore_snapshot(snapshot)
+        self.assertEqual((changed, restored, failed),
+                         ([main], [], [main]))
+        self.assertEqual(
+            self.bytes_of(os.path.join(main, "keep.txt")),
+            b"keep\n")
+
+    def test_relative_and_chained_symlinks(self):
+        tmp = self.make_tmp()
+        real = os.path.join(tmp, "real", "main.onx")
+        self.write(real, self.MAIN)
+        self.write(os.path.join(tmp, "real", "helper.onx"),
+                   self.HELPER)
+        relative = os.path.join(tmp, "relative.onx")
+        self.link(os.path.join("real", "main.onx"), relative)
+        chain = os.path.join(tmp, "chain.onx")
+        self.link(relative, chain)
+        self.link(os.path.join(tmp, "real", "helper.onx"),
+                  os.path.join(tmp, "helper.onx"))
+        for named in (relative, chain):
+            with self.subTest(named=os.path.basename(named)):
+                compiler = onyx.Compiler(self.MAIN, base_dir=tmp)
+                snapshot, stale = onyx._snapshot_sources(
+                    compiler, self.MAIN, named)
+                self.assertEqual(stale, [])
+                self.write(real, "junk")
+                changed, restored, failed = \
+                    onyx._restore_snapshot(snapshot)
+                self.assertEqual((changed, restored, failed),
+                                 ([named], [named], []))
+                self.assertEqual(self.bytes_of(real),
+                                 self.MAIN.encode("utf-8"))
+                self.assertEqual(os.readlink(relative),
+                                 os.path.join("real", "main.onx"))
+                self.assertEqual(os.readlink(chain), relative)
+
+    def test_relative_source_path_through_symlink(self):
+        tmp = self.make_tmp()
+        real = os.path.join(tmp, "real", "main.onx")
+        link = os.path.join(tmp, "link.onx")
+        source = self.rewriting_main(real)
+        self.write(real, source)
+        self.link(real, link)
+        proc, exe = self.build(tmp, "link.onx")
+        self.assert_restored_build_failed(proc, exe)
+        self.assertEqual(self.bytes_of(real),
+                         source.encode("utf-8"))
+        self.assertTrue(os.path.islink(link))
+
+    def test_module_through_dir_symlink_rewrite(self):
+        tmp = self.make_tmp()
+        realdir = os.path.join(tmp, "realdir")
+        linkdir = os.path.join(tmp, "linkdir")
+        helper = os.path.join(realdir, "helper.onx")
+        shown = helper.replace("\\", "/")
+        main = ('import helper\n'
+                'test "rewrites helper":\n'
+                f'    match write_file("{shown}", "junk"):\n'
+                '        case ok(v):\n'
+                '            assert True\n'
+                '        case err(e):\n'
+                '            assert False\n'
+                'def main():\n'
+                '    print(helper.value())\n')
+        self.write(os.path.join(realdir, "main.onx"), main)
+        self.write(helper, self.HELPER)
+        self.link(realdir, linkdir, directory=True)
+        proc, exe = self.build(
+            tmp, os.path.join(linkdir, "main.onx"))
+        self.assert_restored_build_failed(proc, exe)
+        self.assertEqual(self.bytes_of(helper),
+                         self.HELPER.encode("utf-8"))
+        self.assertTrue(os.path.islink(linkdir))
+        self.assertEqual(os.readlink(linkdir), realdir)
+
+    def test_stale_through_retargeted_symlink_not_touched(self):
+        # Retargeted between compile and snapshot to different
+        # content: stale, fail before running, touch nothing.
+        tmp = self.make_tmp()
+        real = os.path.join(tmp, "real", "main.onx")
+        other = os.path.join(tmp, "other.onx")
+        link = os.path.join(tmp, "link.onx")
+        self.write(real, self.MAIN)
+        self.write(os.path.join(tmp, "real", "helper.onx"),
+                   self.HELPER)
+        self.write(other, "other\n")
+        self.link(real, link)
+        self.link(os.path.join(tmp, "real", "helper.onx"),
+                  os.path.join(tmp, "helper.onx"))
+        compiler = onyx.Compiler(self.MAIN, base_dir=tmp)
+        os.unlink(link)
+        self.link(other, link)
+        _snapshot, stale = onyx._snapshot_sources(
+            compiler, self.MAIN, link)
+        self.assertEqual(stale, [link])
+        self.assertEqual(os.readlink(link), other)
+        self.assertEqual(self.bytes_of(other), b"other\n")
+        self.assertEqual(self.bytes_of(real),
+                         self.MAIN.encode("utf-8"))
+
+    def test_readonly_junked_source_restored(self):
+        tmp = self.make_tmp()
+        self.plain_project(tmp)
+        main = os.path.join(tmp, "main.onx")
+        snapshot = self.snapshot(tmp)
+        self.write(main, "junk")
+        os.chmod(main, 0o444)
+        try:
+            changed, restored, failed = \
+                onyx._restore_snapshot(snapshot)
+        finally:
+            os.chmod(main, 0o644)
+        self.assertEqual((changed, restored, failed),
+                         ([main], [main], []))
+        self.assertEqual(self.bytes_of(main),
+                         self.MAIN.encode("utf-8"))
+
+    def test_planted_dir_symlink_over_project(self):
+        # The whole project directory replaced by a link to a
+        # victim directory holding an identical main.onx:
+        # restore recreates the real directory and files and
+        # never writes into the victim.
+        tmp = self.make_tmp()
+        proj = os.path.join(tmp, "proj")
+        victim = os.path.join(tmp, "victim")
+        self.write(os.path.join(proj, "main.onx"), self.MAIN)
+        self.write(os.path.join(proj, "helper.onx"), self.HELPER)
+        self.write(os.path.join(victim, "main.onx"), self.MAIN)
+        compiler = onyx.Compiler(self.MAIN, base_dir=proj)
+        snapshot, stale = onyx._snapshot_sources(
+            compiler, self.MAIN, os.path.join(proj, "main.onx"))
+        self.assertEqual(stale, [])
+        os.rename(proj, os.path.join(tmp, "proj_saved"))
+        self.link(victim, proj, directory=True)
+        changed, restored, failed = onyx._restore_snapshot(snapshot)
+        self.assertEqual(sorted(restored), sorted(changed))
+        self.assertEqual(failed, [])
+        self.assertFalse(os.path.islink(proj))
+        self.assertEqual(
+            self.bytes_of(os.path.join(proj, "main.onx")),
+            self.MAIN.encode("utf-8"))
+        self.assertEqual(
+            self.bytes_of(os.path.join(proj, "helper.onx")),
+            self.HELPER.encode("utf-8"))
+        self.assertEqual(
+            self.bytes_of(os.path.join(victim, "main.onx")),
+            self.MAIN.encode("utf-8"))
+        self.assertFalse(os.path.exists(
+            os.path.join(victim, "helper.onx")))
+
+    def test_restore_message_matches_outcome(self):
+        # Through run_embedded_tests with the runner replaced
+        # by a tamper: the message claims "restored" only for
+        # what re-verification proved, and names the rest.
+        import contextlib
+        import io
+        import unittest.mock
+        for tamper_helper in (False, True):
+            with self.subTest(tamper_helper=tamper_helper):
+                tmp = self.make_tmp()
+                self.plain_project(tmp)
+                main = os.path.join(tmp, "main.onx")
+                helper = os.path.join(tmp, "helper.onx")
+                compiler = onyx.Compiler(self.MAIN, base_dir=tmp)
+
+                real_run = onyx._run_capped
+
+                def fake_run(argv, **kwargs):
+                    if not kwargs.get("marker_prefix"):
+                        return real_run(argv, **kwargs)
+                    os.unlink(main)
+                    os.mkdir(main)
+                    with open(os.path.join(main, "keep.txt"),
+                              "wb") as f:
+                        f.write(b"keep\n")
+                    if tamper_helper:
+                        with open(helper, "wb") as f:
+                            f.write(b"junk")
+                    return onyx._CappedResult(
+                        b"", b"", 0, False, (),
+                        list(range(len(compiler.test_names))),
+                        {"stdout": 0, "stderr": 0})
+
+                stderr = io.StringIO()
+                with unittest.mock.patch.object(
+                        onyx, "_run_capped", fake_run), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(stderr):
+                    passed = onyx.run_embedded_tests(
+                        compiler, self.MAIN, source_path=main)
+                self.assertFalse(passed)
+                message = stderr.getvalue()
+                self.assertIn("source changed", message)
+                if tamper_helper:
+                    self.assertIn("restored to pre-test content:",
+                                  message)
+                    self.assertIn("could not be fully restored:",
+                                  message)
+                    self.assertEqual(self.bytes_of(helper),
+                                     self.HELPER.encode("utf-8"))
+                else:
+                    self.assertIn("could not be restored", message)
+                    self.assertNotIn("was restored", message)
+                self.assertEqual(
+                    self.bytes_of(os.path.join(main, "keep.txt")),
+                    b"keep\n")
 
 
 class TestStudyTasksProgram(unittest.TestCase):
