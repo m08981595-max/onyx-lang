@@ -41,7 +41,8 @@ RESERVED_NAMES = BUILTINS | {"result", "requires", "ensures", "test",
     "protected", "public", "__proto__", "constructor", "prototype",
     "Math", "String", "Number", "BigInt", "Error", "Object", "parseInt",
     "parseFloat", "NaN", "Infinity", "undefined", "Array", "Boolean",
-    "Symbol", "Promise", "JSON", "Reflect", "Proxy", "alert"}
+    "Symbol", "Promise", "JSON", "Reflect", "Proxy", "alert",
+    "Some", "Ok", "Err", "None", "Option", "Result", "Vec", "String_"}
 
 
 def _is_reserved(name):
@@ -437,13 +438,53 @@ class Compiler:
                                 getattr(node, "lineno", None))
             for child in ast.iter_child_nodes(node):
                 stack.append((child, depth + 1))
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if any(0xD800 <= ord(c) <= 0xDFFF for c in node.value):
+                    raise OnyxError("lone surrogate in string literal is not "
+                                    "supported", node.lineno)
         self.functions = {}       # name -> FnSig (user functions, incl. main)
         self.test_nodes = {}      # mangled name -> node
         self.top_stmts = []
         self._collect()
+        self._check_param_function_names()
+        self._check_transitive_calls()
         self._infer_signatures()
 
     # -- collection ---------------------------------------------------------
+    def _check_transitive_calls(self):
+        # A top-level call must not reach a function defined later.
+        calls_of = {}
+        for name, sig in self.functions.items():
+            calls_of[name] = {n.func.id for n in ast.walk(sig.node)
+                              if isinstance(n, ast.Call)
+                              and isinstance(n.func, ast.Name)
+                              and n.func.id in self.functions}
+        for stmt in self.tree.body:
+            if isinstance(stmt, ast.FunctionDef):
+                continue
+            direct = {n.func.id for n in ast.walk(stmt)
+                      if isinstance(n, ast.Call)
+                      and isinstance(n.func, ast.Name)
+                      and n.func.id in self.functions}
+            seen, stack = set(), list(direct)
+            while stack:
+                name = stack.pop()
+                if name in seen:
+                    continue
+                seen.add(name)
+                if self.functions[name].node.lineno > stmt.lineno:
+                    raise err(stmt, f'"{name}" is called before it is defined; '
+                                    f'move its def above this line')
+                stack.extend(calls_of.get(name, ()))
+
+    def _check_param_function_names(self):
+        for sig in self.functions.values():
+            for pname, _t, _m in sig.params:
+                if pname in self.functions:
+                    raise err(sig.node, f'parameter "{pname}" has the same name '
+                                        f'as a function; rename it')
+
     def _collect(self):
         for stmt in self.tree.body:
             if isinstance(stmt, ast.FunctionDef):
@@ -1310,12 +1351,16 @@ class Ctx:
                 lines = [f"{pad}{header}",
                          f"{pad}    let {var}: &str = {var}.as_str();"]
                 self.env[var] = [var_type, depth + 1, var, "loop"]
+                if isinstance(stmt.iter, ast.Name):
+                    self.iterating.append(stmt.iter.id)
                 before = self._assigned_snapshot()
                 self.loop_depth += 1
                 for s in stmt.body:
                     lines.extend(self.gen_stmt(s, depth + 1))
                 self.loop_depth -= 1
                 self._assigned_restore(before)
+                if isinstance(stmt.iter, ast.Name):
+                    self.iterating.pop()
                 lines.append(f"{pad}}}")
                 self._restore_loop_var(var, previous, var_type, depth)
                 return lines
@@ -1550,6 +1595,8 @@ class Ctx:
         _check_const_int_overflow(node)
         if (isinstance(node.op, ast.USub)
                 and isinstance(node.operand, ast.Constant)
+                and isinstance(node.operand.value, int)
+                and not isinstance(node.operand.value, bool)
                 and node.operand.value == 2 ** 63):
             return "i64::MIN", "int"
         code, t = self.gen_expr(node.operand, depth)
@@ -1886,8 +1933,8 @@ class Ctx:
                 raise err(node, f"{method}() needs a string")
             if method == "strip":
                 return f"__onyx_strip(&({code}))", "str"
-            rust = {"upper": "to_uppercase", "lower": "to_lowercase"}[method]
-            return f"({code}).{rust}()", "str"
+            helper = {"upper": "__onyx_upper", "lower": "__onyx_lower"}[method]
+            return f"{helper}(&({code}))", "str"
         raise err(node, f'method ".{method}()" is not supported in v0.1')
 
 
@@ -1957,6 +2004,172 @@ fn __onyx_fmt_bool(v: bool) -> &'static str {
 // lower-exp formatting supplies them), fixed notation for decimal
 // exponents in [-4, 16), scientific outside it, always a decimal point
 // in fixed notation.
+
+fn __onyx_upper(s: &str) -> String {
+    // CPython 3.12 Unicode case mapping; exceptions where Rust differs.
+    s.chars().map(|c| match c {
+        '\\u{19b}' => "\\u{19b}".to_string(),
+        '\\u{264}' => "\\u{264}".to_string(),
+        '\\u{277}' => "\\u{277}".to_string(),
+        '\\u{27c}' => "\\u{27c}".to_string(),
+        '\\u{1c8a}' => "\\u{1c8a}".to_string(),
+        '\\u{a7cd}' => "\\u{a7cd}".to_string(),
+        '\\u{a7cf}' => "\\u{a7cf}".to_string(),
+        '\\u{a7d3}' => "\\u{a7d3}".to_string(),
+        '\\u{a7d5}' => "\\u{a7d5}".to_string(),
+        '\\u{a7db}' => "\\u{a7db}".to_string(),
+        '\\u{ab4b}' => "\\u{ab4b}".to_string(),
+        '\\u{ab4c}' => "\\u{ab4c}".to_string(),
+        '\\u{10d70}' => "\\u{10d70}".to_string(),
+        '\\u{10d71}' => "\\u{10d71}".to_string(),
+        '\\u{10d72}' => "\\u{10d72}".to_string(),
+        '\\u{10d73}' => "\\u{10d73}".to_string(),
+        '\\u{10d74}' => "\\u{10d74}".to_string(),
+        '\\u{10d75}' => "\\u{10d75}".to_string(),
+        '\\u{10d76}' => "\\u{10d76}".to_string(),
+        '\\u{10d77}' => "\\u{10d77}".to_string(),
+        '\\u{10d78}' => "\\u{10d78}".to_string(),
+        '\\u{10d79}' => "\\u{10d79}".to_string(),
+        '\\u{10d7a}' => "\\u{10d7a}".to_string(),
+        '\\u{10d7b}' => "\\u{10d7b}".to_string(),
+        '\\u{10d7c}' => "\\u{10d7c}".to_string(),
+        '\\u{10d7d}' => "\\u{10d7d}".to_string(),
+        '\\u{10d7e}' => "\\u{10d7e}".to_string(),
+        '\\u{10d7f}' => "\\u{10d7f}".to_string(),
+        '\\u{10d80}' => "\\u{10d80}".to_string(),
+        '\\u{10d81}' => "\\u{10d81}".to_string(),
+        '\\u{10d82}' => "\\u{10d82}".to_string(),
+        '\\u{10d83}' => "\\u{10d83}".to_string(),
+        '\\u{10d84}' => "\\u{10d84}".to_string(),
+        '\\u{10d85}' => "\\u{10d85}".to_string(),
+        '\\u{16ebb}' => "\\u{16ebb}".to_string(),
+        '\\u{16ebc}' => "\\u{16ebc}".to_string(),
+        '\\u{16ebd}' => "\\u{16ebd}".to_string(),
+        '\\u{16ebe}' => "\\u{16ebe}".to_string(),
+        '\\u{16ebf}' => "\\u{16ebf}".to_string(),
+        '\\u{16ec0}' => "\\u{16ec0}".to_string(),
+        '\\u{16ec1}' => "\\u{16ec1}".to_string(),
+        '\\u{16ec2}' => "\\u{16ec2}".to_string(),
+        '\\u{16ec3}' => "\\u{16ec3}".to_string(),
+        '\\u{16ec4}' => "\\u{16ec4}".to_string(),
+        '\\u{16ec5}' => "\\u{16ec5}".to_string(),
+        '\\u{16ec6}' => "\\u{16ec6}".to_string(),
+        '\\u{16ec7}' => "\\u{16ec7}".to_string(),
+        '\\u{16ec8}' => "\\u{16ec8}".to_string(),
+        '\\u{16ec9}' => "\\u{16ec9}".to_string(),
+        '\\u{16eca}' => "\\u{16eca}".to_string(),
+        '\\u{16ecb}' => "\\u{16ecb}".to_string(),
+        '\\u{16ecc}' => "\\u{16ecc}".to_string(),
+        '\\u{16ecd}' => "\\u{16ecd}".to_string(),
+        '\\u{16ece}' => "\\u{16ece}".to_string(),
+        '\\u{16ecf}' => "\\u{16ecf}".to_string(),
+        '\\u{16ed0}' => "\\u{16ed0}".to_string(),
+        '\\u{16ed1}' => "\\u{16ed1}".to_string(),
+        '\\u{16ed2}' => "\\u{16ed2}".to_string(),
+        '\\u{16ed3}' => "\\u{16ed3}".to_string(),
+        '\\u{1df41}' => "\\u{1df41}".to_string(),
+        '\\u{1df49}' => "\\u{1df49}".to_string(),
+        '\\u{1df4b}' => "\\u{1df4b}".to_string(),
+        '\\u{1df4e}' => "\\u{1df4e}".to_string(),
+        '\\u{1df52}' => "\\u{1df52}".to_string(),
+        '\\u{1df69}' => "\\u{1df69}".to_string(),
+        '\\u{1df6b}' => "\\u{1df6b}".to_string(),
+        '\\u{1df6d}' => "\\u{1df6d}".to_string(),
+        '\\u{1df6f}' => "\\u{1df6f}".to_string(),
+        '\\u{1df73}' => "\\u{1df73}".to_string(),
+        '\\u{1df75}' => "\\u{1df75}".to_string(),
+        '\\u{1df77}' => "\\u{1df77}".to_string(),
+        '\\u{1df79}' => "\\u{1df79}".to_string(),
+        '\\u{1df7b}' => "\\u{1df7b}".to_string(),
+        '\\u{1df7d}' => "\\u{1df7d}".to_string(),
+        '\\u{1df7f}' => "\\u{1df7f}".to_string(),
+        '\\u{1df95}' => "\\u{1df95}".to_string(),
+        _ => c.to_uppercase().collect::<String>(),
+    }).collect()
+}
+fn __onyx_lower(s: &str) -> String {
+    if s.chars().any(|c| matches!(c, '\\u{3a3}')) {
+        return s.to_lowercase();
+    }
+    s.chars().map(|c| match c {
+        '\\u{1c89}' => "\\u{1c89}".to_string(),
+        '\\u{a7cb}' => "\\u{a7cb}".to_string(),
+        '\\u{a7cc}' => "\\u{a7cc}".to_string(),
+        '\\u{a7ce}' => "\\u{a7ce}".to_string(),
+        '\\u{a7d2}' => "\\u{a7d2}".to_string(),
+        '\\u{a7d4}' => "\\u{a7d4}".to_string(),
+        '\\u{a7da}' => "\\u{a7da}".to_string(),
+        '\\u{a7dc}' => "\\u{a7dc}".to_string(),
+        '\\u{a7dd}' => "\\u{a7dd}".to_string(),
+        '\\u{a7e2}' => "\\u{a7e2}".to_string(),
+        '\\u{ab6c}' => "\\u{ab6c}".to_string(),
+        '\\u{ab6d}' => "\\u{ab6d}".to_string(),
+        '\\u{10d50}' => "\\u{10d50}".to_string(),
+        '\\u{10d51}' => "\\u{10d51}".to_string(),
+        '\\u{10d52}' => "\\u{10d52}".to_string(),
+        '\\u{10d53}' => "\\u{10d53}".to_string(),
+        '\\u{10d54}' => "\\u{10d54}".to_string(),
+        '\\u{10d55}' => "\\u{10d55}".to_string(),
+        '\\u{10d56}' => "\\u{10d56}".to_string(),
+        '\\u{10d57}' => "\\u{10d57}".to_string(),
+        '\\u{10d58}' => "\\u{10d58}".to_string(),
+        '\\u{10d59}' => "\\u{10d59}".to_string(),
+        '\\u{10d5a}' => "\\u{10d5a}".to_string(),
+        '\\u{10d5b}' => "\\u{10d5b}".to_string(),
+        '\\u{10d5c}' => "\\u{10d5c}".to_string(),
+        '\\u{10d5d}' => "\\u{10d5d}".to_string(),
+        '\\u{10d5e}' => "\\u{10d5e}".to_string(),
+        '\\u{10d5f}' => "\\u{10d5f}".to_string(),
+        '\\u{10d60}' => "\\u{10d60}".to_string(),
+        '\\u{10d61}' => "\\u{10d61}".to_string(),
+        '\\u{10d62}' => "\\u{10d62}".to_string(),
+        '\\u{10d63}' => "\\u{10d63}".to_string(),
+        '\\u{10d64}' => "\\u{10d64}".to_string(),
+        '\\u{10d65}' => "\\u{10d65}".to_string(),
+        '\\u{16ea0}' => "\\u{16ea0}".to_string(),
+        '\\u{16ea1}' => "\\u{16ea1}".to_string(),
+        '\\u{16ea2}' => "\\u{16ea2}".to_string(),
+        '\\u{16ea3}' => "\\u{16ea3}".to_string(),
+        '\\u{16ea4}' => "\\u{16ea4}".to_string(),
+        '\\u{16ea5}' => "\\u{16ea5}".to_string(),
+        '\\u{16ea6}' => "\\u{16ea6}".to_string(),
+        '\\u{16ea7}' => "\\u{16ea7}".to_string(),
+        '\\u{16ea8}' => "\\u{16ea8}".to_string(),
+        '\\u{16ea9}' => "\\u{16ea9}".to_string(),
+        '\\u{16eaa}' => "\\u{16eaa}".to_string(),
+        '\\u{16eab}' => "\\u{16eab}".to_string(),
+        '\\u{16eac}' => "\\u{16eac}".to_string(),
+        '\\u{16ead}' => "\\u{16ead}".to_string(),
+        '\\u{16eae}' => "\\u{16eae}".to_string(),
+        '\\u{16eaf}' => "\\u{16eaf}".to_string(),
+        '\\u{16eb0}' => "\\u{16eb0}".to_string(),
+        '\\u{16eb1}' => "\\u{16eb1}".to_string(),
+        '\\u{16eb2}' => "\\u{16eb2}".to_string(),
+        '\\u{16eb3}' => "\\u{16eb3}".to_string(),
+        '\\u{16eb4}' => "\\u{16eb4}".to_string(),
+        '\\u{16eb5}' => "\\u{16eb5}".to_string(),
+        '\\u{16eb6}' => "\\u{16eb6}".to_string(),
+        '\\u{16eb7}' => "\\u{16eb7}".to_string(),
+        '\\u{16eb8}' => "\\u{16eb8}".to_string(),
+        '\\u{1df40}' => "\\u{1df40}".to_string(),
+        '\\u{1df48}' => "\\u{1df48}".to_string(),
+        '\\u{1df4a}' => "\\u{1df4a}".to_string(),
+        '\\u{1df4d}' => "\\u{1df4d}".to_string(),
+        '\\u{1df51}' => "\\u{1df51}".to_string(),
+        '\\u{1df68}' => "\\u{1df68}".to_string(),
+        '\\u{1df6a}' => "\\u{1df6a}".to_string(),
+        '\\u{1df6c}' => "\\u{1df6c}".to_string(),
+        '\\u{1df6e}' => "\\u{1df6e}".to_string(),
+        '\\u{1df72}' => "\\u{1df72}".to_string(),
+        '\\u{1df74}' => "\\u{1df74}".to_string(),
+        '\\u{1df76}' => "\\u{1df76}".to_string(),
+        '\\u{1df78}' => "\\u{1df78}".to_string(),
+        '\\u{1df7a}' => "\\u{1df7a}".to_string(),
+        '\\u{1df7c}' => "\\u{1df7c}".to_string(),
+        '\\u{1df7e}' => "\\u{1df7e}".to_string(),
+        _ => c.to_lowercase().collect::<String>(),
+    }).collect()
+}
 fn __onyx_fmt_float(v: f64) -> String {
     if v.is_nan() {
         return "nan".to_string();
@@ -2226,11 +2439,7 @@ fn __onyx_fpow(a: f64, b: f64, line: i64) -> f64 {
     }
     if a == 0.0 && b < 0.0 {
         if b.is_infinite() {
-            return if a.is_sign_negative() {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
+            return f64::INFINITY;
         }
         __onyx_fail_line("zero cannot be raised to a negative power", line);
     }
@@ -2429,7 +2638,7 @@ fn __onyx_normalize_digits(s: &str) -> String {
                      0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40,
                      0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
                      0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30,
-                     0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0,
+                     0xde6, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0,
                      0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730,
                      0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0,
                      0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce,
@@ -2845,7 +3054,7 @@ function __onyxFloorDiv(a, b, line) { return __onyxFDivMod(a, b, line)[0]; }
 function __onyxPow(a, b, line) {
   if (a < 0 && Number.isFinite(b) && !Number.isInteger(b)) __onyxFail("negative base with a fractional exponent gives a complex result, which ONYX does not support (line " + line + ")");
   if (a === 0 && b < 0) {
-    if (!Number.isFinite(b)) return Object.is(a, -0) ? -Infinity : Infinity;
+    if (!Number.isFinite(b)) return Infinity;
     __onyxFail("zero cannot be raised to a negative power (line " + line + ")");
   }
   if (a === 1 || b === 0) return 1;
@@ -2879,7 +3088,7 @@ function __onyxFMin(a, b) { return b < a ? b : a; }
 function __onyxFMax(a, b) { return b > a ? b : a; }
 function __onyxMod(a, b, line) { return __onyxFDivMod(a, b, line)[1]; }
 function __onyxNormDigits(s) {
-  const bases = [0x660,0x6f0,0x966,0x9e6,0xa66,0xae6,0xb66,0xbe6,0xc66,0xce6,0xd66,0xe50,0xed0,0xf20,0x1040,0x1090,0x17e0,0x1810,0xff10,0x104a0,0x7c0,0x1040,0x1090,0x17e0,0x1810,0x1946,0x19d0,0x1a80,0x1a90,0x1b50,0x1bb0,0x1c40,0x1c50,0xa620,0xa8d0,0xa900,0xa9d0,0xa9f0,0xaa50,0xabf0,0x104a0,0x10d30,0x11066,0x110f0,0x11136,0x111d0,0x112f0,0x11450,0x114d0,0x11650,0x116c0,0x11730,0x118e0,0x11950,0x11c50,0x11d50,0x11da0,0x11f50,0x16a60,0x16ac0,0x16b50,0x1e140,0x1e2f0,0x1d7ce,0x1d7d8,0x1d7e2,0x1d7ec,0x1d7f6];
+  const bases = [0x660,0x6f0,0x966,0x9e6,0xa66,0xae6,0xb66,0xbe6,0xc66,0xce6,0xd66,0xe50,0xed0,0xf20,0x1040,0x1090,0x17e0,0x1810,0xff10,0x104a0,0x7c0,0x1040,0x1090,0x17e0,0x1810,0x1946,0x19d0,0x1a80,0x1a90,0x1b50,0x1bb0,0x1c40,0x1c50,0xa620,0xa8d0,0xa900,0xa9d0,0xa9f0,0xaa50,0xabf0,0x104a0,0x10d30,0xde6, 0x11066,0x110f0,0x11136,0x111d0,0x112f0,0x11450,0x114d0,0x11650,0x116c0,0x11730,0x118e0,0x11950,0x11c50,0x11d50,0x11da0,0x11f50,0x16a60,0x16ac0,0x16b50,0x1e140,0x1e2f0,0x1e4f0,0x1e950,0x1fbf0,0x1d7ce,0x1d7d8,0x1d7e2,0x1d7ec,0x1d7f6];
   return String(s).replace(/./gu, function (c) {
     const cp = c.codePointAt(0);
     for (const base of bases) {
@@ -2927,6 +3136,17 @@ class JsGen:
     def __init__(self, compiler):
         self.c = compiler
         self.ui = compiler.ui
+        def _scan(obj):
+            if isinstance(obj, str) and any(0xD800 <= ord(c) <= 0xDFFF for c in obj):
+                raise OnyxError("lone surrogate in ui text is not supported",
+                                compiler.ui.get("line", 1))
+            if isinstance(obj, dict):
+                for v in obj.values():
+                    _scan(v)
+            if isinstance(obj, (list, tuple)):
+                for v in obj:
+                    _scan(v)
+        _scan(compiler.ui)
         self.states = set(self.ui["states"])
         self.state_types = {}
         for name, value in self.ui["states"].items():
@@ -2986,6 +3206,9 @@ class JsGen:
         return OnyxError(message, getattr(node, "lineno", 1) + offset)
 
     def _check_js_name(self, node, offset, name):
+        if name in self.c.functions:
+            raise self._err(node, offset, f'"{name}" is the name of a function; '
+                                          f'use a different name')
         if (_is_reserved(name)
                 or name in ("Math", "String", "Number", "BigInt", "Error",
                             "console", "document", "state", "render")):
@@ -2997,7 +3220,10 @@ class JsGen:
             parts.append(self._gen_function(self.c.functions[name]))
         for action_name, action in self.ui["actions"].items():
             self.in_function = False
+            self._hoist = []
             lines = self._gen_stmts(action["stmts"], {}, [], action["line_offset"], "void")
+            if self._hoist:
+                lines = ["let " + ", ".join(self._hoist) + ";"] + lines
             body = "\n".join("  " + ln for ln in lines)
             parts.append(f"function __action_{action_name}() {{\n{body}\n}}")
         return "\n".join(parts)
@@ -3031,7 +3257,10 @@ class JsGen:
             msg = (f'contract violated: ensures {text} '
                    f'in function "{sig.name}" (line {stmt.lineno})')
             ensures_js.append((code, msg))
+        self._hoist = []
         lines.extend(self._gen_stmts(body, locals_, ensures_js, 0, sig.ret))
+        if self._hoist:
+            lines = ["let " + ", ".join(self._hoist) + ";"] + lines
         params = ", ".join(name for name, _t, _m in sig.params)
         inner = "\n".join("    " + ln for ln in lines)
         return (f"function {sig.name}({params}) {{\n"
@@ -3079,7 +3308,8 @@ class JsGen:
                 raise self._err(stmt, offset, f'local "{name}" shadows a ui '
                                 f'state; use a different name')
             locals_[name] = [t, True]
-            return [f"let {name} = {code};"]
+            self._hoist.append(name)
+            return [f"{name} = {code};"]
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
             self._check_js_name(stmt, offset, name)
@@ -3103,7 +3333,8 @@ class JsGen:
                     raise self._err(stmt, offset, f'variable "{name}" is '
                                     f'already declared')
                 locals_[name] = [declared, False]
-                return [f"let {name};"]
+                self._hoist.append(name)
+                return []
             code, t = self._gen_expr_t(stmt.value, locals_, offset)
             self._check_assign_type(stmt, offset, name, declared, t)
             if name in self.states:
@@ -3112,7 +3343,8 @@ class JsGen:
                 locals_[name] = [declared, True]
                 return [f"{name} = {code};"]
             locals_[name] = [declared, True]
-            return [f"let {name} = {code};"]
+            self._hoist.append(name)
+            return [f"{name} = {code};"]
         if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
             if name in locals_ and len(locals_[name]) > 2 and locals_[name][2] == "loop":
@@ -3170,9 +3402,6 @@ class JsGen:
                     v[1] = n in (after_body & after_else)
             if isinstance(stmt, ast.While) and stmt.orelse:
                 raise self._err(stmt, offset, "while/else is not supported in ui code")
-            for n in list(locals_):
-                if n not in before_keys:
-                    del locals_[n]
             lines.append("}")
             return lines
         if isinstance(stmt, ast.For):
@@ -3183,6 +3412,7 @@ class JsGen:
                     and 1 <= len(stmt.iter.args) <= 3):
                 raise self._err(stmt, offset, "ui code supports for over range(...)")
             var = stmt.target.id
+            self._check_js_name(stmt, offset, var)
             if var in locals_ or var in self.states:
                 raise self._err(stmt, offset, f'loop variable "{var}" would '
                                 f'shadow the existing variable; use a new name')
