@@ -211,6 +211,7 @@ CASES += [
     ("reject_untyped_param", "def f(x) -> int:\n    return x + 1\nprint(f(41))\n"),
     ("reject_ensures_param_change", "def f(n: int) -> int:\n    ensures result == n + 1\n    n = n + 1\n    return n\nprint(f(1))\n"),
     ("reject_mut_with_ensures", "def add(mut xs: list[int], v: int) -> int:\n    ensures result == len(xs) + 1\n    xs.append(v)\n    return len(xs)\nxs = [1]\nprint(add(xs, 2))\n"),
+    ("error_recursion_too_deep", "def f(n: int) -> int:\n    if n == 0:\n        return 0\n    return f(n - 1) + 1\nprint(f(100000))\n"),
     ("reject_return_list_alias", "def f(xs: list[int]) -> list[int]:\n    return xs\nxs = [1]\nys = f(xs)\nys.append(2)\nprint(len(xs))\n"),
 ]
 

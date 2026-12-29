@@ -848,6 +848,8 @@ class Compiler:
                       f'function "{sig.name}" must return a {sig.ret} on every path')
         for stmt in body:
             lines.extend(ctx.gen_stmt(stmt, 0))
+        lines.insert(0, f'    let _onyx_guard = __onyx_guard('
+                        f'{rust_str_literal(sig.name)}, {sig.node.lineno});')
         params = ", ".join(
             f"{name}: &mut {RUST_TYPES[t]}" if is_mut else
             f"mut {name}: {RUST_TYPES[t]}"
@@ -1687,6 +1689,26 @@ fn __onyx_fail(msg: &str) -> ! {
 }
 
 #[cold]
+thread_local! {
+    static __ONYX_DEPTH: std::cell::Cell<i64> = std::cell::Cell::new(0);
+}
+struct __OnyxGuard;
+impl Drop for __OnyxGuard {
+    fn drop(&mut self) {
+        __ONYX_DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
+fn __onyx_guard(name: &str, line: i64) -> __OnyxGuard {
+    __ONYX_DEPTH.with(|d| {
+        let next = d.get() + 1;
+        if next > 1000 {
+            __onyx_fail(&format!(
+                "recursion too deep in function {} (line {})", name, line));
+        }
+        d.set(next);
+    });
+    __OnyxGuard
+}
 fn __onyx_fail_line(msg: &str, line: i64) -> ! {
     eprintln!("error: {} (line {})", msg, line);
     std::process::exit(1);
@@ -2270,6 +2292,11 @@ def _parse_ui_element(entries, i, indent):
 # -- JavaScript generation for actions and the functions they call ----------
 JS_HELPERS = r"""
 function __onyxFail(msg) { throw new Error(msg); }
+let __onyxDepth = 0;
+function __onyxEnter(name, line) {
+  __onyxDepth += 1;
+  if (__onyxDepth > 1000) { __onyxDepth -= 1; __onyxFail("recursion too deep in function \"" + name + "\" (line " + line + ")"); }
+}
 function __onyxFmtBool(v) { return v ? "True" : "False"; }
 function __onyxFmtFloat(v) {
   if (Number.isNaN(v)) return "nan";
@@ -2404,8 +2431,10 @@ class JsGen:
             ensures_js.append((code, msg))
         lines.extend(self._gen_stmts(body, locals_, ensures_js, 0, sig.ret))
         params = ", ".join(name for name, _t, _m in sig.params)
-        body_js = "\n".join("  " + ln for ln in lines)
-        return f"function {sig.name}({params}) {{\n{body_js}\n}}"
+        inner = "\n".join("    " + ln for ln in lines)
+        return (f"function {sig.name}({params}) {{\n"
+                f"  __onyxEnter({json.dumps(sig.name)}, {sig.node.lineno});\n"
+                f"  try {{\n{inner}\n  }} finally {{ __onyxDepth -= 1; }}\n}}")
 
     def _gen_stmts(self, stmts, locals_, ensures, offset, ret_type):
         lines = []
