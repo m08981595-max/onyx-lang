@@ -1104,6 +1104,9 @@ class Ctx:
         if len(entry) > 3 and entry[3] == "param_mut":
             raise err(stmt, f'parameter "{name}" is mut and cannot be '
                             f'reassigned; append to it or use a new variable')
+        if len(entry) > 4 and not entry[4]:
+            raise err(stmt, f'variable "{name}" may be used before it is '
+                            f'assigned; assign it on every path first')
         pad = "    " * (depth + 1)
         if entry[0] == "str" and isinstance(stmt.op, ast.Add):
             code, t = self.gen_expr(stmt.value, depth)
@@ -1482,10 +1485,16 @@ class Ctx:
                 if lt == "int":
                     cmp_code = f"__onyx_cmp_int_float({lc}, {rc})"
                 else:
-                    cmp_code = f"(-__onyx_cmp_int_float({rc}, {lc}))"
-                # cmp == 2 means NaN: every ordering/equality is False.
-                return (f"({{ let __c = {cmp_code}; __c != 2 && "
-                        f"__c {sym} 0 }})"), "bool"
+                    cmp_code = (f"({{ let __c = __onyx_cmp_int_float({rc}, {lc}); "
+                                f"if __c == 2 {{ 2 }} else {{ -__c }} }})")
+                # cmp == 2 means NaN: == and ordering are False, != is True.
+                if isinstance(op, ast.NotEq):
+                    expr = f"__c == 2 || __c != 0"
+                elif isinstance(op, ast.Eq):
+                    expr = f"__c == 0"
+                else:
+                    expr = f"__c != 2 && __c {sym} 0"
+                return f"({{ let __c = {cmp_code}; {expr} }})", "bool"
             return f"({lc} {sym} {rc})", "bool"
         if lt in ("str", "str_ref") and rt in ("str", "str_ref"):
             return f"(({lc}).as_str() {sym} ({rc}).as_str())", "bool"
@@ -2510,7 +2519,12 @@ function __onyxPow(a, b, line) {
   if (a < 0 && Number.isFinite(b) && !Number.isInteger(b)) __onyxFail("negative base with a fractional exponent gives a complex result, which ONYX does not support (line " + line + ")");
   if (a === 0 && b < 0) __onyxFail("zero cannot be raised to a negative power (line " + line + ")");
   if (a === 1 || b === 0) return 1;
-  return a ** b;
+  if (Math.abs(a) === 1 && !Number.isFinite(b)) return 1;
+  const v = a ** b;
+  if (!Number.isFinite(v) && Number.isFinite(a) && Number.isFinite(b) && !Number.isNaN(v)) {
+    __onyxFail("float overflow in ** (line " + line + ")");
+  }
+  return v;
 }
 function __onyxFMin(a, b) { return b < a ? b : a; }
 function __onyxFMax(a, b) { return b > a ? b : a; }

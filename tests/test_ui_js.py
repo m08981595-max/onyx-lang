@@ -153,7 +153,7 @@ class TestUiJsSemantics(unittest.TestCase):
             "        text f\"{value}\"\n"
             "        button \"احسب\" on_click=go\n"
             "    action go:\n"
-            "        value = 1.0 ** float('nan')\n"
+            "        value = (-1.0) ** float('inf')\n"
         )
         rc, out, err = run_js(
             source,
@@ -161,10 +161,10 @@ class TestUiJsSemantics(unittest.TestCase):
             "console.log(el('onyx-text-1').textContent);")
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "1.0\n")
-        source = source.replace("1.0 ** float('nan')", "(-1.0) ** 0.5")
+        source = source.replace("(-1.0) ** float('inf')", "10.0 ** 400.0")
         rc, _out, err = run_js(source, "el('onyx-button-1')._click();")
         self.assertNotEqual(rc, 0)
-        self.assertIn("complex result", err)
+        self.assertIn("float overflow", err)
 
     def test_silent_int_float_in_ui_rejected_at_build(self):
         source = (

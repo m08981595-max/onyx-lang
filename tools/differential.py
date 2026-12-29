@@ -232,6 +232,9 @@ CASES += [
     ("reject_assign_one_branch", "x: int\nif True:\n    x = 1\nprint(x)\n"),
     ("assign_both_branches", "x: int\nif 1 < 2:\n    x = 1\nelse:\n    x = 2\nprint(x)\n"),
     ("float_pow_nan_inf_exp", "print((-1.0) ** float('nan'))\nprint((-1.0) ** float('inf'))\n"),
+    ("int_float_compare_nan", "print(1 != float('nan'))\nprint(float('nan') < 5)\nprint(float('nan') != 1)\nprint(1 == float('nan'))\n"),
+    ("reject_augassign_unassigned_str", "s: str\ns += \"a\"\nprint(s)\n"),
+    ("reject_augassign_unassigned_int", "x: int\nx += 1\nprint(x)\n"),
     ("reject_return_list_alias", "def f(xs: list[int]) -> list[int]:\n    return xs\nxs = [1]\nys = f(xs)\nys.append(2)\nprint(len(xs))\n"),
 ]
 
