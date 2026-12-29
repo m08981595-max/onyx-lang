@@ -409,3 +409,7 @@ Sigma مع case-ignorable/Lt/Lm، سطر surrogate UI، ومسار إخراج ف
 المراجعة 16 وجدت Case_Ignorable ناقصًا (جدول كامل الآن من فئات
 CPython)، سطر surrogate title/state، ومسار إخراج يسمّي الملف الغلط
 و-o متجاهل. أُصلحت؛ مراجعة 17 وCI.
+
+المراجعة 17 وجدت جدولي Cased/Case_Ignorable غير دقيقين (33 نقطة) وسطر
+JS في text. اشتُق الجدولان من سلوك CPython نفسه (2707/4259) وأُصلح
+السطر والأعلام؛ مراجعة 18 وCI.
