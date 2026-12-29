@@ -416,6 +416,16 @@ class Compiler:
             self.tree = ast.parse(py_source)
         except SyntaxError as e:
             raise OnyxError(f"syntax error: {e.msg}", e.lineno)
+        # Reject absurd expression depth with an ONYX error, not RecursionError.
+        stack = [(self.tree, 0)]
+        while stack:
+            node, depth = stack.pop()
+            if depth > 200:
+                raise OnyxError("expression is nested too deeply; split it "
+                                "into smaller steps",
+                                getattr(node, "lineno", None))
+            for child in ast.iter_child_nodes(node):
+                stack.append((child, depth + 1))
         self.functions = {}       # name -> FnSig (user functions, incl. main)
         self.test_nodes = {}      # mangled name -> node
         self.top_stmts = []
@@ -867,7 +877,6 @@ class Compiler:
         raise err(stmt, "a contract takes exactly one condition")
 
     def _gen_function(self, sig):
-        self.in_function = True
         contracts, body = self._split_contracts(sig.node.body, sig.name)
         initial_signs = {}
         for kind, stmt in contracts:
@@ -1565,7 +1574,8 @@ class Ctx:
                                     "(NaN identity semantics); loop and "
                                     "compare with == explicitly")
                 lc = self.coerce(node, lc, lt, elem)
-                return f"({neg}({rc}).contains(&({lc})))", "bool"
+                return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
+                        f"{neg}__onyx_r.contains(&__onyx_l) }})"), "bool"
             if rt in ("str", "str_ref") and lt in ("str", "str_ref"):
                 needle = lc if lt == "str_ref" else f"&*({lc})"
                 return f"({neg}({rc}).contains({needle}))", "bool"
@@ -1589,7 +1599,9 @@ class Ctx:
                     expr = f"__c == 0"
                 else:
                     expr = f"__c != 2 && __c {sym} 0"
-                return f"({{ let __c = {cmp_code}; {expr} }})", "bool"
+                return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
+                        f"let __c = {cmp_code.replace(lc, '__onyx_l').replace(rc, '__onyx_r')}; "
+                        f"{expr} }})"), "bool"
             return f"({lc} {sym} {rc})", "bool"
         if lt in ("str", "str_ref") and rt in ("str", "str_ref"):
             lref = lc if lt == "str_ref" else f"({lc}).as_str()"
@@ -1603,6 +1615,8 @@ class Ctx:
         fmt_parts, args = [], []
         for part in node.values:
             if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                if any(0xD800 <= ord(c) <= 0xDFFF for c in part.value):
+                    raise err(node, "lone surrogate in string literal is not supported")
                 fmt_parts.append(part.value.replace("{", "{{").replace("}", "}}"))
             elif isinstance(part, ast.FormattedValue):
                 if part.format_spec is not None or part.conversion != -1:
@@ -1664,8 +1678,11 @@ class Ctx:
         icode, it = self.gen_expr(node.slice, depth)
         if it != "int":
             raise err(node, "a list index must be int")
-        return (f"{{ let __onyx_idx = {icode}; "
-                f"__onyx_get(&({code}), __onyx_idx, {node.lineno}) }}"), t[5:]
+        if isinstance(node.value, ast.Name):
+            return (f"{{ let __onyx_idx = {icode}; "
+                    f"__onyx_get(&({code}), __onyx_idx, {node.lineno}) }}"), t[5:]
+        return (f"{{ let __onyx_list = {code}; let __onyx_idx = {icode}; "
+                f"__onyx_get(&__onyx_list, __onyx_idx, {node.lineno}) }}"), t[5:]
 
     def _gen_call(self, node, depth):
         if node.keywords:
@@ -1938,7 +1955,36 @@ fn __onyx_fmt_float(v: f64) -> String {
         return if v.is_sign_negative() { "-0.0".to_string() } else { "0.0".to_string() };
     }
     let sign = if v < 0.0 { "-" } else { "" };
-    let sci = format!("{:e}", v.abs());
+    // Shortest round-trip digits; on a tie choose the even last digit
+    // like CPython repr (Rust {:e} rounds half up).
+    let mut sci = format!("{:e}", v.abs());
+    for prec in 0..=16usize {
+        let cand = format!("{:.*e}", prec, v.abs());
+        if cand.parse::<f64>() == Ok(v.abs()) {
+            sci = cand;
+            // try last-digit-down alternative at same precision
+            let (m, e) = sci.split_once('e').unwrap();
+            let mut digs: Vec<u8> = m.bytes().filter(|b| *b != b'.').collect();
+            if let Some(last) = digs.last_mut() {
+                if *last > b'0' {
+                    *last -= 1;
+                    if (*last - b'0') % 2 == 0 {
+                        let alt_m = if digs.len() == 1 {
+                            String::from_utf8(digs.clone()).unwrap()
+                        } else {
+                            format!("{}.{}", digs[0] as char,
+                                    String::from_utf8(digs[1..].to_vec()).unwrap())
+                        };
+                        let alt = format!("{}e{}", alt_m, e);
+                        if alt.parse::<f64>() == Ok(v.abs()) {
+                            sci = alt;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
     let (mantissa, exp_text) = sci.split_once('e').unwrap();
     let exp: i32 = exp_text.parse().unwrap();
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
@@ -2800,7 +2846,7 @@ function __onyxFMin(a, b) { return b < a ? b : a; }
 function __onyxFMax(a, b) { return b > a ? b : a; }
 function __onyxMod(a, b, line) { return __onyxFDivMod(a, b, line)[1]; }
 function __onyxNormDigits(s) {
-  const bases = [0x660,0x6f0,0x966,0x9e6,0xa66,0xae6,0xb66,0xbe6,0xc66,0xce6,0xd66,0xe50,0xed0,0xf20,0x1040,0x1090,0x17e0,0x1810,0xff10,0x104a0,0x11066,0x11136,0x11450,0x11650,0x11c50,0x11d50,0x16a60,0x16b50,0x1d7ce,0x1d7d8,0x1d7e2,0x1d7ec,0x1d7f6];
+  const bases = [0x660,0x6f0,0x966,0x9e6,0xa66,0xae6,0xb66,0xbe6,0xc66,0xce6,0xd66,0xe50,0xed0,0xf20,0x1040,0x1090,0x17e0,0x1810,0xff10,0x104a0,0x7c0,0x1040,0x1090,0x17e0,0x1810,0x1946,0x19d0,0x1a80,0x1a90,0x1b50,0x1bb0,0x1c40,0x1c50,0xa620,0xa8d0,0xa900,0xa9d0,0xa9f0,0xaa50,0xabf0,0x104a0,0x10d30,0x11066,0x110f0,0x11136,0x111d0,0x112f0,0x11450,0x114d0,0x11650,0x116c0,0x11730,0x118e0,0x11950,0x11c50,0x11d50,0x11da0,0x11f50,0x16a60,0x16ac0,0x16b50,0x1e140,0x1e2f0,0x1d7ce,0x1d7d8,0x1d7e2,0x1d7ec,0x1d7f6];
   return String(s).replace(/./gu, function (c) {
     const cp = c.codePointAt(0);
     for (const base of bases) {
@@ -2898,6 +2944,12 @@ class JsGen:
     def _err(self, node, offset, message):
         return OnyxError(message, getattr(node, "lineno", 1) + offset)
 
+    def _check_js_name(self, node, offset, name):
+        if (name in RESERVED_NAMES or name.startswith("__onyx_")
+                or name in ("Math", "String", "Number", "BigInt", "Error",
+                            "console", "document", "state", "render")):
+            raise self._err(node, offset, f'"{name}" is a reserved name in ONYX')
+
     def gen_program(self):
         parts = []
         for name in self.reachable:
@@ -2910,6 +2962,7 @@ class JsGen:
         return "\n".join(parts)
 
     def _gen_function(self, sig):
+        self.in_function = True
         contracts, body = self.c._split_contracts(sig.node.body, sig.name)
         for pname, _t, _m in sig.params:
             if pname in self.states:
@@ -2964,6 +3017,7 @@ class JsGen:
             if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
                 raise self._err(stmt, offset, "only simple assignment is supported in ui actions/functions")
             name = stmt.targets[0].id
+            self._check_js_name(stmt, offset, name)
             if name in locals_ and len(locals_[name]) > 2 and locals_[name][2] == "loop":
                 raise self._err(stmt, offset, f'loop variable "{name}" cannot '
                                 f'be reassigned; use a new variable')
@@ -2987,6 +3041,7 @@ class JsGen:
             return [f"let {name} = {code};"]
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
+            self._check_js_name(stmt, offset, name)
             declared = self.c._annotation(stmt.annotation, stmt)
             if name in locals_ and len(locals_[name]) > 2 and locals_[name][2] == "loop":
                 raise self._err(stmt, offset, f'loop variable "{name}" cannot '
@@ -3293,9 +3348,8 @@ class JsGen:
                     codes.append(code)
                 return f"{name}({', '.join(codes)})", sig.ret
             args = [self._gen_expr_t(a, locals_, offset) for a in node.args]
-            if name != "print":
-                for _c, _t in args:
-                    self._no_void(node, offset, _t)
+            for _c, _t in args:
+                self._no_void(node, offset, _t)
             if name == "print":
                 inner = " + \" \" + ".join(self._format(c, t) for c, t in args) or '""'
                 return f"console.log({inner})", "void"
@@ -3488,7 +3542,9 @@ def generate_ui_html(compiler):
 def compile_source(source, include_tests=False, overflow_checks=True):
     compiler = Compiler(source, overflow_checks=overflow_checks)
     rust = compiler.generate(include_tests=include_tests)
-    assert not re.search(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)", rust), \
+    rust_no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', rust)
+    assert not re.search(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)",
+                         rust_no_strings), \
         "internal error: generated Rust contains unsafe"
     return rust, compiler
 

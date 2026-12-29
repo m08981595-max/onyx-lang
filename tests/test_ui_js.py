@@ -118,10 +118,10 @@ class TestUiJsSemantics(unittest.TestCase):
     def test_loop_function_and_secondary_button(self):
         source = (
             "def total_upto(n: int) -> int:\n"
-            "    total = 0\n"
+            "    acc = 0\n"
             "    for i in range(1, n + 1):\n"
-            "        total += i\n"
-            "    return total\n"
+            "        acc += i\n"
+            "    return acc\n"
             "\n"
             "ui App:\n"
             "    window title=\"فحص\"\n"
