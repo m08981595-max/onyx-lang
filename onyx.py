@@ -35,7 +35,8 @@ RESERVED_NAMES = BUILTINS | {"result", "requires", "ensures", "test",
     "if", "else", "return", "break", "continue", "as", "extern", "true",
     "false", "render", "new", "delete", "function", "var", "class",
     "extends", "instanceof", "void", "yield", "this", "default", "switch",
-    "case", "throw", "catch", "finally", "debugger", "export", "import"}
+    "case", "throw", "catch", "finally", "debugger", "export", "import",
+    "_", "Self", "state", "console", "document", "window", "globalThis"}
 RUST_TYPES = {
     "int": "i64", "float": "f64", "bool": "bool", "str": "String",
     "str_ref": "&str", "list_int": "Vec<i64>", "list_float": "Vec<f64>",
@@ -102,22 +103,68 @@ def _strip_comment(line):
     return line
 
 
+def _lines_inside_strings(source):
+    """Line numbers (1-based) that start inside a multiline string."""
+    inside = set()
+    i, line, n = 0, 1, len(source)
+    state = None
+    while i < n:
+        ch = source[i]
+        if state == "#":
+            if ch == "\n":
+                state = None
+                line += 1
+            i += 1
+            continue
+        if state in ("'", '"'):
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == state or ch == "\n":
+                state = None
+                if ch == "\n":
+                    line += 1
+            i += 1
+            continue
+        if state in (chr(39)*3, chr(34)*3):
+            if ch == "\\":
+                i += 2
+                continue
+            if source.startswith(state, i):
+                state = None
+                i += 3
+                continue
+            if ch == "\n":
+                line += 1
+                inside.add(line)
+            i += 1
+            continue
+        if ch == "#":
+            state = "#"
+            i += 1
+        elif source.startswith(chr(39)*3, i) or source.startswith(chr(34)*3, i):
+            state = source[i:i + 3]
+            i += 3
+        elif ch in ("'", '"'):
+            state = ch
+            i += 1
+        else:
+            if ch == "\n":
+                line += 1
+            i += 1
+    return inside
+
+
 def preprocess(source):
     """Return (python_source, [(test_name, line), ...])."""
     lines = source.split("\n")
     tests = []
     out = []
-    in_triple = None
+    inside_strings = _lines_inside_strings(source)
     for idx, raw in enumerate(lines, start=1):
-        if in_triple is not None:
+        if idx in inside_strings:
             out.append(raw)
-            if in_triple in raw:
-                in_triple = None
             continue
-        for q in (chr(34)*3, chr(39)*3):
-            if raw.count(q) % 2 == 1:
-                in_triple = q
-                break
         stripped = raw.strip()
         m = TEST_HEADER.match(stripped)
         if m:
@@ -435,6 +482,9 @@ class Compiler:
                         and defined_at[sub.func.id] > idx):
                     raise err(sub, f'function "{sub.func.id}" is called before '
                                    f'it is defined; move the def above this line')
+        if "main" in self.functions and self.functions["main"].params:
+            raise err(self.functions["main"].node,
+                      "main() takes no parameters in ONYX")
         if "main" in self.functions and self.top_stmts:
             raise err(self.top_stmts[0],
                       "use either top-level code or def main(), not both")
@@ -1105,9 +1155,9 @@ class Ctx:
         declared = self.c._annotation(stmt.annotation, stmt)
         pad = "    " * (depth + 1)
         existing = self.env.get(name)
-        if existing is not None and len(existing) > 3 and existing[3] == "param_mut":
-            raise err(stmt, f'parameter "{name}" is mut and cannot be '
-                            f'reassigned; append to it or use a new variable')
+        if existing is not None and len(existing) > 3 and existing[3] in ("param_mut", "loop"):
+            raise err(stmt, f'"{name}" cannot be reassigned here; '
+                            f'use a new variable')
         if existing is not None and existing[1] <= depth:
             if existing[0] != declared:
                 raise err(stmt, f'"{name}" is already {existing[0]}, cannot redeclare as {declared}')
@@ -1383,6 +1433,9 @@ class Ctx:
                 return "f64::NEG_INFINITY", "float"
             return f"{v!r}f64", "float"
         if isinstance(v, str):
+            if any(0xD800 <= ord(c) <= 0xDFFF for c in v):
+                raise err(node, "lone surrogate in string literal is not "
+                                "supported")
             return f"{rust_str_literal(v)}.to_string()", "str"
         raise err(node, f"unsupported literal: {v!r}")
 
@@ -1980,6 +2033,9 @@ fn __onyx_shl(a: i64, b: i64, line: i64) -> i64 {
     if b < 0 {
         __onyx_fail_line("negative shift count", line);
     }
+    if a == 0 {
+        return 0;
+    }
     if __ONYX_OVERFLOW_CHECKS {
         if b >= 64 {
             __onyx_fail_line("integer overflow in <<", line);
@@ -2090,6 +2146,13 @@ fn __onyx_fpow(a: f64, b: f64, line: i64) -> f64 {
         __onyx_fail_line("negative base with a fractional exponent gives a complex result, which ONYX does not support", line);
     }
     if a == 0.0 && b < 0.0 {
+        if b.is_infinite() {
+            return if a.is_sign_negative() {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
         __onyx_fail_line("zero cannot be raised to a negative power", line);
     }
     let v = a.powf(b);
@@ -2100,7 +2163,8 @@ fn __onyx_fpow(a: f64, b: f64, line: i64) -> f64 {
 }
 
 fn __onyx_int_div(a: i64, b: i64, line: i64) -> f64 {
-    // Correctly-rounded int/int like CPython (no double rounding).
+    // Correctly-rounded int/int like CPython: exact rational mantissa
+    // via 256-bit long division, ties to even. No double rounding.
     if b == 0 {
         __onyx_fail_line("division by zero", line);
     }
@@ -2108,24 +2172,73 @@ fn __onyx_int_div(a: i64, b: i64, line: i64) -> f64 {
         return 0.0f64.copysign((a as f64) / (b as f64));
     }
     let sign = if (a < 0) != (b < 0) { -1.0 } else { 1.0 };
-    let (mut ma, mut ea) = ((a as i128).unsigned_abs(), 0i32);
-    while ma >= (1u128 << 53) { ma = (ma + 1) >> 1; ea += 1; }
-    while ma < (1u128 << 52) { ma <<= 1; ea -= 1; }
-    let (mut mb, mut eb) = ((b as i128).unsigned_abs(), 0i32);
-    while mb >= (1u128 << 53) { mb = (mb + 1) >> 1; eb += 1; }
-    while mb < (1u128 << 52) { mb <<= 1; eb -= 1; }
-    // quotient mantissa with 2 extra bits + remainder for rounding
-    let scaled = ma << 55;
-    let mut q = scaled / mb;
-    let rem = scaled % mb;
-    let mut exp = ea - eb - 55;
-    // round q to 53 bits, ties to even, using dropped bits + remainder
-    let dropped = q & 0b11;
-    q >>= 2;
-    exp += 2;
-    let round_up = dropped > 0b10
-        || (dropped == 0b10 && (rem > 0 || q % 2 == 1));
-    if round_up {
+    let ma = (a as i128).unsigned_abs();
+    let mb = (b as i128).unsigned_abs();
+    let bitlen = |mut v: u128| -> i32 {
+        let mut n = 0;
+        while v > 0 { n += 1; v >>= 1; }
+        n
+    };
+    let mut e = bitlen(ma) - bitlen(mb);
+    // adjust so 2^e <= ma/mb < 2^(e+1)
+    let cmp_shifted = if e >= 0 {
+        ma.cmp(&(mb << e))
+    } else {
+        (ma << (-e)).cmp(&mb)
+    };
+    if cmp_shifted == std::cmp::Ordering::Less {
+        e -= 1;
+    }
+    // mantissa q = round(ma/mb * 2^(52-e)), 53 bits
+    let shift = 52 - e;
+    // numerator/denominator as 256-bit (hi, lo)
+    let (mut n_hi, mut n_lo, d_hi, d_lo): (u128, u128, u128, u128) =
+        if shift >= 0 {
+            if shift >= 128 {
+                (ma << (shift - 128), 0, 0, mb)
+            } else if shift == 0 {
+                (0, ma, 0, mb)
+            } else {
+                (ma >> (128 - shift), ma << shift, 0, mb)
+            }
+        } else {
+            (0, ma, mb >> (128 + shift), mb << (-shift))
+        };
+    // bitwise long division
+    let mut q: u128 = 0;
+    let mut r_hi: u128 = 0;
+    let mut r_lo: u128 = 0;
+    for i in (0..256).rev() {
+        // r = (r << 1) | bit i of numerator
+        let bit = if i >= 128 {
+            (n_hi >> (i - 128)) & 1
+        } else {
+            (n_lo >> i) & 1
+        };
+        r_hi = (r_hi << 1) | (r_lo >> 127);
+        r_lo = (r_lo << 1) | bit;
+        if r_hi > d_hi || (r_hi == d_hi && r_lo >= d_lo) {
+            // r -= d
+            let borrow = if r_lo < d_lo { 1 } else { 0 };
+            r_lo = r_lo.wrapping_sub(d_lo);
+            r_hi = r_hi.wrapping_sub(d_hi + borrow);
+            if i < 128 {
+                q |= 1u128 << i;
+            }
+        }
+    }
+    let _ = (n_hi, n_lo);
+    // round ties to even: compare 2*r with d
+    let two_r_hi = (r_hi << 1) | (r_lo >> 127);
+    let two_r_lo = r_lo << 1;
+    let cmp = if two_r_hi != d_hi {
+        two_r_hi.cmp(&d_hi)
+    } else {
+        two_r_lo.cmp(&d_lo)
+    };
+    let mut exp = e - 52;
+    if cmp == std::cmp::Ordering::Greater
+        || (cmp == std::cmp::Ordering::Equal && q % 2 == 1) {
         q += 1;
         if q >= (1u128 << 53) {
             q >>= 1;
@@ -2236,7 +2349,13 @@ fn __onyx_normalize_digits(s: &str) -> String {
                      0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946,
                      0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40,
                      0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
-                     0xaa50, 0xabf0, 0xff10] {
+                     0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30,
+                     0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0,
+                     0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730,
+                     0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0,
+                     0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce,
+                     0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140,
+                     0x1e2f0] {
             if (base..base + 10).contains(&cp) {
                 return char::from_digit(cp - base, 10).unwrap();
             }
@@ -2346,9 +2465,11 @@ UI_PROPS = {
 def extract_ui(source):
     """Remove a top-level `ui Name:` block; return (source, ui_spec|None)."""
     lines = source.split("\n")
-    starts = [i for i, ln in enumerate(lines) if UI_HEADER.match(ln)]
+    inside_strings = _lines_inside_strings(source)
+    starts = [i for i, ln in enumerate(lines)
+              if UI_HEADER.match(ln) and (i + 1) not in inside_strings]
     for i, ln in enumerate(lines):
-        if re.match(r"^ui\b", ln) and not UI_HEADER.match(ln):
+        if (i + 1) not in inside_strings and re.match(r"^ui\b", ln) and not UI_HEADER.match(ln):
             raise OnyxError('ui syntax is:  ui App:   (a name, then a colon)', i + 1)
     if not starts:
         return source, None
@@ -2644,7 +2765,10 @@ function __onyxFDivMod(a, b, line) {
 function __onyxFloorDiv(a, b, line) { return __onyxFDivMod(a, b, line)[0]; }
 function __onyxPow(a, b, line) {
   if (a < 0 && Number.isFinite(b) && !Number.isInteger(b)) __onyxFail("negative base with a fractional exponent gives a complex result, which ONYX does not support (line " + line + ")");
-  if (a === 0 && b < 0) __onyxFail("zero cannot be raised to a negative power (line " + line + ")");
+  if (a === 0 && b < 0) {
+    if (!Number.isFinite(b)) return Object.is(a, -0) ? -Infinity : Infinity;
+    __onyxFail("zero cannot be raised to a negative power (line " + line + ")");
+  }
   if (a === 1 || b === 0) return 1;
   if (Math.abs(a) === 1 && !Number.isFinite(b)) return 1;
   const v = a ** b;
@@ -2676,8 +2800,14 @@ function __onyxFMin(a, b) { return b < a ? b : a; }
 function __onyxFMax(a, b) { return b > a ? b : a; }
 function __onyxMod(a, b, line) { return __onyxFDivMod(a, b, line)[1]; }
 function __onyxNormDigits(s) {
-  return String(s).replace(/[\u0660-\u0669\u06f0-\u06f9\u0966-\u096f\u09e6-\u09ef\uff10-\uff19]/g,
-    function (c) { return String(c.codePointAt(0) % 16 > 9 ? c.codePointAt(0) - 0x660 : c.codePointAt(0) % 16); });
+  const bases = [0x660,0x6f0,0x966,0x9e6,0xa66,0xae6,0xb66,0xbe6,0xc66,0xce6,0xd66,0xe50,0xed0,0xf20,0x1040,0x1090,0x17e0,0x1810,0xff10,0x104a0,0x11066,0x11136,0x11450,0x11650,0x11c50,0x11d50,0x16a60,0x16b50,0x1d7ce,0x1d7d8,0x1d7e2,0x1d7ec,0x1d7f6];
+  return String(s).replace(/./gu, function (c) {
+    const cp = c.codePointAt(0);
+    for (const base of bases) {
+      if (cp >= base && cp < base + 10) return String(cp - base);
+    }
+    return c;
+  });
 }
 function __onyxValidUnderscores(s) {
   for (let i = 0; i < s.length; i++) {
@@ -2690,6 +2820,7 @@ function __onyxValidUnderscores(s) {
   return true;
 }
 function __onyxParseInt(s, line) {
+  if (String(s).includes("\ufeff")) __onyxFail("invalid literal (line " + line + ")");
   const raw = __onyxNormDigits(String(s).trim());
   if (!__onyxValidUnderscores(raw)) __onyxFail("invalid int literal (line " + line + ")");
   const t = raw.replace(/_/g, "");
@@ -2697,6 +2828,7 @@ function __onyxParseInt(s, line) {
   const v = Number(t); return __onyxCheckInt(v, line);
 }
 function __onyxParseFloat(s, line) {
+  if (String(s).includes("\ufeff")) __onyxFail("invalid literal (line " + line + ")");
   const raw = __onyxNormDigits(String(s).trim());
   if (!__onyxValidUnderscores(raw)) __onyxFail("invalid float literal (line " + line + ")");
   const t = raw.replace(/_/g, "");
@@ -2839,6 +2971,9 @@ class JsGen:
             if t == "void" or t.startswith("list_"):
                 raise self._err(stmt, offset, f"cannot assign a {t} in ui code")
             if name in self.states and name not in locals_:
+                if getattr(self, "in_function", False):
+                    raise self._err(stmt, offset, f'local "{name}" shadows a '
+                                    f'ui state; use a different name')
                 self._check_assign_type(stmt, offset, name, self.state_types[name], t)
                 return [f"state.{name} = {code};"]
             if name in locals_:
@@ -2853,6 +2988,20 @@ class JsGen:
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
             declared = self.c._annotation(stmt.annotation, stmt)
+            if name in locals_ and len(locals_[name]) > 2 and locals_[name][2] == "loop":
+                raise self._err(stmt, offset, f'loop variable "{name}" cannot '
+                                f'be reassigned; use a new variable')
+            if name in locals_ and locals_[name][0] != declared:
+                raise self._err(stmt, offset, f'variable "{name}" is already '
+                                f'{locals_[name][0]}, cannot redeclare as {declared}')
+            if name in self.states and name not in locals_:
+                if getattr(self, "in_function", False):
+                    raise self._err(stmt, offset, f'local "{name}" shadows a '
+                                    f'ui state; use a different name')
+                if self.state_types[name] != declared:
+                    raise self._err(stmt, offset, f'state "{name}" is '
+                                    f'{self.state_types[name]}, cannot '
+                                    f'redeclare as {declared}')
             if stmt.value is None:
                 if name in locals_:
                     raise self._err(stmt, offset, f'variable "{name}" is '
@@ -2963,8 +3112,9 @@ class JsGen:
             before = {n for n, v in locals_.items() if v[1]}
             self.range_counter = getattr(self, "range_counter", 0) + 1
             end_name = f"__onyx_end_{self.range_counter}"
-            lines = [f"{{ const {end_name} = {end};",
-                     f"for (let {var} = {start}; {var} < {end_name}; {var} += {step}) {{"]
+            lines = [f"{{ const __onyx_start_{self.range_counter} = {start};",
+                     f"const {end_name} = {end};",
+                     f"for (let {var} = __onyx_start_{self.range_counter}; {var} < {end_name}; {var} += {step}) {{"]
             self.loop_depth += 1
             lines += ["  " + ln for ln in self._gen_stmts(stmt.body, env, ensures, offset, ret_type)]
             self.loop_depth -= 1
@@ -3003,6 +3153,12 @@ class JsGen:
         code, t = self._gen_expr_t(node, locals_, offset)
         return self._format(code, t) if t in ("bool", "float") else code
 
+    def _no_void(self, node, offset, t):
+        if t == "void":
+            raise self._err(node, offset, "print(...) returns nothing and "
+                            "cannot be used as a value")
+        return t
+
     def _gen_expr_t(self, node, locals_, offset):
         line = getattr(node, "lineno", 1) + offset
         if isinstance(node, ast.Constant):
@@ -3032,6 +3188,7 @@ class JsGen:
         if isinstance(node, ast.BinOp):
             lc, lt = self._gen_expr_t(node.left, locals_, offset)
             rc, rt = self._gen_expr_t(node.right, locals_, offset)
+            self._no_void(node, offset, lt); self._no_void(node, offset, rt)
             if isinstance(node.op, ast.Add) and lt == "str" and rt == "str":
                 return f"({lc} + {rc})", "str"
             if lt == "bool" or rt == "bool" or lt not in ("int", "float") or rt not in ("int", "float"):
@@ -3089,6 +3246,7 @@ class JsGen:
                 raise self._err(node, offset, "chained comparisons are not supported in ui code")
             lc, lt = self._gen_expr_t(node.left, locals_, offset)
             rc, rt = self._gen_expr_t(node.comparators[0], locals_, offset)
+            self._no_void(node, offset, lt); self._no_void(node, offset, rt)
             numeric = lt in ("int", "float") and rt in ("int", "float")
             if not (numeric or lt == rt):
                 raise self._err(node, offset, f"cannot compare {lt} with {rt}")
@@ -3117,6 +3275,7 @@ class JsGen:
                     if part.format_spec is not None or part.conversion != -1:
                         raise self._err(node, offset, "f-string format specs are not supported in v0.1")
                     code, t = self._gen_expr_t(part.value, locals_, offset)
+                    self._no_void(node, offset, t)
                     parts.append(self._format(code, t))
                 else:
                     raise self._err(node, offset, "unsupported f-string part in ui code")
@@ -3134,6 +3293,9 @@ class JsGen:
                     codes.append(code)
                 return f"{name}({', '.join(codes)})", sig.ret
             args = [self._gen_expr_t(a, locals_, offset) for a in node.args]
+            if name != "print":
+                for _c, _t in args:
+                    self._no_void(node, offset, _t)
             if name == "print":
                 inner = " + \" \" + ".join(self._format(c, t) for c, t in args) or '""'
                 return f"console.log({inner})", "void"
@@ -3326,7 +3488,8 @@ def generate_ui_html(compiler):
 def compile_source(source, include_tests=False, overflow_checks=True):
     compiler = Compiler(source, overflow_checks=overflow_checks)
     rust = compiler.generate(include_tests=include_tests)
-    assert "unsafe" not in rust, "internal error: generated Rust contains unsafe"
+    assert not re.search(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)", rust), \
+        "internal error: generated Rust contains unsafe"
     return rust, compiler
 
 

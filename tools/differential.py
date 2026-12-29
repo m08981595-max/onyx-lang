@@ -248,6 +248,12 @@ CASES += [
     ("reject_rust_keyword_name", "match = 1\nprint(match)\n"),
     ("bidi_literal", "print(len(\"\\u202e x\"))\n"),
     ("int_division_exact", "print(8261657684473197624 / 2784249659845191438)\n"),
+    ("unsafe_word_prints", "print(\"unsafe\")\n"),
+    ("reject_underscore_name", "_ = 1\nprint(_)\n"),
+    ("reject_main_params", "def main(n: int) -> int:\n    return n\n"),
+    ("pow_zero_neg_inf", "print(0.0 ** float('-inf'))\n"),
+    ("shift_zero_big", "print(0 << 100)\n"),
+    ("int_division_exact2", "print(4865782901354085936 / -7048155917072976836)\n"),
     ("reject_return_list_alias", "def f(xs: list[int]) -> list[int]:\n    return xs\nxs = [1]\nys = f(xs)\nys.append(2)\nprint(len(xs))\n"),
 ]
 
