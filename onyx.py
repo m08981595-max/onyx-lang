@@ -66,14 +66,82 @@ SCALARS = {"int", "float", "bool", "str", "str_ref"}
 
 
 class OnyxError(Exception):
-    def __init__(self, message, line=None):
+    def __init__(self, message, line=None, col=None, fix_en=None,
+                 fix_ar=None):
         self.line = line
-        prefix = f"line {line}: " if line else ""
-        super().__init__(prefix + message)
+        self.col = col
+        self.fix_en = fix_en
+        self.fix_ar = fix_ar
+        text = f"line {line}: " if line else ""
+        text += message
+        if col:
+            text += f" (column {col})"
+        if fix_en:
+            text += f"; fix: {fix_en} / إصلاح: {fix_ar}"
+        super().__init__(text)
+
+
+def _fix_for_ui_message(message):
+    """A concrete suggested fix for a ui error, by message family."""
+    m = message.lower()
+    if "duplicate" in m:
+        return ("remove one of them or rename it",
+                "شيل واحد منهم أو غيّر اسمه")
+    if "reserved" in m or "shadows" in m or "same name" in m:
+        return ("rename it to a name that is not reserved",
+                "غيّر الاسم لاسم مش محجوز")
+    if "nested too deeply" in m:
+        return ("split it into smaller steps or reduce the nesting",
+                "قسّمها لخطوات أصغر أو قلّل التداخل")
+    if "surrogate" in m:
+        return ("remove the surrogate escape (\\ud800-\\udfff)",
+                "شيل هروب الـsurrogate")
+    if "undefined" in m or "unknown action" in m:
+        return ("declare it with state first, or fix the name",
+                "عرّفه بـstate الأول أو صلّح الاسم")
+    if "no silent int-to-float" in m or "type mismatch" in m:
+        return ("write a float literal like 2.0 or convert with float(...)",
+                "اكتب رقم عشري زي 2.0 أو حوّل بـfloat(...)")
+    if "indentation" in m or "tabs" in m:
+        return ("align it with spaces under the block it belongs to",
+                "ظبط محاذاته بمسافات تحت البلوك اللي هو فيه")
+    if "empty" in m or "no elements" in m or "no children" in m \
+            or "no body" in m:
+        return ("add the missing element or statement",
+                "ضيف العنصر أو الجملة الناقصة")
+    if "only one" in m:
+        return ("keep one and remove or restyle the other",
+                "سيب واحد وشيل التاني أو غيّر شكله")
+    if "on_click" in m or "dead button" in m:
+        return ("add on_click=<action> naming an action in the ui block",
+                "ضيف on_click=<action> باسم أكشن في بلوك الواجهة")
+    if "literal" in m:
+        return ("write a plain literal: a number, True/False or a "
+                "quoted string",
+                "اكتب قيمة ثابتة: رقم أو True/False أو نص بين علامات")
+    if "unknown" in m:
+        return ("use one of the supported ui elements/properties",
+                "استعمل عنصر أو خاصية من المدعومين في الواجهة")
+    return ("check the ui block syntax here, e.g. window title=\"...\", "
+            "state count = 0, text \"hi\", button \"Go\" on_click=go",
+            "راجع صياغة بلوك الواجهة هنا")
+
+
+def _ui_error(message, line, col=1, fix_en=None, fix_ar=None):
+    """Every ui error carries line, column and a suggested fix."""
+    if fix_en is None:
+        fix_en, fix_ar = _fix_for_ui_message(message)
+    return OnyxError(message, line, col=col or 1, fix_en=fix_en,
+                     fix_ar=fix_ar)
 
 
 def err(node, message):
-    return OnyxError(message, getattr(node, "lineno", None))
+    col = getattr(node, "col_offset", None)
+    if "ui block" in message or "ui code" in message:
+        return _ui_error(message, getattr(node, "lineno", None),
+                         col + 1 if col is not None else 1)
+    return OnyxError(message, getattr(node, "lineno", None),
+                     col=col + 1 if col is not None else None)
 
 
 def rust_str_literal(s):
@@ -101,33 +169,51 @@ def rust_str_literal(s):
 # The frontend (frontend.py: lexer, parser, IR; grammar in GRAMMAR.md)
 # reads ONYX itself, including `test "name":`, `requires/ensures` and
 # `mut` parameters natively. No Python `ast` anywhere in the compiler.
-# _lines_inside_strings only helps extract_ui find the ui block.
+# _line_contexts only helps extract_ui find the ui block and keep raw
+# action lines (triple-quoted strings, bracket continuations) intact.
 # --------------------------------------------------------------------------
-def _lines_inside_strings(source):
-    """Line numbers (1-based) that start inside a multiline string."""
-    inside = set()
+def _line_contexts(source):
+    """{line: (starts_inside_multiline_string, bracket_depth_at_start)}.
+
+    Brackets inside strings/comments do not count. A line that starts
+    inside a triple-quoted string or with unclosed brackets is a
+    continuation line: it belongs to the statement above it whatever
+    its indentation, and its raw text is string content / code that
+    must be preserved exactly."""
+    contexts = {1: (False, 0)}
     i, line, n = 0, 1, len(source)
-    state = None
+    state = None          # None, comment, quote, or triple quote
+    depth = 0
     while i < n:
         ch = source[i]
         if state == "#":
             if ch == "\n":
                 state = None
                 line += 1
+                contexts[line] = (False, depth)
             i += 1
             continue
         if state in ("'", '"'):
             if ch == "\\":
+                # An escaped newline still advances the line counter.
+                if source[i + 1:i + 2] == "\n":
+                    line += 1
+                    contexts[line] = (True, depth)
                 i += 2
                 continue
-            if ch == state or ch == "\n":
+            if ch == state:
                 state = None
-                if ch == "\n":
-                    line += 1
+            elif ch == "\n":
+                state = None
+                line += 1
+                contexts[line] = (False, depth)
             i += 1
             continue
-        if state in (chr(39)*3, chr(34)*3):
+        if state in (chr(39) * 3, chr(34) * 3):
             if ch == "\\":
+                if source[i + 1:i + 2] == "\n":
+                    line += 1
+                    contexts[line] = (True, depth)
                 i += 2
                 continue
             if source.startswith(state, i):
@@ -136,23 +222,37 @@ def _lines_inside_strings(source):
                 continue
             if ch == "\n":
                 line += 1
-                inside.add(line)
+                contexts[line] = (True, depth)
             i += 1
             continue
         if ch == "#":
             state = "#"
             i += 1
-        elif source.startswith(chr(39)*3, i) or source.startswith(chr(34)*3, i):
+        elif source.startswith(chr(39) * 3, i) \
+                or source.startswith(chr(34) * 3, i):
             state = source[i:i + 3]
             i += 3
         elif ch in ("'", '"'):
             state = ch
             i += 1
+        elif ch in "([{":
+            depth += 1
+            i += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            i += 1
         else:
             if ch == "\n":
                 line += 1
+                contexts[line] = (False, depth)
             i += 1
-    return inside
+    return contexts
+
+
+def _lines_inside_strings(source):
+    """Line numbers (1-based) that start inside a multiline string."""
+    return {line for line, (inside, _depth)
+            in _line_contexts(source).items() if inside}
 
 
 # --------------------------------------------------------------------------
@@ -378,7 +478,8 @@ class Compiler:
         try:
             self.tree, self.test_names = ir.parse_module(source)
         except ir.FrontendSyntaxError as e:
-            raise OnyxError(str(e), e.line)
+            raise OnyxError(f"syntax error: {e.message}", e.line,
+                            col=e.col, fix_en=e.fix_en, fix_ar=e.fix_ar)
         except (RecursionError, MemoryError):
             raise OnyxError("expression is nested too deeply; split it "
                             "into smaller steps", 1)
@@ -2879,7 +2980,7 @@ fn __onyx_get<T: Clone>(xs: &Vec<T>, index: i64, line: i64) -> T {
 # transitional stage. The end goal is a native UI engine with our own
 # layout/rendering and no browser or web stack at all; see SPEC.md.
 # --------------------------------------------------------------------------
-UI_HEADER = re.compile(r"^ui\s+([A-Za-z_]\w*)\s*:\s*$")
+UI_HEADER = re.compile(r"^ui\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$")
 UI_PROPS = {
     "window": {"title"},
     "column": {"padding", "gap", "align"},
@@ -2887,175 +2988,373 @@ UI_PROPS = {
     "text": {"size", "weight", "color"},
     "button": {"on_click", "style", "size"},
 }
+_UI_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+
+
+class _UiEntry:
+    """One raw physical line of the ui block.
+
+    raw is preserved exactly (never stripped): a line inside a
+    triple-quoted string in an action is string content, blank lines
+    inside it are content too, and error lines/columns must map back
+    to the original file. in_string / bracket_depth mark continuation
+    lines, which belong to the statement above them at any indent."""
+    __slots__ = ("indent", "text", "line", "raw", "in_string",
+                 "bracket_depth")
+
+    def __init__(self, indent, text, line, raw, in_string, bracket_depth):
+        self.indent = indent
+        self.text = text
+        self.line = line
+        self.raw = raw
+        self.in_string = in_string
+        self.bracket_depth = bracket_depth
+
+    @property
+    def col(self):
+        return self.indent + 1
+
+    @property
+    def blank(self):
+        return not self.text
+
+    @property
+    def comment(self):
+        return not self.in_string and self.text.startswith("#")
+
+    @property
+    def continuation(self):
+        return self.in_string or self.bracket_depth > 0
+
+    @property
+    def meaningful(self):
+        return bool(self.text) and not self.comment
 
 
 def extract_ui(source):
     """Remove a top-level `ui Name:` block; return (source, ui_spec|None)."""
     lines = source.split("\n")
-    inside_strings = _lines_inside_strings(source)
+    contexts = _line_contexts(source)
+
+    def structural(index):
+        inside, depth = contexts.get(index + 1, (False, 0))
+        return not inside and depth == 0
+
     starts = [i for i, ln in enumerate(lines)
-              if UI_HEADER.match(ln) and (i + 1) not in inside_strings]
+              if UI_HEADER.match(ln) and structural(i)]
     for i, ln in enumerate(lines):
-        if (i + 1) not in inside_strings and re.match(r"^ui\b", ln) and not UI_HEADER.match(ln):
-            raise OnyxError('ui syntax is:  ui App:   (a name, then a colon)', i + 1)
+        if structural(i) and re.match(r"^ui\b", ln) \
+                and not UI_HEADER.match(ln):
+            raise _ui_error(
+                'ui syntax is:  ui App:   (a name, then a colon)', i + 1, 1,
+                "write ui App: with a plain name and a colon",
+                "اكتب ui App: باسم بسيط ونقطتين")
     if not starts:
         return source, None
     if len(starts) > 1:
-        raise OnyxError("only one ui block per file in v0.1", starts[1] + 1)
+        raise _ui_error("only one ui block per file in v0.1",
+                        starts[1] + 1, 1,
+                        "remove the second ui block",
+                        "شيل بلوك الواجهة التاني")
     start = starts[0]
     name = UI_HEADER.match(lines[start]).group(1)
     end = start + 1
     while end < len(lines):
         ln = lines[end]
-        if ln.strip() and not ln[:1] in (" ", "\t"):
-            break
-        end += 1
+        if not ln.strip() or ln[:1] in (" ", "\t") \
+                or ln.lstrip().startswith("#") or not structural(end):
+            # Blank, indented, comment-only and continuation lines
+            # (inside a triple-quoted string / unclosed brackets in an
+            # action) never end the block, whatever their indent.
+            end += 1
+            continue
+        break
     block = lines[start + 1:end]
-    spec = _parse_ui_block(name, block, start + 2)  # first block line number
+    spec = _parse_ui_block(name, block, start + 2, contexts)
     blanked = lines[:start] + [""] * (end - start) + lines[end:]
     return "\n".join(blanked), spec
 
 
-def _ui_entries(block, first_line):
+def _ui_entries(block, first_line, contexts=None):
+    """Every physical line of the block as a _UiEntry, raw preserved.
+
+    Blank and comment lines are kept: dropping them used to shift
+    every later error line and delete blank lines inside triple-quoted
+    strings in actions."""
     entries = []
     for offset, raw in enumerate(block):
-        if not raw.strip():
-            continue
+        line = first_line + offset
+        in_string, bracket_depth = (contexts or {}).get(line, (False, 0))
+        leading = raw[:len(raw) - len(raw.lstrip())]
+        if "\t" in leading and raw.strip() and not in_string:
+            raise _ui_error(
+                "use spaces, not tabs, for ui indentation", line,
+                leading.index("\t") + 1,
+                "indent with spaces (four per level)",
+                "اعمل المسافة البادئة بمسافات")
         indent = len(raw) - len(raw.lstrip(" "))
-        if "\t" in raw[:len(raw) - len(raw.lstrip())]:
-            raise OnyxError("use spaces, not tabs, for ui indentation",
-                            first_line + offset)
-        entries.append((indent, raw.strip(), first_line + offset))
+        entries.append(_UiEntry(indent, raw.strip(), line, raw,
+                                in_string, bracket_depth))
     return entries
 
 
-def _safe_literal(raw, line):
+def _safe_literal(raw, line, col=1):
     try:
-        return ir.literal_value(raw)
-    except (RecursionError, MemoryError, ir.FrontendSyntaxError) as e:
-        raise OnyxError(f"invalid literal: {e}", line)
+        return ir.literal_value(raw, line_offset=line - 1,
+                                col_offset=col - 1)
+    except (RecursionError, MemoryError):
+        raise _ui_error("expression is nested too deeply", line, col)
+    except ir.FrontendSyntaxError as e:
+        raise _ui_error(f"invalid literal: {e.message}", e.line, e.col,
+                        e.fix_en, e.fix_ar)
 
 
-def _safe_int(value, line):
+def _safe_int(value, line, col=1):
     try:
         return int(value)
     except (ValueError, MemoryError):
-        raise OnyxError("invalid integer value", line)
+        raise _ui_error("invalid integer value", line, col,
+                        "write the integer with ASCII digits 0-9",
+                        "اكتب الرقم الصحيح بأرقام إنجليزية 0-9")
 
 
-def _parse_props(text, kind, line):
+def _parse_props(text, kind, line, base_col=1):
+    """Parse `key=value ...`; return (props, positions).
+
+    positions[key] = (key_col, value_col, raw_value) in the original
+    file, so prop errors point at the offending key/value. base_col is
+    the column of text[0]."""
     props = {}
-    rest = text.strip()
-    while rest:
-        m = re.match(r'^(\w+)=("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s]+)\s*(.*)$',
-                     rest, re.DOTALL)
+    positions = {}
+    pos = 0
+    while True:
+        while pos < len(text) and text[pos] in " \t":
+            pos += 1
+        if pos >= len(text):
+            return props, positions
+        m = re.match(
+            r'([A-Za-z_][A-Za-z0-9_]*)='
+            r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s]+)',
+            text[pos:])
         if not m:
-            raise OnyxError(f'cannot parse {kind} properties near: {rest!r}', line)
-        key, raw_value, rest = m.group(1), m.group(2), m.group(3)
+            raise _ui_error(
+                f"cannot parse {kind} properties near: {text[pos:]!r}",
+                line, base_col + pos,
+                "write properties as key=value, e.g. padding=24",
+                "اكتب الخصائص بصيغة key=value زي padding=24")
+        key, raw_value = m.group(1), m.group(2)
+        key_col = base_col + pos + m.start(1)
+        value_col = base_col + pos + m.start(2)
         if key not in UI_PROPS[kind]:
-            raise OnyxError(f'unknown {kind} property "{key}"; allowed: '
-                            f'{sorted(UI_PROPS[kind])}', line)
+            raise _ui_error(
+                f'unknown {kind} property "{key}"; allowed: '
+                f'{sorted(UI_PROPS[kind])}', line, key_col,
+                f"use one of {sorted(UI_PROPS[kind])}",
+                "استعمل خاصية من المدعومين")
         if key in props:
-            raise OnyxError(f'duplicate {kind} property "{key}"', line)
+            raise _ui_error(f'duplicate {kind} property "{key}"',
+                            line, key_col)
         if raw_value[:1] in ("\"", "'"):
-            try:
-                value = _safe_literal(raw_value, line)
-            except (ValueError, SyntaxError):
-                raise OnyxError(f"bad string value for {key}", line)
-        elif re.fullmatch(r"-?\d+", raw_value):
-            value = _safe_int(raw_value, line)
-        elif re.fullmatch(r"-?\d+\.\d+", raw_value):
+            value = _safe_literal(raw_value, line, value_col)
+        elif re.fullmatch(r"-?[0-9]+", raw_value):
+            value = _safe_int(raw_value, line, value_col)
+        elif re.fullmatch(r"-?[0-9]+\.[0-9]+", raw_value):
             value = float(raw_value)
         else:
             value = raw_value
         props[key] = value
-    return props
+        positions[key] = (key_col, value_col, raw_value)
+        pos += m.end()
 
 
-def _check_ui_props(kind, props, line):
+def _check_ui_props(kind, props, line, positions=None):
+    def value_col(key):
+        return positions[key][1] if positions and key in positions else 1
+
     for key in ("padding", "gap"):
-        if key in props and not (isinstance(props[key], int) and 0 <= props[key] <= 200):
-            raise OnyxError(f"{key} must be an int between 0 and 200", line)
-    if "size" in props and not (isinstance(props["size"], int) and 8 <= props["size"] <= 96):
-        raise OnyxError("size must be an int between 8 and 96", line)
-    if "align" in props and props["align"] not in ("start", "center", "end"):
-        raise OnyxError("align must be start, center or end", line)
+        if key in props and not (isinstance(props[key], int)
+                                 and not isinstance(props[key], bool)
+                                 and 0 <= props[key] <= 200):
+            raise _ui_error(f"{key} must be an int between 0 and 200",
+                            line, value_col(key),
+                            f"write {key}=16 (an int from 0 to 200)",
+                            f"اكتب {key}=16 (رقم من 0 لـ200)")
+    if "size" in props and not (isinstance(props["size"], int)
+                                and not isinstance(props["size"], bool)
+                                and 8 <= props["size"] <= 96):
+        raise _ui_error("size must be an int between 8 and 96",
+                        line, value_col("size"),
+                        "write size=20 (an int from 8 to 96)",
+                        "اكتب size=20 (رقم من 8 لـ96)")
+    if "align" in props and props["align"] not in ("start", "center",
+                                                   "end"):
+        raise _ui_error("align must be start, center or end",
+                        line, value_col("align"),
+                        "write align=center", "اكتب align=center")
     if "weight" in props and props["weight"] not in ("normal", "bold"):
-        raise OnyxError("weight must be normal or bold", line)
-    if "style" in props and props["style"] not in ("primary", "secondary"):
-        raise OnyxError("button style must be primary or secondary", line)
-    if "color" in props and not re.fullmatch(r"#[0-9a-fA-F]{6}", str(props["color"])):
-        raise OnyxError("color must be a hex value like #7b1e2b", line)
+        raise _ui_error("weight must be normal or bold",
+                        line, value_col("weight"),
+                        "write weight=bold", "اكتب weight=bold")
+    if "style" in props and props["style"] not in ("primary",
+                                                   "secondary"):
+        raise _ui_error("button style must be primary or secondary",
+                        line, value_col("style"),
+                        "write style=secondary for a non-main button",
+                        "اكتب style=secondary للزرار غير الأساسي")
+    if "color" in props and not re.fullmatch(r"#[0-9a-fA-F]{6}",
+                                             str(props["color"])):
+        raise _ui_error("color must be a hex value like #7b1e2b",
+                        line, value_col("color"),
+                        "write color=#7b1e2b", "اكتب color=#7b1e2b")
 
 
-def _parse_ui_block(name, block, first_line):
-    entries = _ui_entries(block, first_line)
-    if not entries:
-        raise OnyxError("the ui block is empty", first_line - 1)
-    base_indent = entries[0][0]
+def _structural_error(entry):
+    return _ui_error(
+        "a multiline string or unclosed bracket is only supported "
+        "inside an action in v0.1", entry.line, entry.col,
+        "close the string/bracket on the same line, or move the "
+        "multiline text into an action",
+        "اقفل النص أو القوس في نفس السطر، أو انقل النص متعدد "
+        "الأسطر جوه action")
+
+
+def _parse_ui_block(name, block, first_line, contexts=None):
+    entries = _ui_entries(block, first_line, contexts)
+    meaningful = [e for e in entries if e.meaningful]
+    if not meaningful:
+        raise _ui_error("the ui block is empty", first_line - 1, 1,
+                        "add window/state/column/text/button/action "
+                        "lines under ui",
+                        "ضيف أسطر واجهة تحت ui")
+    base_indent = meaningful[0].indent
     spec = {"name": name, "title": name, "states": {}, "actions": {},
-            "elements": [], "line": first_line - 1}
+            "elements": [], "line": first_line - 1, "col": 1}
+    seen_window = False
     i = 0
     while i < len(entries):
-        indent, text, line = entries[i]
+        entry = entries[i]
+        if not entry.meaningful:
+            i += 1
+            continue
+        if entry.continuation:
+            raise _structural_error(entry)
+        indent, text, line = entry.indent, entry.text, entry.line
         if indent != base_indent:
-            raise OnyxError("unexpected indentation in ui block", line)
+            raise _ui_error("unexpected indentation in ui block",
+                            line, entry.col)
         keyword = text.split(None, 1)[0].rstrip(":")
         if keyword == "window":
-            props = _parse_props(text[len("window"):], "window", line)
-            if "title" not in props or not isinstance(props["title"], str):
-                raise OnyxError('window needs title="..."', line)
+            if seen_window:
+                raise _ui_error(
+                    "duplicate window line: only one window per ui "
+                    "block", line, entry.col,
+                    "remove one window line and keep a single "
+                    'window title="..."',
+                    "شيل سطر window واحد وسيب عنوان واحد")
+            seen_window = True
+            props, positions = _parse_props(
+                text[len("window"):], "window", line,
+                base_col=entry.col + len("window"))
+            if "title" not in props:
+                raise _ui_error('window needs title="..."', line,
+                                entry.col,
+                                'write window title="My App"',
+                                'اكتب window title="تطبيقي"')
+            _key_col, value_col, raw_title = positions["title"]
+            if raw_title[:1] not in ("\"", "'") \
+                    or not isinstance(props["title"], str):
+                raise _ui_error(
+                    'window title must be a quoted string: '
+                    'window title="..."', line, value_col,
+                    'put the title in quotes, e.g. window title="My App"',
+                    "حط العنوان بين علامات تنصيص")
             spec["title"] = props["title"]
             spec["title_line"] = line
+            spec["title_col"] = value_col
             i += 1
         elif keyword == "state":
-            m = re.match(r"^state\s+([A-Za-z_]\w*)\s*=\s*(.+)$", text)
+            m = re.match(r"^state\s+(" + _UI_NAME + r")\s*=\s*(.+)$", text)
             if not m:
-                raise OnyxError("state syntax is:  state count = 0", line)
+                raise _ui_error("state syntax is:  state count = 0",
+                                line, entry.col,
+                                "write state count = 0",
+                                "اكتب state count = 0")
             var, raw_value = m.group(1), m.group(2)
+            var_col = entry.col + m.start(1)
+            value_col = entry.col + m.start(2)
             if _is_reserved(var):
-                raise OnyxError(f'"{var}" is a reserved name', line)
+                raise _ui_error(f'"{var}" is a reserved name', line,
+                                var_col)
             if var in spec["states"]:
-                raise OnyxError(f'duplicate state "{var}"', line)
+                raise _ui_error(f'duplicate state "{var}"', line, var_col)
             try:
-                value = _safe_literal(raw_value, line)
-            except (ValueError, SyntaxError):
-                raise OnyxError("a state initial value must be a literal "
-                                "(int, float, bool or string) in v0.1", line)
+                value = _safe_literal(raw_value, line, value_col)
+            except OnyxError as e:
+                raise _ui_error(
+                    "a state initial value must be a literal (int, "
+                    "float, bool or string) in v0.1",
+                    e.line or line, e.col or value_col,
+                    e.fix_en, e.fix_ar)
             if not isinstance(value, (int, float, bool, str)):
-                raise OnyxError("a state initial value must be int, float, "
-                                "bool or string in v0.1", line)
+                raise _ui_error(
+                    "a state initial value must be int, float, bool or "
+                    "string in v0.1", line, value_col)
             spec["states"][var] = value
             spec.setdefault("state_lines", {})[var] = line
+            spec.setdefault("state_cols", {})[var] = value_col
             i += 1
         elif keyword == "action":
-            m = re.match(r"^action\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$", text)
+            m = re.match(r"^action\s+(" + _UI_NAME + r")\s*:\s*$", text)
             if not m:
-                raise OnyxError("action syntax is:  action increment:", line)
+                raise _ui_error("action syntax is:  action increment:",
+                                line, entry.col,
+                                "write action increment: with a plain "
+                                "name and a colon",
+                                "اكتب action increment: باسم ونقطتين")
             action_name = m.group(1)
+            name_col = entry.col + m.start(1)
+            if _is_reserved(action_name):
+                raise _ui_error(f'"{action_name}" is a reserved name',
+                                line, name_col)
             if action_name in spec["actions"]:
-                raise OnyxError(f'duplicate action "{action_name}"', line)
+                raise _ui_error(f'duplicate action "{action_name}"',
+                                line, name_col)
             body, i = _collect_ui_body(entries, i, base_indent)
-            if not body:
-                raise OnyxError(f'action "{action_name}" has no body', line)
-            spec["actions"][action_name] = _parse_action_body(body, line)
+            if not any(e.meaningful for e in body):
+                raise _ui_error(f'action "{action_name}" has no body',
+                                line, entry.col,
+                                "indent at least one statement under "
+                                "the action",
+                                "حط جملة واحدة على الأقل تحت الأكشن")
+            spec["actions"][action_name] = _parse_action_body(
+                body, line, entry.col)
         elif keyword in ("column", "row", "text", "button"):
             element, i = _parse_ui_element(entries, i, base_indent)
             spec["elements"].append(element)
         else:
-            raise OnyxError(f'unknown ui element "{keyword}"; v0.1 supports '
-                            f'window, state, column, row, text, button, action', line)
+            raise _ui_error(
+                f'unknown ui element "{keyword}"; v0.1 supports '
+                "window, state, column, row, text, button, action",
+                line, entry.col)
     if not spec["elements"]:
-        raise OnyxError("the ui block has no elements to show", spec["line"])
+        raise _ui_error("the ui block has no elements to show",
+                        spec["line"], 1,
+                        "add a column with text/button elements",
+                        "ضيف column فيه عناصر text/button")
     primaries = []
-    _walk_ui_elements(spec["elements"],
-                      lambda el: primaries.append(el) if el["kind"] == "button"
-                      and el["props"].get("style", "primary") == "primary" else None)
+    _walk_ui_elements(
+        spec["elements"],
+        lambda el: primaries.append(el) if el["kind"] == "button"
+        and el["props"].get("style", "primary") == "primary" else None)
     if len(primaries) > 1:
-        raise OnyxError("only one primary button per screen in v0.1 "
-                        "(one clear main action); mark the others "
-                        "style=secondary", primaries[1]["line"])
-    _walk_ui_elements(spec["elements"], lambda el: _validate_button(spec, el))
+        raise _ui_error(
+            "only one primary button per screen in v0.1 (one clear "
+            "main action); mark the others style=secondary",
+            primaries[1]["line"], primaries[1].get("col", 1),
+            "add style=secondary to the other buttons",
+            "ضيف style=secondary لباقي الزراير")
+    _walk_ui_elements(spec["elements"],
+                      lambda el: _validate_button(spec, el))
     return spec
 
 
@@ -3063,11 +3362,16 @@ def _validate_button(spec, el):
     if el["kind"] != "button":
         return
     action = el["props"].get("on_click")
+    positions = el.get("prop_positions", {})
     if not action:
-        raise OnyxError("every button needs on_click=<action> in v0.1 "
-                        "(no dead buttons)", el["line"])
+        raise _ui_error(
+            "every button needs on_click=<action> in v0.1 "
+            "(no dead buttons)", el["line"], el.get("col", 1))
     if action not in spec["actions"]:
-        raise OnyxError(f'button refers to unknown action "{action}"', el["line"])
+        col = positions["on_click"][1] if "on_click" in positions \
+            else el.get("col", 1)
+        raise _ui_error(f'button refers to unknown action "{action}"',
+                        el["line"], col)
 
 
 def _walk_ui_elements(elements, fn):
@@ -3077,91 +3381,191 @@ def _walk_ui_elements(elements, fn):
 
 
 def _collect_ui_body(entries, i, parent_indent):
+    """Entries belonging to the header at entries[i].
+
+    Blank/comment lines and continuation lines (inside a triple-quoted
+    string or unclosed brackets) belong to the body at any indent;
+    the first other line at or below the parent indent ends it."""
     body = []
     j = i + 1
-    while j < len(entries) and entries[j][0] > parent_indent:
-        body.append(entries[j])
+    while j < len(entries):
+        entry = entries[j]
+        if entry.meaningful and not entry.continuation \
+                and entry.indent <= parent_indent:
+            break
+        body.append(entry)
         j += 1
     return body, j
 
 
-def _parse_action_body(body, action_line):
-    min_indent = min(e[0] for e in body)
-    src = "\n".join(" " * (e[0] - min_indent) + e[1] for e in body)
+def _parse_action_body(body, action_line, action_col=1):
+    """Parse an action body from its raw lines, preserving them exactly.
+
+    The reconstructed source contains every physical line from the
+    first body line to the last meaningful one (blank lines and
+    comment lines included), so reconstructed line k maps to original
+    line first_line + k - 1 -- the line map. Lines inside a
+    triple-quoted string are kept byte-for-byte (their leading spaces
+    are string content); other lines are dedented by the body's base
+    indent, recorded per line so error columns map back too. Parsed
+    nodes are then shifted to original line/column."""
+    meaningful = [e for e in body if e.meaningful]
+    last_line = meaningful[-1].line
+    kept = [e for e in body if e.line <= last_line]
+    base_indent = min(e.indent for e in meaningful
+                      if not e.continuation)
+    lines = []
+    dedents = []
+    for entry in kept:
+        if entry.in_string or entry.blank or entry.comment:
+            lines.append(entry.raw)
+            dedents.append(0)
+        else:
+            dedent = min(base_indent, entry.indent)
+            lines.append(entry.raw[dedent:])
+            dedents.append(dedent)
+    first_line = kept[0].line
+    src = "\n".join(lines)
     try:
         stmts = ir.parse_statements(src)
     except (RecursionError, MemoryError):
-        raise OnyxError("expression is nested too deeply", action_line)
+        raise _ui_error("expression is nested too deeply",
+                        meaningful[0].line, meaningful[0].col)
     except ir.FrontendSyntaxError as e:
-        raise OnyxError(f"syntax error in action: {e.message} "
-                        f"(column {e.col}); fix: {e.fix_en} / "
-                        f"إصلاح: {e.fix_ar}",
-                        body[0][2] + e.line - 1)
-    return {"stmts": stmts, "line_offset": body[0][2] - 1, "line": action_line}
+        if 1 <= e.line <= len(kept):
+            original_line = kept[e.line - 1].line
+            original_col = e.col + dedents[e.line - 1]
+        else:
+            original_line, original_col = action_line, action_col
+        raise _ui_error(f"syntax error in action: {e.message}",
+                        original_line, original_col,
+                        e.fix_en, e.fix_ar)
+    for stmt in stmts:
+        for node in ir.walk(stmt):
+            if 1 <= node.lineno <= len(dedents):
+                node.col_offset += dedents[node.lineno - 1]
+            node.lineno += first_line - 1
+    return {"stmts": stmts, "line_offset": 0, "line": action_line,
+            "col": action_col}
 
 
 def _parse_ui_element(entries, i, indent, depth=0):
+    entry = entries[i]
     if depth > 100:
-        raise OnyxError("ui elements nested too deeply", entries[i][2])
-    _ind, text, line = entries[i]
+        raise _ui_error("ui elements nested too deeply",
+                        entry.line, entry.col)
+    text, line = entry.text, entry.line
     keyword = text.split(None, 1)[0].rstrip(":")
     if keyword in ("column", "row"):
         if not text.rstrip().endswith(":"):
-            raise OnyxError(f"{keyword} needs a colon and indented children", line)
-        props = _parse_props(text[len(keyword):].rstrip()[:-1], keyword, line)
-        _check_ui_props(keyword, props, line)
+            raise _ui_error(
+                f"{keyword} needs a colon and indented children",
+                line, entry.indent + len(text) + 1,
+                f"write {keyword}: and indent its children under it",
+                f"اكتب {keyword}: واعمل مسافة بادئة لعناصره")
+        props, positions = _parse_props(
+            text[len(keyword):].rstrip()[:-1], keyword, line,
+            base_col=entry.col + len(keyword))
+        _check_ui_props(keyword, props, line, positions)
         body, j = _collect_ui_body(entries, i, indent)
-        if not body:
-            raise OnyxError(f"{keyword} has no children", line)
+        children_entries = [e for e in body if e.meaningful]
+        if not children_entries:
+            raise _ui_error(f"{keyword} has no children", line,
+                            entry.col,
+                            f"indent text/button elements under "
+                            f"{keyword}:",
+                            f"حط عناصر text/button تحت {keyword}:")
         children = []
-        child_indent = body[0][0]
+        child_indent = children_entries[0].indent
         k = 0
         while k < len(body):
-            if body[k][0] != child_indent:
-                raise OnyxError("unexpected indentation in ui block", body[k][2])
-            child_kw = body[k][1].split(None, 1)[0].rstrip(":")
+            child_entry = body[k]
+            if not child_entry.meaningful:
+                k += 1
+                continue
+            if child_entry.continuation:
+                raise _structural_error(child_entry)
+            if child_entry.indent != child_indent:
+                raise _ui_error("unexpected indentation in ui block",
+                                child_entry.line, child_entry.col)
+            child_kw = child_entry.text.split(None, 1)[0].rstrip(":")
             if child_kw not in ("column", "row", "text", "button"):
-                raise OnyxError(f'unknown ui element "{child_kw}" inside {keyword}; '
-                                f'only column/row/text/button nest, and '
-                                f'window/state/action belong directly under ui',
-                                body[k][2])
-            child, consumed = _parse_ui_element(body, k, child_indent, depth + 1)
+                raise _ui_error(
+                    f'unknown ui element "{child_kw}" inside '
+                    f"{keyword}; only column/row/text/button nest, "
+                    "and window/state/action belong directly under ui",
+                    child_entry.line, child_entry.col)
+            child, k = _parse_ui_element(body, k, child_indent,
+                                         depth + 1)
             children.append(child)
-            k = consumed
         return ({"kind": keyword, "props": props, "children": children,
-                 "line": line}, j)
+                 "line": line, "col": entry.col,
+                 "prop_positions": positions}, j)
     if keyword in ("text", "button"):
-        rest = text[len(keyword):].strip()
-        m = re.match(r'^(f?"(?:\\.|[^"\\])*"|f?\'(?:\\.|[^\'\\])*\')\s*(.*)$',
-                     rest, re.DOTALL)
+        rest_full = text[len(keyword):]
+        leading = len(rest_full) - len(rest_full.lstrip())
+        rest = rest_full.strip()
+        rest_col = entry.col + len(keyword) + leading
+        if rest.startswith(('"""', "'''", 'f"""', "f'''")):
+            raise _ui_error(
+                f"{keyword} content must be a single-line string in "
+                "v0.1 (no triple-quoted string here)", line, rest_col,
+                f'write {keyword} "..." on one line',
+                f'اكتب {keyword} "..." في سطر واحد')
+        m = re.match(r'^(f?"(?:\\.|[^"\\])*"|f?\'(?:\\.|[^\'\\])*\')'
+                     r'\s*(.*)$', rest, re.DOTALL)
         if m:
             expr_src, props_src = m.group(1), m.group(2)
+            props_col = rest_col + m.start(2)
         elif keyword == "text":
-            m = re.match(r"^([A-Za-z_]\w*|-?\d+(?:\.\d+)?)\s*(.*)$", rest, re.DOTALL)
+            m = re.match(r"^(" + _UI_NAME +
+                         r"|-?[0-9]+(?:\.[0-9]+)?)\s*(.*)$",
+                         rest, re.DOTALL)
             if not m:
-                raise OnyxError('text needs a string, a state name or an '
-                                'f-string, e.g. text "hello" size=20', line)
+                raise _ui_error(
+                    "text needs a string, a state name or an f-string, "
+                    'e.g. text "hello" size=20', line, rest_col,
+                    'write text "hello" or text f"count: {count}"',
+                    'اكتب text "hello" أو text f"count: {count}"')
             expr_src, props_src = m.group(1), m.group(2)
+            props_col = rest_col + m.start(2)
         else:
-            raise OnyxError('button needs a label string, e.g. '
-                            'button "Save" on_click=save', line)
-        props = _parse_props(props_src, keyword, line)
-        _check_ui_props(keyword, props, line)
+            raise _ui_error(
+                'button needs a label string, e.g. '
+                'button "Save" on_click=save', line, rest_col,
+                'write button "Save" on_click=save',
+                'اكتب button "Save" on_click=save')
+        props, positions = _parse_props(props_src, keyword, line,
+                                        base_col=props_col)
+        _check_ui_props(keyword, props, line, positions)
         try:
             expr = ir.parse_expression(expr_src)
         except (RecursionError, MemoryError):
-            raise OnyxError("expression is nested too deeply", line)
+            raise _ui_error("expression is nested too deeply",
+                            line, rest_col)
         except ir.FrontendSyntaxError as e:
-            raise OnyxError(f"cannot parse {keyword} content: "
-                            f"{expr_src[:80]!r} ({e.message}, column "
-                            f"{e.col}); fix: {e.fix_en} / إصلاح: {e.fix_ar}",
-                            line)
+            raise _ui_error(
+                f"cannot parse {keyword} content: {expr_src[:80]!r} "
+                f"({e.message})", line + e.line - 1,
+                rest_col + e.col - 1, e.fix_en, e.fix_ar)
+        # Shift the expression to its original line/column so later
+        # ui errors (type, depth, undefined name) point into the file,
+        # never at line 1 of the snippet.
+        for node in ir.walk(expr):
+            node.lineno += line - 1
+            node.col_offset += rest_col - 1
         if keyword == "button" and not (isinstance(expr, ir.Constant)
                                         and isinstance(expr.value, str)):
-            raise OnyxError("a button label must be a plain string in v0.1", line)
-        return ({"kind": keyword, "props": props, "expr": expr, "line": line},
-                i + 1)
-    raise OnyxError(f'unknown ui element "{keyword}"', line)
+            raise _ui_error(
+                "a button label must be a plain string in v0.1",
+                line, rest_col,
+                'write button "Save" on_click=save',
+                'اكتب button "Save" on_click=save')
+        return ({"kind": keyword, "props": props, "expr": expr,
+                 "line": line, "col": entry.col,
+                 "expr_col": rest_col,
+                 "prop_positions": positions}, i + 1)
+    raise _ui_error(f'unknown ui element "{keyword}"', line, entry.col)
 
 
 # -- JavaScript generation for actions and the functions they call ----------
@@ -3303,54 +3707,67 @@ class JsGen:
     def __init__(self, compiler):
         self.c = compiler
         self.ui = compiler.ui
-        def _scan(obj, line=None):
+        def _scan(obj, line=None, col=1):
             if isinstance(obj, str) and any(0xD800 <= ord(c) <= 0xDFFF for c in obj):
-                raise OnyxError("lone surrogate in ui text is not supported",
-                                line or compiler.ui.get("line", 1))
+                raise _ui_error(
+                    "lone surrogate in ui text is not supported",
+                    line or compiler.ui.get("line", 1), col)
             if isinstance(obj, dict):
                 for v in obj.values():
-                    _scan(v)
+                    _scan(v, line, col)
             if isinstance(obj, (list, tuple)):
                 for v in obj:
-                    _scan(v)
-        _scan(compiler.ui.get("title"), compiler.ui.get("title_line"))
+                    _scan(v, line, col)
+        _scan(compiler.ui.get("title"), compiler.ui.get("title_line"),
+              compiler.ui.get("title_col", 1))
         for _name, _val in compiler.ui.get("states", {}).items():
-            _scan(_val, compiler.ui.get("state_lines", {}).get(_name))
+            _scan(_val, compiler.ui.get("state_lines", {}).get(_name),
+                  compiler.ui.get("state_cols", {}).get(_name, 1))
         def _scan_elements(elements):
             for el in elements:
-                _scan(el.get("props", {}), el.get("line"))
+                _scan(el.get("props", {}), el.get("line"),
+                      el.get("col", 1))
                 if "expr" in el:
                     for node in ir.walk(el["expr"]):
                         if isinstance(node, ir.Constant) and isinstance(node.value, str):
-                            _scan(node.value, el.get("line"))
+                            _scan(node.value,
+                                  getattr(node, "lineno", el.get("line")),
+                                  getattr(node, "col_offset", 0) + 1)
                 _scan_elements(el.get("children", []))
-        def _depth_check(node, line):
+        def _depth_check(node):
+            # The error points at the deepest node itself (its original
+            # line/column), never at line 1 or the action header.
             stack = [(node, 0)]
             while stack:
                 n, d = stack.pop()
                 if d > 200:
-                    raise OnyxError("expression is nested too deeply", line)
+                    raise _ui_error(
+                        "expression is nested too deeply",
+                        getattr(n, "lineno", 1),
+                        getattr(n, "col_offset", 0) + 1)
                 for ch in ir.iter_child_nodes(n):
                     stack.append((ch, d + 1))
         def _el_depth(elements, d=0):
-            if d > 101:
-                raise OnyxError("ui elements nested too deeply",
-                                elements[0].get("line", 1) if elements else 1)
             for el in elements:
+                if d > 101:
+                    raise _ui_error("ui elements nested too deeply",
+                                    el.get("line", 1), el.get("col", 1))
                 if "expr" in el:
-                    _depth_check(el["expr"], el.get("line", 1))
+                    _depth_check(el["expr"])
                 _el_depth(el.get("children", []), d + 1)
         _el_depth(compiler.ui.get("elements", []))
         for _act in compiler.ui.get("actions", {}).values():
             for _st in _act["stmts"]:
-                _depth_check(_st, _act.get("line", 1))
+                _depth_check(_st)
         _scan_elements(compiler.ui.get("elements", []))
         for action in compiler.ui.get("actions", {}).values():
             for node in ir.walk(ir.Module(body=action["stmts"],
                                             )):
                 if isinstance(node, ir.Constant) and isinstance(node.value, str):
-                    _scan(node.value, action.get("line_offset", 0)
-                          + getattr(node, "lineno", 1))
+                    _scan(node.value,
+                          action.get("line_offset", 0)
+                          + getattr(node, "lineno", 1),
+                          getattr(node, "col_offset", 0) + 1)
         self.states = set(self.ui["states"])
         self.state_types = {}
         for name, value in self.ui["states"].items():
@@ -3358,10 +3775,14 @@ class JsGen:
                 t = "bool"
             elif isinstance(value, int):
                 if abs(value) > 2**53 - 1:
-                    raise OnyxError("ui state int is beyond the exact JS "
-                                    "integer range",
-                                    self.ui.get("state_lines", {}).get(
-                                        name, self.ui["line"]))
+                    raise _ui_error(
+                        "ui state int is beyond the exact JS integer "
+                        "range",
+                        self.ui.get("state_lines", {}).get(
+                            name, self.ui["line"]),
+                        self.ui.get("state_cols", {}).get(name, 1),
+                        "use a smaller int or a float state",
+                        "استعمل رقم أصغر أو حالة float")
                 t = "int"
             elif isinstance(value, float):
                 t = "float"
@@ -3398,20 +3819,34 @@ class JsGen:
                     "document", "state", "render", "name", "status",
                     "customElements", "locationbar", "menubar", "personalbar",
                     "scrollbars", "statusbar", "toolbar", "frameElement")):
-                raise OnyxError(f'"{name}" is a reserved name in ONYX',
-                                compiler.functions[name].node.lineno)
+                _node = compiler.functions[name].node
+                raise _ui_error(f'"{name}" is a reserved name in ONYX',
+                                _node.lineno,
+                                getattr(_node, "col_offset", 0) + 1)
             sig = compiler.functions[name]
             for pname, ptype, is_mut in sig.params:
                 if is_mut or ptype.startswith("list_"):
-                    raise OnyxError(f'function "{name}" uses lists, which ui '
-                                    f'code does not support in v0.1; keep list '
-                                    f'logic out of actions', sig.node.lineno)
+                    raise _ui_error(
+                        f'function "{name}" uses lists, which ui code '
+                        "does not support in v0.1; keep list logic out "
+                        "of actions", sig.node.lineno,
+                        getattr(sig.node, "col_offset", 0) + 1,
+                        "keep list logic out of ui actions/functions",
+                        "خلي منطق القوائم بره أكشنات الواجهة")
             if sig.ret and sig.ret.startswith("list_"):
-                raise OnyxError(f'function "{name}" returns a list, which ui '
-                                f'code does not support in v0.1', sig.node.lineno)
+                raise _ui_error(
+                    f'function "{name}" returns a list, which ui code '
+                    "does not support in v0.1", sig.node.lineno,
+                    getattr(sig.node, "col_offset", 0) + 1,
+                    "keep list logic out of ui actions/functions",
+                    "خلي منطق القوائم بره أكشنات الواجهة")
 
     def _err(self, node, offset, message):
-        return OnyxError(message, getattr(node, "lineno", 1) + offset)
+        # Node line/column are already original-file positions for ui
+        # actions and element expressions; offset is the legacy line
+        # shift for function bodies (0 there).
+        return _ui_error(message, getattr(node, "lineno", 1) + offset,
+                         getattr(node, "col_offset", 0) + 1)
 
     def _check_js_name(self, node, offset, name):
         if name in self.c.functions:
@@ -3931,7 +4366,7 @@ def generate_ui_html(compiler):
             if is_dynamic(expr):
                 counters["text"] += 1
                 el_id = f"onyx-text-{counters['text']}"
-                bound.append((el_id, js._gen_expr(expr, set(), el.get("line", 1) - 1)))
+                bound.append((el_id, js._gen_expr(expr, set(), 0)))
                 return f'<p id="{el_id}" style="{";".join(style)}"></p>'
             return (f'<p style="{";".join(style)}">'
                     f'{_html_escape(str(expr.value))}</p>')
@@ -3943,7 +4378,8 @@ def generate_ui_html(compiler):
             font = f' style="font-size:{props["size"]}px"' if "size" in props else ""
             return (f'<button id="{el_id}" class="onx-btn onx-btn-{style_class}"'
                     f'{font}>{_html_escape(str(el["expr"].value))}</button>')
-        raise OnyxError(f'unknown ui element "{kind}"', el["line"])
+        raise _ui_error(f'unknown ui element "{kind}"', el["line"],
+                        el.get("col", 1))
 
     if len(ui["elements"]) == 1 and ui["elements"][0]["kind"] in ("column", "row"):
         body_html = render_element(ui["elements"][0])

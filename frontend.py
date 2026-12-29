@@ -10,10 +10,17 @@ parser crashing or silently accepting them.
 
 Syntax errors carry line, column and a suggested fix (English/Arabic).
 """
+import sys
 import unicodedata
 
 MAX_DEPTH = 220
 MAX_INT_DIGITS = 4300
+# The recursive-descent parser uses ~16 Python frames per expression
+# nesting level, so the MAX_DEPTH guard needs a recursion limit well
+# above the default 1000 or deep input would die with RecursionError
+# (no line/column) before the guard can reject it explicitly.
+if sys.getrecursionlimit() < 12000:
+    sys.setrecursionlimit(12000)
 
 
 class FrontendSyntaxError(Exception):
@@ -266,13 +273,52 @@ class Token:
         return f"Token({self.kind}, {self.value!r}, {self.line}:{self.col})"
 
 
+# Other_ID_Start / Other_ID_Continue (Unicode Annex #31): CPython accepts
+# these in identifiers on top of XID, but they are not XID_Start /
+# XID_Continue, so ONYX rejects them explicitly instead of emitting a
+# name the Rust/JS backends were never promised to accept. ZWNJ/ZWJ are
+# likewise not XID_Continue (CPython rejects them in source too).
+_OTHER_ID_START = {"\u2118", "\u212e"}
+_OTHER_ID_CONTINUE = (
+    {"\u00b7", "\u0387", "\u19da", "\u200c", "\u200d"}
+    | {chr(c) for c in range(0x1369, 0x1372)})
+
+
+def _is_xid_start(ch):
+    # CPython's str.isidentifier() is XID plus the Other_ID exceptions
+    # above; removing those exceptions leaves XID_Start (plus "_").
+    return ch == "_" or (ch not in _OTHER_ID_START and ch.isidentifier())
+
+
+def _is_xid_continue(ch):
+    return ch == "_" or (ch not in _OTHER_ID_CONTINUE
+                         and ("x" + ch).isidentifier())
+
+
 def _is_name_start(ch):
-    return ch == "_" or ch.isalpha()
+    # Candidate name starts are deliberately a little wider than XID
+    # (e.g. Other_ID_Start) so the lexer can reject the whole name with
+    # a clear XID message instead of a bare "unexpected character".
+    return ch == "_" or ch.isalpha() or ch.isidentifier()
 
 
 def _is_name_char(ch):
-    return ch == "_" or ch.isalnum() or unicodedata.category(ch) in (
-        "Mn", "Mc", "Pc")
+    return (ch == "_" or ch.isalnum() or ch in _OTHER_ID_CONTINUE
+            or ch in _OTHER_ID_START
+            or unicodedata.category(ch) in ("Mn", "Mc", "Me", "Pc"))
+
+
+def _is_ascii_digit(ch):
+    return "0" <= ch <= "9"
+
+
+def _line_col_at(text, index, line, col):
+    """(line, col) of text[index], given (line, col) of text[0]."""
+    before = text[:index]
+    newlines = before.count("\n")
+    if not newlines:
+        return line, col + index
+    return line + newlines, index - before.rfind("\n")
 
 
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f",
@@ -280,7 +326,14 @@ _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f",
 
 
 def _decode_escapes(raw, line, col, bytes_mode=False):
-    """Python string escape semantics for the content between quotes."""
+    """Python string escape semantics for the content between quotes.
+
+    (line, col) is the position of raw[0] (just inside the quotes), so
+    escape errors point at the backslash in the original source even
+    inside a triple-quoted string spanning lines."""
+    def err_at(index, message, fix_en, fix_ar):
+        err_line, err_col = _line_col_at(raw, index, line, col)
+        return _syntax(message, err_line, err_col, fix_en, fix_ar)
     out = []
     i, n = 0, len(raw)
     while i < n:
@@ -307,7 +360,7 @@ def _decode_escapes(raw, line, col, bytes_mode=False):
             digits = raw[i + 2:i + 4]
             if len(digits) != 2 or any(c not in "0123456789abcdefABCDEF"
                                        for c in digits):
-                raise _syntax("invalid \\x escape in string", line, col + i,
+                raise err_at(i, "invalid \\x escape in string",
                               "write \\x followed by two hex digits, "
                               "e.g. \\x41",
                               "اكتب \\x وبعدها رقمين hex زي \\x41")
@@ -319,13 +372,12 @@ def _decode_escapes(raw, line, col, bytes_mode=False):
             digits = raw[i + 2:i + 2 + width]
             if len(digits) != width or any(
                     c not in "0123456789abcdefABCDEF" for c in digits):
-                raise _syntax(f"invalid \\{nxt} escape in string", line,
-                              col + i,
+                raise err_at(i, f"invalid \\{nxt} escape in string",
                               f"write \\{nxt} followed by {width} hex digits",
                               f"اكتب \\{nxt} وبعدها {width} أرقام hex")
             code = int(digits, 16)
             if code > 0x10FFFF:
-                raise _syntax("unicode escape out of range", line, col + i,
+                raise err_at(i, "unicode escape out of range",
                               "use a code point up to \\U0010ffff",
                               "استعمل نقطة ترميز لحد \\U0010ffff")
             out.append(chr(code))
@@ -333,14 +385,14 @@ def _decode_escapes(raw, line, col, bytes_mode=False):
             continue
         if nxt == "N" and not bytes_mode:
             if raw[i + 2:i + 3] != "{" or "}" not in raw[i + 3:]:
-                raise _syntax("invalid \\N escape in string", line, col + i,
+                raise err_at(i, "invalid \\N escape in string",
                               "write \\N{NAME}", "اكتب \\N{NAME}")
             end = raw.index("}", i + 3)
             try:
                 out.append(unicodedata.lookup(raw[i + 3:end]))
             except (KeyError, ValueError):
-                raise _syntax(f"unknown unicode name {raw[i+3:end]!r}",
-                              line, col + i, "check the character name",
+                raise err_at(i, f"unknown unicode name {raw[i+3:end]!r}",
+                             "check the character name",
                               "راجع اسم الحرف")
             i = end + 1
             continue
@@ -485,11 +537,45 @@ class Lexer:
         self.at_line_start = False
         return True
 
+    def _checked_name(self, word, start):
+        """Validate a raw name as XID and return its NFKC normal form.
+
+        CPython normalizes identifiers with NFKC, so ｘ and x (or ﬁ and
+        fi) are the same name; without normalizing here they would be
+        two different variables in the generated Rust/JS -- a silent
+        collision. The raw spelling must still be XID_Start followed by
+        XID_Continue: x² is rejected even though NFKC would turn it
+        into x2, exactly as CPython rejects it."""
+        for index, ch in enumerate(word):
+            ok = _is_xid_start(ch) if index == 0 else _is_xid_continue(ch)
+            if not ok:
+                kind = "XID_Start" if index == 0 else "XID_Continue"
+                self.error(
+                    f"invalid name {word!r}: {ch!r} is not {kind}",
+                    start + index,
+                    "rename it using letters, digits and _ "
+                    "(e.g. x2 instead of x²)",
+                    "غيّر الاسم لحروف وأرقام و_ (زي x2 بدل x²)")
+        normalized = unicodedata.normalize("NFKC", word)
+        if normalized != word and normalized in (
+                KEYWORDS | {"test", "requires", "ensures", "mut"}):
+            self.error(
+                f"invalid name {word!r}: it normalizes to the keyword "
+                f"{normalized!r}", start,
+                "rename it so it does not look like a keyword",
+                "غيّر الاسم عشان ما يبقاش شبه كلمة محجوزة")
+        if not normalized or not _is_xid_start(normalized[0]) or any(
+                not _is_xid_continue(c) for c in normalized[1:]):
+            self.error(f"invalid name {word!r}", start,
+                       "rename it using letters, digits and _",
+                       "غيّر الاسم لحروف وأرقام و_")
+        return normalized
+
     def _token(self):
         ch = self.src[self.i]
         start = self.i
         if _is_name_start(ch):
-            j = self.i
+            j = self.i + 1
             while j < self.n and _is_name_char(self.src[j]):
                 j += 1
             word = self.src[self.i:j]
@@ -499,13 +585,26 @@ class Lexer:
                 self._string(word.lower(), start)
                 return
             self.i = j
-            self.emit("NAME", word, start)
+            self.emit("NAME", self._checked_name(word, start), start)
             self.pending_newline = True
             return
-        if ch.isdigit() or (ch == "." and self.src[self.i + 1:self.i + 2].isdigit()):
+        if _is_ascii_digit(ch) or (ch == "." and _is_ascii_digit(
+                self.src[self.i + 1:self.i + 2] or " ")):
             self._number(start)
             self.pending_newline = True
             return
+        if unicodedata.category(ch).startswith("N") or (
+                ch == "." and unicodedata.category(
+                    self.src[self.i + 1:self.i + 2] or " ").startswith("N")):
+            # ², ①, Arabic-Indic digits (١٢٣) and friends: CPython
+            # rejects them in numeric literals, so ONYX does too --
+            # explicitly, never by crashing in int()/float().
+            bad_pos = start + 1 if ch == "." else start
+            self.error(
+                f"invalid number character {self.src[bad_pos]!r}: "
+                "numeric literals use ASCII digits only", bad_pos,
+                "write the number with ASCII digits 0-9, e.g. 123",
+                "اكتب الرقم بأرقام إنجليزية 0-9 زي 123")
         if ch in ("'", '"'):
             self._string("", start)
             self.pending_newline = True
@@ -548,9 +647,14 @@ class Lexer:
             while j < n and (src[j] in digits or src[j] == "_"):
                 j += 1
             body = src[body_start:j]
-            if not body or body.endswith("_") or "__" in body:
+            # One "_" may follow the 0x/0o/0b prefix (0x_1), never two
+            # (0x__1): after consuming the optional single underscore
+            # the body must start with a digit.
+            if not body or body.startswith("_") or body.endswith("_") \
+                    or "__" in body:
                 bad()
-            if j < n and (_is_name_char(src[j]) or src[j] == "."):
+            if j < n and (_is_name_char(src[j]) or src[j] == "."
+                          or unicodedata.category(src[j]).startswith("N")):
                 bad()
             self.i = j
             if len(body.replace("_", "")) > MAX_INT_DIGITS:
@@ -561,7 +665,7 @@ class Lexer:
             return
         j = i
         is_float = False
-        while j < n and (src[j].isdigit() or src[j] == "_"):
+        while j < n and (_is_ascii_digit(src[j]) or src[j] == "_"):
             j += 1
         int_part = src[i:j]
         if src[j:j + 1] == "." and src[j + 1:j + 2] != ".":
@@ -570,22 +674,29 @@ class Lexer:
             # matching CPython tokenizing.
             is_float = True
             j += 1
-            while j < n and (src[j].isdigit() or src[j] == "_"):
+            while j < n and (_is_ascii_digit(src[j]) or src[j] == "_"):
                 j += 1
         if src[j:j + 1] in ("e","E") and j > i:
             k = j + 1
             if src[k:k + 1] in ("+","-"):
                 k += 1
-            if src[k:k + 1].isdigit():
+            if _is_ascii_digit(src[k:k + 1] or " "):
                 is_float = True
                 j = k
-                while j < n and (src[j].isdigit() or src[j] == "_"):
+                while j < n and (_is_ascii_digit(src[j]) or src[j] == "_"):
                     j += 1
             elif is_float:
                 bad()
         text = src[i:j]
+        if "__" in text or text.endswith("_") or "._" in text or \
+                "_." in text or "_e" in text.lower() or "e_" in text.lower():
+            bad()
         if j < n and src[j] in "jJ":
             # Complex literal: parse it so the checker rejects it by name.
+            if j + 1 < n and (_is_name_char(src[j + 1])
+                              or unicodedata.category(
+                                  src[j + 1]).startswith("N")):
+                bad()
             self.i = j + 1
             try:
                 value = complex(text.replace("_", "") + "j")
@@ -593,14 +704,17 @@ class Lexer:
                 bad()
             self.emit("NUMBER", value, start)
             return
-        if j < n and _is_name_char(src[j]):
+        if j < n and (_is_name_char(src[j])
+                      or unicodedata.category(src[j]).startswith("N")):
             bad()
-        if "__" in text or text.endswith("_") or "._" in text or \
-                "_." in text or "_e" in text.lower() or "e_" in text.lower():
-            bad()
-        if len(int_part) > 1 and int_part.startswith("0") and \
-                int_part[1].isdigit():
-            bad("leading zeros are not allowed in numbers")
+        if not is_float:
+            # Integer literals: a leading zero may only be followed by
+            # more zeros (0, 00, 0_0 are fine; 01 and 0_1 are not),
+            # matching CPython. Floats/complex allow 01.0 / 01j.
+            digits_only = int_part.replace("_", "")
+            if len(digits_only) > 1 and digits_only.startswith("0") and \
+                    any(c != "0" for c in digits_only):
+                bad("leading zeros are not allowed in integer literals")
         self.i = j
         clean = text.replace("_", "")
         if is_float:
@@ -652,9 +766,11 @@ class Lexer:
         if newlines:
             self.line += newlines
             self.line_start = src.rindex("\n", start, self.i) + 1
+        # Column of raw_content[0] in the source: after prefix + quotes.
+        content_col = start_col + len(prefix) + (3 if triple else 1)
         if "f" in prefix:
             node = _parse_fstring(raw_content, raw_mode, start_line,
-                                  start_col)
+                                  content_col, node_col=start_col)
             self.emit("STRING", node, start, line=start_line, col=start_col)
             return
         if raw_mode:
@@ -662,7 +778,7 @@ class Lexer:
             if "b" in prefix:
                 value = _bytes_value(value, start_line, start_col)
         else:
-            value = _decode_escapes(raw_content, start_line, start_col,
+            value = _decode_escapes(raw_content, start_line, content_col,
                                     bytes_mode="b" in prefix)
         self.emit("STRING", value, start, line=start_line, col=start_col)
 
@@ -677,9 +793,14 @@ def _bytes_value(text, line, col):
 
 
 def _fstring_field_end(text, i, line, col):
-    """Index just past the } closing the field opened before i."""
+    """Index of the } closing the field opened just before i.
+
+    (line, col) is the position of text[0] in the original source, so
+    errors point at the real line/column even in a triple-quoted
+    f-string spanning lines."""
     depth = 1
     n = len(text)
+    open_index = i - 1
     while i < n:
         ch = text[i]
         if ch in ("'", '"'):
@@ -705,17 +826,19 @@ def _fstring_field_end(text, i, line, col):
             depth -= 1
             if depth == 0:
                 if ch != "}":
-                    raise _syntax("f-string: expecting '}'", line, col + i,
-                                  "close the {expr} field with }",
+                    err_line, err_col = _line_col_at(text, i, line, col)
+                    raise _syntax("f-string: expecting '}'", err_line,
+                                  err_col, "close the {expr} field with }",
                                   "اقفل حقل {expr} بـ}")
                 return i
         i += 1
-    raise _syntax("f-string: expecting '}'", line, col,
+    err_line, err_col = _line_col_at(text, open_index, line, col)
+    raise _syntax("f-string: expecting '}'", err_line, err_col,
                   "close the {expr} field with }", "اقفل حقل {expr} بـ}")
 
 
 def _split_fstring_field(inner):
-    """Split {expr!conv:spec} at top level -> (expr, conversion, spec)."""
+    """Split {expr!conv:spec} -> (expr, conversion, spec, spec_index)."""
     depth = 0
     i, n = 0, len(inner)
     while i < n:
@@ -740,74 +863,135 @@ def _split_fstring_field(inner):
         elif ch in ")]}":
             depth -= 1
         elif depth == 0 and ch == ":":
-            return inner[:i], -1, inner[i + 1:]
+            return inner[:i], -1, inner[i + 1:], i + 1
         elif depth == 0 and ch == "!" and inner[i + 1:i + 2] in ("r","s","a") and \
                 inner[i + 2:i + 3] in (":", ""):
-            spec = inner[i + 3:] if inner[i + 2:i + 3] == ":" else None
-            return inner[:i], ord(inner[i + 1]), spec
+            if inner[i + 2:i + 3] == ":":
+                return inner[:i], ord(inner[i + 1]), inner[i + 3:], i + 3
+            return inner[:i], ord(inner[i + 1]), None, None
         elif depth == 0 and ch == "=" and \
                 inner[i + 1:i + 2] not in ("=", "<", ">", "!") and \
                 inner[i - 1:i] not in ("=", "<", ">", "!"):
             # Debug spec f"{x=}": mark as a format spec so it is rejected
             # explicitly downstream like other format specs.
-            return inner[:i], -1, "=" + inner[i + 1:]
+            return inner[:i], -1, "=" + inner[i + 1:], i
         i += 1
-    return inner, -1, None
+    return inner, -1, None, None
 
 
-def _parse_fstring(content, raw_mode, line, col, is_spec=False):
+_FSTRING_DEPTH = [0]
+
+
+def _parse_fstring(content, raw_mode, line, col, is_spec=False,
+                   node_col=None):
+    _FSTRING_DEPTH[0] += 1
+    try:
+        if _FSTRING_DEPTH[0] > 100:
+            raise _syntax("f-string is nested too deeply", line, col,
+                          "split it into smaller steps with variables",
+                          "قسّمها لخطوات أصغر بمتغيرات")
+        return _parse_fstring_inner(content, raw_mode, line, col,
+                                    is_spec, node_col)
+    finally:
+        _FSTRING_DEPTH[0] -= 1
+
+
+def _parse_fstring_inner(content, raw_mode, line, col, is_spec=False,
+                         node_col=None):
+    """Parse f-string content; (line, col) is content[0] in the source.
+
+    node_col is the column of the whole literal (prefix/quote), used for
+    the JoinedStr node's own position."""
+    if node_col is None:
+        node_col = col
     parts = []
-    literal = []
+    literal = []       # literal characters ({{ and }} already folded)
+    literal_pos = []   # content index each literal character came from
     i, n = 0, len(content)
 
     def flush():
         if literal:
             text = "".join(literal)
-            value = text if raw_mode else _decode_escapes(text, line, col)
+            if raw_mode:
+                value = text
+            else:
+                try:
+                    # col=0 makes a decode error's column the index into
+                    # text, which literal_pos maps back to the source.
+                    value = _decode_escapes(text, line, 0)
+                except FrontendSyntaxError as e:
+                    index = literal_pos[min(e.col, len(literal_pos) - 1)]
+                    err_line, err_col = _line_col_at(content, index,
+                                                     line, col)
+                    raise _syntax(e.message, err_line, err_col,
+                                  e.fix_en, e.fix_ar)
             if value:
-                parts.append(Constant(value=value, lineno=line,
-                                      col_offset=col - 1))
+                first_line, first_col = _line_col_at(
+                    content, literal_pos[0], line, col)
+                parts.append(Constant(value=value, lineno=first_line,
+                                      col_offset=first_col - 1))
             literal.clear()
+            literal_pos.clear()
 
     while i < n:
         ch = content[i]
         if ch == "{":
             if content[i + 1:i + 2] == "{":
                 literal.append("{")
+                literal_pos.append(i)
                 i += 2
                 continue
             end = _fstring_field_end(content, i + 1, line, col)
             inner = content[i + 1:end]
             flush()
-            expr_src, conversion, spec = _split_fstring_field(inner)
+            expr_src, conversion, spec, spec_index = \
+                _split_fstring_field(inner)
             if not expr_src.strip():
-                raise _syntax("f-string: empty expression", line, col + i,
-                              "put an expression inside { }",
+                err_line, err_col = _line_col_at(content, i, line, col)
+                raise _syntax("f-string: empty expression", err_line,
+                              err_col, "put an expression inside { }",
                               "حط تعبير جوه { }")
-            expr = parse_expression(expr_src.strip(), line_offset=line - 1)
+            leading = len(expr_src) - len(expr_src.lstrip())
+            expr_line, expr_col = _line_col_at(
+                content, i + 1 + leading, line, col)
+            expr = parse_expression(expr_src.strip(),
+                                    line_offset=expr_line - 1,
+                                    col_offset=expr_col - 1)
             format_spec = None
             if spec is not None:
-                format_spec = _parse_fstring(spec, raw_mode, line, col,
-                                             is_spec=True)
+                spec_line, spec_col = _line_col_at(
+                    content, i + 1 + spec_index, line, col)
+                format_spec = _parse_fstring(spec, raw_mode, spec_line,
+                                             spec_col, is_spec=True)
+            field_line, field_col = _line_col_at(content, i, line, col)
             parts.append(FormattedValue(value=expr, conversion=conversion,
                                         format_spec=format_spec,
-                                        lineno=line, col_offset=col - 1))
+                                        lineno=field_line,
+                                        col_offset=field_col - 1))
             i = end + 1
             continue
         if ch == "}":
             if content[i + 1:i + 2] == "}":
                 literal.append("}")
+                literal_pos.append(i)
                 i += 2
                 continue
-            raise _syntax("f-string: single '}' is not allowed", line,
-                          col + i, "write }} for a literal }",
+            err_line, err_col = _line_col_at(content, i, line, col)
+            raise _syntax("f-string: single '}' is not allowed", err_line,
+                          err_col, "write }} for a literal }",
                           "اكتب }} لو عايز } حرفية")
         literal.append(ch)
+        literal_pos.append(i)
         i += 1
     flush()
     if is_spec and parts and isinstance(parts[-1], FormattedValue):
-        parts.append(Constant(value="", lineno=line, col_offset=col - 1))
-    return JoinedStr(values=parts, lineno=line, col_offset=col - 1)
+        parts.append(Constant(value="", lineno=line,
+                              col_offset=node_col - 1))
+    if not parts:
+        # f"" is the empty string, not a broken literal.
+        parts.append(Constant(value="", lineno=line,
+                              col_offset=node_col - 1))
+    return JoinedStr(values=parts, lineno=line, col_offset=node_col - 1)
 
 
 # ---------------------------------------------------------------------------
@@ -831,13 +1015,24 @@ def _set_store(node, ctx=None):
 
 
 class Parser:
-    def __init__(self, source, onyx_syntax=True, line_offset=0):
+    def __init__(self, source, onyx_syntax=True, line_offset=0,
+                 col_offset=0):
         self.source = source
         self.onyx_syntax = onyx_syntax
         self.line_offset = line_offset
-        self.tokens = Lexer(source).tokenize()
+        # col_offset shifts columns on the first line only: it maps a
+        # sub-source (an f-string field, a ui text expression) back to
+        # its column in the original file.
+        self.col_offset = col_offset
+        try:
+            self.tokens = Lexer(source).tokenize()
+        except FrontendSyntaxError as e:
+            raise _syntax(e.message, e.line + line_offset,
+                          e.col + (col_offset if e.line == 1 else 0),
+                          e.fix_en, e.fix_ar)
         self.pos = 0
         self.depth = 0
+        self.block_depth = 0
         self.test_names = []   # [(name, line)] in order
 
     # -- token helpers ------------------------------------------------------
@@ -862,7 +1057,8 @@ class Parser:
     def error(self, message, tok=None, fix_en="check the syntax near here",
               fix_ar="راجع الصياغة قرب الموضع ده"):
         tok = tok or self.peek()
-        raise _syntax(message, tok.line + self.line_offset, tok.col,
+        raise _syntax(message, tok.line + self.line_offset,
+                      tok.col + (self.col_offset if tok.line == 1 else 0),
                       fix_en, fix_ar)
 
     def expect_op(self, op, fix_en=None, fix_ar=None):
@@ -905,7 +1101,8 @@ class Parser:
 
     def _node(self, cls, tok, **kw):
         return cls(lineno=tok.line + self.line_offset,
-                   col_offset=tok.col - 1, **kw)
+                   col_offset=tok.col - 1 + (
+                       self.col_offset if tok.line == 1 else 0), **kw)
 
     def _enter(self, tok):
         self.depth += 1
@@ -937,12 +1134,20 @@ class Parser:
                            "four spaces",
                            "اعمل مسافة بادئة للبلوك تحت السطر ده")
             self.advance()
-            body = []
-            while self.peek().kind not in ("DEDENT", "END"):
-                if self.peek().kind == "NEWLINE":
-                    self.advance()
-                    continue
-                body.extend(self.parse_statement())
+            self.block_depth += 1
+            if self.block_depth > MAX_DEPTH:
+                self.error("blocks are nested too deeply", header_tok,
+                           "split it into functions",
+                           "قسّمها لدوال")
+            try:
+                body = []
+                while self.peek().kind not in ("DEDENT", "END"):
+                    if self.peek().kind == "NEWLINE":
+                        self.advance()
+                        continue
+                    body.extend(self.parse_statement())
+            finally:
+                self.block_depth -= 1
             if self.peek().kind == "DEDENT":
                 self.advance()
             if not body:
@@ -1021,17 +1226,28 @@ class Parser:
                           "انقل الاختبار لأعلى مستوى من غير مسافة بادئة")
         self.advance()  # test
         name_tok = self.peek()
+        raw_name = self.source[name_tok.start:name_tok.end] \
+            if name_tok.kind == "STRING" else ""
         if name_tok.kind != "STRING" or not isinstance(name_tok.value, str) \
-                or self.source[name_tok.start:name_tok.start + 1] != '"':
+                or not raw_name.startswith('"') \
+                or raw_name.startswith('"""'):
+            # Plain double quotes only: test 'name':, test f"name": and
+            # test """name""": are all rejected explicitly.
             self.error('test syntax is:  test "name":   '
-                       "(name in double quotes)", tok,
+                       "(name in double quotes)", name_tok,
                        'write test "name": with the name in double quotes',
                        'اكتب test "الاسم": والاسم بين علامتي تنصيص')
         self.advance()
         name = name_tok.value
+        if any(0xD800 <= ord(c) <= 0xDFFF for c in name):
+            raise _syntax("lone surrogate in test name is not supported",
+                          name_tok.line + self.line_offset, name_tok.col,
+                          "remove the surrogate escape (\\ud800-\\udfff) "
+                          "from the test name",
+                          "شيل هروب الـsurrogate من اسم الاختبار")
         if any(n == name for n, _ in self.test_names):
             raise _syntax(f'duplicate test name "{name}"',
-                          tok.line + self.line_offset, tok.col,
+                          name_tok.line + self.line_offset, name_tok.col,
                           "give each test a different name",
                           "ادّي كل اختبار اسم مختلف")
         self.expect_op(":", 'add : after the test name',
@@ -1923,8 +2139,8 @@ class Parser:
                 for p in parts):
             return self._node(Constant, first_tok,
                               value="".join(p.value for p in parts))
-        if all(isinstance(p, Constant) and isinstance(p.value, bytes)
-               for p in parts):
+        if parts and all(isinstance(p, Constant)
+                         and isinstance(p.value, bytes) for p in parts):
             return self._node(Constant, first_tok,
                               value=b"".join(p.value for p in parts))
         if any(isinstance(p, Constant) and isinstance(p.value, bytes)
@@ -2056,8 +2272,9 @@ def parse_module(source, onyx_syntax=True):
     return parser.parse_module(), parser.test_names
 
 
-def parse_expression(source, line_offset=0):
-    parser = Parser(source, onyx_syntax=False, line_offset=line_offset)
+def parse_expression(source, line_offset=0, col_offset=0):
+    parser = Parser(source, onyx_syntax=False, line_offset=line_offset,
+                    col_offset=col_offset)
     expr = parser.parse_expression()
     if parser.peek().kind not in ("NEWLINE", "END"):
         parser.error(f"unexpected {parser._describe(parser.peek())} "
@@ -2070,9 +2287,14 @@ def parse_statements(source, line_offset=0):
     return parser.parse_module().body
 
 
-def literal_value(source):
-    """Value of a plain literal (UI state/props), or raise syntax error."""
-    expr = parse_expression(source.strip())
+def literal_value(source, line_offset=0, col_offset=0):
+    """Value of a plain literal (UI state/props), or raise syntax error.
+
+    line_offset/col_offset map errors back to the literal's position in
+    the original file (ui state/props)."""
+    leading = len(source) - len(source.lstrip())
+    expr = parse_expression(source.strip(), line_offset=line_offset,
+                            col_offset=col_offset + leading)
     if isinstance(expr, Constant) and isinstance(
             expr.value, (int, float, bool, str)):
         return expr.value
@@ -2082,6 +2304,7 @@ def literal_value(source):
                 expr.operand.value, bool):
         value = expr.operand.value
         return -value if isinstance(expr.op, USub) else value
-    raise _syntax("not a plain literal", 1, 1,
+    raise _syntax("not a plain literal", line_offset + 1,
+                  col_offset + leading + 1,
                   "write a number, True/False or a quoted string",
                   "اكتب رقم أو True/False أو نص بين علامات تنصيص")

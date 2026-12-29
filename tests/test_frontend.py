@@ -185,6 +185,197 @@ class SyntaxErrorTest(unittest.TestCase):
         self.assert_syntax("x = 0123\n", 1, "column 5")
 
 
+class Milestone1ReviewBreaksTest(unittest.TestCase):
+    """Permanent cases for the milestone-1 independent-review breaks."""
+
+    def assert_rejected(self, src, line, col):
+        with self.assertRaises(onyx.OnyxError) as ctx:
+            compiler = onyx.Compiler(src)
+            compiler.generate()
+            if compiler.ui is not None:
+                onyx.generate_ui_html(compiler)
+        message = str(ctx.exception)
+        self.assertIn(f"line {line}:", message)
+        self.assertIn(f"(column {col})", message)
+        self.assertIn("fix:", message)
+        self.assertIn("إصلاح:", message)
+        return message
+
+    def test_unicode_digit_literals_rejected_not_crash(self):
+        # Non-Nd digits (², ①) used to crash with ValueError; Arabic
+        # Nd digits were silently accepted. CPython rejects all of
+        # these in numeric literals, so ONYX rejects them explicitly.
+        for src, col in (("x = ²\n", 5), ("x = ①\n", 5),
+                         ("x = ١٢٣\n", 5), ("x = 1٣\n", 5),
+                         ("x = .٥\n", 6), ("x = 1e٣\n", 5),
+                         ("x = 1²\n", 5)):
+            with self.subTest(src=src):
+                self.assert_rejected(src, 1, col)
+
+    def test_number_underscore_and_leading_zero_rules(self):
+        for src in ("x = 0x__1\n", "x = 0b__1\n", "x = 0o__1\n",
+                    "x = 0_1\n", "x = 01\n"):
+            with self.subTest(src=src):
+                self.assert_rejected(src, 1, 5)
+        for src in ("x = 0_0\nprint(x)\n", "x = 0x_1\nprint(x)\n",
+                    "x = 01.0\nprint(x)\n", "x = 1_000\nprint(x)\n"):
+            with self.subTest(src=src):
+                onyx.Compiler(src).generate()  # CPython accepts these
+
+    def test_nfkc_names_collide_like_cpython(self):
+        rust = onyx.Compiler("ｘ = 1\nx = 2\nprint(ｘ)\n").generate()
+        self.assertIn("let mut x: i64 = 1", rust)
+        self.assertNotIn("ｘ", rust)
+        rust = onyx.Compiler("ﬁ = 1\nprint(fi)\n").generate()
+        self.assertIn("let mut fi: i64 = 1", rust)
+        self.assertNotIn("ﬁ", rust)
+        # A name that only looks like a keyword after NFKC is rejected
+        # explicitly, never silently turned into the keyword.
+        self.assert_rejected("ｄｅｆ = 1\n", 1, 1)
+
+    def test_non_xid_names_rejected_before_rustc(self):
+        self.assert_rejected("x² = 5\nprint(x²)\n", 1, 2)
+        self.assert_rejected("x·y = 5\n", 1, 2)
+        self.assert_rejected("℘ = 5\n", 1, 1)
+        # Arabic names and Arabic-Indic digits inside a name are XID.
+        onyx.Compiler("عدد = 5\nprint(عدد)\n").generate()
+        onyx.Compiler("x٣ = 5\nprint(x٣)\n").generate()
+
+    def test_test_name_surrogate_and_triple_rejected(self):
+        self.assert_rejected(
+            'test "\\ud800":\n    assert True\nprint(1)\n', 1, 6)
+        self.assert_rejected(
+            'test """name""":\n    assert True\nprint(1)\n', 1, 6)
+        self.assert_rejected(
+            "test 'name':\n    assert True\nprint(1)\n", 1, 6)
+        self.assert_rejected(
+            'test f"name":\n    assert True\nprint(1)\n', 1, 6)
+
+    def test_empty_fstring_is_empty_string(self):
+        for src in ('print(f"")\n', "print(f'')\n",
+                    'x = f""\nprint(len(x))\n',
+                    'print(f"" "a")\n'):
+            with self.subTest(src=src):
+                onyx.Compiler(src).generate()
+        tree, _tests = fe.parse_module('x = f""\n')
+        joined = tree.body[0].value
+        self.assertEqual([p.value for p in joined.values], [""])
+        html = onyx.generate_ui_html(onyx.Compiler(
+            'ui App:\n    column:\n        text f""\n'))
+        self.assertIn("<p", html)
+
+    def test_ui_triple_string_in_action_preserved_exactly(self):
+        src = ("ui App:\n"
+               '    state msg = ""\n'
+               "    column:\n"
+               "        text msg\n"
+               '        button "Go" on_click=go\n'
+               "    action go:\n"
+               '        msg = """\n'
+               "        hello\n"
+               "          world\n"
+               "\n"
+               '        end"""\n')
+        html = onyx.generate_ui_html(onyx.Compiler(src))
+        self.assertIn(
+            r'"\n        hello\n          world\n\n        end"', html)
+
+    def test_ui_triple_string_content_at_column_zero(self):
+        src = ("ui App:\n"
+               '    state msg = ""\n'
+               "    column:\n"
+               "        text msg\n"
+               '        button "Go" on_click=go\n'
+               "    action go:\n"
+               '        msg = """\n'
+               "hello\n"
+               '"""\n')
+        html = onyx.generate_ui_html(onyx.Compiler(src))
+        self.assertIn(r'"\nhello\n"', html)
+
+    def test_ui_action_error_line_after_blank_lines(self):
+        src = ("ui App:\n"
+               "    state count = 0\n"
+               "    column:\n"
+               "        text count\n"
+               '        button "Go" on_click=go\n'
+               "    action go:\n"
+               "        count = 1\n"
+               "\n"
+               "\n"
+               '        count = "x" + \n')
+        self.assert_rejected(src, 10, 23)
+
+    def test_ui_action_bracket_and_comment_continuation(self):
+        src = ("ui App:\n"
+               "    state count = 0\n"
+               "    column:\n"
+               "        text count\n"
+               '        button "Go" on_click=go\n'
+               "    action go:\n"
+               "# a comment at column zero\n"
+               "        count = (1 +\n"
+               "2)\n")
+        html = onyx.generate_ui_html(onyx.Compiler(src))
+        self.assertIn("state.count = __onyxCheckInt((1 + 2), 8)", html)
+
+    def test_ui_window_duplicate_and_unquoted_rejected(self):
+        self.assert_rejected(
+            'ui App:\n    window title="A"\n    window title="B"\n'
+            '    column:\n        text "hi"\n', 3, 5)
+        self.assert_rejected(
+            "ui App:\n    window title=Hello\n"
+            '    column:\n        text "hi"\n', 2, 18)
+        self.assert_rejected(
+            "ui App:\n    window title=123\n"
+            '    column:\n        text "hi"\n', 2, 18)
+
+    def test_ui_errors_carry_column_and_fix(self):
+        # Unknown element: column of the element keyword.
+        self.assert_rejected(
+            'ui App:\n    column:\n        text "hi"\n'
+            '        slider "x"\n', 4, 9)
+        # Bad prop value: column of the value, not the line start.
+        self.assert_rejected(
+            'ui App:\n    column padding=999:\n        text "hi"\n',
+            2, 20)
+        # Unknown prop: column of the key.
+        self.assert_rejected(
+            'ui App:\n    column colour=red:\n        text "hi"\n',
+            2, 12)
+        # Arabic digits in a ui prop are not an int literal.
+        self.assert_rejected(
+            'ui App:\n    column padding=١٢:\n        text "hi"\n',
+            2, 20)
+        # State literal: column of the literal.
+        self.assert_rejected(
+            'ui App:\n    state count = 0x__1\n'
+            '    column:\n        text "hi"\n', 2, 19)
+        # Text f-string: column inside the string in the file.
+        self.assert_rejected(
+            'ui App:\n    column:\n        text f"{count +}" size=20\n',
+            3, 24)
+        # Undefined name in text: its real line/column, never line 1.
+        self.assert_rejected(
+            'ui App:\n    column:\n        text f"{nope}"\n', 3, 17)
+
+    def test_ui_depth_errors_carry_real_line(self):
+        deep_action = (
+            "ui App:\n    state count = 0\n    column:\n"
+            "        text count\n"
+            '        button "Go" on_click=go\n'
+            "    action go:\n"
+            "        count = " + "(" * 300 + "1" + ")" * 300 + "\n")
+        message = self.assert_rejected(deep_action, 7, 237)
+        self.assertIn("nested too deeply", message)
+        lines = ["ui App:"]
+        for i in range(105):
+            lines.append("    " * (i + 1) + "column:")
+        lines.append("    " * 106 + 'text "hi"')
+        message = self.assert_rejected("\n".join(lines) + "\n", 103, 409)
+        self.assertIn("nested too deeply", message)
+
+
 class NoPythonAstTest(unittest.TestCase):
     def test_compiler_does_not_import_ast(self):
         code = ("import sys; sys.path.insert(0, %r); import onyx; "

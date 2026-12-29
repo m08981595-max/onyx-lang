@@ -25,12 +25,21 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 import onyx  # noqa: E402
 import differential  # noqa: E402
 
-_CHARS = list("abcxyz01_ \t\n()[]{}:;,.=+-*/%<>!&|^~'\"#@$\\")
+# The trailing characters/tokens are the milestone-1 review breaks
+# (Unicode digits, non-XID names, NFKC lookalikes, empty f-strings,
+# triple-quoted test names, unquoted window titles, bad underscores,
+# surrogate escapes, triple-quoted strings in actions): mutated inputs
+# containing them must be accepted or explicitly rejected, never crash.
+_CHARS = (list("abcxyz01_ \t\n()[]{}:;,.=+-*/%<>!&|^~'\"#@$\\")
+          + list("²①١٢٣·℘ｘﬁµª"))
 _TOKENS = ["def ", "if ", "else:", "return ", "requires ", "ensures ",
            "test \"t\":", "mut ", "ui App:", "column:", "print(", "for ",
            "while ", "lambda ", "import ", "class ", "try:", "f\"{x}\"",
            "list[int]", "-> int:", " and ", " or ", " not ", " in ",
-           "**", "//", "==", ":=", "...", "'''", '"""', "\\n", "مرحبا"]
+           "**", "//", "==", ":=", "...", "'''", '"""', "\\n", "مرحبا",
+           'f""', "f''", 'test """t""":', 'test "\\ud800":',
+           "window title=Hello", 'window title="A"', "0x__1", "0_1",
+           "x²", "ｘ", "١٢٣", 'msg = """\nhello\n"""']
 
 
 def _seeds():
