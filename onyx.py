@@ -2254,12 +2254,18 @@ fn __onyx_lower(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     chars.iter().enumerate().map(|(i, &c)| {
         if c == '\\u{3a3}' {
+            let ignorable = |x: &char| matches!(*x,
+                '\\u{27}' | '\\u{2019}' | '\\u{b7}' | '\\u{387}' | ':'
+                | '\\u{300}'..='\\u{36f}' | '\\u{483}'..='\\u{489}'
+                | '\\u{591}'..='\\u{5bd}' | '\\u{610}'..='\\u{61a}'
+                | '\\u{64b}'..='\\u{65f}' | '\\u{20d0}'..='\\u{20f0}'
+                | '\\u{fe20}'..='\\u{fe2f}');
             let prev_cased = chars[..i].iter().rev()
-                .find(|x| x.is_alphabetic())
+                .find(|x| !ignorable(x))
                 .map(|x| __onyx_cased(*x))
                 .unwrap_or(false);
             let next_cased = chars[i + 1..].iter()
-                .find(|x| x.is_alphabetic())
+                .find(|x| !ignorable(x))
                 .map(|x| __onyx_cased(*x))
                 .unwrap_or(false);
             return if prev_cased && !next_cased {
@@ -3326,6 +3332,14 @@ class JsGen:
                 for v in obj:
                     _scan(v)
         _scan(compiler.ui)
+        def _scan_elements(elements):
+            for el in elements:
+                if "expr" in el:
+                    for node in ast.walk(el["expr"]):
+                        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                            _scan(node.value)
+                _scan_elements(el.get("children", []))
+        _scan_elements(compiler.ui.get("elements", []))
         for action in compiler.ui.get("actions", {}).values():
             for node in ast.walk(ast.Module(body=action["stmts"],
                                             type_ignores=[])):
@@ -3726,6 +3740,13 @@ class JsGen:
             elif isinstance(node.op, ast.Mod):
                 code = f"__onyxMod({lc}, {rc}, {line})"
             elif isinstance(node.op, ast.Pow):
+                if lt == "int" and rt == "int" and not (
+                        isinstance(node.right, ast.Constant)
+                        and isinstance(node.right.value, int)
+                        and node.right.value >= 0):
+                    raise self._err(node, offset, "int ** int needs a "
+                                    "non-negative constant exponent in v0.1; "
+                                    "use float(base) ** exp")
                 code = f"__onyxPow({lc}, {rc}, {line})"
             else:
                 sym = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*"}.get(type(node.op))
@@ -4235,6 +4256,9 @@ def main(argv):
         return 1
     except FileNotFoundError:
         print(f"error: file not found: {path}", file=sys.stderr)
+        return 1
+    except (UnicodeDecodeError, IsADirectoryError, PermissionError) as e:
+        print(f"error: cannot read {path}: {e}", file=sys.stderr)
         return 1
     return 2
 
