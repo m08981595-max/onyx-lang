@@ -220,6 +220,11 @@ CASES += [
     ("print_builtin_words", "print(\"test hello\")\nprint(\"built ok\")\nprint(\"all done\")\n"),
     ("reject_call_before_def", "print(f(1))\ndef f(n: int) -> int:\n    return n + 1\n"),
     ("parse_arabic_digits", "print(int(\"١٢٣\"))\n"),
+    ("reject_mut_nested_mut", "def bump(mut xs: list[int]) -> int:\n    xs.append(9)\n    return len(xs)\ndef outer(mut a: list[int], n: int) -> int:\n    return len(a) * 10 + n\nxs = [1, 2]\nprint(outer(xs, bump(xs)))\n"),
+    ("float_floordiv_inf_divisor", "print(-2.0 // float('inf'))\nprint(2.0 // float('-inf'))\nprint(-2.0 % float('inf'))\n"),
+    ("float_mod_zero_sign", "print(1.0 % -1.0)\nprint(-1.0 % 1.0)\nprint(4.5 % -1.5)\n"),
+    ("float_floordiv_precision", "print(1.0 // 1e-10)\nprint(123456789.0 // 0.001)\n"),
+    ("reject_loop_shadow", "x = 1\nfor x in [7, 8]:\n    print(x)\nprint(x)\n"),
     ("reject_return_list_alias", "def f(xs: list[int]) -> list[int]:\n    return xs\nxs = [1]\nys = f(xs)\nys.append(2)\nprint(len(xs))\n"),
 ]
 

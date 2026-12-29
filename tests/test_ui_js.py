@@ -153,15 +153,15 @@ class TestUiJsSemantics(unittest.TestCase):
             "        text f\"{value}\"\n"
             "        button \"احسب\" on_click=go\n"
             "    action go:\n"
-            "        value = float('inf') // 2.0\n"
+            "        value = 1.0 ** float('nan')\n"
         )
         rc, out, err = run_js(
             source,
             "el('onyx-button-1')._click();\n"
             "console.log(el('onyx-text-1').textContent);")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out, "nan\n")
-        source = source.replace("float('inf') // 2.0", "(-1.0) ** 0.5")
+        self.assertEqual(out, "1.0\n")
+        source = source.replace("1.0 ** float('nan')", "(-1.0) ** 0.5")
         rc, _out, err = run_js(source, "el('onyx-button-1')._click();")
         self.assertNotEqual(rc, 0)
         self.assertIn("complex result", err)

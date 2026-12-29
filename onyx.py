@@ -1149,6 +1149,9 @@ class Ctx:
             raise err(stmt, "for/else is not supported in v0.1")
         var = stmt.target.id
         self._declare_check(stmt, var)
+        if var in self.env and self.env[var][1] <= depth:
+            raise err(stmt, f'loop variable "{var}" would shadow the '
+                            f'existing variable; use a new name')
         pad = "    " * (depth + 1)
         previous = self.env.get(var)
         header = None
@@ -1562,7 +1565,7 @@ class Ctx:
             for var, bound_count in mut_bound.items():
                 total = sum(1 for sub in ast.walk(node)
                             if isinstance(sub, ast.Name) and sub.id == var)
-                if total > bound_count:
+                if total > bound_count or bound_count > 1:
                     raise err(node, f'"{var}" is mutated by this call and also '
                                     f'read by it; split the call so the order '
                                     f'is explicit')
@@ -1995,31 +1998,41 @@ fn __onyx_fdiv(a: f64, b: f64, line: i64) -> f64 {
     a / b
 }
 
-fn __onyx_ffloordiv(a: f64, b: f64, line: i64) -> f64 {
+fn __onyx_fdivmod(a: f64, b: f64, line: i64) -> (f64, f64) {
+    // CPython float divmod algorithm (fmod-based), so // and % match
+    // Python exactly, including inf divisors and zero-remainder sign.
     if b == 0.0 {
         __onyx_fail_line("division by zero", line);
     }
-    if a.is_infinite() {
-        return f64::NAN;
+    let mut modu = a % b;
+    let mut div = (a - modu) / b;
+    if modu != 0.0 {
+        if (b < 0.0) != (modu < 0.0) {
+            modu += b;
+            div -= 1.0;
+        }
+    } else {
+        modu = 0.0f64.copysign(b);
     }
-    (a / b).floor()
+    if div != 0.0 {
+        let floored = div.floor();
+        if div - floored > 0.5 {
+            div = floored + 1.0;
+        } else {
+            div = floored;
+        }
+    } else {
+        div = 0.0f64.copysign(a / b);
+    }
+    (div, modu)
+}
+
+fn __onyx_ffloordiv(a: f64, b: f64, line: i64) -> f64 {
+    __onyx_fdivmod(a, b, line).0
 }
 
 fn __onyx_fmod(a: f64, b: f64, line: i64) -> f64 {
-    if b == 0.0 {
-        __onyx_fail_line("modulo by zero", line);
-    }
-    if a.is_infinite() {
-        return f64::NAN;
-    }
-    // Python float % takes the divisor's sign; rem_euclid is always
-    // non-negative, which differs for a negative divisor.
-    let r = a % b;
-    if r != 0.0 && ((r < 0.0) != (b < 0.0)) {
-        r + b
-    } else {
-        r
-    }
+    __onyx_fdivmod(a, b, line).1
 }
 
 fn __onyx_fmin(a: f64, b: f64) -> f64 {
@@ -2386,19 +2399,33 @@ function __onyxCheckInt(v, line) {
   return v;
 }
 function __onyxDiv(a, b, line) { if (b === 0) __onyxFail("division by zero (line " + line + ")"); return a / b; }
-function __onyxFloorDiv(a, b, line) { if (b === 0) __onyxFail("division by zero (line " + line + ")"); if (!Number.isFinite(a) && Number.isFinite(b)) return NaN; return Math.floor(a / b); }
+function __onyxFDivMod(a, b, line) {
+  if (b === 0) __onyxFail("division by zero (line " + line + ")");
+  let modu = a % b;
+  let div = (a - modu) / b;
+  if (modu !== 0) {
+    if ((b < 0) !== (modu < 0)) { modu += b; div -= 1; }
+  } else {
+    modu = Math.abs(modu) * Math.sign(b) || (b < 0 ? -0 : 0);
+  }
+  if (div !== 0) {
+    const floored = Math.floor(div);
+    div = div - floored > 0.5 ? floored + 1 : floored;
+  } else {
+    div = (a / b < 0 || Object.is(a / b, -0)) ? -0 : 0;
+  }
+  return [div, modu];
+}
+function __onyxFloorDiv(a, b, line) { return __onyxFDivMod(a, b, line)[0]; }
 function __onyxPow(a, b, line) {
   if (a < 0 && !Number.isInteger(b)) __onyxFail("negative base with a fractional exponent gives a complex result, which ONYX does not support (line " + line + ")");
   if (a === 0 && b < 0) __onyxFail("zero cannot be raised to a negative power (line " + line + ")");
+  if (a === 1 || b === 0) return 1;
   return a ** b;
 }
 function __onyxFMin(a, b) { return b < a ? b : a; }
 function __onyxFMax(a, b) { return b > a ? b : a; }
-function __onyxMod(a, b, line) {
-  if (b === 0) __onyxFail("division by zero (line " + line + ")");
-  if (!Number.isFinite(a) && Number.isFinite(b)) return NaN;
-  const r = a % b; return r !== 0 && ((r < 0) !== (b < 0)) ? r + b : r;
-}
+function __onyxMod(a, b, line) { return __onyxFDivMod(a, b, line)[1]; }
 function __onyxParseInt(s, line) {
   const t = String(s).trim().replace(/_/g, "");
   if (!/^[+-]?\d+$/.test(t)) __onyxFail("invalid int literal (line " + line + ")");
@@ -2603,6 +2630,9 @@ class JsGen:
                     and 1 <= len(stmt.iter.args) <= 3):
                 raise self._err(stmt, offset, "ui code supports for over range(...)")
             var = stmt.target.id
+            if var in locals_ or var in self.states:
+                raise self._err(stmt, offset, f'loop variable "{var}" would '
+                                f'shadow the existing variable; use a new name')
             args = []
             for a in stmt.iter.args:
                 code, t = self._gen_expr_t(a, locals_, offset)
