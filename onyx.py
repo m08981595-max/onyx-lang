@@ -867,8 +867,7 @@ class Compiler:
                     s = SIGN_UNKNOWN
                 elif isinstance(rhs, tuple):  # range loop var: values >= start
                     s = self.sign_of(rhs[1], signs)
-                    if not s <= SIGN_NONNEG:
-                        s = SIGN_UNKNOWN
+                    s = SIGN_NONNEG if s <= SIGN_NONNEG else SIGN_UNKNOWN
                 else:
                     s = self.sign_of(rhs, signs)
                 new[name] = new.get(name, frozenset()) | s

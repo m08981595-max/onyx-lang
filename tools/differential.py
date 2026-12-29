@@ -254,6 +254,7 @@ CASES += [
     ("pow_zero_neg_inf", "print(0.0 ** float('-inf'))\n"),
     ("shift_zero_big", "print(0 << 100)\n"),
     ("int_division_exact2", "print(4865782901354085936 / -7048155917072976836)\n"),
+    ("range_var_sign_mod", "for i in range(2):\n    print(i % -3)\n    print(i // -3)\n"),
     ("sign_param_before_reassign", "def a(x: int) -> int:\n    y = x % 2\n    x = 5\n    return y\nprint(a(-7))\n"),
     ("lower_sigma_exact_tables", "print((\"A\\u2018\\u03a3\").lower())\nprint((\"A\\u019b\\u03a3\").lower())\n"),
     ("lower_sigma_ignorable_full", "print((\"A.\\u03a3\").lower())\nprint((\"A\\u03a3.B\").lower())\n"),
