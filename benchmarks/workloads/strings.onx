@@ -1,0 +1,28 @@
+# Benchmark workload: strings -- join / split / upper / len in a loop.
+# Mirrors: strings.rs (hand-written Rust), strings.py (Python).
+# ASCII only, so ONYX len(str) (character count) and the Rust mirror's
+# chars().count() agree exactly with Python len().
+
+def strings_work(rounds: int) -> int:
+    requires rounds >= 0
+    ensures result >= 0
+    words: list[str] = []
+    i = 0
+    while i < 200:
+        words.append(f"word{i % 100}")
+        i += 1
+    total = 0
+    r = 0
+    while r < rounds:
+        text = ",".join(words)
+        parts = text.split(",")
+        total += len(parts) + len(text.upper())
+        r += 1
+    return total
+
+test "strings small cases":
+    assert strings_work(0) == 0
+    assert strings_work(1) == 1579
+    assert strings_work(3) == 4737
+
+print(strings_work(6000))

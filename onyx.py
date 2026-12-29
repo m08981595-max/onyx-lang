@@ -828,6 +828,15 @@ class Compiler:
         self.base_dir = base_dir or os.getcwd()
         self.overflow_checks = overflow_checks
         self._ret_sign_cache = {}
+        # Milestone 4: every copy the generated Rust performs for
+        # a source-level value (explicit .copy() and the implicit
+        # clones value semantics inserts on reads) is recorded
+        # here as (line, kind, type) so the build report can list
+        # them: no hidden clone.  Runtime-helper-internal clones
+        # (float formatting etc.) are not source copies and are
+        # not listed; index/dict reads that clone the element are.
+        self.copy_sites = []
+        self._program_copy_sites = None
         source, self.ui = extract_ui(source)
         try:
             self.tree, self.test_names = ir.parse_module(source)
@@ -1079,6 +1088,12 @@ class Compiler:
                         f'module "{modname}"', 1, col=1,
                         fix_en=fix_en, fix_ar=fix_ar)
                 self._check_tree_shape(tree)
+                # Stamp every imported node with its file so copy
+                # report sites (and only they) can name the file:
+                # a bare line number in an imported/stdlib module
+                # is indistinguishable from the main file's line.
+                for _node in ir.walk(tree):
+                    _node._onyx_file_path = path
                 mod_dir = os.path.dirname(path)
                 is_main = False
                 for stmt in tree.body:
@@ -2349,10 +2364,67 @@ class Compiler:
         return signs
 
     # -- code generation ------------------------------------------------------
+    def _copy_file_display(self, path):
+        """Display name for an imported module in the copy report:
+        ``stdlib/text.onx`` for the standard library, the plain
+        file name for a local module, widened with the parent
+        directory (then the full path) only when two loaded
+        modules would otherwise display identically."""
+        stdlib = os.path.join(os.path.dirname(
+            os.path.abspath(__file__)), "stdlib")
+
+        def raw(p):
+            if os.path.dirname(os.path.realpath(p)) == \
+                    os.path.realpath(stdlib):
+                return "stdlib/" + os.path.basename(p)
+            return os.path.basename(p)
+
+        display = raw(path)
+        if sum(1 for p in self._module_files
+               if raw(p) == display) <= 1:
+            return display
+        parent = os.path.basename(os.path.dirname(path))
+        widened = f"{parent}/{os.path.basename(path)}"
+        if sum(1 for p in self._module_files
+               if os.path.basename(os.path.dirname(p)) == parent
+               and os.path.basename(p) ==
+               os.path.basename(path)) <= 1:
+            return widened
+        return path
+
+    def note_copy(self, node, kind, t):
+        # node is the source node whose generated code copies;
+        # imported nodes carry their file (see _load_modules), so
+        # their sites name it instead of a bare ambiguous line.
+        line = getattr(node, "lineno", node)
+        path = getattr(node, "_onyx_file_path", None)
+        display = self._copy_file_display(path) if path else None
+        self.copy_sites.append((display, line, kind, disp_type(t)))
+
+    def copy_report(self):
+        # The report describes the final program, never the test
+        # runner: generate(include_tests=False) snapshots its sites
+        # and later test generations cannot overwrite the report.
+        sites = self._program_copy_sites
+        if sites is None:
+            sites = self.copy_sites
+        if not sites:
+            return ["copies: none (no .copy() and no implicit "
+                    "clone in generated code)"]
+        lines = [f"copies: {len(sites)} site(s) "
+                 f"(every copy in generated code, none hidden):"]
+        for display, line, kind, t in sorted(
+                sites, key=lambda s: (s[0] or "", s[1], s[2], s[3])):
+            where = f"{display} line {line}" if display \
+                else f"line {line}"
+            lines.append(f"  {where}: {kind} of {t}")
+        return lines
+
     def generate(self, include_tests=False, test_token=None):
         self._result_genuine = set()
         self._result_pass_edges = {}
         self._result_param_nodes = {}
+        self.copy_sites = []  # per-generation, see note_copy
         parts = [prelude(self.overflow_checks)]
         for name, info in self.structs.items():
             fields = ", ".join(f"{fname}: {rust_type(ftype)}"
@@ -2406,6 +2478,8 @@ class Compiler:
             ctx.finish()
             parts.append("fn main() {\n" + "\n".join(lines) + "\n}")
         self._check_result_pass_cycles()
+        if not include_tests:
+            self._program_copy_sites = list(self.copy_sites)
         return "\n\n".join(parts) + "\n"
 
     def _check_result_pass_cycles(self):
@@ -2983,6 +3057,11 @@ class Ctx:
         if frm == to:
             return code
         if frm == "str_ref" and to == "str":
+            # Materializing a borrowed string (a list[str] loop
+            # variable, a match binding) into an owned str copies
+            # it: that copy belongs in the report like any clone,
+            # never hidden behind the to_string().
+            self.c.note_copy(node, "implicit read", "str")
             return f"({code}).to_string()"
         if frm == "int" and to == "float":
             if allow_int_float:
@@ -3183,14 +3262,14 @@ class Ctx:
                             f'e.g. {name}: int = ...')
         pad = "    " * (depth + 1)
         if existing is not None and existing[1] <= depth:
-            code = self.coerce(stmt, code, t, existing[0])
+            code = self.coerce(stmt.value, code, t, existing[0])
             while len(existing) < 5:
                 existing.append("local" if len(existing) == 3 else True)
             existing[4] = True
             self._note_result_assign(stmt, name, existing[0], depth)
             return [f"{pad}{existing[2]} = {code};"]
         stored = "str" if t == "str_ref" else t
-        code = self.coerce(stmt, code, t, stored)
+        code = self.coerce(stmt.value, code, t, stored)
         self.env[name] = [stored, depth, name]
         self._note_result_assign(stmt, name, stored, depth)
         return [f"{pad}let mut {name}: {rust_type(stored)} = {code};"]
@@ -3217,7 +3296,7 @@ class Ctx:
                 existing.append("local" if len(existing) == 3 else True)
             existing[4] = True
             self._note_result_assign(stmt, name, declared, depth)
-            return [f"{pad}{name} = {self.coerce(stmt, code, t, declared)};"]
+            return [f"{pad}{name} = {self.coerce(stmt.value, code, t, declared)};"]
         self.env[name] = [declared, depth, name, "local", stmt.value is not None]
         if stmt.value is None:
             return [f"{pad}let mut {name}: {rust_type(declared)};"]
@@ -3227,7 +3306,7 @@ class Ctx:
             raise err(stmt, "cannot assign the result of a function that returns nothing")
         self._note_result_assign(stmt, name, declared, depth)
         return [f"{pad}let mut {name}: {rust_type(declared)} = "
-                f"{self.coerce(stmt, code, t, declared)};"]
+                f"{self.coerce(stmt.value, code, t, declared)};"]
 
     def _gen_aug_assign(self, stmt, depth):
         if isinstance(stmt.target, (ir.Attribute, ir.Subscript)):
@@ -3248,8 +3327,9 @@ class Ctx:
             code, t = self.gen_expr(stmt.value, depth)
             if t not in ("str", "str_ref"):
                 raise err(stmt, "can only append a string to a string")
-            arg = code if t == "str_ref" else f"&({code})"
-            return [f"{pad}{entry[2]}.push_str({arg});"]
+            rhs = self._fresh_temp()
+            return [f"{pad}{{ let {rhs} = {code}; "
+                    f"{entry[2]}.push_str(&*{rhs}); }}"]
         fake = ir.BinOp(left=ir.Name(id=name, ctx=ir.Load()), op=stmt.op,
                          right=stmt.value)
         fake.lineno = stmt.lineno
@@ -3262,6 +3342,76 @@ class Ctx:
         while isinstance(node, (ir.Attribute, ir.Subscript)):
             node = node.value
         return node.id if isinstance(node, ir.Name) else None
+
+    def _fresh_temp(self):
+        self._temp_counter += 1
+        return f"__onyx_t{self._temp_counter}"
+
+    def _mutated_roots(self, node):
+        """Variable roots an expression may mutate: a mut argument
+        to a user function, or a mutating method on a place.
+        Those are the only mutation channels inside an expression,
+        so a borrowed place of any other root can safely be held
+        across evaluating this expression, and a borrowed place
+        of one of these roots cannot (rustc E0502, and the value
+        could change under the borrow)."""
+        roots = set()
+        mutating = ("append", "insert", "pop", "remove_at",
+                    "sort", "reverse", "remove")
+        for sub in ir.walk(node):
+            if not isinstance(sub, ir.Call):
+                continue
+            if isinstance(sub.func, ir.Name) and \
+                    sub.func.id in self.c.functions:
+                sig = self.c.functions[sub.func.id]
+                for (_pn, _pt, is_mut), arg in zip(sig.params,
+                                                   sub.args):
+                    if is_mut and isinstance(arg, ir.Name):
+                        roots.add(arg.id)
+            elif isinstance(sub.func, ir.Attribute) and \
+                    sub.func.attr in mutating:
+                root = self._root_name(sub.func.value)
+                if root is not None:
+                    roots.add(root)
+        return roots
+
+    def _place_type(self, node, depth):
+        """Type of a readable place chain (variable, struct field,
+        list index) rooted at a visible assigned variable, else
+        None.  A dict subscript is not a borrowable place (it
+        produces a result), and an invalid chain returns None so
+        the caller falls through to the usual error generation."""
+        if isinstance(node, ir.Name):
+            entry = self.env.get(node.id)
+            if entry is None or entry[1] > depth:
+                return None
+            if len(entry) > 4 and not entry[4]:
+                return None
+            return entry[0]
+        if isinstance(node, ir.Attribute):
+            base_t = self._place_type(node.value, depth)
+            if base_t is None or not _is_struct(base_t):
+                return None
+            for fname, ftype in \
+                    self.c.structs[_type_name(base_t)]["fields"]:
+                if fname == node.attr:
+                    return ftype
+            return None
+        if isinstance(node, ir.Subscript):
+            if isinstance(node.slice, ir.Slice):
+                return None
+            base_t = self._place_type(node.value, depth)
+            if base_t is None or not _is_list(base_t):
+                return None
+            return _list_elem(base_t)
+        return None
+
+    def _is_place_chain(self, node):
+        """Syntactic place chain rooted at a known variable
+        (including a final dict subscript, whose production is
+        the dict value read)."""
+        root = self._root_name(node)
+        return root is not None and root in self.env
 
     def _check_mutable_root(self, stmt, target, depth):
         root = self._root_name(target)
@@ -3340,10 +3490,16 @@ class Ctx:
             icode, itype = self.gen_expr(node.slice, depth)
             if itype != "int":
                 raise err(stmt, "a list index must be int")
-            self._temp_counter += 1
-            tmp = f"__onyx_idx{self._temp_counter}"
+            # The index expression runs into its own temp before
+            # the base is borrowed for the bounds check: an index
+            # that mutates the root (pts[grow(pts)]) must finish
+            # before .len() borrows it, and the bounds check then
+            # sees the mutated length, like the Python lookup.
+            raw = self._fresh_temp()
+            tmp = self._fresh_temp()
+            temps.append(f"let {raw} = {icode};")
             temps.append(f"let {tmp} = __onyx_index_usize("
-                         f"{base}.len(), {icode}, {stmt.lineno});")
+                         f"{base}.len(), {raw}, {node.lineno});")
             return f"{base}[{tmp}]"
         raise err(stmt, "unsupported assignment target")
 
@@ -3356,21 +3512,24 @@ class Ctx:
         self._check_container_store(
             stmt, t, "in a list index, dict key or struct field")
         self._check_list_value(stmt, value_node, t)
-        code = self.coerce(stmt, code, t, target_type)
+        code = self.coerce(value_node, code, t, target_type)
         if isinstance(target, ir.Subscript):
             base_type = self._target_type(stmt, target.value, depth)
             if _is_dict(base_type):
                 key_type, _v = _dict_kv(base_type)
-                kcode, ktype = self.gen_expr(target.slice, depth)
-                kcode = self.coerce(stmt, kcode, ktype, key_type)
+                # Python order: RHS, then the target chain, then
+                # the key, then the store.
                 temps = []
                 place = self._place_code(stmt, target.value, depth,
                                          temps)
-                body = " ".join(temps + [
-                    f"let __onyx_val = {code};",
-                    f"let __onyx_key = {kcode};",
-                    f"__onyx_dict_insert(&mut {place}, __onyx_key, "
-                    f"__onyx_val);"])
+                kcode, ktype = self.gen_expr(target.slice, depth)
+                kcode = self.coerce(target.slice, kcode, ktype, key_type)
+                val = self._fresh_temp()
+                key = self._fresh_temp()
+                body = " ".join([f"let {val} = {code};"] + temps + [
+                    f"let {key} = {kcode};",
+                    f"__onyx_dict_insert(&mut {place}, {key}, "
+                    f"{val});"])
                 return [f"{pad}{{ {body} }}"]
         temps = []
         place = self._place_code(stmt, target, depth, temps)
@@ -3390,35 +3549,68 @@ class Ctx:
                                 "is not supported because the key "
                                 "may be missing; read it with match "
                                 "on d[key], then insert: d[key] = v")
-            simple_index = isinstance(target.slice, (ir.Name, ir.Constant)) or (
-                isinstance(target.slice, ir.UnaryOp)
-                and isinstance(target.slice.operand, ir.Constant))
-            if not simple_index:
-                raise err(stmt, "augmented assignment needs a simple "
-                                "index (a variable or a number) so it "
-                                "is evaluated once; split it into "
-                                "steps")
         if _is_container(target_type) or _is_enum(target_type):
             raise err(stmt, f"augmented assignment is not supported "
                             f"on a {disp_type(target_type)}")
+        # Python order, target exactly once: the target chain
+        # (indices into temps, bounds checked), the old value,
+        # then the RHS, then the store through the same temps.
+        # Generating the target again for the store used to run
+        # its index expressions a second time.
+        temps = []
+        place = self._place_code(stmt, target, depth, temps)
+        root = self._root_name(target)
         if target_type == "str" and isinstance(stmt.op, ir.Add):
+            rhs = self._fresh_temp()
+            if root in self._mutated_roots(stmt.value):
+                # The RHS may change this very string: Python
+                # loaded the old value before the RHS, so snapshot
+                # it (a listed copy) and store old + RHS after,
+                # instead of push_str onto the changed value --
+                # which also borrowed the place across a mut call.
+                old = self._fresh_temp()
+                kind = "field read" if isinstance(
+                    target, ir.Attribute) else "list element read"
+                self.c.note_copy(target, kind, "str")
+                code, t = self.gen_expr(stmt.value, depth)
+                if t not in ("str", "str_ref"):
+                    raise err(stmt,
+                              "can only append a string to a string")
+                val = self._fresh_temp()
+                body = " ".join(temps + [
+                    f"let {old} = ({place}).clone();",
+                    f"let {rhs} = {code};",
+                    f"let mut {val} = String::with_capacity("
+                    f"{old}.len() + (&*{rhs}).len());",
+                    f"{val}.push_str(&{old});",
+                    f"{val}.push_str(&*{rhs});",
+                    f"{place} = {val};"])
+                return [f"{pad}{{ {body} }}"]
             code, t = self.gen_expr(stmt.value, depth)
             if t not in ("str", "str_ref"):
                 raise err(stmt, "can only append a string to a string")
-            arg = code if t == "str_ref" else f"&({code})"
-            temps = []
-            place = self._place_code(stmt, target, depth, temps)
-            body = " ".join(temps + [f"{place}.push_str({arg});"])
+            body = " ".join(temps + [
+                f"let {rhs} = {code};",
+                f"{place}.push_str(&*{rhs});"])
             return [f"{pad}{{ {body} }}"]
+        old = self._fresh_temp()
+        rhs = self._fresh_temp()
+        code, t = self.gen_expr(stmt.value, depth)
         fake = ir.BinOp(left=target, op=stmt.op, right=stmt.value)
         fake.lineno = stmt.lineno
         fake.col_offset = stmt.col_offset
-        code, t = self.gen_expr(fake, depth)
-        code = self.coerce(stmt, code, t, target_type)
-        temps = []
-        place = self._place_code(stmt, target, depth, temps)
-        body = " ".join([f"let __onyx_val = {code};"] + temps +
-                        [f"{place} = __onyx_val;"])
+        if getattr(stmt, "_onyx_file_path", None):
+            fake._onyx_file_path = stmt._onyx_file_path
+        combined, combined_t = self._combine_binop(
+            fake, old, target_type, rhs, t)
+        combined = self.coerce(stmt, combined, combined_t,
+                               target_type)
+        val = self._fresh_temp()
+        body = " ".join(temps + [
+            f"let {old} = {place};",
+            f"let {rhs} = {code};",
+            f"let {val} = {combined};",
+            f"{place} = {val};"])
         return [f"{pad}{{ {body} }}"]
 
     # -- match ---------------------------------------------------------------
@@ -3778,7 +3970,7 @@ class Ctx:
         if not (isinstance(stmt.value, ir.Name)
                 and (_is_result(t) or _is_struct(t))):
             self._check_list_value(stmt, stmt.value, t)
-        code = self.coerce(stmt, code, t, self.ret_type)
+        code = self.coerce(stmt.value, code, t, self.ret_type)
         if _is_result(t):
             # Returning the result transfers the obligation to the
             # caller, who must handle the returned value.
@@ -3907,12 +4099,23 @@ class Ctx:
                 and stmt.iter.func.id == "range"):
             header, var_type = self._range_header(stmt, var, depth)
         else:
-            code, t = self.gen_expr(stmt.iter, depth)
+            code, t, is_ref = self.gen_borrow(stmt.iter, depth)
             if _is_dict(t):
-                # Keys in insertion order.
+                # Keys in insertion order; borrowed iteration
+                # clones each key only when the key type needs it.
                 var_type = _dict_kv(t)[0]
-                header = (f"for {var} in ({code}).into_iter()"
-                          f".map(|__p| __p.0) {{")
+                if is_ref:
+                    if _needs_clone(var_type):
+                        self.c.note_copy(stmt,
+                                         "dict key read", var_type)
+                        header = (f"for {var} in ({code}).iter()"
+                                  f".map(|__p| __p.0.clone()) {{")
+                    else:
+                        header = (f"for {var} in ({code}).iter()"
+                                  f".map(|__p| __p.0) {{")
+                else:
+                    header = (f"for {var} in ({code}).into_iter()"
+                              f".map(|__p| __p.0) {{")
                 lines = [f"{pad}{header}"]
             elif _is_list(t):
                 elem = _list_elem(t)
@@ -3929,7 +4132,15 @@ class Ctx:
                 else:
                     # Composite elements are owned copies; changing
                     # the loop variable cannot change the list.
-                    header = f"for {var} in ({code}).into_iter() {{"
+                    # Borrowed iteration clones each element (listed
+                    # in the copy report), never the whole list.
+                    if is_ref:
+                        self.c.note_copy(stmt,
+                                         "list element read", elem)
+                        header = (f"for {var} in ({code}).iter()"
+                                  f".cloned() {{")
+                    else:
+                        header = f"for {var} in ({code}).into_iter() {{"
                     var_type = elem
                     lines = [f"{pad}{header}"]
             else:
@@ -3937,6 +4148,18 @@ class Ctx:
                                 f"list, or dict keys, not {disp_type(t)}")
             self.env[var] = [var_type, depth + 1, var, "loop"]
             root = self._root_name(stmt.iter)
+            if root is None and isinstance(stmt.iter, ir.Call) \
+                    and isinstance(stmt.iter.func, ir.Attribute) \
+                    and stmt.iter.func.attr in ("keys", "values"):
+                # d.keys() / d.values() (and b.d.values()) iterate
+                # a collected snapshot in generated code, but in
+                # Python they are live views: mutating the dict
+                # during iteration raises RuntimeError there, so
+                # the same explicit guard as direct dict iteration
+                # applies to the dict's root variable.  A fresh
+                # dict (make().values(), d.copy().values()) has
+                # no root variable and needs no guard.
+                root = self._root_name(stmt.iter.func.value)
             if root is not None:
                 self.iterating.append(root)
             guaranteed = (
@@ -4023,8 +4246,11 @@ class Ctx:
             code = entry[2]
             if len(entry) > 3 and entry[3] == "param_mut":
                 code = f"(*{code}).clone()"
+                self.c.note_copy(node, "mut-parameter read",
+                                 entry[0])
             elif _needs_clone(entry[0]):
                 code = f"{code}.clone()"  # value semantics; see SPEC.md
+                self.c.note_copy(node, "implicit read", entry[0])
             return code, entry[0]
         if isinstance(node, ir.BinOp):
             return self._gen_binop(node, depth)
@@ -4135,13 +4361,29 @@ class Ctx:
                                 f'variants are: {", ".join(variants)}')
             return (f"{node.value.id}::{node.attr}",
                     "enum:" + node.value.id)
-        code, t = self.gen_expr(node.value, depth)
+        if self._place_type(node, depth) is not None:
+            # A field place (bx.name, pts[j].x, rows[i].items):
+            # borrow the place, sequencing its index expressions
+            # into temps first, and clone only the field when the
+            # value escapes.  pts[grow(pts)].x evaluates grow into
+            # a temp before any borrow of pts is formed.
+            fcode, ftype, fref = self.gen_borrow(node, depth)
+            if _needs_clone(ftype) and fref:
+                self.c.note_copy(node, "field read", ftype)
+                return f"({fcode}).clone()", ftype
+            return fcode, ftype
+        code, t, is_ref = self.gen_borrow(node.value, depth)
         if _is_struct(t):
             for fname, ftype in self.c.structs[_type_name(t)]["fields"]:
                 if fname == node.attr:
                     field_code = f"({code}).{fname}"
                     if _needs_clone(ftype):
-                        field_code = f"({field_code}).clone()"
+                        # Borrowed struct: clone only the field.
+                        # Owned temporary struct: move the field.
+                        if is_ref:
+                            field_code = f"({field_code}).clone()"
+                            self.c.note_copy(node, "field read",
+                                             ftype)
                     return field_code, ftype
             known = ", ".join(f for f, _ in
                               self.c.structs[_type_name(t)]["fields"])
@@ -4255,20 +4497,100 @@ class Ctx:
             return True
         return False
 
+    def _str_int_arg(self, node):
+        """The int argument node when `node` is str(<int>), else
+        None.  Only a proven-int argument fuses into a string
+        concatenation (see _gen_binop); anything else keeps the
+        ordinary str() generation and its errors."""
+        if not (isinstance(node, ir.Call)
+                and isinstance(node.func, ir.Name)
+                and node.func.id == "str"
+                and len(node.args) == 1 and not node.keywords):
+            return None
+        env = {k: v[0] for k, v in self.env.items()}
+        if self.c.infer(node.args[0], env) != "int":
+            return None
+        return node.args[0]
+
     def _gen_binop(self, node, depth):
         _check_const_int_overflow(node)
-        op = node.op
-        if isinstance(op, ir.Add):
+        if isinstance(node.op, ir.Add):
             lt = self.c.infer(node.left, {k: v[0] for k, v in self.env.items()})
             rt = self.c.infer(node.right, {k: v[0] for k, v in self.env.items()})
             if lt in ("str", "str_ref") or rt in ("str", "str_ref"):
-                lc, l_t = self.gen_expr(node.left, depth)
-                rc, r_t = self.gen_expr(node.right, depth)
-                if l_t not in ("str", "str_ref") or r_t not in ("str", "str_ref"):
-                    raise err(node, "can only add a string to a string")
-                return f'format!("{{}}{{}}", {lc}, {rc})', "str"
+                fused = [self._str_int_arg(node.left),
+                         self._str_int_arg(node.right)]
+                if any(arg is not None for arg in fused):
+                    # "item-" + str(n): write the decimal digits
+                    # directly into the one result allocation
+                    # instead of allocating the str() string and
+                    # then the concatenation.  Operands still
+                    # evaluate into temps in source order; a
+                    # string operand whose root the other side
+                    # may mutate is snapshot-cloned first (listed),
+                    # exactly as in the unfused path, and the int
+                    # argument's own reads/copies are generated
+                    # (and reported) unchanged.  Capacity reserves
+                    # the i64 worst case (20 chars with sign) per
+                    # fused operand, so the result never reallocates.
+                    operands = [node.left, node.right]
+                    lets, capacities, pushes = [], [], []
+                    result = self._fresh_temp()
+                    for i, operand in enumerate(operands):
+                        if fused[i] is not None:
+                            code, t = self.gen_expr(fused[i], depth)
+                            if t != "int":
+                                raise err(
+                                    operand,
+                                    f"cannot convert {disp_type(t)} "
+                                    f"to str; use a field or match it")
+                            temp = self._fresh_temp()
+                            lets.append(f"let {temp} = {code};")
+                            capacities.append("20usize")
+                            pushes.append(
+                                f"__onyx_push_int(&mut {result}, "
+                                f"{temp});")
+                        else:
+                            slets, refs = self._gen_str_operands(
+                                [operand], depth,
+                                ["can only add a string to a "
+                                 "string"],
+                                later_nodes=operands[i + 1:])
+                            lets.extend(slets)
+                            capacities.append(f"{refs[0]}.len()")
+                            pushes.append(
+                                f"{result}.push_str({refs[0]});")
+                    body = " ".join(lets + [
+                        f"let mut {result} = String::with_capacity("
+                        f"{capacities[0]} + {capacities[1]});"]
+                        + pushes + [result])
+                    return f"({{ {body} }})", "str"
+                # Operands into temps in source order, borrowed;
+                # the left operand is snapshot-cloned (listed)
+                # only when the right may mutate its root, so
+                # bx.name + suffix(bx) keeps the original string
+                # and never borrows across the mut call.
+                lets, refs = self._gen_str_operands(
+                    [node.left, node.right], depth,
+                    ["can only add a string to a string"] * 2)
+                result = self._fresh_temp()
+                body = " ".join(lets + [
+                    f"let mut {result} = String::with_capacity("
+                    f"{refs[0]}.len() + {refs[1]}.len());",
+                    f"{result}.push_str({refs[0]});",
+                    f"{result}.push_str({refs[1]});",
+                    result])
+                return f"({{ {body} }})", "str"
         lc, lt = self.gen_expr(node.left, depth)
         rc, rt = self.gen_expr(node.right, depth)
+        return self._combine_binop(node, lc, lt, rc, rt)
+
+    def _combine_binop(self, node, lc, lt, rc, rt):
+        """Combine already-evaluated operand codes.  Split from
+        _gen_binop so augmented assignment can load the old
+        place value once, evaluate the RHS, and combine the
+        temps without re-generating (re-evaluating) the target."""
+        op = node.op
         if lt == "bool" or rt == "bool":
             raise err(node, "arithmetic on bool is not allowed; convert with int(...)")
         if lt not in ("int", "float") or rt not in ("int", "float"):
@@ -4362,7 +4684,7 @@ class Ctx:
             neg = "!" if isinstance(op, ir.NotIn) else ""
             if _is_dict(rt):
                 key_type, _v = _dict_kv(rt)
-                lc = self.coerce(node, lc, lt, key_type)
+                lc = self.coerce(node.left, lc, lt, key_type)
                 return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
                         f"{neg}__onyx_dict_contains(&__onyx_r, &__onyx_l) }})"), "bool"
             if _is_list(rt):
@@ -4375,7 +4697,7 @@ class Ctx:
                     raise err(node, "in on a list[float] is not supported "
                                     "(NaN identity semantics); loop and "
                                     "compare with == explicitly")
-                lc = self.coerce(node, lc, lt, elem)
+                lc = self.coerce(node.left, lc, lt, elem)
                 return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
                         f"{neg}__onyx_r.contains(&__onyx_l) }})"), "bool"
             if rt in ("str", "str_ref") and lt in ("str", "str_ref"):
@@ -4487,30 +4809,189 @@ class Ctx:
         and err(...) take their type from the context."""
         return self.gen_expr(node, depth, expected)
 
+    def gen_borrow(self, node, depth):
+        """(ref_code, type) borrowing a place instead of cloning it.
+
+        Milestone 4: read-only contexts (index base, len, iteration,
+        string methods) must not clone the whole container/string --
+        value semantics only requires a copy when the value escapes.
+        Only Name / struct-field chains rooted at a Name are places;
+        anything else is generated owned and bound by the caller.
+        ref_code is a &T expression for clone-needing types and for
+        str; for str_ref it is the &str itself; for scalar types it
+        is the plain value code.  Returns (code, type, is_ref)."""
+        if isinstance(node, ir.Name):
+            entry = self.check_visible(node, node.id, depth)
+            if len(entry) > 4 and not entry[4]:
+                raise err(node, f'variable "{node.id}" may be used '
+                                f'before it is assigned; assign it on '
+                                f'every path first')
+            self._reads.add(node.id)
+            t = entry[0]
+            if t == "str_ref":
+                return entry[2], t, True
+            if len(entry) > 3 and entry[3] == "param_mut":
+                if _needs_clone(t):
+                    return f"&(*{entry[2]})", t, True
+                return f"(*{entry[2]})", t, False
+            if _needs_clone(t):
+                return f"&({entry[2]})", t, True
+            return entry[2], t, False
+        place_t = self._place_type(node, depth)
+        if place_t is not None:
+            # A place chain (bx.name, pts[j].x, rows[i].items,
+            # names[j]): evaluate its index expressions into
+            # temps, bounds checked, in source order, and only
+            # then form the borrow.  The returned block therefore
+            # runs the chain's side effects when the caller binds
+            # it -- callers with later operands bind it first --
+            # and an index that mutates the root (pts[grow(pts)])
+            # finishes before the borrow exists, so rustc never
+            # sees a borrow held across a mut call.
+            self._reads.add(self._root_name(node))
+            temps = []
+            place = self._place_code(node, node, depth, temps)
+            if _needs_clone(place_t):
+                code, is_ref = f"&({place})", True
+            else:
+                code, is_ref = place, False
+            if temps:
+                code = "{ " + " ".join(temps) + f" {code} }}"
+            return code, place_t, is_ref
+        if isinstance(node, ir.Attribute):
+            # Struct field of a non-place (make().name): borrow
+            # or move from the owned temporary.
+            base_code, base_t, base_ref = self.gen_borrow(
+                node.value, depth)
+            if _is_struct(base_t):
+                for fname, ftype in \
+                        self.c.structs[_type_name(base_t)]["fields"]:
+                    if fname == node.attr:
+                        place = f"({base_code}).{fname}" \
+                            if base_ref else f"({base_code}).{fname}"
+                        if _needs_clone(ftype):
+                            return f"&({place})", ftype, True
+                        return place, ftype, False
+            # Not a struct field: fall through to owned generation
+            # (enum variant or an error with the usual message).
+            code, t = self.gen_expr(node, depth)
+            return code, t, False
+        if isinstance(node, ir.Constant) and isinstance(node.value, str):
+            if any(0xD800 <= ord(c) <= 0xDFFF for c in node.value):
+                raise err(node, "lone surrogate in string literal is "
+                                "not supported")
+            # A literal borrows as &'static str: no allocation for
+            # separators/prefixes in read-only contexts.
+            return rust_str_literal(node.value), "str_ref", True
+        code, t = self.gen_expr(node, depth)
+        if _needs_clone(t):
+            # Owned temporary: caller binds it, then borrows the
+            # binding.  Signal with is_ref=False and let callers
+            # that need a reference wrap it in a let-binding.
+            return code, t, False
+        return code, t, (t == "str_ref")
+
+    def _gen_str_operands(self, operands, depth, messages,
+                          later_nodes=()):
+        """Evaluate string operands into temps in source order.
+
+        Returns (lets, refs) with one &str ref per operand.  An
+        operand is normally borrowed, but when a later operand
+        (or a later non-string node, e.g. join's list) may mutate
+        the operand's root, the operand is snapshot-cloned into
+        an owned temp first -- a listed copy -- because Python
+        obtained that string value before the later operand ran,
+        and holding the borrow across a mut call is exactly what
+        rustc rejects (E0502).  Binding every operand before the
+        operation also fixes evaluation order: receiver chain
+        indices run before argument side effects, never after.
+        """
+        lets, refs = [], []
+        for i, operand in enumerate(operands):
+            later = set()
+            for other in list(operands[i + 1:]) + list(later_nodes):
+                later |= self._mutated_roots(other)
+            root = self._root_name(operand)
+            temp = self._fresh_temp()
+            if root is not None and root in self.env \
+                    and root in later:
+                code, t = self.gen_expr(operand, depth)
+                if t == "str_ref":
+                    code = self.coerce(operand, code, t, "str")
+                    t = "str"
+                if t != "str":
+                    raise err(operand, messages[i].format(
+                        t=disp_type(t)))
+                lets.append(f"let {temp} = {code};")
+            else:
+                code, t, _is_ref = self.gen_borrow(operand, depth)
+                if t not in ("str", "str_ref"):
+                    raise err(operand, messages[i].format(
+                        t=disp_type(t)))
+                lets.append(f"let {temp} = {code};")
+            refs.append(f"(&*{temp})")
+        return lets, refs
+
     def _gen_index(self, node, depth):
         if isinstance(node.slice, ir.Slice):
             raise err(node, "slicing is not supported; use split, "
                             "a loop, or list methods")
-        code, t = self.gen_expr(node.value, depth)
-        if t in ("str", "str_ref"):
-            raise err(node, "indexing a string is not supported "
-                            "(Unicode semantics need a deliberate "
-                            "design); use split or len")
+        # Python order: the base chain (its indices, bounds
+        # checked), then the index/key, then the lookup.  For a
+        # place base the chain indices go into temps first and
+        # the borrow is formed only at the lookup, after the
+        # index expression -- so rows[trace(0)].items[trace(1)]
+        # runs 0 before 1, and pts[grow(pts)] never borrows pts
+        # across the mut call that grows it.  A fresh base is
+        # bound owned before the index runs.
+        base_t = self._place_type(node.value, depth)
+        if base_t is not None:
+            if base_t in ("str", "str_ref"):
+                raise err(node, "indexing a string is not supported "
+                                "(Unicode semantics need a deliberate "
+                                "design); use split or len")
+            if not (_is_list(base_t) or _is_dict(base_t)):
+                raise err(node, f"cannot index a {disp_type(base_t)}")
+            self._reads.add(self._root_name(node.value))
+            temps = []
+            place = self._place_code(node, node.value, depth, temps)
+            prefix = temps
+            base_ref = f"&({place})"
+            t = base_t
+        else:
+            code, t = self.gen_expr(node.value, depth)
+            if t in ("str", "str_ref"):
+                raise err(node, "indexing a string is not supported "
+                                "(Unicode semantics need a deliberate "
+                                "design); use split or len")
+            if not (_is_list(t) or _is_dict(t)):
+                raise err(node, f"cannot index a {disp_type(t)}")
+            base_temp = self._fresh_temp()
+            prefix = [f"let {base_temp} = {code};"]
+            base_ref = f"&{base_temp}"
         if _is_dict(t):
             key_type, val_type = _dict_kv(t)
             kcode, ktype = self.gen_expr(node.slice, depth)
-            kcode = self.coerce(node, kcode, ktype, key_type)
-            return (f"{{ let __onyx_d = {code}; let __onyx_k = {kcode}; "
-                    f"__onyx_dict_get(&__onyx_d, &__onyx_k) }}"), \
-                f"result<{val_type}>"
-        if not _is_list(t):
-            raise err(node, f"cannot index a {disp_type(t)}")
+            kcode = self.coerce(node.slice, kcode, ktype, key_type)
+            if _needs_clone(val_type):
+                self.c.note_copy(node, "dict value read",
+                                 val_type)
+            key = self._fresh_temp()
+            body = " ".join(prefix + [
+                f"let {key} = {kcode};",
+                f"__onyx_dict_get({base_ref}, &{key})"])
+            return f"{{ {body} }}", f"result<{val_type}>"
         icode, it = self.gen_expr(node.slice, depth)
         if it != "int":
             raise err(node, "a list index must be int")
-        return (f"{{ let __onyx_list = {code}; let __onyx_idx = {icode}; "
-                f"__onyx_get(&__onyx_list, __onyx_idx, {node.lineno}) }}"), \
-            _list_elem(t)
+        if _needs_clone(_list_elem(t)):
+            self.c.note_copy(node, "list element read",
+                             _list_elem(t))
+        idx = self._fresh_temp()
+        body = " ".join(prefix + [
+            f"let {idx} = {icode};",
+            f"__onyx_get({base_ref}, {idx}, {node.lineno})"])
+        return f"{{ {body} }}", _list_elem(t)
 
     def _gen_call(self, node, depth, expected=None):
         func = node.func
@@ -4678,7 +5159,7 @@ class Ctx:
             return f"({code}).{name}()", "bool"
         inner = _result_inner(t)
         fcode, ft = self.gen_typed_value(node.args[1], depth, inner)
-        fcode = self.coerce(node, fcode, ft, inner)
+        fcode = self.coerce(node.args[1], fcode, ft, inner)
         return f"({code}).unwrap_or({fcode})", inner
 
     def _gen_result_construct(self, node, name, depth, expected):
@@ -4703,7 +5184,7 @@ class Ctx:
                                  'err("file not found")',
                           fix_ar="مرّر رسالة نصية، زي "
                                  'err("file not found")')
-            code = self.coerce(node, code, t, "str")
+            code = self.coerce(node.args[0], code, t, "str")
             if expected is None or not _is_result(expected):
                 raise err(node, "err(...) needs a declared result "
                                 "type so the ok type is known; "
@@ -4733,10 +5214,10 @@ class Ctx:
                              "struct أو enum")
         self._check_list_value(node, node.args[0], t)
         if inner_expected is not None:
-            code = self.coerce(node, code, t, inner_expected)
+            code = self.coerce(node.args[0], code, t, inner_expected)
             return f"Ok({code})", expected
         stored = "str" if t == "str_ref" else t
-        code = self.coerce(node, code, t, stored)
+        code = self.coerce(node.args[0], code, t, stored)
         return f"Ok({code})", f"result<{stored}>"
 
     def _gen_struct_construct(self, node, name, depth):
@@ -4791,7 +5272,7 @@ class Ctx:
                 node, t, f'in struct field "{fname}"')
             self._check_list_value(node, value_node, t)
             lets.append(f"let __onyx_field_{fname} = "
-                        f"{self.coerce(node, code, t, ftype)};")
+                        f"{self.coerce(value_node, code, t, ftype)};")
         parts = [f"{fname}: __onyx_field_{fname}"
                  for fname, _ftype in fields]
         return (f"{{ {' '.join(lets)} "
@@ -4881,13 +5362,15 @@ class Ctx:
     def _gen_conversion(self, node, name, depth):
         if len(node.args) != 1:
             raise err(node, f"{name} takes exactly one argument in v0.1")
-        code, t = self.gen_expr(node.args[0], depth)
+        code, t = None, None
         if name == "len":
+            code, t, _is_ref = self.gen_borrow(node.args[0], depth)
             if _is_list(t) or _is_dict(t):
                 return f"(({code}).len() as i64)", "int"
             if t in ("str", "str_ref"):
                 return f"(({code}).chars().count() as i64)", "int"
             raise err(node, f"len needs a list, dict or string, got {disp_type(t)}")
+        code, t = self.gen_expr(node.args[0], depth)
         if name == "abs":
             if t == "int":
                 return f"__onyx_abs({code}, {node.lineno})", t
@@ -4935,21 +5418,62 @@ class Ctx:
         if method == "copy":
             if node.args:
                 raise err(node, "copy() takes no arguments")
+            # The report must count the clones actually generated,
+            # once each.  Reading a place already clones it exactly
+            # once (implicit/field/element/dict-value read): that
+            # single clone IS the explicit copy, so its site is
+            # relabelled, not duplicated.  A fresh value (make(),
+            # [1, 2], xs.copy(), d.keys()) is already owned, so
+            # .copy() generates no clone and adds no site -- the
+            # inner sites (the first copy, the keys read) stand.
+            start = len(self.c.copy_sites)
             code, t = self.gen_expr(target, depth)
             if not _is_container(t):
                 raise err(node, f"copy() is for list/dict/struct/"
                                 f"result values, not {disp_type(t)}")
+            if self._is_place_chain(target) \
+                    and len(self.c.copy_sites) > start:
+                display, line, kind, noted = self.c.copy_sites[-1]
+                production = (
+                    (isinstance(target, ir.Name)
+                     and kind in ("implicit read",
+                                  "mut-parameter read")
+                     and noted == disp_type(t))
+                    or (isinstance(target, ir.Attribute)
+                        and kind == "field read"
+                        and noted == disp_type(t))
+                    or (isinstance(target, ir.Subscript)
+                        and kind in ("list element read",
+                                     "dict value read")))
+                if production and line == target.lineno:
+                    self.c.copy_sites[-1] = (
+                        display, line, "explicit .copy()",
+                        disp_type(t))
             return code, t
         if method in ("keys", "values"):
             if node.args:
                 raise err(node, f"{method}() takes no arguments")
-            code, t = self.gen_expr(target, depth)
+            code, t, is_ref = self.gen_borrow(target, depth)
             if not _is_dict(t):
                 raise err(node, f"{method}() needs a dict, got "
                                 f"{disp_type(t)}")
             k, v = _dict_kv(t)
             part = "0" if method == "keys" else "1"
             elem = k if method == "keys" else v
+            if is_ref:
+                # The collect allocates a fresh Vec even when the
+                # elements are scalars that need no clone (int
+                # keys/values): that container copy belongs in
+                # the report like any other, never hidden.
+                self.c.note_copy(node,
+                                 f"dict {method} read", elem)
+                if _needs_clone(elem):
+                    proj = f"__p.{part}.clone()"
+                else:
+                    proj = f"__p.{part}"
+                return (f"({{ ({code}).iter().map(|__p| {proj})"
+                        f".collect::<Vec<{rust_type(elem)}>>() }})"), \
+                    "list_" + elem
             return (f"({{ let __onyx_d = {code}; "
                     f"__onyx_d.into_iter().map(|__p| __p.{part})"
                     f".collect::<Vec<{rust_type(elem)}>>() }})"), \
@@ -4959,58 +5483,76 @@ class Ctx:
                       "endswith": "ends_with"}[method]
         if method in ("upper", "lower", "strip", "split", "join",
                       "starts_with", "ends_with", "replace"):
-            code, t = self.gen_expr(target, depth)
-            if t not in ("str", "str_ref"):
-                raise err(node, f"{method}() needs a string, got "
-                                f"{disp_type(t)}")
-            sref = f"&({code})" if t == "str" else code
+            # Receiver and arguments evaluate into temps in
+            # source order (see _gen_str_operands): a borrowed
+            # receiver/argument whose root a later argument may
+            # mutate is snapshot-cloned first, so
+            # bx.name.replace(old(bx), "b") replaces in the
+            # original string and rustc never sees the borrow
+            # held across the mut call.
+            receiver_msg = f"{method}() needs a string, got {{t}}"
             if method in ("upper", "lower", "strip"):
                 if node.args:
                     raise err(node, f"{method}() takes no arguments")
-                if method == "strip":
-                    return f"__onyx_strip({sref})", "str"
+                lets, refs = self._gen_str_operands(
+                    [target], depth, [receiver_msg])
                 helper = {"upper": "__onyx_upper",
-                          "lower": "__onyx_lower"}[method]
-                return f"{helper}({sref})", "str"
+                          "lower": "__onyx_lower",
+                          "strip": "__onyx_strip"}[method]
+                body = " ".join(lets + [f"{helper}({refs[0]})"])
+                return f"({{ {body} }})", "str"
             if method == "split":
                 if len(node.args) > 1:
                     raise err(node, "split() takes no argument "
                                     "(whitespace) or one separator")
                 if not node.args:
-                    return f"__onyx_split_ws({sref})", "list_str"
-                acode, at = self.gen_expr(node.args[0], depth)
-                if at not in ("str", "str_ref"):
-                    raise err(node, "split(sep) needs a string separator")
-                aref = f"&({acode})" if at == "str" else acode
-                return (f"__onyx_split({sref}, {aref}, {node.lineno})",
-                        "list_str")
+                    lets, refs = self._gen_str_operands(
+                        [target], depth, [receiver_msg])
+                    body = " ".join(
+                        lets + [f"__onyx_split_ws({refs[0]})"])
+                    return f"({{ {body} }})", "list_str"
+                lets, refs = self._gen_str_operands(
+                    [target, node.args[0]], depth,
+                    [receiver_msg,
+                     "split(sep) needs a string separator"])
+                body = " ".join(lets + [
+                    f"__onyx_split({refs[0]}, {refs[1]}, "
+                    f"{node.lineno})"])
+                return f"({{ {body} }})", "list_str"
             if method == "join":
                 if len(node.args) != 1:
                     raise err(node, "join(parts) takes one list[str]")
-                acode, at = self.gen_expr(node.args[0], depth)
+                lets, refs = self._gen_str_operands(
+                    [target], depth, [receiver_msg],
+                    later_nodes=node.args)
+                acode, at, _aref = self.gen_borrow(
+                    node.args[0], depth)
                 if at != "list_str":
                     raise err(node, f"join(parts) needs list[str], "
                                     f"got {disp_type(at)}")
-                return (f"({{ let __onyx_sep = {code}; "
-                        f"let __onyx_parts = {acode}; "
-                        f"__onyx_parts.join(&__onyx_sep) }})"), "str"
+                parts = self._fresh_temp()
+                body = " ".join(lets + [
+                    f"let {parts} = {acode};",
+                    f"{parts}.join({refs[0]})"])
+                return f"({{ {body} }})", "str"
             if method in ("starts_with", "ends_with"):
                 if len(node.args) != 1:
                     raise err(node, f"{method}(prefix) takes one string")
-                acode, at = self.gen_expr(node.args[0], depth)
-                if at not in ("str", "str_ref"):
-                    raise err(node, f"{method}(...) needs a string")
-                return f"({code}).{method}(&*({acode}))", "bool"
+                lets, refs = self._gen_str_operands(
+                    [target, node.args[0]], depth,
+                    [receiver_msg, f"{method}(...) needs a string"])
+                body = " ".join(lets + [
+                    f"({refs[0]}).{method}({refs[1]})"])
+                return f"({{ {body} }})", "bool"
             # replace
             if len(node.args) != 2:
                 raise err(node, "replace(old, new) takes two strings")
-            codes = []
-            for a in node.args:
-                acode, at = self.gen_expr(a, depth)
-                if at not in ("str", "str_ref"):
-                    raise err(node, "replace(old, new) needs strings")
-                codes.append(f"&*({acode})")
-            return f"({code}).replace({codes[0]}, {codes[1]})", "str"
+            lets, refs = self._gen_str_operands(
+                [target] + list(node.args), depth,
+                [receiver_msg] + ["replace(old, new) needs strings"] * 2)
+            body = " ".join(lets + [
+                f"({refs[0]}).replace({refs[1]}, {refs[2]})"])
+            return f"({{ {body} }})", "str"
         raise err(node, f'method ".{method}()" is not supported; '
                         f'supported: append/insert/pop/remove_at/'
                         f'sort/reverse/copy on lists, keys/values/'
@@ -5033,13 +5575,17 @@ class Ctx:
             if len(node.args) != 1:
                 raise err(node, "remove(key) takes one key")
             key_type, val_type = _dict_kv(target_type)
-            kcode, ktype = self.gen_expr(node.args[0], depth)
-            kcode = self.coerce(node, kcode, ktype, key_type)
+            # Receiver chain first, then the key, then the
+            # removal -- Python's order for a method call.
             temps = []
             place = self._place_code(node, target, depth, temps)
+            kcode, ktype = self.gen_expr(node.args[0], depth)
+            kcode = self.coerce(node.args[0], kcode, ktype,
+                                key_type)
+            key = self._fresh_temp()
             body = " ".join(temps + [
-                f"let __onyx_k = {kcode};",
-                f"__onyx_dict_remove(&mut {place}, &__onyx_k)"])
+                f"let {key} = {kcode};",
+                f"__onyx_dict_remove(&mut {place}, &{key})"])
             return f"{{ {body} }}", f"result<{val_type}>"
         if not _is_list(target_type):
             raise err(node, f"{method}() needs a list, got "
@@ -5048,36 +5594,45 @@ class Ctx:
         if method == "append":
             if len(node.args) != 1:
                 raise err(node, "append takes exactly one argument")
+            # Receiver chain (indices into temps) before the
+            # argument, then the push: rows[trace(0)].items
+            # .append(trace(99)) runs 0 before 99.
+            temps = []
+            place = self._place_code(node, target, depth, temps)
             code, t = self.gen_typed_value(node.args[0], depth, elem)
             self._check_container_store(node, t, "in a list (append)")
             self._check_list_value(node, node.args[0], t)
-            code = self.coerce(node, code, t, elem)
-            temps = []
-            place = self._place_code(node, target, depth, temps)
-            body = " ".join([f"let __onyx_val = {code};"] + temps +
-                            [f"{place}.push(__onyx_val);"])
+            code = self.coerce(node.args[0], code, t, elem)
+            val = self._fresh_temp()
+            body = " ".join(temps + [f"let {val} = {code};",
+                                     f"{place}.push({val});"])
             return f"{{ {body} }}", "void"
         if method == "insert":
             if len(node.args) != 2:
                 raise err(node, "insert(index, value) takes two arguments")
+            # Receiver chain, then index, then value, then the
+            # insertion (clamped against the length at that
+            # point, like Python).
+            temps = []
+            place = self._place_code(node, target, depth, temps)
             icode, itype = self.gen_expr(node.args[0], depth)
             if itype != "int":
                 raise err(node, "insert index must be int")
             code, t = self.gen_typed_value(node.args[1], depth, elem)
             self._check_container_store(node, t, "in a list (insert)")
             self._check_list_value(node, node.args[1], t)
-            code = self.coerce(node, code, t, elem)
-            temps = []
-            place = self._place_code(node, target, depth, temps)
-            # Python insert clamps out-of-range indices.
+            code = self.coerce(node.args[1], code, t, elem)
+            idx = self._fresh_temp()
+            val = self._fresh_temp()
+            n = self._fresh_temp()
             body = " ".join(temps + [
-                f"let __onyx_val = {code};",
-                f"let __onyx_n = {place}.len() as i64;",
-                f"let mut __onyx_i = {icode};",
-                "if __onyx_i < 0 { __onyx_i += __onyx_n; }",
-                "if __onyx_i < 0 { __onyx_i = 0; }",
-                "if __onyx_i > __onyx_n { __onyx_i = __onyx_n; }",
-                f"{place}.insert(__onyx_i as usize, __onyx_val);"])
+                f"let mut {idx} = {icode};",
+                f"let {val} = {code};",
+                f"let {n} = {place}.len() as i64;",
+                f"if {idx} < 0 {{ {idx} += {n}; }}",
+                f"if {idx} < 0 {{ {idx} = 0; }}",
+                f"if {idx} > {n} {{ {idx} = {n}; }}",
+                f"{place}.insert({idx} as usize, {val});"])
             return f"{{ {body} }}", "void"
         if method in ("pop", "remove_at"):
             if method == "pop" and node.args:
@@ -5094,9 +5649,10 @@ class Ctx:
                 icode, itype = self.gen_expr(node.args[0], depth)
                 if itype != "int":
                     raise err(node, "remove_at index must be int")
+                idx = self._fresh_temp()
                 body = " ".join(temps + [
-                    f"let __onyx_i = {icode};",
-                    f"__onyx_list_remove_at(&mut {place}, __onyx_i, "
+                    f"let {idx} = {icode};",
+                    f"__onyx_list_remove_at(&mut {place}, {idx}, "
                     f"{node.lineno})"])
             return f"{{ {body} }}", f"result<{elem}>"
         # sort / reverse
@@ -5176,6 +5732,30 @@ fn __onyx_fmt_bool(v: bool) -> &'static str {
     if v { "True" } else { "False" }
 }
 
+// Append the decimal form of v directly to out, with no
+// intermediate String: "item-" + str(n) is one allocation for
+// the result, digits written into it.  The caller reserves the
+// i64 worst case (20 bytes including the sign) in the capacity,
+// so this never reallocates.  unsigned_abs keeps i64::MIN exact.
+fn __onyx_push_int(out: &mut String, v: i64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    let mut mag = v.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    out.push_str(std::str::from_utf8(&buf[pos..]).unwrap());
+}
+
 // Python repr(float) formatting: shortest round-trip digits (Rust's
 // lower-exp formatting supplies them), fixed notation for decimal
 // exponents in [-4, 16), scientific outside it, always a decimal point
@@ -5225,89 +5805,100 @@ fn __onyx_cased(c: char) -> bool {
 }
 fn __onyx_upper(s: &str) -> String {
     // CPython 3.12 Unicode case mapping; exceptions where Rust differs.
-    s.chars().map(|c| match c {
-        '\\u{19b}' => "\\u{19b}".to_string(),
-        '\\u{264}' => "\\u{264}".to_string(),
-        '\\u{277}' => "\\u{277}".to_string(),
-        '\\u{27c}' => "\\u{27c}".to_string(),
-        '\\u{1c8a}' => "\\u{1c8a}".to_string(),
-        '\\u{a7cd}' => "\\u{a7cd}".to_string(),
-        '\\u{a7cf}' => "\\u{a7cf}".to_string(),
-        '\\u{a7d3}' => "\\u{a7d3}".to_string(),
-        '\\u{a7d5}' => "\\u{a7d5}".to_string(),
-        '\\u{a7db}' => "\\u{a7db}".to_string(),
-        '\\u{ab4b}' => "\\u{ab4b}".to_string(),
-        '\\u{ab4c}' => "\\u{ab4c}".to_string(),
-        '\\u{10d70}' => "\\u{10d70}".to_string(),
-        '\\u{10d71}' => "\\u{10d71}".to_string(),
-        '\\u{10d72}' => "\\u{10d72}".to_string(),
-        '\\u{10d73}' => "\\u{10d73}".to_string(),
-        '\\u{10d74}' => "\\u{10d74}".to_string(),
-        '\\u{10d75}' => "\\u{10d75}".to_string(),
-        '\\u{10d76}' => "\\u{10d76}".to_string(),
-        '\\u{10d77}' => "\\u{10d77}".to_string(),
-        '\\u{10d78}' => "\\u{10d78}".to_string(),
-        '\\u{10d79}' => "\\u{10d79}".to_string(),
-        '\\u{10d7a}' => "\\u{10d7a}".to_string(),
-        '\\u{10d7b}' => "\\u{10d7b}".to_string(),
-        '\\u{10d7c}' => "\\u{10d7c}".to_string(),
-        '\\u{10d7d}' => "\\u{10d7d}".to_string(),
-        '\\u{10d7e}' => "\\u{10d7e}".to_string(),
-        '\\u{10d7f}' => "\\u{10d7f}".to_string(),
-        '\\u{10d80}' => "\\u{10d80}".to_string(),
-        '\\u{10d81}' => "\\u{10d81}".to_string(),
-        '\\u{10d82}' => "\\u{10d82}".to_string(),
-        '\\u{10d83}' => "\\u{10d83}".to_string(),
-        '\\u{10d84}' => "\\u{10d84}".to_string(),
-        '\\u{10d85}' => "\\u{10d85}".to_string(),
-        '\\u{16ebb}' => "\\u{16ebb}".to_string(),
-        '\\u{16ebc}' => "\\u{16ebc}".to_string(),
-        '\\u{16ebd}' => "\\u{16ebd}".to_string(),
-        '\\u{16ebe}' => "\\u{16ebe}".to_string(),
-        '\\u{16ebf}' => "\\u{16ebf}".to_string(),
-        '\\u{16ec0}' => "\\u{16ec0}".to_string(),
-        '\\u{16ec1}' => "\\u{16ec1}".to_string(),
-        '\\u{16ec2}' => "\\u{16ec2}".to_string(),
-        '\\u{16ec3}' => "\\u{16ec3}".to_string(),
-        '\\u{16ec4}' => "\\u{16ec4}".to_string(),
-        '\\u{16ec5}' => "\\u{16ec5}".to_string(),
-        '\\u{16ec6}' => "\\u{16ec6}".to_string(),
-        '\\u{16ec7}' => "\\u{16ec7}".to_string(),
-        '\\u{16ec8}' => "\\u{16ec8}".to_string(),
-        '\\u{16ec9}' => "\\u{16ec9}".to_string(),
-        '\\u{16eca}' => "\\u{16eca}".to_string(),
-        '\\u{16ecb}' => "\\u{16ecb}".to_string(),
-        '\\u{16ecc}' => "\\u{16ecc}".to_string(),
-        '\\u{16ecd}' => "\\u{16ecd}".to_string(),
-        '\\u{16ece}' => "\\u{16ece}".to_string(),
-        '\\u{16ecf}' => "\\u{16ecf}".to_string(),
-        '\\u{16ed0}' => "\\u{16ed0}".to_string(),
-        '\\u{16ed1}' => "\\u{16ed1}".to_string(),
-        '\\u{16ed2}' => "\\u{16ed2}".to_string(),
-        '\\u{16ed3}' => "\\u{16ed3}".to_string(),
-        '\\u{1df41}' => "\\u{1df41}".to_string(),
-        '\\u{1df49}' => "\\u{1df49}".to_string(),
-        '\\u{1df4b}' => "\\u{1df4b}".to_string(),
-        '\\u{1df4e}' => "\\u{1df4e}".to_string(),
-        '\\u{1df52}' => "\\u{1df52}".to_string(),
-        '\\u{1df69}' => "\\u{1df69}".to_string(),
-        '\\u{1df6b}' => "\\u{1df6b}".to_string(),
-        '\\u{1df6d}' => "\\u{1df6d}".to_string(),
-        '\\u{1df6f}' => "\\u{1df6f}".to_string(),
-        '\\u{1df73}' => "\\u{1df73}".to_string(),
-        '\\u{1df75}' => "\\u{1df75}".to_string(),
-        '\\u{1df77}' => "\\u{1df77}".to_string(),
-        '\\u{1df79}' => "\\u{1df79}".to_string(),
-        '\\u{1df7b}' => "\\u{1df7b}".to_string(),
-        '\\u{1df7d}' => "\\u{1df7d}".to_string(),
-        '\\u{1df7f}' => "\\u{1df7f}".to_string(),
-        '\\u{1df95}' => "\\u{1df95}".to_string(),
-        _ => c.to_uppercase().collect::<String>(),
-    }).collect()
+    if s.is_ascii() {
+        return s.to_ascii_uppercase();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+        '\\u{19b}' => out.push(c),
+        '\\u{264}' => out.push(c),
+        '\\u{277}' => out.push(c),
+        '\\u{27c}' => out.push(c),
+        '\\u{1c8a}' => out.push(c),
+        '\\u{a7cd}' => out.push(c),
+        '\\u{a7cf}' => out.push(c),
+        '\\u{a7d3}' => out.push(c),
+        '\\u{a7d5}' => out.push(c),
+        '\\u{a7db}' => out.push(c),
+        '\\u{ab4b}' => out.push(c),
+        '\\u{ab4c}' => out.push(c),
+        '\\u{10d70}' => out.push(c),
+        '\\u{10d71}' => out.push(c),
+        '\\u{10d72}' => out.push(c),
+        '\\u{10d73}' => out.push(c),
+        '\\u{10d74}' => out.push(c),
+        '\\u{10d75}' => out.push(c),
+        '\\u{10d76}' => out.push(c),
+        '\\u{10d77}' => out.push(c),
+        '\\u{10d78}' => out.push(c),
+        '\\u{10d79}' => out.push(c),
+        '\\u{10d7a}' => out.push(c),
+        '\\u{10d7b}' => out.push(c),
+        '\\u{10d7c}' => out.push(c),
+        '\\u{10d7d}' => out.push(c),
+        '\\u{10d7e}' => out.push(c),
+        '\\u{10d7f}' => out.push(c),
+        '\\u{10d80}' => out.push(c),
+        '\\u{10d81}' => out.push(c),
+        '\\u{10d82}' => out.push(c),
+        '\\u{10d83}' => out.push(c),
+        '\\u{10d84}' => out.push(c),
+        '\\u{10d85}' => out.push(c),
+        '\\u{16ebb}' => out.push(c),
+        '\\u{16ebc}' => out.push(c),
+        '\\u{16ebd}' => out.push(c),
+        '\\u{16ebe}' => out.push(c),
+        '\\u{16ebf}' => out.push(c),
+        '\\u{16ec0}' => out.push(c),
+        '\\u{16ec1}' => out.push(c),
+        '\\u{16ec2}' => out.push(c),
+        '\\u{16ec3}' => out.push(c),
+        '\\u{16ec4}' => out.push(c),
+        '\\u{16ec5}' => out.push(c),
+        '\\u{16ec6}' => out.push(c),
+        '\\u{16ec7}' => out.push(c),
+        '\\u{16ec8}' => out.push(c),
+        '\\u{16ec9}' => out.push(c),
+        '\\u{16eca}' => out.push(c),
+        '\\u{16ecb}' => out.push(c),
+        '\\u{16ecc}' => out.push(c),
+        '\\u{16ecd}' => out.push(c),
+        '\\u{16ece}' => out.push(c),
+        '\\u{16ecf}' => out.push(c),
+        '\\u{16ed0}' => out.push(c),
+        '\\u{16ed1}' => out.push(c),
+        '\\u{16ed2}' => out.push(c),
+        '\\u{16ed3}' => out.push(c),
+        '\\u{1df41}' => out.push(c),
+        '\\u{1df49}' => out.push(c),
+        '\\u{1df4b}' => out.push(c),
+        '\\u{1df4e}' => out.push(c),
+        '\\u{1df52}' => out.push(c),
+        '\\u{1df69}' => out.push(c),
+        '\\u{1df6b}' => out.push(c),
+        '\\u{1df6d}' => out.push(c),
+        '\\u{1df6f}' => out.push(c),
+        '\\u{1df73}' => out.push(c),
+        '\\u{1df75}' => out.push(c),
+        '\\u{1df77}' => out.push(c),
+        '\\u{1df79}' => out.push(c),
+        '\\u{1df7b}' => out.push(c),
+        '\\u{1df7d}' => out.push(c),
+        '\\u{1df7f}' => out.push(c),
+        '\\u{1df95}' => out.push(c),
+        _ => out.extend(c.to_uppercase()),
+        }
+    }
+    out
 }
 fn __onyx_lower(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
     let chars: Vec<char> = s.chars().collect();
-    chars.iter().enumerate().map(|(i, &c)| {
+    let mut out = String::with_capacity(s.len());
+    for (i, &c) in chars.iter().enumerate() {
         if c == '\\u{3a3}' {
             let ignorable = |x: &char| matches!(*x,
                 '\\u{27}' | '\\u{2e}' | '\\u{3a}' | '\\u{5e}'
@@ -5428,91 +6019,93 @@ fn __onyx_lower(s: &str) -> String {
                 .find(|x| !ignorable(x))
                 .map(|x| __onyx_cased(*x))
                 .unwrap_or(false);
-            return if prev_cased && !next_cased {
-                "\\u{3c2}".to_string()
+            out.push(if prev_cased && !next_cased {
+                '\\u{3c2}'
             } else {
-                "\\u{3c3}".to_string()
-            };
+                '\\u{3c3}'
+            });
+            continue;;
         }
         match c {
-        '\\u{1c89}' => "\\u{1c89}".to_string(),
-        '\\u{a7cb}' => "\\u{a7cb}".to_string(),
-        '\\u{a7cc}' => "\\u{a7cc}".to_string(),
-        '\\u{a7ce}' => "\\u{a7ce}".to_string(),
-        '\\u{a7d2}' => "\\u{a7d2}".to_string(),
-        '\\u{a7d4}' => "\\u{a7d4}".to_string(),
-        '\\u{a7da}' => "\\u{a7da}".to_string(),
-        '\\u{a7dc}' => "\\u{a7dc}".to_string(),
-        '\\u{a7dd}' => "\\u{a7dd}".to_string(),
-        '\\u{a7e2}' => "\\u{a7e2}".to_string(),
-        '\\u{ab6c}' => "\\u{ab6c}".to_string(),
-        '\\u{ab6d}' => "\\u{ab6d}".to_string(),
-        '\\u{10d50}' => "\\u{10d50}".to_string(),
-        '\\u{10d51}' => "\\u{10d51}".to_string(),
-        '\\u{10d52}' => "\\u{10d52}".to_string(),
-        '\\u{10d53}' => "\\u{10d53}".to_string(),
-        '\\u{10d54}' => "\\u{10d54}".to_string(),
-        '\\u{10d55}' => "\\u{10d55}".to_string(),
-        '\\u{10d56}' => "\\u{10d56}".to_string(),
-        '\\u{10d57}' => "\\u{10d57}".to_string(),
-        '\\u{10d58}' => "\\u{10d58}".to_string(),
-        '\\u{10d59}' => "\\u{10d59}".to_string(),
-        '\\u{10d5a}' => "\\u{10d5a}".to_string(),
-        '\\u{10d5b}' => "\\u{10d5b}".to_string(),
-        '\\u{10d5c}' => "\\u{10d5c}".to_string(),
-        '\\u{10d5d}' => "\\u{10d5d}".to_string(),
-        '\\u{10d5e}' => "\\u{10d5e}".to_string(),
-        '\\u{10d5f}' => "\\u{10d5f}".to_string(),
-        '\\u{10d60}' => "\\u{10d60}".to_string(),
-        '\\u{10d61}' => "\\u{10d61}".to_string(),
-        '\\u{10d62}' => "\\u{10d62}".to_string(),
-        '\\u{10d63}' => "\\u{10d63}".to_string(),
-        '\\u{10d64}' => "\\u{10d64}".to_string(),
-        '\\u{10d65}' => "\\u{10d65}".to_string(),
-        '\\u{16ea0}' => "\\u{16ea0}".to_string(),
-        '\\u{16ea1}' => "\\u{16ea1}".to_string(),
-        '\\u{16ea2}' => "\\u{16ea2}".to_string(),
-        '\\u{16ea3}' => "\\u{16ea3}".to_string(),
-        '\\u{16ea4}' => "\\u{16ea4}".to_string(),
-        '\\u{16ea5}' => "\\u{16ea5}".to_string(),
-        '\\u{16ea6}' => "\\u{16ea6}".to_string(),
-        '\\u{16ea7}' => "\\u{16ea7}".to_string(),
-        '\\u{16ea8}' => "\\u{16ea8}".to_string(),
-        '\\u{16ea9}' => "\\u{16ea9}".to_string(),
-        '\\u{16eaa}' => "\\u{16eaa}".to_string(),
-        '\\u{16eab}' => "\\u{16eab}".to_string(),
-        '\\u{16eac}' => "\\u{16eac}".to_string(),
-        '\\u{16ead}' => "\\u{16ead}".to_string(),
-        '\\u{16eae}' => "\\u{16eae}".to_string(),
-        '\\u{16eaf}' => "\\u{16eaf}".to_string(),
-        '\\u{16eb0}' => "\\u{16eb0}".to_string(),
-        '\\u{16eb1}' => "\\u{16eb1}".to_string(),
-        '\\u{16eb2}' => "\\u{16eb2}".to_string(),
-        '\\u{16eb3}' => "\\u{16eb3}".to_string(),
-        '\\u{16eb4}' => "\\u{16eb4}".to_string(),
-        '\\u{16eb5}' => "\\u{16eb5}".to_string(),
-        '\\u{16eb6}' => "\\u{16eb6}".to_string(),
-        '\\u{16eb7}' => "\\u{16eb7}".to_string(),
-        '\\u{16eb8}' => "\\u{16eb8}".to_string(),
-        '\\u{1df40}' => "\\u{1df40}".to_string(),
-        '\\u{1df48}' => "\\u{1df48}".to_string(),
-        '\\u{1df4a}' => "\\u{1df4a}".to_string(),
-        '\\u{1df4d}' => "\\u{1df4d}".to_string(),
-        '\\u{1df51}' => "\\u{1df51}".to_string(),
-        '\\u{1df68}' => "\\u{1df68}".to_string(),
-        '\\u{1df6a}' => "\\u{1df6a}".to_string(),
-        '\\u{1df6c}' => "\\u{1df6c}".to_string(),
-        '\\u{1df6e}' => "\\u{1df6e}".to_string(),
-        '\\u{1df72}' => "\\u{1df72}".to_string(),
-        '\\u{1df74}' => "\\u{1df74}".to_string(),
-        '\\u{1df76}' => "\\u{1df76}".to_string(),
-        '\\u{1df78}' => "\\u{1df78}".to_string(),
-        '\\u{1df7a}' => "\\u{1df7a}".to_string(),
-        '\\u{1df7c}' => "\\u{1df7c}".to_string(),
-        '\\u{1df7e}' => "\\u{1df7e}".to_string(),
-        _ => c.to_lowercase().collect::<String>(),
+        '\\u{1c89}' => out.push(c),
+        '\\u{a7cb}' => out.push(c),
+        '\\u{a7cc}' => out.push(c),
+        '\\u{a7ce}' => out.push(c),
+        '\\u{a7d2}' => out.push(c),
+        '\\u{a7d4}' => out.push(c),
+        '\\u{a7da}' => out.push(c),
+        '\\u{a7dc}' => out.push(c),
+        '\\u{a7dd}' => out.push(c),
+        '\\u{a7e2}' => out.push(c),
+        '\\u{ab6c}' => out.push(c),
+        '\\u{ab6d}' => out.push(c),
+        '\\u{10d50}' => out.push(c),
+        '\\u{10d51}' => out.push(c),
+        '\\u{10d52}' => out.push(c),
+        '\\u{10d53}' => out.push(c),
+        '\\u{10d54}' => out.push(c),
+        '\\u{10d55}' => out.push(c),
+        '\\u{10d56}' => out.push(c),
+        '\\u{10d57}' => out.push(c),
+        '\\u{10d58}' => out.push(c),
+        '\\u{10d59}' => out.push(c),
+        '\\u{10d5a}' => out.push(c),
+        '\\u{10d5b}' => out.push(c),
+        '\\u{10d5c}' => out.push(c),
+        '\\u{10d5d}' => out.push(c),
+        '\\u{10d5e}' => out.push(c),
+        '\\u{10d5f}' => out.push(c),
+        '\\u{10d60}' => out.push(c),
+        '\\u{10d61}' => out.push(c),
+        '\\u{10d62}' => out.push(c),
+        '\\u{10d63}' => out.push(c),
+        '\\u{10d64}' => out.push(c),
+        '\\u{10d65}' => out.push(c),
+        '\\u{16ea0}' => out.push(c),
+        '\\u{16ea1}' => out.push(c),
+        '\\u{16ea2}' => out.push(c),
+        '\\u{16ea3}' => out.push(c),
+        '\\u{16ea4}' => out.push(c),
+        '\\u{16ea5}' => out.push(c),
+        '\\u{16ea6}' => out.push(c),
+        '\\u{16ea7}' => out.push(c),
+        '\\u{16ea8}' => out.push(c),
+        '\\u{16ea9}' => out.push(c),
+        '\\u{16eaa}' => out.push(c),
+        '\\u{16eab}' => out.push(c),
+        '\\u{16eac}' => out.push(c),
+        '\\u{16ead}' => out.push(c),
+        '\\u{16eae}' => out.push(c),
+        '\\u{16eaf}' => out.push(c),
+        '\\u{16eb0}' => out.push(c),
+        '\\u{16eb1}' => out.push(c),
+        '\\u{16eb2}' => out.push(c),
+        '\\u{16eb3}' => out.push(c),
+        '\\u{16eb4}' => out.push(c),
+        '\\u{16eb5}' => out.push(c),
+        '\\u{16eb6}' => out.push(c),
+        '\\u{16eb7}' => out.push(c),
+        '\\u{16eb8}' => out.push(c),
+        '\\u{1df40}' => out.push(c),
+        '\\u{1df48}' => out.push(c),
+        '\\u{1df4a}' => out.push(c),
+        '\\u{1df4d}' => out.push(c),
+        '\\u{1df51}' => out.push(c),
+        '\\u{1df68}' => out.push(c),
+        '\\u{1df6a}' => out.push(c),
+        '\\u{1df6c}' => out.push(c),
+        '\\u{1df6e}' => out.push(c),
+        '\\u{1df72}' => out.push(c),
+        '\\u{1df74}' => out.push(c),
+        '\\u{1df76}' => out.push(c),
+        '\\u{1df78}' => out.push(c),
+        '\\u{1df7a}' => out.push(c),
+        '\\u{1df7c}' => out.push(c),
+        '\\u{1df7e}' => out.push(c),
+        _ => out.extend(c.to_lowercase()),
         }
-    }).collect()
+    }
+    out
 }
 fn __onyx_fmt_float(v: f64) -> String {
     if v.is_nan() {
@@ -6071,6 +6664,15 @@ fn __onyx_float_to_int(v: f64, line: i64) -> i64 {
     v as i64
 }
 
+fn __onyx_get_ref<'a, T>(xs: &'a Vec<T>, index: i64, line: i64) -> &'a T {
+    let len = xs.len() as i64;
+    let i = if index < 0 { index + len } else { index };
+    if i < 0 || i >= len {
+        __onyx_fail_line("list index out of range", line);
+    }
+    &xs[i as usize]
+}
+
 fn __onyx_get<T: Clone>(xs: &Vec<T>, index: i64, line: i64) -> T {
     let len = xs.len() as i64;
     let i = if index < 0 { index + len } else { index };
@@ -6253,7 +6855,9 @@ fn __onyx_split(s: &str, sep: &str, line: i64) -> Vec<String> {
     if sep.is_empty() {
         __onyx_fail_line("split separator must not be empty", line);
     }
-    s.split(sep).map(|part| part.to_string()).collect()
+    let mut parts = Vec::with_capacity(s.matches(sep).count() + 1);
+    parts.extend(s.split(sep).map(|part| part.to_string()));
+    parts
 }
 fn __onyx_split_ws(s: &str) -> Vec<String> {
     // CPython str.split() with no argument: split on runs of
@@ -9088,10 +9692,19 @@ def read_source(path):
     return source.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _print_contract_report(compiler, quiet=False):
+def _print_contract_report(compiler, quiet=False, ui_product=False):
     if not quiet:
         for line in compiler.contract_report:
             print(line)
+        if ui_product:
+            # The product is the HTML file, not generated Rust:
+            # a Rust copy report would describe an artifact this
+            # build did not produce.
+            print("copies: not applicable to the HTML product "
+                  "(no Rust copy report for a ui build)")
+        else:
+            for line in compiler.copy_report():
+                print(line)
 
 
 def cmd_build(path, output, overflow_checks=True, quiet=False,
@@ -9180,7 +9793,7 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         except BaseException:
             _unlink_if_identity(tmp_out, tmp_identity)
             raise
-        _print_contract_report(compiler, quiet)
+        _print_contract_report(compiler, quiet, ui_product=True)
         if not quiet:
             print(f"built {output} ({os.path.getsize(output)} bytes, single-file UI; "
                 f"HTML/CSS/JS generated mechanically — transitional stage, "

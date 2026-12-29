@@ -1,0 +1,30 @@
+# Benchmark workload: lists -- append / sort / reverse / iterate / copy.
+# Mirrors: lists.rs (hand-written Rust), lists.py (Python).
+# Values come from a fixed LCG so every variant sorts the same data.
+
+def lists_work(n: int) -> int:
+    requires n >= 0
+    ensures result >= 0
+    xs: list[int] = []
+    x = 1
+    i = 0
+    while i < n:
+        x = (x * 1103515245 + 12345) % 100000
+        xs.append(x)
+        i += 1
+    xs.sort()
+    xs.reverse()
+    total = 0
+    for v in xs:
+        total += v % 97
+    ys = xs.copy()
+    for v in ys:
+        total += v % 89
+    return total
+
+test "lists small cases":
+    assert lists_work(0) == 0
+    assert lists_work(5) == 432
+    assert lists_work(100) == 9535
+
+print(lists_work(5000000))

@@ -1,0 +1,44 @@
+# Benchmark workload: structs -- a list of structs updated in place
+# by index, then summed by iteration.
+# Mirrors: structs.rs (hand-written Rust), structs.py (Python).
+# Size: structs_work(2000, 20000) -- a list of 2000 structs updated
+# by index over 20000 passes. Index reads borrow instead of
+# cloning the list (milestone 4), so cost grows linearly with n
+# per pass, like the hand-written Rust mirror. See ../README.md.
+
+struct Particle:
+    name: str
+    x: int
+    y: int
+    vx: int
+    vy: int
+
+def structs_work(n: int, passes: int) -> int:
+    requires n >= 0
+    requires passes >= 0
+    ensures result >= 0
+    pts: list[Particle] = []
+    i = 0
+    while i < n:
+        pts.append(Particle(name="particle", x=i, y=i * 2,
+                            vx=(i % 7) + 1, vy=(i % 5) + 1))
+        i += 1
+    p = 0
+    while p < passes:
+        j = 0
+        while j < n:
+            pts[j].x = pts[j].x + pts[j].vx
+            pts[j].y = pts[j].y + pts[j].vy
+            j += 1
+        p += 1
+    total = 0
+    for pt in pts:
+        total += pt.x + pt.y
+    return total
+
+test "structs small cases":
+    assert structs_work(0, 5) == 0
+    assert structs_work(3, 2) == 33
+    assert structs_work(10, 10) == 775
+
+print(structs_work(2000, 20000))

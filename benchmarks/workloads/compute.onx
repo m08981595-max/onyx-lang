@@ -1,0 +1,22 @@
+# Benchmark workload: compute -- data-dependent integer loop.
+# Mirrors: compute.rs (hand-written Rust), compute.py (Python).
+# Same algorithm, same printed result in every variant.
+
+def compute(n: int) -> int:
+    requires n >= 0
+    ensures result >= 0
+    x = 1
+    acc = 0
+    i = 0
+    while i < n:
+        x = (x * 31 + i) % 1000003
+        acc += x
+        i += 1
+    return acc
+
+test "compute small cases":
+    assert compute(0) == 0
+    assert compute(1) == 31
+    assert compute(10) == 2916811
+
+print(compute(40000000))

@@ -1,0 +1,23 @@
+# Benchmark workload: allocation -- many short-lived lists and strings.
+# Mirrors: allocation.rs (hand-written Rust), allocation.py (Python).
+# Each round allocates one list[int] literal and one built string,
+# reads one element and the string length, then drops both.
+
+def allocation_work(rounds: int) -> int:
+    requires rounds >= 0
+    ensures result >= 0
+    total = 0
+    i = 0
+    while i < rounds:
+        xs = [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7]
+        label = "item-" + str(i % 1000)
+        total += xs[3] + len(label)
+        i += 1
+    return total
+
+test "allocation small cases":
+    assert allocation_work(0) == 0
+    assert allocation_work(3) == 30
+    assert allocation_work(1000) == 510390
+
+print(allocation_work(2000000))
