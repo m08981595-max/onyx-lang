@@ -452,3 +452,16 @@ location/top وNFKC)، آخر دفعة 9e148cda وCI ويندوز سيرفر أ�
 
 المراجعة 27 وجدت إشارة متغير range صفرية تكسر %// بسالب.
 أُصلحت NONNEG وحالة دائمة؛ مراجعة 28 وCI.
+
+## إغلاق إنجاز 0 — VERIFIED_SUCCESS (2026-12-29)
+- الهدف: لا فرق صامت عن CPython، رفض صريح، JS مولّد يختبر على JS،
+  أخطاء runtime بسطر ONYX، rustc لا يرفض كودًا مولّدًا، إثبات Windows
+  على GitHub Actions (Windows Server، لا Windows 11 ولا جهاز عبد الله).
+- الأدلة: differential ‏174 حالة (match=109، explicit_reject=51،
+  both_error=12، runtime_diff=2 موثقان: i64 overflow ونتيجة complex،
+  silent_diff=0، compiler_bug=0)، اختبارات 69/69، مراجعة مستقلة 28
+  بحكم VERIFIED_SUCCESS بعد 27 جولة كسر وإصلاح، CI أخضر على آخر دفعة
+  e9000fc (run 52485535946) ثم دفعة الإغلاق هذه وCI الخاص بها.
+- الحالة: VERIFIED_SUCCESS. يبدأ إنجاز 1 (واجهة أمامية خاصة: lexer/
+  parser/type checker/IR بلا Python ast، أخطاء بسطر وعمود وإصلاح،
+  fuzz ‏100k بلا انهيار) مباشرة بنفس الصرامة.
