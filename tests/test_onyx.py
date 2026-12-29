@@ -310,6 +310,19 @@ class TestSignElision(OnyxTestCase):
         self.assertGreaterEqual(rust.count("__onyx_mod("), 2)
 
 
+class TestNoSilentIntFloat(OnyxTestCase):
+    def test_mixed_uses_rejected_arithmetic_ok(self):
+        for src in ("print(max(3.5, 9))\n", "xs = [1, 2.5]\nprint(xs[0])\n",
+                    "y: float = 2\nprint(y)\n",
+                    "x = 1 if True else 2.5\nprint(x)\n"):
+            proc = self.run_source(src)
+            self.assertNotEqual(proc.returncode, 0, src)
+            self.assertIn("no silent int-to-float", proc.stderr)
+        proc = self.run_source("print(1 + 0.5)\nprint(7 / 2)\nprint(2 < 2.5)\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.endswith("1.5\n3.5\nTrue\n"), proc.stdout)
+
+
 class TestIdentity(OnyxTestCase):
     def test_examples_use_onx_extension(self):
         names = os.listdir(os.path.join(ROOT, "examples"))
@@ -318,12 +331,17 @@ class TestIdentity(OnyxTestCase):
 
     def test_onx_command_runs(self):
         onx = os.path.join(ROOT, "onx")
-        self.assertTrue(os.access(onx, os.X_OK), "onx must be executable")
-        proc = subprocess.run([onx, "--version"], capture_output=True, text=True)
+        if os.name == "nt":
+            self.assertTrue(os.path.exists(os.path.join(ROOT, "onx.cmd")))
+            launcher = [sys.executable, onx]
+        else:
+            self.assertTrue(os.access(onx, os.X_OK), "onx must be executable")
+            launcher = [onx]
+        proc = subprocess.run(launcher + ["--version"], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("onx (ONYX)", proc.stdout)
         proc = subprocess.run(
-            [onx, "run", os.path.join(ROOT, "examples", "hello.onx")],
+            launcher + ["run", os.path.join(ROOT, "examples", "hello.onx")],
             capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("Hello, Abdullah!", proc.stdout)

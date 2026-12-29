@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential comparison: ONYX vs CPython (milestone 0, first slice).
+"""Differential comparison: ONYX vs CPython (milestone 0).
 
 Milestone 0 rule: any program ONYX accepts must produce exactly the same
 output as CPython, or be rejected explicitly with a message. A program that
@@ -110,6 +110,103 @@ print(grade(10))
 ]
 
 
+CASES += [
+    # --- arithmetic and numbers ---
+    ("arith_sub_mul_neg", "print(5 - 9)\nprint(-3 * -4)\nprint(2 * 3 + 4 * 5)\n"),
+    ("arith_pow", "print(2 ** 10)\nprint(5 ** 0)\nprint((-2) ** 3)\n"),
+    ("arith_bitwise", "print(12 & 10)\nprint(12 | 10)\nprint(12 ^ 10)\nprint(~5)\n"),
+    ("arith_shifts", "print(1 << 10)\nprint(256 >> 4)\nprint(-16 >> 2)\n"),
+    ("arith_unary", "x = 7\nprint(-x)\nprint(+x)\nprint(- -x)\n"),
+    ("int_div_signs", "print(7 // -2)\nprint(-7 // -2)\nprint(7 % -2)\nprint(-7 % -2)\n"),
+    ("float_arith", "print(1.5 + 2.25)\nprint(5.0 - 8.0)\nprint(2.5 * 4)\n"),
+    ("float_floor_mod_signs", "print(-7.0 // 2)\nprint(-7.0 % 2)\nprint(7.0 % -2)\n"),
+    ("float_pow", "print(2.0 ** 0.5)\nprint(9.0 ** 2)\n"),
+    ("float_formats", "print(2.5)\nprint(100.0)\nprint(0.1 + 0.2)\nprint(123456789.0)\n"),
+    ("float_scientific", "print(1e20)\nprint(1.5e-7)\nprint(1234567890123456.0)\n"),
+    ("int_float_mix", "print(1 + 0.5)\nprint(3 * 1.5)\nprint(10 / 4)\n"),
+    ("aug_assign_numbers", "x = 10\nx += 5\nx -= 3\nx *= 2\nprint(x)\n"),
+    ("aug_assign_float", "x = 1.5\nx += 2\nprint(x)\n"),
+    # --- bool and comparisons ---
+    ("bool_ops", "print(True and False)\nprint(True or False)\nprint(not True)\n"),
+    ("bool_short_circuit", "print(False and 1 // 0 == 0)\nprint(True or 1 // 0 == 0)\n"),
+    ("comparisons", "print(1 < 2)\nprint(2 <= 2)\nprint(3 > 4)\nprint(3 >= 4)\nprint(3 != 4)\n"),
+    ("compare_float_int", "print(1 == 1.0)\nprint(1.5 > 1)\n"),
+    ("compare_strings", 'print("abc" < "abd")\nprint("onyx" == "onyx")\n'),
+    ("conditional_expr", 'x = 7\nprint("big" if x > 5 else "small")\n'),
+    # --- strings ---
+    ("string_methods", 'print("Hello".upper())\nprint("Hello".lower())\nprint("  hi  ".strip())\n'),
+    ("string_upper_unicode", 'print("straße".upper())\n'),
+    ("string_len_emoji", 'print(len("a🦅b"))\nprint(len(""))\n'),
+    ("string_in", 'print("ell" in "hello")\nprint("z" in "hello")\nprint("z" not in "hello")\n'),
+    ("string_aug", 's = "on"\ns += "yx"\nprint(s)\n'),
+    ("fstring_types", 'print(f"{True} {1.0} {42} text")\n'),
+    ("fstring_expr", "x = 6\nprint(f\"x*7={x * 7}\")\n"),
+    ("print_many_types", 'print("n", 42, 1.0, True)\n'),
+    ("print_empty", "print()\nprint(1)\n"),
+    # --- conversions and builtins ---
+    ("convert_int_float", "print(int(3.99))\nprint(int(-3.99))\nprint(float(3))\n"),
+    ("convert_bool_int", "print(int(True))\nprint(int(False))\nprint(bool(0))\nprint(bool(-2))\n"),
+    ("convert_str_values", "print(str(42))\nprint(str(True))\nprint(str(2.5))\n"),
+    ("parse_numbers", 'print(int("  +12 "))\nprint(int("1_000"))\nprint(float("2.5"))\n'),
+    ("abs_min_max", "print(abs(-7))\nprint(abs(-2.5))\nprint(min(3, 9))\nprint(max(3.5, 9))\n"),
+    # --- lists ---
+    ("list_index_negative", "xs = [10, 20, 30]\nprint(xs[-3])\nprint(xs[-1])\n"),
+    ("list_bool_str", 'flags = [True, False]\nprint(flags[0])\nprint(flags[1])\nnames = ["a", "b"]\nprint(names[1])\n'),
+    ("list_float", "xs = [1, 2.5]\nprint(xs[0])\nprint(xs[1])\n"),
+    ("list_empty_append", "xs: list[int] = []\nxs.append(4)\nxs.append(5)\nprint(len(xs))\nprint(xs[1])\n"),
+    ("list_for_sum", "total = 0\nfor v in [3, 4, 5]:\n    total += v\nprint(total)\n"),
+    ("list_for_strings", 'for name in ["onyx", "falcon"]:\n    print(name.upper())\n'),
+    ("list_in_not_in", "xs = [1, 2, 3]\nprint(2 in xs)\nprint(9 not in xs)\n"),
+    ("list_returned", "def make(n: int) -> list[int]:\n    return [n, n + 1]\nxs = make(10)\nprint(xs[0] + xs[1])\n"),
+    # --- control flow ---
+    ("for_range_variants", "for i in range(3):\n    print(i)\nfor i in range(5, 2):\n    print(99)\nprint(7)\n"),
+    ("for_range_step", "for i in range(0, 10, 3):\n    print(i)\n"),
+    ("for_range_negative_start", "for i in range(-2, 2):\n    print(i)\n"),
+    ("while_break_continue", "i = 0\nwhile i < 10:\n    i += 1\n    if i == 3:\n        continue\n    if i == 6:\n        break\n    print(i)\n"),
+    ("nested_loops", "total = 0\nfor i in range(3):\n    for j in range(3):\n        total += i * j\nprint(total)\n"),
+    ("if_elif_else", "def sign(n: int) -> str:\n    if n > 0:\n        return \"pos\"\n    elif n < 0:\n        return \"neg\"\n    else:\n        return \"zero\"\nprint(sign(1))\nprint(sign(-1))\nprint(sign(0))\n"),
+    ("early_return", "def f(n: int) -> int:\n    if n > 0:\n        return 1\n    return 2\nprint(f(5))\nprint(f(-5))\n"),
+    # --- functions and contracts ---
+    ("function_calls_function", "def double(n: int) -> int:\n    return n * 2\ndef quad(n: int) -> int:\n    return double(double(n))\nprint(quad(3))\n"),
+    ("function_string_return", "def greet(name: str) -> str:\n    return f\"hi {name}\"\nprint(greet(\"falcon\"))\n"),
+    ("function_float_return", "def avg(a: int, b: int) -> float:\n    return (a + b) / 2\nprint(avg(3, 4))\n"),
+    ("contracts_requires_ensures", "def inc(n: int) -> int:\n    requires n >= 0\n    ensures result == n + 1\n    return n + 1\nprint(inc(41))\n"),
+    ("annotated_variables", "x: int = 5\ny: float = 2\nprint(x)\nprint(y)\n"),
+    ("reassign_same_type", "x = 1\nx = 2\nprint(x)\n"),
+    # --- runtime errors in both (loud, with ONYX line) ---
+    ("error_float_div_zero", "print(1.0 / 0.0)\n"),
+    ("error_mod_zero", "x = 5\ny = 0\nprint(x % y)\n"),
+    ("error_index", "xs = [1, 2]\nprint(xs[9])\n"),
+    ("error_negative_index", "xs = [1, 2]\nprint(xs[-3])\n"),
+    ("error_parse_int", 'print(int("abc"))\n'),
+    ("error_contract_requires", "def f(n: int) -> int:\n    requires n > 0\n    return n\nprint(f(-1))\n"),
+    ("error_contract_ensures", "def f(n: int) -> int:\n    ensures result > 100\n    return n\nprint(f(1))\n"),
+    ("error_assert", "x = 1\nassert x == 2\nprint(x)\n"),
+    ("error_overflow_runtime", "def add(a: int, b: int) -> int:\n    return a + b\nprint(add(9223372036854775807, 1))\n"),
+    ("error_shift_negative", "x = 1\ny = -1\nprint(x << y)\n"),
+    # --- explicit rejects (unsupported or decision violations) ---
+    ("reject_set", "s = {1, 2}\nprint(1)\n"),
+    ("reject_tuple", "t = (1, 2)\nprint(1)\n"),
+    ("reject_lambda", "f = lambda x: x + 1\nprint(f(1))\n"),
+    ("reject_import", "import os\nprint(1)\n"),
+    ("reject_class", "class Foo:\n    pass\nprint(1)\n"),
+    ("reject_comprehension", "xs = [i * 2 for i in range(3)]\nprint(len(xs))\n"),
+    ("reject_slice", "xs = [1, 2, 3]\nprint(xs[0:2])\n"),
+    ("reject_string_index", 's = "abc"\nprint(s[0])\n'),
+    ("reject_chained_compare", "print(1 < 2 < 3)\n"),
+    ("reject_truthiness", "x = 1\nif x:\n    print(x)\n"),
+    ("reject_keyword_arg", "def f(n: int) -> int:\n    return n\nprint(f(n=3))\n"),
+    ("reject_default_arg", "def f(n: int = 3) -> int:\n    return n\nprint(f())\n"),
+    ("reject_type_mismatch", 'x = 1\nx = "hi"\nprint(x)\n'),
+    ("reject_undefined", "print(nope)\n"),
+    ("reject_bool_arith", "print(True + 1)\n"),
+    ("reject_string_repeat", 'print("ab" * 3)\n'),
+    ("reject_list_concat", "xs = [1] + [2]\nprint(len(xs))\n"),
+    ("reject_constant_overflow", "print(9223372036854775807 + 1)\n"),
+    ("reject_big_literal", "print(9223372036854775808)\n"),
+]
+
+
 def to_cpython(source):
     """Transform ONYX contracts to CPython asserts.
 
@@ -166,7 +263,9 @@ def classify(py_rc, py_out, onx_rc, onx_out, onx_err):
     if py_rc == 0 and onx_rc == 0:
         return "match" if py_out == onx_out else "silent_diff"
     if py_rc != 0 and onx_rc != 0:
-        return "both_error"
+        # Output printed before the error must still match exactly;
+        # otherwise a silent difference could hide behind the error.
+        return "both_error" if py_out == onx_out else "silent_diff"
     return "runtime_diff"
 
 

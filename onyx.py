@@ -449,8 +449,6 @@ class Compiler:
             a, b = self.infer(node.body, env), self.infer(node.orelse, env)
             if a == b:
                 return a
-            if {a, b} == {"int", "float"}:
-                return "float"
             return "unknown"
         if isinstance(node, ast.Subscript):
             t = self.infer(node.value, env)
@@ -879,13 +877,18 @@ class Ctx:
                             f'e.g. {name}: int')
         return entry
 
-    def coerce(self, node, code, frm, to):
+    def coerce(self, node, code, frm, to, allow_int_float=False):
         if frm == to:
             return code
         if frm == "str_ref" and to == "str":
             return f"({code}).to_string()"
         if frm == "int" and to == "float":
-            return f"({code} as f64)"
+            if allow_int_float:
+                return f"({code} as f64)"
+            raise err(node, "no silent int-to-float conversion: write a float "
+                            "literal like 2.0 or convert explicitly with "
+                            "float(...) / لا تحويل صامت من int إلى float؛ "
+                            "اكتب 2.0 أو float(...)")
         raise err(node, f"type mismatch: expected {to}, got {frm}")
 
     def format_scalar(self, code, t):
@@ -1187,9 +1190,8 @@ class Ctx:
             if a_t == b_t:
                 return f"(if {cond} {{ {a_code} }} else {{ {b_code} }})", a_t
             if {a_t, b_t} == {"int", "float"}:
-                a_code = self.coerce(node, a_code, a_t, "float")
-                b_code = self.coerce(node, b_code, b_t, "float")
-                return f"(if {cond} {{ {a_code} }} else {{ {b_code} }})", "float"
+                self.coerce(node, a_code, a_t, "float")  # raises fix-it error
+                self.coerce(node, b_code, b_t, "float")
             raise err(node, f"conditional branches have different types: {a_t} and {b_t}")
         if isinstance(node, ast.JoinedStr):
             return self._gen_fstring(node, depth)
@@ -1269,11 +1271,11 @@ class Ctx:
             sym = {ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^"}[type(op)]
             return f"({lc} {sym} {rc})", "int"
         if isinstance(op, ast.Div):
-            return (f"__onyx_fdiv({self.coerce(node, lc, lt, 'float')}, "
-                    f"{self.coerce(node, rc, rt, 'float')}, {node.lineno})"), "float"
+            return (f"__onyx_fdiv({self.coerce(node, lc, lt, 'float', allow_int_float=True)}, "
+                    f"{self.coerce(node, rc, rt, 'float', allow_int_float=True)}, {node.lineno})"), "float"
         if lt == "float" or rt == "float":
-            lc = self.coerce(node, lc, lt, "float")
-            rc = self.coerce(node, rc, rt, "float")
+            lc = self.coerce(node, lc, lt, "float", allow_int_float=True)
+            rc = self.coerce(node, rc, rt, "float", allow_int_float=True)
             if isinstance(op, ast.FloorDiv):
                 return f"__onyx_ffloordiv({lc}, {rc}, {node.lineno})", "float"
             if isinstance(op, ast.Mod):
@@ -1350,8 +1352,8 @@ class Ctx:
                ast.Gt: ">", ast.GtE: ">="}[type(op)]
         if lt in ("int", "float") and rt in ("int", "float"):
             if lt != rt:
-                lc = self.coerce(node, lc, lt, "float")
-                rc = self.coerce(node, rc, rt, "float")
+                lc = self.coerce(node, lc, lt, "float", allow_int_float=True)
+                rc = self.coerce(node, rc, rt, "float", allow_int_float=True)
             return f"({lc} {sym} {rc})", "bool"
         if lt in ("str", "str_ref") and rt in ("str", "str_ref"):
             return f"(({lc}).as_str() {sym} ({rc}).as_str())", "bool"
@@ -1394,7 +1396,8 @@ class Ctx:
                 elem_type = t
             elif t != elem_type:
                 if {t, elem_type} == {"int", "float"}:
-                    elem_type = "float"
+                    self.coerce(node, code, t, "float")  # raises fix-it error
+                    self.coerce(node, code, elem_type, "float")
                 else:
                     raise err(node, f"a list must hold one type in v0.1; "
                                     f"found {elem_type} and {t}")
@@ -1458,9 +1461,10 @@ class Ctx:
             ac, at = self.gen_expr(node.args[0], depth)
             bc, bt = self.gen_expr(node.args[1], depth)
             if at in ("int", "float") and bt in ("int", "float"):
-                if at == "float" or bt == "float":
-                    ac = self.coerce(node, ac, at, "float")
-                    bc = self.coerce(node, bc, bt, "float")
+                if at != bt:
+                    self.coerce(node, ac, at, "float")  # raises fix-it error
+                    self.coerce(node, bc, bt, "float")
+                if at == "float":
                     return f"({ac}).{name}({bc})", "float"
                 return f"std::cmp::{name}({ac}, {bc})", "int"
             raise err(node, f"{name} needs numbers in v0.1")
