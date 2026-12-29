@@ -44,7 +44,11 @@ def _dump(node):
             fields.append((field, value))
         return (type(node).__name__, tuple(fields))
     if isinstance(node, list):
-        return tuple(_dump(x) for x in node)
+        items = [_dump(x) for x in node]
+        # CPython versions differ on empty Constant in f-string format_spec
+        items = [x for x in items
+                 if x != ("Constant", (("value", ""),))]
+        return tuple(items)
     return node
 
 
