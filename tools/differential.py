@@ -254,6 +254,7 @@ CASES += [
     ("pow_zero_neg_inf", "print(0.0 ** float('-inf'))\n"),
     ("shift_zero_big", "print(0 << 100)\n"),
     ("int_division_exact2", "print(4865782901354085936 / -7048155917072976836)\n"),
+    ("float_format_shortest_ceil", "print(1 / 16777216)\nprint(211.19517244615758)\n"),
     ("float_format_17_digits", "print(1.2345678901234567)\n"),
     ("fstring_constant_braces", "print(f\"a{{b}}c\")\n"),
     ("float_format_tie_even", "print(622306952236839195 / 590)\n"),

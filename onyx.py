@@ -36,7 +36,18 @@ RESERVED_NAMES = BUILTINS | {"result", "requires", "ensures", "test",
     "false", "render", "new", "delete", "function", "var", "class",
     "extends", "instanceof", "void", "yield", "this", "default", "switch",
     "case", "throw", "catch", "finally", "debugger", "export", "import",
-    "_", "Self", "state", "console", "document", "window", "globalThis"}
+    "_", "Self", "state", "console", "document", "window", "globalThis",
+    "eval", "arguments", "implements", "interface", "package", "private",
+    "protected", "public", "__proto__", "constructor", "prototype",
+    "Math", "String", "Number", "BigInt", "Error", "Object", "parseInt",
+    "parseFloat", "NaN", "Infinity", "undefined", "Array", "Boolean",
+    "Symbol", "Promise", "JSON", "Reflect", "Proxy", "alert"}
+
+
+def _is_reserved(name):
+    low = name.lower()
+    return (name in RESERVED_NAMES or low.startswith("_onyx")
+            or low.startswith("__onyx") or low.startswith("__action"))
 RUST_TYPES = {
     "int": "i64", "float": "f64", "bool": "bool", "str": "String",
     "str_ref": "&str", "list_int": "Vec<i64>", "list_float": "Vec<f64>",
@@ -439,7 +450,7 @@ class Compiler:
                 if stmt.name.startswith("__onyx_test_"):
                     self.test_nodes[stmt.name] = stmt
                     continue
-                if stmt.name in RESERVED_NAMES or stmt.name.startswith("__onyx_"):
+                if _is_reserved(stmt.name):
                     raise err(stmt, f'"{stmt.name}" is a reserved name in ONYX')
                 if stmt.name in self.functions:
                     raise err(stmt, f'duplicate function "{stmt.name}"')
@@ -459,7 +470,7 @@ class Compiler:
                         raise err(stmt, f'duplicate parameter "{pname}" in '
                                         f'function "{stmt.name}"')
                     seen_params.add(pname)
-                    if pname in RESERVED_NAMES or pname.startswith("__onyx_"):
+                    if _is_reserved(pname):
                         raise err(stmt, f'"{pname}" is a reserved name in ONYX')
                     ptype = self._annotation(a.annotation, stmt)
                     if ptype is None:
@@ -1111,7 +1122,7 @@ class Ctx:
                         f"(see SPEC.md for the supported subset)")
 
     def _declare_check(self, node, name):
-        if name in RESERVED_NAMES or name.startswith("__onyx_"):
+        if _is_reserved(name):
             raise err(node, f'"{name}" is a reserved name in ONYX')
         if name in self.c.functions:
             raise err(node, f'"{name}" is already a function name')
@@ -1957,44 +1968,55 @@ fn __onyx_fmt_float(v: f64) -> String {
         return if v.is_sign_negative() { "-0.0".to_string() } else { "0.0".to_string() };
     }
     let sign = if v < 0.0 { "-" } else { "" };
-    // Shortest round-trip digits; on a tie choose the even last digit
-    // like CPython repr (Rust {:e} rounds half up).
+    // Shortest round-trip digits matching CPython repr: at each
+    // precision try floor/ceil digit strings, closest first, ties even.
     let mut sci = format!("{:e}", v.abs());
     for prec in 0..=16usize {
-        let cand = format!("{:.*e}", prec, v.abs());
-        if cand.parse::<f64>() == Ok(v.abs()) {
-            sci = cand;
-            // Only on an exact tie (next digits are 5000...) choose even.
-            let hi = format!("{:.*e}", prec + 4, v.abs());
-            let hi_digits: String = hi.split('e').next().unwrap()
-                .chars().filter(|c| *c != '.').collect();
-            let rest = &hi_digits[(prec + 1).min(hi_digits.len())..];
-            let is_tie = rest.starts_with('5')
-                && rest[1..].chars().all(|c| c == '0');
-            if is_tie {
-            // try last-digit-down alternative at same precision
-            let (m, e) = sci.split_once('e').unwrap();
-            let mut digs: Vec<u8> = m.bytes().filter(|b| *b != b'.').collect();
-            if let Some(last) = digs.last_mut() {
-                if *last > b'0' {
-                    *last -= 1;
-                    if (*last - b'0') % 2 == 0 {
-                        let alt_m = if digs.len() == 1 {
-                            String::from_utf8(digs.clone()).unwrap()
-                        } else {
-                            format!("{}.{}", digs[0] as char,
-                                    String::from_utf8(digs[1..].to_vec()).unwrap())
-                        };
-                        let alt = format!("{}e{}", alt_m, e);
-                        if alt.parse::<f64>() == Ok(v.abs()) {
-                            sci = alt;
-                        }
-                    }
-                }
-            }
-            }
-            break;
+        let hi = format!("{:.*e}", prec + 60, v.abs());
+        let (hi_m, hi_e) = hi.split_once('e').unwrap();
+        let hi_digits: String = hi_m.chars().filter(|c| *c != '.').collect();
+        let floor_digs = hi_digits[..prec + 1].to_string();
+        let rest = &hi_digits[prec + 1..];
+        let mut ceil_bytes = floor_digs.clone().into_bytes();
+        let mut i = ceil_bytes.len();
+        loop {
+            if i == 0 { ceil_bytes.insert(0, b'1'); break; }
+            i -= 1;
+            if ceil_bytes[i] == b'9' { ceil_bytes[i] = b'0'; }
+            else { ceil_bytes[i] += 1; break; }
         }
+        let ceil_digs = String::from_utf8(ceil_bytes).unwrap();
+        let frac_cmp = if rest.starts_with('5')
+            && rest[1..].chars().all(|c| c == '0') { 0 }
+            else if rest > "5" { 1 } else { -1 };
+        let order: Vec<String> = if frac_cmp < 0 {
+            vec![floor_digs.clone(), ceil_digs.clone()]
+        } else if frac_cmp > 0 {
+            vec![ceil_digs.clone(), floor_digs.clone()]
+        } else if (floor_digs.as_bytes()[prec] - b'0') % 2 == 0 {
+            vec![floor_digs.clone(), ceil_digs.clone()]
+        } else {
+            vec![ceil_digs.clone(), floor_digs.clone()]
+        };
+        let mut found = false;
+        for digs in order {
+            let (d, e) = if digs.len() > prec + 1 {
+                // 999.. -> 100.. with exponent +1, same precision digits
+                (digs[..prec + 1].to_string(),
+                 hi_e.parse::<i32>().unwrap() + 1)
+            } else {
+                (digs, hi_e.parse::<i32>().unwrap())
+            };
+            let mant = if prec == 0 { d.clone() }
+                else { format!("{}.{}", &d[..1], &d[1..]) };
+            let cand = format!("{}e{}", mant, e);
+            if cand.parse::<f64>() == Ok(v.abs()) {
+                sci = cand;
+                found = true;
+                break;
+            }
+        }
+        if found { break; }
     }
     let (mantissa, exp_text) = sci.split_once('e').unwrap();
     let exp: i32 = exp_text.parse().unwrap();
@@ -2628,7 +2650,7 @@ def _parse_ui_block(name, block, first_line):
             if not m:
                 raise OnyxError("state syntax is:  state count = 0", line)
             var, raw_value = m.group(1), m.group(2)
-            if var in RESERVED_NAMES:
+            if _is_reserved(var):
                 raise OnyxError(f'"{var}" is a reserved name', line)
             if var in spec["states"]:
                 raise OnyxError(f'duplicate state "{var}"', line)
@@ -2942,7 +2964,7 @@ class JsGen:
                 visit_elements(el.get("children", []))
         visit_elements(self.ui["elements"])
         for name in self.reachable:
-            if (name in RESERVED_NAMES or name.startswith("__onyx_") or name in (
+            if (_is_reserved(name) or name in (
                     "Math", "String", "Number", "BigInt", "Error", "Object",
                     "parseInt", "parseFloat", "NaN", "Infinity", "undefined",
                     "Array", "Boolean", "Symbol", "Promise", "JSON", "Reflect",
@@ -2964,7 +2986,7 @@ class JsGen:
         return OnyxError(message, getattr(node, "lineno", 1) + offset)
 
     def _check_js_name(self, node, offset, name):
-        if (name in RESERVED_NAMES or name.startswith("__onyx_")
+        if (_is_reserved(name)
                 or name in ("Math", "String", "Number", "BigInt", "Error",
                             "console", "document", "state", "render")):
             raise self._err(node, offset, f'"{name}" is a reserved name in ONYX')
