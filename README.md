@@ -1,0 +1,107 @@
+# ONYX v0.1 — أول إثبات
+
+<p align="center"><img src="logo.png" alt="ONYX silver falcon logo" width="180"></p>
+
+**ONYX** لغة برمجة اسمها نهائي بقرار عبد الله، مع معرفة إن فيه لغة قائمة اسمها Onyx تترجم إلى WebAssembly (onyxlang.io)؛ التمييز العملي بالرمز **الصقر الفضي بشريط وبرق برتقالي** وملفات بامتداد `.onx` والأمر `onx` (الامتداد القديم `.onyx` لسه مقبول كمدخل متوافق، لكن الرسمي والمعروض `.onx` بس).
+
+الخطة الحاكمة في [`PLAN.md`](PLAN.md): إنجازات 0–6، كل إنجاز يقفل بتشغيل فعلي قبل بدء اللي بعده، وستة قرارات مبكرة. الوعد المعلن: سهولة Python + عقود مثبتة + سرعة قريبة من Rust، بلا ادعاء سبقها ما دمنا نترجم إليها.
+
+لغة برمجة بيطوّرها عبد الله مع ONYX. الوعد المعلن: **سهولة Python +
+عقود مثبتة + سرعة قريبة من Rust** — بلا ادعاء سبق Rust ما دمنا
+نترجم إليها، وبلا لقب «أسرع لغة» قبل قياس عادل واسع يثبته. ركنان
+إضافيان: اللغة تختبر/تثبت نفسها باستمرار (عقود + اختبارات مدمجة
+إجبارية)، وواجهة بلغة واحدة بدل HTML/CSS/JavaScript.
+
+الحالة الحالية: **إنجاز 0 «مفيش فرق صامت» قيد التنفيذ** في
+[`PLAN.md`](PLAN.md)؛ لم يقفل بعد. الترخيص: [MIT](LICENSE)
+بحقوق Abdullah Mohamed 2026.
+
+**v0.1 أول نتيجة مثبتة بالتشغيل والقياس، مش لغة كاملة ولا ادعاء
+«أسرع لغة».** الحدود والأرقام في [`SPEC.md`](SPEC.md) و
+[`BENCHMARK.md`](BENCHMARK.md).
+
+## جرّبها
+
+المتطلبات: Python 3 و`rustc` (في `~/.cargo/bin` أو على PATH).
+إثبات Windows على GitHub Actions (`windows-latest` = Windows Server، لا Windows 11 ولا جهاز شخصي) يُوثق في PLAN.md عند تشغيله.
+
+```bash
+cd onyx-lang
+
+# تشغيل مثال (الاختبارات المدمجة تشتغل إجباريًا الأول)
+./onx run examples/hello.onx
+./onx run examples/fib.onx
+./onx run examples/contracts.onx
+./onx run examples/lists.onx
+
+# بناء ملف تنفيذي (وضع آمن: فحص overflow مفعّل)
+./onx build examples/fib.onx -o /tmp/fib && /tmp/fib
+
+# واجهة: ملف واحد فيه المنطق والعقود والاختبارات والواجهة
+./onx build examples/counter.onx
+# -> counter.html (ملف واحد مكتمل، HTML/CSS/JS مولّدة آليًا
+#    كمرحلة انتقالية موثقة؛ المحرك الأصلي بلا متصفح هو الهدف)
+
+# فحص الكود المولّد
+./onx emit-rust examples/contracts.onx
+./onx emit-ui examples/counter.onx
+
+# الاختبارات المدمجة بس
+./onx test examples/contracts.onx
+```
+
+## شكل اللغة
+
+```python
+def withdraw(balance: int, amount: int) -> int:
+    requires amount > 0
+    requires amount <= balance
+    ensures result >= 0
+    ensures result == balance - amount
+    return balance - amount
+
+test "withdraw subtracts the amount":
+    assert withdraw(100, 30) == 70
+
+balance = withdraw(250, 70)
+print(f"balance = {balance}")
+```
+
+- نحو Pythonي (مسافات، بلا فاصلة منقوطة)، أنواع تُستنتج أو تُكتب.
+- `requires/ensures`: عقود تُفحص runtime في v0.1 برسالة واضحة،
+  والهدف إثباتها وقت الترجمة وحذف الفحص لما الإثبات ينجح.
+- `test "name":`: اختبارات مدمجة تشتغل إجباريًا قبل كل بناء،
+  وفشلها يفشل البناء، ولا تدخل الملف النهائي.
+- `ui App:` واجهة إعلانية بحالة وأفعال بلغة ONYX نفسها
+  (شوف `examples/counter.onx`).
+- أي تركيب غير مدعوم يُرفض صراحة برقم السطر — لا كود غلط بصمت.
+- المترجم يحوّل إلى Rust آمن (بلا `unsafe` إطلاقًا) ثم `rustc -O`.
+  سقف سرعة v0.1 هو Rust نفسه؛ دي مرحلة إثبات.
+- إثبات إشارة وقت الترجمة: لو المترجم أثبت من الإسنادات والعقود إن
+  المقسوم غير سالب والمقسوم عليه موجب (أو حالات مشابهة)، يحذف تصحيح
+  دلالات Python في `%` و`//` في الوضع الآمن — الدلالات نفسها، تكلفة
+  أقل. التفاصيل والأرقام في `BENCHMARK.md`.
+
+## الاختبارات والقياس
+
+```bash
+python3 tests/test_onyx.py        # اختبارات آلية للمترجم نفسه
+python3 benchmarks/bench.py       # بنشمارك عادل -> BENCHMARK.md
+```
+
+البنشمارك: نفس الخوارزمية في Python ولغتنا (آمن + بدون فحص
+overflow) وRust يدوي وC++ ‏`-O3`، تسع تشغيلات وmedian وأرقام خام، مع جدول قبل/بعد.
+
+## الملفات
+
+- `onx` / `onx.cmd` — الأمر الرسمي (build/run/test/emit-rust/emit-ui)
+- `logo.png` — شعار الصقر الفضي
+- `LICENSE` — رخصة MIT
+- `onyx.py` — المترجم الداخلي (bootstrap) اللي `onx` بيندهه
+- `examples/` — hello، fib، contracts، lists، counter (واجهة)
+- `tests/test_onyx.py` — اختبارات آلية
+- `benchmarks/bench.py` — البنشمارك
+- `PLAN.md` — خطة الإنجازات الحاكمة والقرارات الستة وتدقيق v0.1
+- `tools/differential.py` — مقارنة تفاضلية مع CPython (إنجاز 0)
+- `SPEC.md` — المواصفة والمقايضات وNOT YET
+- `BENCHMARK.md` — القياس بأرقامه الخام وقبل/بعد
