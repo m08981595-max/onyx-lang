@@ -3141,7 +3141,9 @@ def _parse_action_body(body, action_line):
     return {"stmts": tree.body, "line_offset": body[0][2] - 1, "line": action_line}
 
 
-def _parse_ui_element(entries, i, indent):
+def _parse_ui_element(entries, i, indent, depth=0):
+    if depth > 100:
+        raise OnyxError("ui elements nested too deeply", entries[i][2])
     _ind, text, line = entries[i]
     keyword = text.split(None, 1)[0].rstrip(":")
     if keyword in ("column", "row"):
@@ -3164,7 +3166,7 @@ def _parse_ui_element(entries, i, indent):
                                 f'only column/row/text/button nest, and '
                                 f'window/state/action belong directly under ui',
                                 body[k][2])
-            child, consumed = _parse_ui_element(body, k, child_indent)
+            child, consumed = _parse_ui_element(body, k, child_indent, depth + 1)
             children.append(child)
             k = consumed
         return ({"kind": keyword, "props": props, "children": children,
@@ -3188,8 +3190,10 @@ def _parse_ui_element(entries, i, indent):
         _check_ui_props(keyword, props, line)
         try:
             expr = ast.parse(expr_src, mode="eval").body
+        except (RecursionError, MemoryError, ValueError):
+            raise OnyxError("expression is nested too deeply", line)
         except SyntaxError:
-            raise OnyxError(f"cannot parse {keyword} content: {expr_src!r}", line)
+            raise OnyxError(f"cannot parse {keyword} content: {expr_src[:80]!r}", line)
         if keyword == "button" and not (isinstance(expr, ast.Constant)
                                         and isinstance(expr.value, str)):
             raise OnyxError("a button label must be a plain string in v0.1", line)
