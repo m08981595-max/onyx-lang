@@ -225,6 +225,13 @@ CASES += [
     ("float_mod_zero_sign", "print(1.0 % -1.0)\nprint(-1.0 % 1.0)\nprint(4.5 % -1.5)\n"),
     ("float_floordiv_precision", "print(1.0 // 1e-10)\nprint(123456789.0 // 0.001)\n"),
     ("reject_loop_shadow", "x = 1\nfor x in [7, 8]:\n    print(x)\nprint(x)\n"),
+    ("int_float_compare_exact", "x = 9007199254740993\nprint(x == 9007199254740992.0)\nprint(x > 9007199254740992.0)\ny = 9223372036854775807\nprint(y == 9223372036854775808.0)\nprint(y < 9223372036854775808.0)\n"),
+    ("append_mutating_arg", "def bump(mut xs: list[int]) -> int:\n    xs.append(9)\n    return len(xs)\nxs = [1, 2]\nxs.append(bump(xs))\nprint(len(xs))\nprint(xs[3])\n"),
+    ("reject_break_outside_loop", "break\n"),
+    ("reject_use_before_assign", "x: int\nprint(x)\n"),
+    ("reject_assign_one_branch", "x: int\nif True:\n    x = 1\nprint(x)\n"),
+    ("assign_both_branches", "x: int\nif 1 < 2:\n    x = 1\nelse:\n    x = 2\nprint(x)\n"),
+    ("float_pow_nan_inf_exp", "print((-1.0) ** float('nan'))\nprint((-1.0) ** float('inf'))\n"),
     ("reject_return_list_alias", "def f(xs: list[int]) -> list[int]:\n    return xs\nxs = [1]\nys = f(xs)\nys.append(2)\nprint(len(xs))\n"),
 ]
 

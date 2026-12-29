@@ -909,6 +909,7 @@ class Ctx:
         self.var_signs = var_signs or {}
         self.env = {}  # name -> [type, block_depth, rust_name, kind?]
         self.iterating = []  # list variables being iterated (snapshot)
+        self.loop_depth = 0
 
     # -- helpers --------------------------------------------------------------
     def lookup(self, node, name):
@@ -924,6 +925,16 @@ class Ctx:
                             f'visible here; declare it before the block, '
                             f'e.g. {name}: int')
         return entry
+
+    def _assigned_snapshot(self):
+        return {name for name, e in self.env.items()
+                if len(e) <= 4 or e[4]}
+
+    def _assigned_restore(self, assigned):
+        for name, e in self.env.items():
+            while len(e) < 5:
+                e.append("local" if len(e) == 3 else True)
+            e[4] = name in assigned
 
     def coerce(self, node, code, frm, to, allow_int_float=False):
         if frm == to:
@@ -976,8 +987,12 @@ class Ctx:
             if t != "bool":
                 raise err(stmt, "a while condition must be bool (write an explicit comparison)")
             lines = [f"{pad}while {cond} {{"]
+            before = self._assigned_snapshot()
+            self.loop_depth += 1
             for s in stmt.body:
                 lines.extend(self.gen_stmt(s, depth + 1))
+            self.loop_depth -= 1
+            self._assigned_restore(before)
             lines.append(f"{pad}}}")
             if stmt.orelse:
                 raise err(stmt, "while/else is not supported in v0.1")
@@ -997,6 +1012,9 @@ class Ctx:
             msg = f'assertion failed in {self.fn_name} (line {stmt.lineno}){detail}'
             return [f"{pad}if !({cond}) {{ __onyx_fail({rust_str_literal(msg)}); }}"]
         if isinstance(stmt, (ast.Break, ast.Continue)):
+            if self.loop_depth == 0:
+                kw = "break" if isinstance(stmt, ast.Break) else "continue"
+                raise err(stmt, f'"{kw}" outside a loop')
             return [pad + ("break;" if isinstance(stmt, ast.Break) else "continue;")]
         if isinstance(stmt, ast.Pass):
             return []
@@ -1037,6 +1055,9 @@ class Ctx:
         pad = "    " * (depth + 1)
         if existing is not None and existing[1] <= depth:
             code = self.coerce(stmt, code, t, existing[0])
+            while len(existing) < 5:
+                existing.append("local" if len(existing) == 3 else True)
+            existing[4] = True
             return [f"{pad}{existing[2]} = {code};"]
         stored = "str" if t == "str_ref" else t
         code = self.coerce(stmt, code, t, stored)
@@ -1061,8 +1082,11 @@ class Ctx:
                 return []
             code, t = self.gen_typed_value(stmt.value, depth, declared)
             self._check_list_value(stmt, stmt.value, t)
+            while len(existing) < 5:
+                existing.append("local" if len(existing) == 3 else True)
+            existing[4] = True
             return [f"{pad}{name} = {self.coerce(stmt, code, t, declared)};"]
-        self.env[name] = [declared, depth, name]
+        self.env[name] = [declared, depth, name, "local", stmt.value is not None]
         if stmt.value is None:
             return [f"{pad}let mut {name}: {RUST_TYPES[declared]};"]
         code, t = self.gen_typed_value(stmt.value, depth, declared)
@@ -1127,18 +1151,27 @@ class Ctx:
         cond, t = self.gen_expr(stmt.test, depth)
         if t != "bool":
             raise err(stmt, "an if condition must be bool (write an explicit comparison)")
+        before = self._assigned_snapshot()
         lines = [f"{pad}if {cond} {{"]
         for s in stmt.body:
             lines.extend(self.gen_stmt(s, depth + 1))
+        after_body = self._assigned_snapshot()
+        self._assigned_restore(before)
         if stmt.orelse:
             if len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If):
                 inner = self._gen_if(stmt.orelse[0], depth)
                 inner[0] = f"{pad}}} else " + inner[0].strip()
                 lines.extend(inner)
+                after_else = self._assigned_snapshot()
+                self._assigned_restore(after_body & after_else)
                 return lines
             lines.append(f"{pad}}} else {{")
             for s in stmt.orelse:
                 lines.extend(self.gen_stmt(s, depth + 1))
+            after_else = self._assigned_snapshot()
+            self._assigned_restore(after_body & after_else)
+        else:
+            self._assigned_restore(before)
         lines.append(f"{pad}}}")
         return lines
 
@@ -1171,8 +1204,12 @@ class Ctx:
                 lines = [f"{pad}{header}",
                          f"{pad}    let {var}: &str = {var}.as_str();"]
                 self.env[var] = [var_type, depth + 1, var]
+                before = self._assigned_snapshot()
+                self.loop_depth += 1
                 for s in stmt.body:
                     lines.extend(self.gen_stmt(s, depth + 1))
+                self.loop_depth -= 1
+                self._assigned_restore(before)
                 lines.append(f"{pad}}}")
                 self._restore_loop_var(var, previous, var_type, depth)
                 return lines
@@ -1182,8 +1219,12 @@ class Ctx:
             self.env[var] = [var_type, depth + 1, var]
             if isinstance(stmt.iter, ast.Name):
                 self.iterating.append(stmt.iter.id)
+            before = self._assigned_snapshot()
+            self.loop_depth += 1
             for s in stmt.body:
                 lines.extend(self.gen_stmt(s, depth + 1))
+            self.loop_depth -= 1
+            self._assigned_restore(before)
             if isinstance(stmt.iter, ast.Name):
                 self.iterating.pop()
             lines.append(f"{pad}}}")
@@ -1191,8 +1232,12 @@ class Ctx:
             return lines
         lines = [f"{pad}{header}"]
         self.env[var] = [var_type, depth + 1, var]
+        before = self._assigned_snapshot()
+        self.loop_depth += 1
         for s in stmt.body:
             lines.extend(self.gen_stmt(s, depth + 1))
+        self.loop_depth -= 1
+        self._assigned_restore(before)
         lines.append(f"{pad}}}")
         self._restore_loop_var(var, previous, var_type, depth)
         return lines
@@ -1237,6 +1282,9 @@ class Ctx:
             return self._gen_constant(node)
         if isinstance(node, ast.Name):
             entry = self.check_visible(node, node.id, depth)
+            if len(entry) > 4 and not entry[4]:
+                raise err(node, f'variable "{node.id}" may be used before it '
+                                f'is assigned; assign it on every path first')
             code = entry[2]
             if len(entry) > 3 and entry[3] == "param_mut":
                 code = f"(*{code}).clone()"
@@ -1430,8 +1478,14 @@ class Ctx:
                ast.Gt: ">", ast.GtE: ">="}[type(op)]
         if lt in ("int", "float") and rt in ("int", "float"):
             if lt != rt:
-                lc = self.coerce(node, lc, lt, "float", allow_int_float=True)
-                rc = self.coerce(node, rc, rt, "float", allow_int_float=True)
+                # Exact int/float comparison (no lossy conversion).
+                if lt == "int":
+                    cmp_code = f"__onyx_cmp_int_float({lc}, {rc})"
+                else:
+                    cmp_code = f"(-__onyx_cmp_int_float({rc}, {lc}))"
+                # cmp == 2 means NaN: every ordering/equality is False.
+                return (f"({{ let __c = {cmp_code}; __c != 2 && "
+                        f"__c {sym} 0 }})"), "bool"
             return f"({lc} {sym} {rc})", "bool"
         if lt in ("str", "str_ref") and rt in ("str", "str_ref"):
             return f"(({lc}).as_str() {sym} ({rc}).as_str())", "bool"
@@ -1504,7 +1558,8 @@ class Ctx:
         icode, it = self.gen_expr(node.slice, depth)
         if it != "int":
             raise err(node, "a list index must be int")
-        return f"__onyx_get(&({code}), {icode}, {node.lineno})", t[5:]
+        return (f"{{ let __onyx_idx = {icode}; "
+                f"__onyx_get(&({code}), __onyx_idx, {node.lineno}) }}"), t[5:]
 
     def _gen_call(self, node, depth):
         if node.keywords:
@@ -1677,9 +1732,9 @@ class Ctx:
                 raise err(node, "append takes exactly one argument")
             code, t = self.gen_expr(node.args[0], depth)
             code = self.coerce(node, code, t, entry[0][5:])
-            if kind == "param_mut":
-                return f"(*{entry[2]}).push({code})", "void"
-            return f"{entry[2]}.push({code})", "void"
+            target = f"(*{entry[2]})" if kind == "param_mut" else entry[2]
+            return (f"{{ let __onyx_tmp = {code}; "
+                    f"{target}.push(__onyx_tmp); }}"), "void"
         if method == "copy":
             if node.args:
                 raise err(node, "copy() takes no arguments")
@@ -1978,7 +2033,7 @@ fn __onyx_pow(base: i64, exp: i64, line: i64) -> i64 {
 }
 
 fn __onyx_fpow(a: f64, b: f64, line: i64) -> f64 {
-    if a < 0.0 && b.fract() != 0.0 {
+    if a < 0.0 && b.is_finite() && b.fract() != 0.0 {
         __onyx_fail_line("negative base with a fractional exponent gives a complex result, which ONYX does not support", line);
     }
     if a == 0.0 && b < 0.0 {
@@ -2035,6 +2090,40 @@ fn __onyx_fmod(a: f64, b: f64, line: i64) -> f64 {
     __onyx_fdivmod(a, b, line).1
 }
 
+fn __onyx_cmp_int_float(i: i64, f: f64) -> i64 {
+    // Exact comparison like CPython: converting i to f64 would lose
+    // precision above 2^53 and silently flip ==/</>.
+    if f.is_nan() {
+        return 2;
+    }
+    if f == f64::INFINITY {
+        return -1;
+    }
+    if f == f64::NEG_INFINITY {
+        return 1;
+    }
+    if f >= 9223372036854775808.0 {
+        return -1;
+    }
+    if f < -9223372036854775808.0 {
+        return 1;
+    }
+    let fi = f.trunc() as i64;
+    if i < fi {
+        return -1;
+    }
+    if i > fi {
+        return 1;
+    }
+    let frac = f - f.trunc();
+    if frac > 0.0 {
+        -1
+    } else if frac < 0.0 {
+        1
+    } else {
+        0
+    }
+}
 fn __onyx_fmin(a: f64, b: f64) -> f64 {
     if b < a { b } else { a }
 }
@@ -2418,7 +2507,7 @@ function __onyxFDivMod(a, b, line) {
 }
 function __onyxFloorDiv(a, b, line) { return __onyxFDivMod(a, b, line)[0]; }
 function __onyxPow(a, b, line) {
-  if (a < 0 && !Number.isInteger(b)) __onyxFail("negative base with a fractional exponent gives a complex result, which ONYX does not support (line " + line + ")");
+  if (a < 0 && Number.isFinite(b) && !Number.isInteger(b)) __onyxFail("negative base with a fractional exponent gives a complex result, which ONYX does not support (line " + line + ")");
   if (a === 0 && b < 0) __onyxFail("zero cannot be raised to a negative power (line " + line + ")");
   if (a === 1 || b === 0) return 1;
   return a ** b;
@@ -2465,6 +2554,7 @@ class JsGen:
                 t = "str"
             self.state_types[name] = t
         self.reachable = []
+        self.loop_depth = 0
         seen = set()
 
         def visit_stmts(stmts):
@@ -2504,7 +2594,7 @@ class JsGen:
 
     def _gen_function(self, sig):
         contracts, body = self.c._split_contracts(sig.node.body, sig.name)
-        locals_ = {name: t for name, t, _m in sig.params}
+        locals_ = {name: [t, True] for name, t, _m in sig.params}
         lines, ensures = [], []
         for kind, stmt in contracts:
             cond, text = self.c._contract_parts(stmt)
@@ -2519,7 +2609,7 @@ class JsGen:
                 ensures.append((cond, text, stmt))
         ensures_js = []
         for cond, text, stmt in ensures:
-            env = dict(locals_); env["result"] = sig.ret
+            env = dict(locals_); env["result"] = [sig.ret, True]
             code, t = self._gen_expr_t(cond, env, 0)
             if t != "bool":
                 raise self._err(stmt, 0, "an ensures condition must be bool")
@@ -2560,30 +2650,33 @@ class JsGen:
                 self._check_assign_type(stmt, offset, name, self.state_types[name], t)
                 return [f"state.{name} = {code};"]
             if name in locals_:
-                self._check_assign_type(stmt, offset, name, locals_[name], t)
+                self._check_assign_type(stmt, offset, name, locals_[name][0], t)
+                locals_[name] = [t, True]
                 return [f"{name} = {code};"]
-            locals_[name] = t
+            locals_[name] = [t, True]
             return [f"let {name} = {code};"]
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
             declared = self.c._annotation(stmt.annotation, stmt)
             if stmt.value is None:
-                locals_[name] = declared
-                return [f"let {name};"]
+                if name not in locals_:
+                    locals_[name] = [declared, False]
+                return [f"let {name};"] if name not in self.states else []
             code, t = self._gen_expr_t(stmt.value, locals_, offset)
             self._check_assign_type(stmt, offset, name, declared, t)
             if name in self.states:
                 return [f"state.{name} = {code};"]
             if name in locals_:
+                locals_[name] = [declared, True]
                 return [f"{name} = {code};"]
-            locals_[name] = declared
+            locals_[name] = [declared, True]
             return [f"let {name} = {code};"]
         if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
             if name in self.states:
                 expected = self.state_types[name]
             elif name in locals_:
-                expected = locals_[name]
+                expected = locals_[name][0]
             else:
                 raise self._err(stmt, offset, f'undefined variable "{name}" in ui code')
             fake = ast.BinOp(left=ast.Name(id=name, ctx=ast.Load()), op=stmt.op,
@@ -2613,11 +2706,22 @@ class JsGen:
             if t != "bool":
                 raise self._err(stmt, offset, "a condition must be bool in ui code")
             kw = "if" if isinstance(stmt, ast.If) else "while"
+            before = {n for n, v in locals_.items() if v[1]}
             lines = [f"{kw} ({cond}) {{"]
+            if isinstance(stmt, ast.While):
+                self.loop_depth += 1
             lines += ["  " + ln for ln in self._gen_stmts(stmt.body, locals_, ensures, offset, ret_type)]
+            if isinstance(stmt, ast.While):
+                self.loop_depth -= 1
+            after_body = {n for n, v in locals_.items() if v[1]}
+            for n, v in locals_.items():
+                v[1] = n in before
             if isinstance(stmt, ast.If) and stmt.orelse:
                 lines.append("} else {")
                 lines += ["  " + ln for ln in self._gen_stmts(stmt.orelse, locals_, ensures, offset, ret_type)]
+                after_else = {n for n, v in locals_.items() if v[1]}
+                for n, v in locals_.items():
+                    v[1] = n in (after_body & after_else)
             if isinstance(stmt, ast.While) and stmt.orelse:
                 raise self._err(stmt, offset, "while/else is not supported in ui code")
             lines.append("}")
@@ -2650,9 +2754,15 @@ class JsGen:
                         and step_node.value > 0):
                     raise self._err(stmt, offset, "range step must be a positive int literal")
                 start, end, step = args[0], args[1], str(step_node.value)
-            env = dict(locals_); env[var] = "int"
+            env = {n: list(v) for n, v in locals_.items()}
+            env[var] = ["int", True]
+            before = {n for n, v in locals_.items() if v[1]}
             lines = [f"for (let {var} = {start}; {var} < {end}; {var} += {step}) {{"]
+            self.loop_depth += 1
             lines += ["  " + ln for ln in self._gen_stmts(stmt.body, env, ensures, offset, ret_type)]
+            self.loop_depth -= 1
+            for n, v in locals_.items():
+                v[1] = n in before
             lines.append("}")
             return lines
         if isinstance(stmt, ast.Assert):
@@ -2662,6 +2772,9 @@ class JsGen:
             msg = f"assertion failed (line {stmt.lineno + offset})"
             return [f"if (!({cond})) {{ throw new Error({json.dumps(msg)}); }}"]
         if isinstance(stmt, (ast.Break, ast.Continue)):
+            if self.loop_depth == 0:
+                kw = "break" if isinstance(stmt, ast.Break) else "continue"
+                raise self._err(stmt, offset, f'"{kw}" outside a loop')
             return ["break;" if isinstance(stmt, ast.Break) else "continue;"]
         if isinstance(stmt, ast.Pass):
             return []
@@ -2679,7 +2792,7 @@ class JsGen:
 
     def _gen_expr(self, node, locals_, offset):
         if isinstance(locals_, set):
-            locals_ = {name: "unknown" for name in locals_}
+            locals_ = {name: ["unknown", True] for name in locals_}
         code, t = self._gen_expr_t(node, locals_, offset)
         return self._format(code, t) if t in ("bool", "float") else code
 
@@ -2702,7 +2815,11 @@ class JsGen:
             if node.id in self.states:
                 return f"state.{node.id}", self.state_types[node.id]
             if node.id in locals_:
-                return node.id, locals_[node.id]
+                if not locals_[node.id][1]:
+                    raise self._err(node, offset, f'variable "{node.id}" may be '
+                                    f'used before it is assigned; assign it '
+                                    f'on every path first')
+                return node.id, locals_[node.id][0]
             raise self._err(node, offset, f'undefined name "{node.id}" in ui code '
                                           f'(declare it with state, or assign it first)')
         if isinstance(node, ast.BinOp):
