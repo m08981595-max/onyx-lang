@@ -8112,6 +8112,87 @@ def _run_capped(argv, cwd=None, stdin=None, timeout=None,
                          list(completed), dict(totals))
 
 
+def _linker_companion_paths(rustc_output):
+    """Files a linker may drop next to the binary it writes.
+
+    rustc's own output is one file, but the linker behind it
+    is not: on Windows the MSVC/LLD linker writes a .pdb
+    beside the .exe even with debuginfo=0 (Windows CI run
+    52568373294 left .onx-out-<tmp>.pdb in the project after
+    a refused build), and may add .exp/.lib/.ilk/.iobj/.ipdb;
+    a manifest step may leave .manifest, macOS a .dSYM
+    directory, split DWARF a .dwp.  Companions are named from
+    the output stem (.exe stripped), except .manifest/.dSYM
+    which append to the full output name; both spellings are
+    listed.  The ONYX product is the single binary, so every
+    companion this build created is build junk to remove --
+    on success, refusal, and failure alike, on every
+    platform, not only where the linker happens to make one.
+    """
+    stem = rustc_output[:-4] \
+        if rustc_output.lower().endswith(".exe") else rustc_output
+    paths = [stem + ext for ext in
+             (".pdb", ".exp", ".lib", ".ilk", ".iobj", ".ipdb",
+              ".dwp", ".manifest")]
+    paths += [rustc_output + ".manifest",
+              rustc_output + ".dSYM", stem + ".dSYM"]
+    seen = set()
+    unique = []
+    for path in paths:
+        if path not in seen:
+            seen.add(path)
+            unique.append(path)
+    return unique
+
+
+def _path_state(path):
+    """lstat fingerprint of path, or None if it is absent.
+
+    Identity plus size and mtime: enough to tell a file this
+    build created or overwrote from one that was already
+    there and untouched, without hashing a user's .pdb on
+    every build."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+            stat.S_ISDIR(st.st_mode), stat.S_ISLNK(st.st_mode))
+
+
+def _snapshot_paths(paths):
+    return {path: _path_state(path) for path in paths}
+
+
+def _remove_created_or_changed(snapshot):
+    """Remove each snapshotted path the build created/changed.
+
+    A path that existed before and is byte-for-byte the same
+    file (same fingerprint) is the user's and stays; a path
+    created during the build, or overwritten by it (its old
+    content is already gone), is removed.  A pre-existing
+    directory is never removed recursively -- only a
+    directory the build itself created (a fresh .dSYM) is.
+    Best effort per path: one stubborn leftover must not
+    mask the build's real verdict or stop the rest of the
+    cleanup."""
+    for path, before in snapshot.items():
+        now = _path_state(path)
+        if now is None or now == before:
+            continue
+        is_dir, is_link = now[4], now[5]
+        if is_dir and not is_link and before is not None \
+                and before[4] and not before[5]:
+            continue  # the user's directory; never rmtree it
+        try:
+            if is_dir and not is_link:
+                shutil.rmtree(path)
+            else:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
 def rustc_build(rust_source, output_path, overflow_checks=True):
     if os.path.lexists(output_path) \
             and not _is_regular_file(output_path):
@@ -8131,24 +8212,52 @@ def rustc_build(rust_source, output_path, overflow_checks=True):
         cmd = [rustc, "--edition", "2021", "-O",
                "-C", f"overflow-checks={'on' if overflow_checks else 'off'}",
                "-C", "debuginfo=0", "-C", "strip=symbols", src, "-o", rustc_output]
-        # Capped like the test runner: rustc diagnostics for a
-        # huge generated file must not inflate the parent either.
-        proc = _run_capped(cmd,
-                           output_limit=RUSTC_OUTPUT_LIMIT_BYTES)
-        stderr = proc.stderr.decode("utf-8", errors="replace")
-        if proc.overflow:
-            raise OnyxError(
-                "rustc produced more than "
-                f"{RUSTC_OUTPUT_LIMIT_BYTES} bytes of output and "
-                "was stopped (this is a compiler bug; inspect "
-                "with emit-rust); first output:\n"
-                + stderr.strip())
-        if proc.returncode == 0 and rustc_output != output_path:
-            os.replace(rustc_output, output_path)
-        if proc.returncode != 0:
-            raise OnyxError("rustc rejected the generated code (this is a compiler "
-                            "bug or an unsupported pattern that slipped through; "
-                            "inspect with emit-rust):\n" + stderr.strip())
+        # Snapshot the linker companions (and the output
+        # itself) before rustc runs, so cleanup below removes
+        # exactly what this build created or overwrote -- the
+        # .pdb beside a Windows .exe included -- and never a
+        # same-named file that was already there untouched.
+        companions = _snapshot_paths(
+            _linker_companion_paths(rustc_output))
+        output_before = _path_state(rustc_output)
+        succeeded = False
+        try:
+            # Capped like the test runner: rustc diagnostics
+            # for a huge generated file must not inflate the
+            # parent either.
+            proc = _run_capped(cmd,
+                               output_limit=RUSTC_OUTPUT_LIMIT_BYTES)
+            stderr = proc.stderr.decode("utf-8", errors="replace")
+            if proc.overflow:
+                raise OnyxError(
+                    "rustc produced more than "
+                    f"{RUSTC_OUTPUT_LIMIT_BYTES} bytes of output and "
+                    "was stopped (this is a compiler bug; inspect "
+                    "with emit-rust); first output:\n"
+                    + stderr.strip())
+            if proc.returncode == 0 and rustc_output != output_path:
+                os.replace(rustc_output, output_path)
+            if proc.returncode != 0:
+                raise OnyxError("rustc rejected the generated code (this is a compiler "
+                                "bug or an unsupported pattern that slipped through; "
+                                "inspect with emit-rust):\n" + stderr.strip())
+            succeeded = True
+        finally:
+            _remove_created_or_changed(companions)
+            if not succeeded:
+                # No partial binary left behind either: remove
+                # the output/intermediate only if this build
+                # created or overwrote it.  An output rustc
+                # never touched (it failed before writing)
+                # stays exactly as it was.
+                _remove_created_or_changed(
+                    {rustc_output: output_before})
+            elif rustc_output != output_path:
+                # The intermediate .exe was replaced onto
+                # output_path; if anything of it remains (it
+                # should not), it is a temp, not a product.
+                _remove_created_or_changed(
+                    {rustc_output: output_before})
 
 
 # Total wall-clock budget for one embedded-test run.  A hanging
@@ -9027,20 +9136,40 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
     out_dir = os.path.dirname(os.path.abspath(output))
     fd, tmp_out = tempfile.mkstemp(prefix=".onx-out-", dir=out_dir)
     os.close(fd)
+    # The temp output has a unique random stem in the output
+    # directory, and the linker may drop companions beside it
+    # (.exe intermediate and .pdb/.exp/.lib/... on Windows).
+    # rustc_build removes its own companions; this snapshot
+    # is the second sweep, owned by the temp's creator, so
+    # success, refusal, and failure all leave the output (and,
+    # after a redirection, the project) directory with no
+    # .onx-out-* leftover -- while a companion-named file
+    # that pre-existed untouched is still never deleted.
+    tmp_companions = _snapshot_paths(
+        [tmp_out + ".exe"]
+        + _linker_companion_paths(tmp_out)
+        + _linker_companion_paths(tmp_out + ".exe"))
+
+    def remove_tmp():
+        try:
+            os.unlink(tmp_out)
+        except OSError:
+            pass
+        _remove_created_or_changed(tmp_companions)
+
     try:
         rustc_build(rust, tmp_out, overflow_checks=overflow_checks)
         write_error = _output_write_error(
             output, path, compiler, identities)
         if write_error is not None:
-            if os.path.lexists(tmp_out):
-                os.remove(tmp_out)
+            remove_tmp()
             print(write_error, file=sys.stderr)
             return 1
         os.replace(tmp_out, output)
     except BaseException:
-        if os.path.lexists(tmp_out):
-            os.remove(tmp_out)
+        remove_tmp()
         raise
+    _remove_created_or_changed(tmp_companions)
     size = os.path.getsize(output)
     mode = "safe (overflow-checks on)" if overflow_checks else \
         "unchecked-overflow (overflow-checks OFF)"
