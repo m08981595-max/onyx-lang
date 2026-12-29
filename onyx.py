@@ -1588,10 +1588,10 @@ class Ctx:
             if lt != rt:
                 # Exact int/float comparison (no lossy conversion).
                 if lt == "int":
-                    cmp_code = f"__onyx_cmp_int_float({lc}, {rc})"
+                    cmp_code = "__onyx_cmp_int_float(__onyx_l, __onyx_r)"
                 else:
-                    cmp_code = (f"({{ let __c = __onyx_cmp_int_float({rc}, {lc}); "
-                                f"if __c == 2 {{ 2 }} else {{ -__c }} }})")
+                    cmp_code = ("({ let __c = __onyx_cmp_int_float(__onyx_r, __onyx_l); "
+                                "if __c == 2 { 2 } else { -__c } })")
                 # cmp == 2 means NaN: == and ordering are False, != is True.
                 if isinstance(op, ast.NotEq):
                     expr = f"__c == 2 || __c != 0"
@@ -1600,7 +1600,7 @@ class Ctx:
                 else:
                     expr = f"__c != 2 && __c {sym} 0"
                 return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
-                        f"let __c = {cmp_code.replace(lc, '__onyx_l').replace(rc, '__onyx_r')}; "
+                        f"let __c = {cmp_code}; "
                         f"{expr} }})"), "bool"
             return f"({lc} {sym} {rc})", "bool"
         if lt in ("str", "str_ref") and rt in ("str", "str_ref"):
