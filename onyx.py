@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -211,6 +212,116 @@ class OnyxError(Exception):
         if fix_en:
             text += f"; fix: {fix_en} / إصلاح: {fix_ar}"
         super().__init__(text)
+
+
+def _canonical_path(path):
+    """Comparison/display form of a path: no extended prefix.
+
+    On Windows ``os.path.realpath`` (and ``os.readlink`` for an
+    absolute target) may return the extended-length form
+    ``\\\\?\\C:\\...`` (or ``\\\\?\\UNC\\server\\share\\...``)
+    for exactly the file another call spells ``C:\\...``
+    (``\\\\server\\share\\...``).  Comparing those spellings
+    raw made snapshot/restore verdicts and clash checks see
+    two different paths for one file on Windows CI (run
+    52562073286).  Stripping only that prefix -- never any
+    real component -- unifies the spelling without hiding a
+    genuine difference: ``C:\\a`` and ``C:\\b`` still differ,
+    and a ``\\\\?\\Volume{...}`` path (no drive letter) is
+    left untouched because stripping it would change what
+    it names.  The raw form is still used for actual file
+    I/O where it was returned, so long paths keep working;
+    this form is for keys, comparisons, and messages.
+    """
+    if path is None:
+        return None
+    text = str(path)
+    if text.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + text[8:]
+    if len(text) > 6 and text.startswith("\\\\?\\") \
+            and text[5] == ":" and text[4].isalpha():
+        return text[4:]
+    return text
+
+
+def _path_key(path):
+    """Equality key for paths: canonical spelling, case-folded
+    where the platform folds case (normcase is the identity
+    on POSIX, where HELPER.ONX is genuinely another file)."""
+    return os.path.normcase(_canonical_path(path))
+
+
+def _is_regular_file(path):
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _read_regular_bytes(path):
+    """Bytes of a regular file, or None -- never a hang.
+
+    A FIFO (named pipe), device, socket, or directory where a
+    source/module/snapshot file is expected must fail
+    explicitly, not block the compiler forever on open/read
+    (a test or concurrent process replacing the source with a
+    FIFO did exactly that).  The file type is checked before
+    opening, and the open itself is non-blocking with an
+    fstat re-check, so even a swap between the check and the
+    open cannot turn the read into a blocking FIFO read:
+    opening a FIFO O_RDONLY|O_NONBLOCK succeeds at once and
+    the fstat then rejects it unread.  Symlinks to a regular
+    file are followed (building through a link is supported);
+    a symlink to a FIFO is rejected the same way.
+    """
+    if not _is_regular_file(path):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
+        | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _write_restored_bytes(path, data):
+    """Write snapshot bytes back; raise OSError, never hang.
+
+    The caller unlinks a planted link/FIFO/directory first;
+    this open is still non-blocking and fstat-checked (and
+    no-follow where the platform has it), so a FIFO swapped
+    in at the last moment fails explicitly -- ENXIO with no
+    reader, or the fstat check with one -- instead of
+    blocking the restore forever or writing into a pipe.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC \
+        | getattr(os, "O_NONBLOCK", 0) \
+        | getattr(os, "O_BINARY", 0) \
+        | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o666)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    finally:
+        os.close(fd)
 
 
 def _fix_for_ui_message(message):
@@ -840,13 +951,40 @@ class Compiler:
         stdlib = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "stdlib", modname + ".onx")
         candidates.append(stdlib)
+        # A candidate that exists but is not a regular file
+        # (FIFO, directory, device, broken symlink) is an
+        # explicit rejection, never a silent fall-through to
+        # the other spelling or the stdlib module of the same
+        # name -- and never a blocking open of a pipe.  Local
+        # candidates are checked before any is chosen, so a
+        # regular helper.onx beside a FIFO helper.onyx is not
+        # silently picked either; the stdlib candidate only
+        # matters when no local module exists.
+        def not_regular(path):
+            return err(node, f'module "{modname}" at {path} '
+                             f'is not a regular file (a FIFO, '
+                             f'directory, device, or broken '
+                             f'link cannot be imported) / '
+                             f'الوحدة "{modname}" في {path} '
+                             f'ليست ملفًا عاديًا ولا يمكن '
+                             f'استيرادها',
+                       fix_en=f"replace it with a regular "
+                              f"{modname}.onx file",
+                       fix_ar=f"استبدلها بملف {modname}.onx عادي")
+        local = candidates[:-1]
+        for path in local:
+            if os.path.lexists(path) \
+                    and not _is_regular_file(path):
+                raise not_regular(path)
         for path in candidates:
-            if os.path.isfile(path):
+            if _is_regular_file(path):
                 real = os.path.realpath(path)
                 named = self._module_named_paths.setdefault(real, [])
                 if path not in named:
                     named.append(path)
                 return real
+            if os.path.lexists(path):
+                raise not_regular(path)
         raise err(node, f'cannot find module "{modname}": no {modname}.onx '
                         f'next to this file and no stdlib module with '
                         f'that name / مش لاقي وحدة "{modname}"؛ اعمل ملف '
@@ -7975,6 +8113,13 @@ def _run_capped(argv, cwd=None, stdin=None, timeout=None,
 
 
 def rustc_build(rust_source, output_path, overflow_checks=True):
+    if os.path.lexists(output_path) \
+            and not _is_regular_file(output_path):
+        raise OnyxError(
+            f"output path {output_path} is not a regular file; "
+            f"refusing to write the binary there / مسار "
+            f"المخرجات {output_path} ليس ملفًا عاديًا؛ لن "
+            f"نكتب الملف التنفيذي هناك")
     rustc = find_rustc()
     with tempfile.TemporaryDirectory(prefix="onyx-build-") as tmp:
         src = os.path.join(tmp, "main.rs")
@@ -8038,7 +8183,11 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     rewrote them (an absolute-path write_file from a test
     included) -- an original symlink stays a symlink, only a
     link planted or retargeted during the run is undone, and
-    "restored" is claimed only after re-verification.  The
+    "restored" is claimed only after re-verification.  A
+    FIFO/socket/device swapped in for a source/module (or
+    its link/parent) is unlinked and restored as a regular
+    file, never opened blocking; one already there at
+    snapshot time is stale and left untouched.  The
     build fails explicitly either way: no artifact that no
     longer matches the disk, and no destroyed module.  This
     is build safety, not a sandbox -- the test is the user's
@@ -8226,6 +8375,24 @@ def _link_state(path):
     return ("missing",)
 
 
+def _link_states_equal(a, b):
+    """Link states equal up to Windows extended-length spelling.
+
+    The recorded target is kept raw (recreating a link uses
+    exactly what was there), but ``\\\\?\\C:\\x`` and
+    ``C:\\x`` as targets name the same file, so a state
+    read back in the other spelling is not tampering.
+    A genuinely retargeted link still differs.
+    """
+    if a[0] != b[0]:
+        return False
+    if a[0] != "link":
+        return True
+    if a[1] is None or b[1] is None:
+        return a[1] is b[1]
+    return _path_key(a[1]) == _path_key(b[1])
+
+
 def _path_components(path):
     """[(prefix, link_state, is_dir)] for each component.
 
@@ -8291,20 +8458,20 @@ def _snapshot_sources(compiler, source, source_path):
     order = []
     for display, named, check in logical:
         real = os.path.realpath(named)
-        key = os.path.normcase(real)
+        key = _path_key(real)
         entry = entries.get(key)
         if entry is None:
-            entry = {"display": display, "real": real,
+            entry = {"display": _canonical_path(display),
+                     "real": real,
                      "named": [], "checks": []}
             entries[key] = entry
             order.append(entry)
         if check[0] == "source":
-            entry["display"] = display
+            entry["display"] = _canonical_path(display)
         if check not in entry["checks"]:
             entry["checks"].append(check)
         absolute = os.path.abspath(named)
-        if all(os.path.normcase(n["path"])
-               != os.path.normcase(absolute)
+        if all(_path_key(n["path"]) != _path_key(absolute)
                for n in entry["named"]):
             entry["named"].append(
                 {"path": absolute,
@@ -8313,11 +8480,11 @@ def _snapshot_sources(compiler, source, source_path):
     for entry in order:
         real = entry["real"]
         entry["real_components"] = _path_components(real)
-        try:
-            with open(real, "rb") as f:
-                raw = f.read()
-        except OSError:
-            raw = None
+        # Non-blocking regular-file read: a source/module
+        # swapped for a FIFO between compile and snapshot is
+        # stale (explicit failure, untouched), never a hang
+        # on opening the pipe.
+        raw = _read_regular_bytes(real)
         entry["data"] = raw
         try:
             st = os.stat(real)
@@ -8349,7 +8516,7 @@ def _snapshot_sources(compiler, source, source_path):
 
 
 def _components_match(components):
-    return all(_link_state(prefix) == state
+    return all(_link_states_equal(_link_state(prefix), state)
                for prefix, state, _is_dir in components)
 
 
@@ -8365,13 +8532,9 @@ def _snapshot_entry_intact(entry):
     """
     real = entry["real"]
     if _link_state(real)[0] != "plain" \
-            or not os.path.isfile(real):
+            or not _is_regular_file(real):
         return False
-    try:
-        with open(real, "rb") as f:
-            if f.read() != entry["data"]:
-                return False
-    except OSError:
+    if _read_regular_bytes(real) != entry["data"]:
         return False
     if entry["nlink"] > 1 and entry["inode"][1]:
         try:
@@ -8385,8 +8548,8 @@ def _snapshot_entry_intact(entry):
     for named in entry["named"]:
         if not _components_match(named["components"]):
             return False
-        if os.path.normcase(os.path.realpath(named["path"])) \
-                != os.path.normcase(real):
+        if _path_key(os.path.realpath(named["path"])) \
+                != _path_key(real):
             return False
     return True
 
@@ -8403,7 +8566,23 @@ def _restore_component(prefix, recorded_state, recorded_is_dir,
     contents it did not snapshot.
     """
     current = _link_state(prefix)
-    if current == recorded_state:
+    if recorded_state[0] == "plain" and current[0] == "plain":
+        # "Plain" alone does not say file vs directory vs
+        # FIFO: a pipe planted where the file (or its parent
+        # directory) was is tamper to undo by unlinking it --
+        # never by opening it, which would block forever.
+        if is_final:
+            if os.path.isdir(prefix):
+                os.rmdir(prefix)  # empty only; else OSError
+            elif not _is_regular_file(prefix):
+                os.unlink(prefix)
+            # A regular file is left for the byte restore,
+            # which preserves hardlink identity.
+        elif not os.path.isdir(prefix):
+            os.unlink(prefix)
+            os.mkdir(prefix)
+        return
+    if _link_states_equal(current, recorded_state):
         return
     if recorded_state[0] == "link":
         if current[0] == "link":
@@ -8471,7 +8650,8 @@ def _restore_snapshot(snapshot):
                                        is_final=False)
                 except OSError:
                     return False
-                if _link_state(prefix) != state:
+                if not _link_states_equal(
+                        _link_state(prefix), state):
                     return False
             return True
 
@@ -8504,17 +8684,17 @@ def _restore_snapshot(snapshot):
                 os.unlink(real)  # planted; never write through
             if os.path.isdir(real):
                 os.rmdir(real)  # empty only; else OSError
-            current = None
-            if os.path.isfile(real):
-                try:
-                    with open(real, "rb") as f:
-                        current = f.read()
-                except OSError:
-                    current = None
+            elif os.path.lexists(real) \
+                    and not _is_regular_file(real):
+                # FIFO/socket/device planted where the file
+                # was: unlink it and recreate a regular file
+                # below.  Opening it for writing would block
+                # forever (or write into a pipe).
+                os.unlink(real)
+            current = _read_regular_bytes(real)
             if current != entry["data"]:
                 try:
-                    with open(real, "wb") as f:
-                        f.write(entry["data"])
+                    _write_restored_bytes(real, entry["data"])
                 except OSError:
                     # A test may have made it read-only before
                     # junking it; put the recorded mode back
@@ -8522,8 +8702,7 @@ def _restore_snapshot(snapshot):
                     if entry["mode"] is None:
                         raise
                     os.chmod(real, entry["mode"])
-                    with open(real, "wb") as f:
-                        f.write(entry["data"])
+                    _write_restored_bytes(real, entry["data"])
             if entry["mode"] is not None:
                 try:
                     os.chmod(real, entry["mode"])
@@ -8542,14 +8721,16 @@ def _same_path(a, b):
     """True when two paths name the same file.
 
     realpath resolves symlinks (the file itself and any parent
-    directory), normcase folds case on Windows (where
-    HELPER.ONX is helper.onx) and is the identity on POSIX
-    (where they are genuinely different files), and samefile
-    catches hardlinks, whose paths differ but whose inode is
-    one.  A not-yet-existing output still compares by its
-    resolved absolute path.
+    directory), _path_key strips the Windows extended-length
+    prefix realpath may return (an extended-length drive
+    path is the plain drive path) and
+    folds case where the platform does (HELPER.ONX is
+    helper.onx on Windows, genuinely another file on POSIX),
+    and samefile catches hardlinks, whose paths differ but
+    whose inode is one.  A not-yet-existing output still
+    compares by its resolved absolute path.
     """
-    if os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b)):
+    if _path_key(os.path.realpath(a)) == _path_key(os.path.realpath(b)):
         return True
     try:
         return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
@@ -8557,22 +8738,119 @@ def _same_path(a, b):
         return False
 
 
-def _output_clash(output, source_path, compiler):
+def _source_identities(source_path, compiler):
+    """{(st_dev, st_ino): (kind, display)} for source+modules.
+
+    Captured before the tests and refreshed at write time:
+    if a source/module file itself is moved onto the output
+    path during the run, its path no longer resolves to it
+    (the original path is missing), but its inode is still
+    the file the build must not destroy."""
+    identities = {}
+    candidates = [("source", source_path)] + [
+        ("module", path) for path in compiler._module_files]
+    for kind, path in candidates:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            identities[(st.st_dev, st.st_ino)] = (
+                kind, _canonical_path(path))
+    return identities
+
+
+def _output_clash(output, source_path, compiler,
+                  identities=None):
     """(kind, path) if writing output would destroy a source.
 
     The build output must never be the source file or any
     imported module -- local, transitive, or stdlib; all of
     them are in compiler._module_files.  Checked before any
-    writing (before the embedded tests even run), for the
-    native and the UI path alike, explicit -o and default
-    output alike.
+    writing (before the embedded tests even run) and again
+    at the actual write after the tests, for the native and
+    the UI path alike, explicit -o and default output alike:
+    an output directory redirected (symlink retargeted or
+    planted) onto the source/module directory during the
+    test run must be caught by the second check, with the
+    realpath of that moment, not sail through on the first.
+    Recorded source/module inodes are checked too, so a
+    source/module moved onto the output path is caught even
+    though its original path is then missing.
     """
     if _same_path(output, source_path):
-        return ("source", source_path)
+        return ("source", _canonical_path(source_path))
     for module_path in compiler._module_files:
         if _same_path(output, module_path):
-            return ("module", module_path)
+            return ("module", _canonical_path(module_path))
+    if identities:
+        try:
+            st = os.stat(output)
+        except OSError:
+            st = None
+        if st is not None:
+            clash = identities.get((st.st_dev, st.st_ino))
+            if clash is not None:
+                return clash
     return None
+
+
+def _output_write_error(output, source_path, compiler,
+                        identities=None):
+    """Explicit error if writing output now would destroy a
+    source/module or write somewhere that is not a file, else
+    None.  Evaluated before the tests and again immediately
+    before the artifact is written (and before the final
+    replace), so a directory symlink retargeted during the
+    test run onto the project directory -- output basename
+    matching the source/module -- is refused with nothing
+    destroyed, in the native and UI paths alike.  An existing
+    non-regular output (FIFO, device, directory) is refused
+    rather than replaced or blocked on; a symlink output is
+    replaced as a link (its target is never written through,
+    and a link to the source/module is the clash above)."""
+    clash = _output_clash(output, source_path, compiler,
+                          identities)
+    if clash is not None:
+        kind, clash_path = clash
+        what = "the source file" if kind == "source" \
+            else "an imported module"
+        return (f"error: output path {output} is {what} itself "
+                f"({clash_path}); building would overwrite it — "
+                f"choose a different -o path / مسار المخرجات هو "
+                f"{'ملف المصدر' if kind == 'source' else 'وحدة مستوردة'} "
+                f"نفسه والبناء هيمحوه؛ اختر مسار -o تاني")
+    out_dir = os.path.dirname(os.path.abspath(output))
+    if not os.path.isdir(out_dir):
+        return (f"error: output directory does not exist "
+                f"or is not a directory: "
+                f"{out_dir}; choose a different -o path / "
+                f"مجلد المخرجات غير موجود: {out_dir}؛ اختر "
+                f"مسار -o تاني")
+    if os.path.lexists(output) and not os.path.islink(output) \
+            and not _is_regular_file(output):
+        return (f"error: output path {output} is not a regular "
+                f"file; refusing to replace it — choose a "
+                f"different -o path / مسار المخرجات {output} "
+                f"ليس ملفًا عاديًا؛ لن نستبدله، اختر مسار "
+                f"-o تاني")
+    return None
+
+
+def _unlink_if_identity(path, identity):
+    """Unlink path only if it is still the file identity
+    (st_dev, st_ino) recorded earlier: after a directory
+    redirection the same path string may name an unrelated
+    file in the new directory, which cleanup must not delete."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    if (st.st_dev, st.st_ino) == identity:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def read_source(path):
@@ -8586,9 +8864,33 @@ def read_source(path):
     characters, not bytes, from the start of the line (the one
     allowed BOM does not count, matching compiler columns), and
     CRLF/CR line endings are normalized exactly as text-mode
-    reading did before."""
-    with open(path, "rb") as f:
-        data = f.read()
+    reading did before.  Only a regular file is read: a FIFO,
+    device, directory, or symlink to one is rejected
+    explicitly before any open that could block forever
+    waiting for a pipe writer (module files go through here
+    too, and _resolve_module rejects a non-regular candidate
+    before it can fall through to another module)."""
+    if os.path.lexists(path) and not _is_regular_file(path):
+        raise OnyxError(
+            f"the source file {path} is not a regular file "
+            f"(a FIFO, directory, device, or broken link "
+            f"cannot be compiled)",
+            fix_en="point onx at a regular .onx file",
+            fix_ar="وجّه onx لملف .onx عادي")
+    data = _read_regular_bytes(path)
+    if data is None:
+        # Missing (the common case) keeps the FileNotFound
+        # the caller already reports; anything else changed
+        # under us into a non-regular file.
+        if not os.path.lexists(path):
+            raise FileNotFoundError(2, "No such file or "
+                                    "directory", path)
+        raise OnyxError(
+            f"the source file {path} is not a regular file "
+            f"(a FIFO, directory, device, or broken link "
+            f"cannot be compiled)",
+            fix_en="point onx at a regular .onx file",
+            fix_ar="وجّه onx لملف .onx عادي")
     try:
         source = data.decode("utf-8")
     except UnicodeDecodeError as e:
@@ -8658,20 +8960,18 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
     # and silently replace the module with the binary/HTML.
     # Checked here, after compiling (so every imported module
     # is known) and before any writing or test run, on the
-    # native and UI paths alike.  run's temp executable goes
-    # through this same check; emit-rust/emit-ui write only to
-    # stdout and take no -o.
-    clash = _output_clash(output, path, compiler)
-    if clash is not None:
-        kind, clash_path = clash
-        what = "the source file" if kind == "source" \
-            else "an imported module"
-        print(f"error: output path {output} is {what} itself "
-              f"({clash_path}); building would overwrite it — "
-              f"choose a different -o path / مسار المخرجات هو "
-              f"{'ملف المصدر' if kind == 'source' else 'وحدة مستوردة'} "
-              f"نفسه والبناء هيمحوه؛ اختر مسار -o تاني",
-              file=sys.stderr)
+    # native and UI paths alike -- and checked AGAIN at the
+    # actual write after the tests (below), because the
+    # output directory can be redirected onto the project
+    # directory while the tests run, turning a safe output
+    # basename into the source/module itself.  run's temp
+    # executable goes through this same check; emit-rust/
+    # emit-ui write only to stdout and take no -o.
+    identities = _source_identities(path, compiler)
+    write_error = _output_write_error(output, path, compiler,
+                                      identities)
+    if write_error is not None:
+        print(write_error, file=sys.stderr)
         return 1
     if compiler.ui is not None:
         # Generate the UI before the report (and before writing):
@@ -8680,15 +8980,31 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         if not run_embedded_tests(compiler, source, quiet=quiet,
                                    source_path=path):
             return 1
+        # Re-check at write time: the output directory may
+        # have been redirected onto the source directory
+        # during the tests.
+        identities.update(_source_identities(path, compiler))
+        write_error = _output_write_error(output, path, compiler,
+                                          identities)
+        if write_error is not None:
+            print(write_error, file=sys.stderr)
+            return 1
         out_dir = os.path.dirname(os.path.abspath(output))
         fd, tmp_out = tempfile.mkstemp(prefix=".onx-ui-", dir=out_dir)
+        tmp_stat = os.fstat(fd)
+        tmp_identity = (tmp_stat.st_dev, tmp_stat.st_ino)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(html)
+            write_error = _output_write_error(
+                output, path, compiler, identities)
+            if write_error is not None:
+                _unlink_if_identity(tmp_out, tmp_identity)
+                print(write_error, file=sys.stderr)
+                return 1
             os.replace(tmp_out, output)
         except BaseException:
-            if os.path.exists(tmp_out):
-                os.remove(tmp_out)
+            _unlink_if_identity(tmp_out, tmp_identity)
             raise
         _print_contract_report(compiler, quiet)
         if not quiet:
@@ -8699,14 +9015,30 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
     if not run_embedded_tests(compiler, source, quiet=quiet,
                                    source_path=path):
         return 1
+    # Re-check at write time: the output directory may have
+    # been redirected onto the source/module directory during
+    # the tests, making this output the source/module itself.
+    identities.update(_source_identities(path, compiler))
+    write_error = _output_write_error(output, path, compiler,
+                                      identities)
+    if write_error is not None:
+        print(write_error, file=sys.stderr)
+        return 1
     out_dir = os.path.dirname(os.path.abspath(output))
     fd, tmp_out = tempfile.mkstemp(prefix=".onx-out-", dir=out_dir)
     os.close(fd)
     try:
         rustc_build(rust, tmp_out, overflow_checks=overflow_checks)
+        write_error = _output_write_error(
+            output, path, compiler, identities)
+        if write_error is not None:
+            if os.path.lexists(tmp_out):
+                os.remove(tmp_out)
+            print(write_error, file=sys.stderr)
+            return 1
         os.replace(tmp_out, output)
     except BaseException:
-        if os.path.exists(tmp_out):
+        if os.path.lexists(tmp_out):
             os.remove(tmp_out)
         raise
     size = os.path.getsize(output)
@@ -8785,7 +9117,13 @@ usage:
       Run embedded tests first (mandatory, no skip flag), then build.
       The output path must not be the source file or any imported
       module (symlink/hardlink/Windows-case included); such a build
-      is rejected before anything is written.  Embedded-test output
+      is rejected before anything is written, and the check is
+      repeated at the actual write after the tests, so redirecting
+      the output directory onto the project during the tests is
+      refused instead of destroying the source/module.  Only
+      regular files are read as source/modules: a FIFO, device,
+      directory, or broken link is rejected explicitly, never
+      blocked on.  Embedded-test output
       is capped per stream (1 MiB); exceeding it stops the runner
       and fails the build explicitly.
       Default mode is safe: integer overflow checks are ON.
