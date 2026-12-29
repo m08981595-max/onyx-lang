@@ -1,0 +1,2087 @@
+#!/usr/bin/env python3
+"""ONYX frontend: lexer, parser and IR (milestone 1).
+
+The compiler reads ONYX itself here — no Python `ast` module anywhere in
+the compiler. The grammar reference is GRAMMAR.md. The IR node shapes are
+the ones the type checker / Rust and JavaScript code generators consume;
+unsupported Python-like constructs still parse into named IR nodes so the
+checker can reject them explicitly with an ONYX line instead of the
+parser crashing or silently accepting them.
+
+Syntax errors carry line, column and a suggested fix (English/Arabic).
+"""
+import unicodedata
+
+MAX_DEPTH = 220
+MAX_INT_DIGITS = 4300
+
+
+class FrontendSyntaxError(Exception):
+    def __init__(self, message, line, col, fix_en, fix_ar):
+        super().__init__(message)
+        self.message = message
+        self.line = line
+        self.col = col
+        self.fix_en = fix_en
+        self.fix_ar = fix_ar
+
+    def __str__(self):
+        return (f"syntax error: {self.message} (column {self.col}); "
+                f"fix: {self.fix_en} / إصلاح: {self.fix_ar}")
+
+
+def _syntax(message, line, col, fix_en="check the syntax near here",
+            fix_ar="راجع الصياغة قرب الموضع ده"):
+    return FrontendSyntaxError(message, line, col, fix_en, fix_ar)
+
+
+# ---------------------------------------------------------------------------
+# IR nodes
+# ---------------------------------------------------------------------------
+class Node:
+    _fields = ()
+
+    def __init__(self, **kw):
+        self.lineno = kw.pop("lineno", 1)
+        self.col_offset = kw.pop("col_offset", 0)
+        for field in self._fields:
+            setattr(self, field, kw.pop(field, None))
+        if kw:
+            raise TypeError(f"{type(self).__name__} got unexpected {sorted(kw)}")
+
+    def __repr__(self):
+        inner = ", ".join(f"{f}={getattr(self, f)!r}" for f in self._fields)
+        return f"{type(self).__name__}({inner})"
+
+
+def _node(name, fields):
+    return type(name, (Node,), {"_fields": tuple(fields)})
+
+
+Module = _node("Module", ["body"])
+FunctionDef = _node("FunctionDef",
+                    ["name", "args", "body", "decorator_list", "returns"])
+AsyncFunctionDef = _node("AsyncFunctionDef",
+                         ["name", "args", "body", "decorator_list", "returns"])
+ClassDef = _node("ClassDef",
+                 ["name", "bases", "keywords", "body", "decorator_list"])
+arguments = _node("arguments", ["posonlyargs", "args", "vararg", "kwonlyargs",
+                                "kw_defaults", "kwarg", "defaults"])
+arg = _node("arg", ["arg", "annotation"])
+Return = _node("Return", ["value"])
+Delete = _node("Delete", ["targets"])
+Assign = _node("Assign", ["targets", "value"])
+AugAssign = _node("AugAssign", ["target", "op", "value"])
+AnnAssign = _node("AnnAssign", ["target", "annotation", "value", "simple"])
+For = _node("For", ["target", "iter", "body", "orelse"])
+AsyncFor = _node("AsyncFor", ["target", "iter", "body", "orelse"])
+While = _node("While", ["test", "body", "orelse"])
+If = _node("If", ["test", "body", "orelse"])
+With = _node("With", ["items", "body"])
+AsyncWith = _node("AsyncWith", ["items", "body"])
+Match = _node("Match", ["subject", "body"])
+Raise = _node("Raise", ["exc", "cause"])
+Try = _node("Try", ["body", "handlers", "orelse", "finalbody"])
+ExceptHandler = _node("ExceptHandler", ["type", "name", "body"])
+withitem = _node("withitem", ["context_expr", "optional_vars"])
+Assert = _node("Assert", ["test", "msg"])
+Import = _node("Import", ["names"])
+ImportFrom = _node("ImportFrom", ["module", "names", "level"])
+Global = _node("Global", ["names"])
+Nonlocal = _node("Nonlocal", ["names"])
+Expr = _node("Expr", ["value"])
+Pass = _node("Pass", [])
+Break = _node("Break", [])
+Continue = _node("Continue", [])
+
+BoolOp = _node("BoolOp", ["op", "values"])
+NamedExpr = _node("NamedExpr", ["target", "value"])
+BinOp = _node("BinOp", ["left", "op", "right"])
+UnaryOp = _node("UnaryOp", ["op", "operand"])
+Lambda = _node("Lambda", ["args", "body"])
+IfExp = _node("IfExp", ["test", "body", "orelse"])
+Dict = _node("Dict", ["keys", "values"])
+Set = _node("Set", ["elts"])
+ListComp = _node("ListComp", ["elt", "generators"])
+SetComp = _node("SetComp", ["elt", "generators"])
+DictComp = _node("DictComp", ["key", "value", "generators"])
+GeneratorExp = _node("GeneratorExp", ["elt", "generators"])
+comprehension = _node("comprehension", ["target", "iter", "ifs", "is_async"])
+Await = _node("Await", ["value"])
+Yield = _node("Yield", ["value"])
+YieldFrom = _node("YieldFrom", ["value"])
+Compare = _node("Compare", ["left", "ops", "comparators"])
+Call = _node("Call", ["func", "args", "keywords"])
+keyword = _node("keyword", ["arg", "value"])
+FormattedValue = _node("FormattedValue", ["value", "conversion", "format_spec"])
+JoinedStr = _node("JoinedStr", ["values"])
+Constant = _node("Constant", ["value"])
+Attribute = _node("Attribute", ["value", "attr", "ctx"])
+Subscript = _node("Subscript", ["value", "slice", "ctx"])
+Starred = _node("Starred", ["value", "ctx"])
+Name = _node("Name", ["id", "ctx"])
+List = _node("List", ["elts", "ctx"])
+Tuple = _node("Tuple", ["elts", "ctx"])
+Slice = _node("Slice", ["lower", "upper", "step"])
+
+
+class _Op(Node):
+    _fields = ()
+
+
+def _op(name):
+    return type(name, (_Op,), {})
+
+
+Load, Store, Del = _op("Load"), _op("Store"), _op("Del")
+And, Or = _op("And"), _op("Or")
+Add, Sub, Mult, MatMult, Div, Mod, Pow = (
+    _op("Add"), _op("Sub"), _op("Mult"), _op("MatMult"), _op("Div"),
+    _op("Mod"), _op("Pow"))
+LShift, RShift, BitOr, BitXor, BitAnd, FloorDiv = (
+    _op("LShift"), _op("RShift"), _op("BitOr"), _op("BitXor"),
+    _op("BitAnd"), _op("FloorDiv"))
+Invert, Not, UAdd, USub = _op("Invert"), _op("Not"), _op("UAdd"), _op("USub")
+Eq, NotEq, Lt, LtE, Gt, GtE, Is, IsNot, In, NotIn = (
+    _op("Eq"), _op("NotEq"), _op("Lt"), _op("LtE"), _op("Gt"), _op("GtE"),
+    _op("Is"), _op("IsNot"), _op("In"), _op("NotIn"))
+
+
+def iter_child_nodes(node):
+    for field in node._fields:
+        value = getattr(node, field, None)
+        if isinstance(value, Node):
+            yield value
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, Node):
+                    yield item
+
+
+def walk(node):
+    """Iterative preorder walk (deep trees must not crash the compiler)."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        children = list(iter_child_nodes(current))
+        stack.extend(reversed(children))
+
+
+# ---------------------------------------------------------------------------
+# Unparse (contract condition text when written as a call, diagnostics)
+# ---------------------------------------------------------------------------
+_BIN_SYM = {Add: "+", Sub: "-", Mult: "*", MatMult: "@", Div: "/",
+            FloorDiv: "//", Mod: "%", Pow: "**", LShift: "<<", RShift: ">>",
+            BitOr: "|", BitXor: "^", BitAnd: "&"}
+_CMP_SYM = {Eq: "==", NotEq: "!=", Lt: "<", LtE: "<=", Gt: ">", GtE: ">=",
+            Is: "is", IsNot: "is not", In: "in", NotIn: "not in"}
+
+
+def unparse(node):
+    if isinstance(node, Constant):
+        return repr(node.value)
+    if isinstance(node, Name):
+        return node.id
+    if isinstance(node, BinOp):
+        return (f"({unparse(node.left)} {_BIN_SYM.get(type(node.op), '?')} "
+                f"{unparse(node.right)})")
+    if isinstance(node, UnaryOp):
+        sym = {USub: "-", UAdd: "+", Invert: "~", Not: "not "}.get(
+            type(node.op), "?")
+        return f"({sym}{unparse(node.operand)})"
+    if isinstance(node, BoolOp):
+        joiner = " and " if isinstance(node.op, And) else " or "
+        return "(" + joiner.join(unparse(v) for v in node.values) + ")"
+    if isinstance(node, Compare):
+        parts = [unparse(node.left)]
+        for op, comp in zip(node.ops, node.comparators):
+            parts.append(_CMP_SYM.get(type(op), "?"))
+            parts.append(unparse(comp))
+        return "(" + " ".join(parts) + ")"
+    if isinstance(node, Call):
+        args = [unparse(a) for a in node.args]
+        args += [f"{k.arg}={unparse(k.value)}" if k.arg
+                 else f"**{unparse(k.value)}" for k in node.keywords]
+        return f"{unparse(node.func)}({', '.join(args)})"
+    if isinstance(node, Attribute):
+        return f"{unparse(node.value)}.{node.attr}"
+    if isinstance(node, Subscript):
+        return f"{unparse(node.value)}[{unparse(node.slice)}]"
+    if isinstance(node, List):
+        return "[" + ", ".join(unparse(e) for e in node.elts) + "]"
+    if isinstance(node, Tuple):
+        return "(" + ", ".join(unparse(e) for e in node.elts) + ")"
+    if isinstance(node, IfExp):
+        return (f"({unparse(node.body)} if {unparse(node.test)} "
+                f"else {unparse(node.orelse)})")
+    if isinstance(node, JoinedStr):
+        parts = []
+        for v in node.values:
+            if isinstance(v, Constant):
+                parts.append(str(v.value).replace("{", "{{").replace("}", "}}"))
+            else:
+                parts.append("{" + unparse(v.value) + "}")
+        return 'f"' + "".join(parts) + '"'
+    if isinstance(node, Starred):
+        return "*" + unparse(node.value)
+    if isinstance(node, Slice):
+        lo = unparse(node.lower) if node.lower else ""
+        hi = unparse(node.upper) if node.upper else ""
+        return f"{lo}:{hi}"
+    return type(node).__name__
+
+
+# ---------------------------------------------------------------------------
+# Lexer
+# ---------------------------------------------------------------------------
+KEYWORDS = {
+    "False", "None", "True", "and", "as", "assert", "async", "await",
+    "break", "class", "continue", "def", "del", "elif", "else", "except",
+    "finally", "for", "from", "global", "if", "import", "in", "is",
+    "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+    "while", "with", "yield",
+}
+_OPERATORS = [
+    "**=", "//=", "<<=", ">>=", "...", "->", ":=", "==", "!=", "<=", ">=",
+    "+=", "-=", "*=", "/=", "%=", "@=", "&=", "|=", "^=", "**", "//",
+    "<<", ">>", "+", "-", "*", "/", "%", "@", "&", "|", "^", "~", "<",
+    ">", "=", "(", ")", "[", "]", "{", "}", ",", ":", ";", ".",
+]
+_STRING_PREFIXES = {"", "f", "r", "b", "u", "fr", "rf", "br", "rb"}
+
+
+class Token:
+    __slots__ = ("kind", "value", "line", "col", "start", "end")
+
+    def __init__(self, kind, value, line, col, start, end):
+        self.kind = kind      # NAME NUMBER STRING OP NEWLINE INDENT DEDENT END
+        self.value = value
+        self.line = line
+        self.col = col        # 1-based column
+        self.start = start    # offset in source
+        self.end = end
+
+    def __repr__(self):
+        return f"Token({self.kind}, {self.value!r}, {self.line}:{self.col})"
+
+
+def _is_name_start(ch):
+    return ch == "_" or ch.isalpha()
+
+
+def _is_name_char(ch):
+    return ch == "_" or ch.isalnum() or unicodedata.category(ch) in (
+        "Mn", "Mc", "Pc")
+
+
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f",
+            "v": "\v", "a": "\a", "\\": "\\", "'": "'", '"': '"'}
+
+
+def _decode_escapes(raw, line, col, bytes_mode=False):
+    """Python string escape semantics for the content between quotes."""
+    out = []
+    i, n = 0, len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append("\\")
+            break
+        nxt = raw[i + 1]
+        if nxt == "\n":
+            i += 2
+            continue
+        if nxt == "\r":
+            i += 3 if raw[i + 2:i + 3] == "\n" else 2
+            continue
+        if nxt in _ESCAPES:
+            out.append(_ESCAPES[nxt])
+            i += 2
+            continue
+        if nxt == "x":
+            digits = raw[i + 2:i + 4]
+            if len(digits) != 2 or any(c not in "0123456789abcdefABCDEF"
+                                       for c in digits):
+                raise _syntax("invalid \\x escape in string", line, col + i,
+                              "write \\x followed by two hex digits, "
+                              "e.g. \\x41",
+                              "اكتب \\x وبعدها رقمين hex زي \\x41")
+            out.append(chr(int(digits, 16)))
+            i += 4
+            continue
+        if nxt in "uU" and not bytes_mode:
+            width = 4 if nxt == "u" else 8
+            digits = raw[i + 2:i + 2 + width]
+            if len(digits) != width or any(
+                    c not in "0123456789abcdefABCDEF" for c in digits):
+                raise _syntax(f"invalid \\{nxt} escape in string", line,
+                              col + i,
+                              f"write \\{nxt} followed by {width} hex digits",
+                              f"اكتب \\{nxt} وبعدها {width} أرقام hex")
+            code = int(digits, 16)
+            if code > 0x10FFFF:
+                raise _syntax("unicode escape out of range", line, col + i,
+                              "use a code point up to \\U0010ffff",
+                              "استعمل نقطة ترميز لحد \\U0010ffff")
+            out.append(chr(code))
+            i += 2 + width
+            continue
+        if nxt == "N" and not bytes_mode:
+            if raw[i + 2:i + 3] != "{" or "}" not in raw[i + 3:]:
+                raise _syntax("invalid \\N escape in string", line, col + i,
+                              "write \\N{NAME}", "اكتب \\N{NAME}")
+            end = raw.index("}", i + 3)
+            try:
+                out.append(unicodedata.lookup(raw[i + 3:end]))
+            except (KeyError, ValueError):
+                raise _syntax(f"unknown unicode name {raw[i+3:end]!r}",
+                              line, col + i, "check the character name",
+                              "راجع اسم الحرف")
+            i = end + 1
+            continue
+        if nxt in "01234567":
+            j = i + 1
+            while j < n and j < i + 4 and raw[j] in "01234567":
+                j += 1
+            out.append(chr(int(raw[i + 1:j], 8) & 0xFF if bytes_mode
+                           else int(raw[i + 1:j], 8)))
+            i = j
+            continue
+        # Unknown escape: Python keeps both characters.
+        out.append("\\")
+        out.append(nxt)
+        i += 2
+    text = "".join(out)
+    if bytes_mode:
+        try:
+            return text.encode("latin-1")
+        except UnicodeEncodeError:
+            raise _syntax("bytes literal can only contain ASCII", line, col,
+                          "use a plain string for non-ASCII text",
+                          "استعمل نص عادي للنص غير الإنجليزي")
+    return text
+
+
+class Lexer:
+    def __init__(self, source):
+        if source.startswith("\ufeff"):
+            source = source[1:]
+        self.src = source
+        self.n = len(source)
+        self.i = 0
+        self.line = 1
+        self.line_start = 0
+        self.tokens = []
+        self.indent_stack = [0]
+        self.bracket_depth = 0
+        self.at_line_start = True
+        self.pending_newline = False
+
+    def col_of(self, pos):
+        return pos - self.line_start + 1
+
+    def error(self, message, pos=None, fix_en="check the syntax near here",
+              fix_ar="راجع الصياغة قرب الموضع ده"):
+        pos = self.i if pos is None else pos
+        raise _syntax(message, self.line, self.col_of(pos), fix_en, fix_ar)
+
+    def emit(self, kind, value, start, line=None, col=None):
+        self.tokens.append(Token(kind, value, line or self.line,
+                                 col or self.col_of(start), start, self.i))
+
+    def tokenize(self):
+        while self.i < self.n:
+            if self.at_line_start and self.bracket_depth == 0:
+                if not self._handle_indentation():
+                    continue
+            ch = self.src[self.i]
+            if ch in " \t\f":
+                self.i += 1
+                continue
+            if ch == "#":
+                while self.i < self.n and self.src[self.i] not in "\r\n":
+                    self.i += 1
+                continue
+            if ch in "\r\n":
+                self._newline()
+                continue
+            if ch == "\\":
+                # Explicit line joining.
+                j = self.i + 1
+                if j < self.n and self.src[j] == "\r":
+                    j += 1
+                if j < self.n and self.src[j] == "\n":
+                    self.i = j + 1
+                    self.line += 1
+                    self.line_start = self.i
+                    continue
+                self.error("unexpected backslash",
+                           fix_en="remove the backslash or finish the line",
+                           fix_ar="شيل الشرطة المائلة أو كمّل السطر")
+            self.at_line_start = False
+            self._token()
+        # End of file: close the last logical line and all indents.
+        if self.pending_newline and self.bracket_depth == 0:
+            self.emit("NEWLINE", None, self.i)
+            self.pending_newline = False
+        while len(self.indent_stack) > 1:
+            self.indent_stack.pop()
+            self.emit("DEDENT", None, self.i)
+        self.emit("END", None, self.i)
+        return self.tokens
+
+    def _newline(self):
+        start = self.i
+        if self.src[self.i] == "\r" and self.src[self.i + 1:self.i + 2] == "\n":
+            self.i += 1
+        self.i += 1
+        if self.bracket_depth == 0 and not self.at_line_start:
+            self.emit("NEWLINE", None, start)
+            self.pending_newline = False
+        self.line += 1
+        self.line_start = self.i
+        self.at_line_start = True
+
+    def _handle_indentation(self):
+        """Process leading whitespace of a logical line.
+
+        Returns False when the line is blank/comment-only (already
+        consumed), True when a real token follows on this line."""
+        start = self.i
+        col = 0
+        while self.i < self.n and self.src[self.i] in " \t\f":
+            if self.src[self.i] == "\t":
+                col = (col // 8 + 1) * 8
+            elif self.src[self.i] == " ":
+                col += 1
+            self.i += 1
+        if self.i >= self.n:
+            return False
+        ch = self.src[self.i]
+        if ch in "\r\n":
+            self._newline()
+            return False
+        if ch == "#":
+            while self.i < self.n and self.src[self.i] not in "\r\n":
+                self.i += 1
+            return False
+        if col > self.indent_stack[-1]:
+            self.indent_stack.append(col)
+            self.emit("INDENT", None, start)
+        elif col < self.indent_stack[-1]:
+            while len(self.indent_stack) > 1 and self.indent_stack[-1] > col:
+                self.indent_stack.pop()
+                self.emit("DEDENT", None, start)
+            if self.indent_stack[-1] != col:
+                self.error("unindent does not match any outer indentation",
+                           start,
+                           "align this line with the block it belongs to",
+                           "ظبط محاذاة السطر مع البلوك اللي هو فيه")
+        self.at_line_start = False
+        return True
+
+    def _token(self):
+        ch = self.src[self.i]
+        start = self.i
+        if _is_name_start(ch):
+            j = self.i
+            while j < self.n and _is_name_char(self.src[j]):
+                j += 1
+            word = self.src[self.i:j]
+            nxt = self.src[j:j + 1]
+            if word.lower() in _STRING_PREFIXES and nxt in ("'", '"'):
+                self.i = j
+                self._string(word.lower(), start)
+                return
+            self.i = j
+            self.emit("NAME", word, start)
+            self.pending_newline = True
+            return
+        if ch.isdigit() or (ch == "." and self.src[self.i + 1:self.i + 2].isdigit()):
+            self._number(start)
+            self.pending_newline = True
+            return
+        if ch in ("'", '"'):
+            self._string("", start)
+            self.pending_newline = True
+            return
+        for op in _OPERATORS:
+            if self.src.startswith(op, self.i):
+                self.i += len(op)
+                if op in "([{":
+                    self.bracket_depth += 1
+                elif op in ")]}":
+                    self.bracket_depth -= 1
+                    if self.bracket_depth < 0:
+                        self.error(f"unmatched {op!r}", start,
+                                   f"remove this {op} or add its opening "
+                                   "partner before it",
+                                   f"شيل {op} ده أو ضيف اللي بيفتحه قبله")
+                self.emit("OP", op, start)
+                self.pending_newline = True
+                return
+        self.error(f"unexpected character {ch!r}", start,
+                   "remove this character", "شيل الحرف ده")
+
+    def _number(self, start):
+        src, n = self.src, self.n
+        i = self.i
+        def bad(msg="invalid number"):
+            self.error(msg, start,
+                       "write the number like 42, 3.14, 1e6 or 0x2A; "
+                       "underscores go between digits, e.g. 1_000",
+                       "اكتب الرقم زي 42 أو 3.14 أو 1e6؛ والشرطة السفلية "
+                       "بين الأرقام زي 1_000")
+        if src[i:i + 1] == "0" and src[i + 1:i + 2] in ("x","X","o","O","b","B"):
+            kind = src[i + 1].lower()
+            digits = {"x": "0123456789abcdefABCDEF", "o": "01234567",
+                      "b": "01"}[kind]
+            j = i + 2
+            if src[j:j + 1] == "_":
+                j += 1
+            body_start = j
+            while j < n and (src[j] in digits or src[j] == "_"):
+                j += 1
+            body = src[body_start:j]
+            if not body or body.endswith("_") or "__" in body:
+                bad()
+            if j < n and (_is_name_char(src[j]) or src[j] == "."):
+                bad()
+            self.i = j
+            if len(body.replace("_", "")) > MAX_INT_DIGITS:
+                bad("integer literal is too long")
+            value = int(body.replace("_", ""),
+                        {"x": 16, "o": 8, "b": 2}[kind])
+            self.emit("NUMBER", value, start)
+            return
+        j = i
+        is_float = False
+        while j < n and (src[j].isdigit() or src[j] == "_"):
+            j += 1
+        int_part = src[i:j]
+        if src[j:j + 1] == "." and src[j + 1:j + 2] != ".":
+            # A dot right after digits is part of the float (1. / 1.5),
+            # but `1.method` is not valid Python either way; float wins,
+            # matching CPython tokenizing.
+            is_float = True
+            j += 1
+            while j < n and (src[j].isdigit() or src[j] == "_"):
+                j += 1
+        if src[j:j + 1] in ("e","E") and j > i:
+            k = j + 1
+            if src[k:k + 1] in ("+","-"):
+                k += 1
+            if src[k:k + 1].isdigit():
+                is_float = True
+                j = k
+                while j < n and (src[j].isdigit() or src[j] == "_"):
+                    j += 1
+            elif is_float:
+                bad()
+        text = src[i:j]
+        if j < n and src[j] in "jJ":
+            # Complex literal: parse it so the checker rejects it by name.
+            self.i = j + 1
+            try:
+                value = complex(text.replace("_", "") + "j")
+            except ValueError:
+                bad()
+            self.emit("NUMBER", value, start)
+            return
+        if j < n and _is_name_char(src[j]):
+            bad()
+        if "__" in text or text.endswith("_") or "._" in text or \
+                "_." in text or "_e" in text.lower() or "e_" in text.lower():
+            bad()
+        if len(int_part) > 1 and int_part.startswith("0") and \
+                int_part[1].isdigit():
+            bad("leading zeros are not allowed in numbers")
+        self.i = j
+        clean = text.replace("_", "")
+        if is_float:
+            self.emit("NUMBER", float(clean), start)
+        else:
+            if len(clean) > MAX_INT_DIGITS:
+                bad("integer literal is too long")
+            self.emit("NUMBER", int(clean), start)
+
+    def _string(self, prefix, start):
+        src, n = self.src, self.n
+        quote = src[self.i]
+        triple = src.startswith(quote * 3, self.i)
+        start_line, start_col = self.line, self.col_of(start)
+        self.i += 3 if triple else 1
+        content_start = self.i
+        raw_mode = "r" in prefix
+        i = self.i
+        while True:
+            if i >= n:
+                raise _syntax("unterminated string literal", start_line,
+                              start_col,
+                              f"close the string with {quote} on the same "
+                              "line" if not triple else
+                              f"close the string with {quote * 3}",
+                              "اقفل النص بنفس علامة الاقتباس")
+            ch = src[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if triple:
+                if src.startswith(quote * 3, i):
+                    break
+            else:
+                if ch == quote:
+                    break
+                if ch in "\r\n":
+                    raise _syntax("unterminated string literal", start_line,
+                                  start_col,
+                                  f"close the string with {quote} before "
+                                  "the end of the line, or use "
+                                  f"{quote * 3} for many lines",
+                                  "اقفل النص قبل آخر السطر")
+            i += 1
+        raw_content = src[content_start:i]
+        self.i = i + (3 if triple else 1)
+        # Track line movement inside triple-quoted strings.
+        newlines = src[start:self.i].count("\n")
+        if newlines:
+            self.line += newlines
+            self.line_start = src.rindex("\n", start, self.i) + 1
+        if "f" in prefix:
+            node = _parse_fstring(raw_content, raw_mode, start_line,
+                                  start_col)
+            self.emit("STRING", node, start, line=start_line, col=start_col)
+            return
+        if raw_mode:
+            value = raw_content
+            if "b" in prefix:
+                value = _bytes_value(value, start_line, start_col)
+        else:
+            value = _decode_escapes(raw_content, start_line, start_col,
+                                    bytes_mode="b" in prefix)
+        self.emit("STRING", value, start, line=start_line, col=start_col)
+
+
+def _bytes_value(text, line, col):
+    try:
+        return text.encode("ascii")
+    except UnicodeEncodeError:
+        raise _syntax("bytes literal can only contain ASCII", line, col,
+                      "use a plain string for non-ASCII text",
+                      "استعمل نص عادي للنص غير الإنجليزي")
+
+
+def _fstring_field_end(text, i, line, col):
+    """Index just past the } closing the field opened before i."""
+    depth = 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            triple = text.startswith(ch * 3, i)
+            i += 3 if triple else 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if triple and text.startswith(ch * 3, i):
+                    i += 3
+                    break
+                if not triple and text[i] == ch:
+                    i += 1
+                    break
+                if not triple and text[i] in "\r\n":
+                    break
+                i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                if ch != "}":
+                    raise _syntax("f-string: expecting '}'", line, col + i,
+                                  "close the {expr} field with }",
+                                  "اقفل حقل {expr} بـ}")
+                return i
+        i += 1
+    raise _syntax("f-string: expecting '}'", line, col,
+                  "close the {expr} field with }", "اقفل حقل {expr} بـ}")
+
+
+def _split_fstring_field(inner):
+    """Split {expr!conv:spec} at top level -> (expr, conversion, spec)."""
+    depth = 0
+    i, n = 0, len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch in ("'", '"'):
+            triple = inner.startswith(ch * 3, i)
+            i += 3 if triple else 1
+            while i < n:
+                if inner[i] == "\\":
+                    i += 2
+                    continue
+                if triple and inner.startswith(ch * 3, i):
+                    i += 3
+                    break
+                if not triple and inner[i] == ch:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and ch == ":":
+            return inner[:i], -1, inner[i + 1:]
+        elif depth == 0 and ch == "!" and inner[i + 1:i + 2] in ("r","s","a") and \
+                inner[i + 2:i + 3] in (":", ""):
+            spec = inner[i + 3:] if inner[i + 2:i + 3] == ":" else None
+            return inner[:i], ord(inner[i + 1]), spec
+        elif depth == 0 and ch == "=" and \
+                inner[i + 1:i + 2] not in ("=", "<", ">", "!") and \
+                inner[i - 1:i] not in ("=", "<", ">", "!"):
+            # Debug spec f"{x=}": mark as a format spec so it is rejected
+            # explicitly downstream like other format specs.
+            return inner[:i], -1, "=" + inner[i + 1:]
+        i += 1
+    return inner, -1, None
+
+
+def _parse_fstring(content, raw_mode, line, col, is_spec=False):
+    parts = []
+    literal = []
+    i, n = 0, len(content)
+
+    def flush():
+        if literal:
+            text = "".join(literal)
+            value = text if raw_mode else _decode_escapes(text, line, col)
+            if value:
+                parts.append(Constant(value=value, lineno=line,
+                                      col_offset=col - 1))
+            literal.clear()
+
+    while i < n:
+        ch = content[i]
+        if ch == "{":
+            if content[i + 1:i + 2] == "{":
+                literal.append("{")
+                i += 2
+                continue
+            end = _fstring_field_end(content, i + 1, line, col)
+            inner = content[i + 1:end]
+            flush()
+            expr_src, conversion, spec = _split_fstring_field(inner)
+            if not expr_src.strip():
+                raise _syntax("f-string: empty expression", line, col + i,
+                              "put an expression inside { }",
+                              "حط تعبير جوه { }")
+            expr = parse_expression(expr_src.strip(), line_offset=line - 1)
+            format_spec = None
+            if spec is not None:
+                format_spec = _parse_fstring(spec, raw_mode, line, col,
+                                             is_spec=True)
+            parts.append(FormattedValue(value=expr, conversion=conversion,
+                                        format_spec=format_spec,
+                                        lineno=line, col_offset=col - 1))
+            i = end + 1
+            continue
+        if ch == "}":
+            if content[i + 1:i + 2] == "}":
+                literal.append("}")
+                i += 2
+                continue
+            raise _syntax("f-string: single '}' is not allowed", line,
+                          col + i, "write }} for a literal }",
+                          "اكتب }} لو عايز } حرفية")
+        literal.append(ch)
+        i += 1
+    flush()
+    if is_spec and parts and isinstance(parts[-1], FormattedValue):
+        parts.append(Constant(value="", lineno=line, col_offset=col - 1))
+    return JoinedStr(values=parts, lineno=line, col_offset=col - 1)
+
+
+# ---------------------------------------------------------------------------
+# Parser (recursive descent; grammar in GRAMMAR.md)
+# ---------------------------------------------------------------------------
+_AUG_OPS = {"+=": Add, "-=": Sub, "*=": Mult, "/=": Div, "//=": FloorDiv,
+            "%=": Mod, "**=": Pow, "<<=": LShift, ">>=": RShift,
+            "&=": BitAnd, "|=": BitOr, "^=": BitXor, "@=": MatMult}
+_CMP_OPS = {"==": Eq, "!=": NotEq, "<": Lt, "<=": LtE, ">": Gt, ">=": GtE}
+
+
+def _set_store(node, ctx=None):
+    if isinstance(node, (Name, Attribute, Subscript, Starred, List,
+                         Tuple)):
+        node.ctx = ctx() if ctx else Store()
+    if isinstance(node, (List, Tuple)):
+        for elt in node.elts:
+            _set_store(elt, ctx)
+    elif isinstance(node, Starred):
+        _set_store(node.value, ctx)
+
+
+class Parser:
+    def __init__(self, source, onyx_syntax=True, line_offset=0):
+        self.source = source
+        self.onyx_syntax = onyx_syntax
+        self.line_offset = line_offset
+        self.tokens = Lexer(source).tokenize()
+        self.pos = 0
+        self.depth = 0
+        self.test_names = []   # [(name, line)] in order
+
+    # -- token helpers ------------------------------------------------------
+    def peek(self, ahead=0):
+        idx = min(self.pos + ahead, len(self.tokens) - 1)
+        return self.tokens[idx]
+
+    def advance(self):
+        tok = self.tokens[self.pos]
+        if self.pos < len(self.tokens) - 1:
+            self.pos += 1
+        return tok
+
+    def at_op(self, *ops):
+        tok = self.peek()
+        return tok.kind == "OP" and tok.value in ops
+
+    def at_name(self, *names):
+        tok = self.peek()
+        return tok.kind == "NAME" and tok.value in names
+
+    def error(self, message, tok=None, fix_en="check the syntax near here",
+              fix_ar="راجع الصياغة قرب الموضع ده"):
+        tok = tok or self.peek()
+        raise _syntax(message, tok.line + self.line_offset, tok.col,
+                      fix_en, fix_ar)
+
+    def expect_op(self, op, fix_en=None, fix_ar=None):
+        if not self.at_op(op):
+            found = self._describe(self.peek())
+            self.error(f"expected {op!r}, found {found}",
+                       fix_en=fix_en or f"add {op} here",
+                       fix_ar=fix_ar or f"ضيف {op} هنا")
+        return self.advance()
+
+    def expect_close(self, op, open_tok, fix_en, fix_ar):
+        if not self.at_op(op):
+            if self.peek().kind == "END":
+                self.error(f"unclosed {open_tok.value!r}", open_tok,
+                           fix_en, fix_ar)
+            self.expect_op(op, fix_en, fix_ar)
+            return
+        self.advance()
+
+    def expect_name(self, what="a name"):
+        tok = self.peek()
+        if tok.kind != "NAME" or tok.value in KEYWORDS:
+            self.error(f"expected {what}, found {self._describe(tok)}",
+                       fix_en=f"write {what} here",
+                       fix_ar="اكتب اسم هنا")
+        return self.advance()
+
+    def _describe(self, tok):
+        if tok.kind == "END":
+            return "end of file"
+        if tok.kind == "NEWLINE":
+            return "end of line"
+        if tok.kind == "INDENT":
+            return "an indented block"
+        if tok.kind == "DEDENT":
+            return "end of block"
+        if tok.kind == "STRING":
+            return "a string"
+        return repr(tok.value)
+
+    def _node(self, cls, tok, **kw):
+        return cls(lineno=tok.line + self.line_offset,
+                   col_offset=tok.col - 1, **kw)
+
+    def _enter(self, tok):
+        self.depth += 1
+        if self.depth > MAX_DEPTH:
+            self.error("expression is nested too deeply", tok,
+                       "split it into smaller steps with variables",
+                       "قسّمها لخطوات أصغر بمتغيرات")
+
+    def _leave(self):
+        self.depth -= 1
+
+    # -- module / statements --------------------------------------------------
+    def parse_module(self):
+        body = []
+        while self.peek().kind != "END":
+            if self.peek().kind == "NEWLINE":
+                self.advance()
+                continue
+            body.extend(self.parse_statement(top_level=True))
+        return Module(body=body, lineno=1, col_offset=0)
+
+    def parse_suite(self, header_tok):
+        """After ':' — either a simple statement list or an indented block."""
+        if self.peek().kind == "NEWLINE":
+            self.advance()
+            if self.peek().kind != "INDENT":
+                self.error("expected an indented block", header_tok,
+                           "indent the block under this line, e.g. "
+                           "four spaces",
+                           "اعمل مسافة بادئة للبلوك تحت السطر ده")
+            self.advance()
+            body = []
+            while self.peek().kind not in ("DEDENT", "END"):
+                if self.peek().kind == "NEWLINE":
+                    self.advance()
+                    continue
+                body.extend(self.parse_statement())
+            if self.peek().kind == "DEDENT":
+                self.advance()
+            if not body:
+                self.error("expected a statement in the block", header_tok,
+                           "write pass if the block is empty for now",
+                           "اكتب pass لو البلوك فاضي دلوقتي")
+            return body
+        body = self.parse_simple_statement()
+        self._end_of_line()
+        return body
+
+    def _end_of_line(self):
+        if self.peek().kind == "NEWLINE":
+            self.advance()
+        elif self.peek().kind not in ("END", "DEDENT"):
+            tok = self.peek()
+            self.error(f"unexpected {self._describe(tok)} after the "
+                       "statement", tok,
+                       "put each statement on its own line, or separate "
+                       "them with ;",
+                       "حط كل جملة في سطر لوحدها أو افصل بـ;")
+
+    def parse_statement(self, top_level=False):
+        tok = self.peek()
+        decorators = []
+        while self.at_op("@"):
+            self.advance()
+            decorators.append(self.parse_expression())
+            self._end_of_line()
+            tok = self.peek()
+        if self.at_name("async") and self.peek(1).kind == "NAME" and \
+                self.peek(1).value in ("def", "for", "with"):
+            self.advance()
+            return [self._parse_async(tok, decorators)]
+        if self.at_name("def"):
+            return [self._parse_function(tok, decorators, AsyncFunctionDef
+                                        if False else FunctionDef)]
+        if decorators:
+            self.error("a decorator must come before def or class", tok,
+                       "put the @ line directly above a def",
+                       "حط سطر @ فوق def على طول")
+        if self.at_name("class"):
+            return [self._parse_class(tok)]
+        if self.at_name("if"):
+            return [self._parse_if(tok)]
+        if self.at_name("while"):
+            return [self._parse_while(tok)]
+        if self.at_name("for"):
+            return [self._parse_for(tok)]
+        if self.at_name("try"):
+            return [self._parse_try(tok)]
+        if self.at_name("with"):
+            return [self._parse_with(tok, With)]
+        if self.at_name("match") and self._looks_like_match():
+            return [self._parse_match(tok)]
+        if self.onyx_syntax and self.at_name("test") and \
+                self._looks_like_test():
+            return [self._parse_test(tok, top_level)]
+        stmts = self.parse_simple_statement()
+        self._end_of_line()
+        return stmts
+
+    def _looks_like_test(self):
+        nxt = self.peek(1)
+        if nxt.kind == "STRING":
+            return True
+        # `test foo:` is a malformed test header, not an assignment.
+        return nxt.kind == "NAME" and self.peek(2).kind == "OP" and \
+            self.peek(2).value == ":"
+
+    def _parse_test(self, tok, top_level):
+        if not top_level:
+            raise _syntax("test blocks must be at the top level "
+                          "(no indentation)", tok.line + self.line_offset,
+                          tok.col, "move the test to the top level",
+                          "انقل الاختبار لأعلى مستوى من غير مسافة بادئة")
+        self.advance()  # test
+        name_tok = self.peek()
+        if name_tok.kind != "STRING" or not isinstance(name_tok.value, str) \
+                or self.source[name_tok.start:name_tok.start + 1] != '"':
+            self.error('test syntax is:  test "name":   '
+                       "(name in double quotes)", tok,
+                       'write test "name": with the name in double quotes',
+                       'اكتب test "الاسم": والاسم بين علامتي تنصيص')
+        self.advance()
+        name = name_tok.value
+        if any(n == name for n, _ in self.test_names):
+            raise _syntax(f'duplicate test name "{name}"',
+                          tok.line + self.line_offset, tok.col,
+                          "give each test a different name",
+                          "ادّي كل اختبار اسم مختلف")
+        self.expect_op(":", 'add : after the test name',
+                       "ضيف : بعد اسم الاختبار")
+        body = self.parse_suite(tok)
+        index = len(self.test_names)
+        self.test_names.append((name, tok.line + self.line_offset))
+        empty_args = arguments(posonlyargs=[], args=[], vararg=None,
+                               kwonlyargs=[], kw_defaults=[], kwarg=None,
+                               defaults=[])
+        return self._node(FunctionDef, tok, name=f"__onyx_test_{index}",
+                          args=empty_args, body=body, decorator_list=[],
+                          returns=None)
+
+    def _looks_like_match(self):
+        # `match` is a soft keyword: only a statement when a suite follows
+        # the subject on the same logical line and it is not an assignment
+        # or call. Scan to the line end for a top-level ':'.
+        depth = 0
+        idx = self.pos + 1
+        while idx < len(self.tokens):
+            tok = self.tokens[idx]
+            if tok.kind in ("NEWLINE", "END"):
+                return False
+            if tok.kind == "OP":
+                if tok.value in "([{":
+                    depth += 1
+                elif tok.value in ")]}":
+                    depth -= 1
+                elif depth == 0 and tok.value == ":":
+                    return True
+                elif depth == 0 and tok.value in ("=", "+=", "-="):
+                    return False
+            idx += 1
+        return False
+
+    def _parse_match(self, tok):
+        self.advance()
+        subject = self.parse_expression()
+        self.expect_op(":")
+        # Patterns are not ONYX: consume the indented block as statements
+        # best-effort is wrong, so skip the balanced block and let the
+        # checker reject `match` by name with its line.
+        if self.peek().kind == "NEWLINE":
+            self.advance()
+            if self.peek().kind == "INDENT":
+                depth = 0
+                while True:
+                    kind = self.peek().kind
+                    if kind == "INDENT":
+                        depth += 1
+                    elif kind == "DEDENT":
+                        depth -= 1
+                        self.advance()
+                        if depth == 0:
+                            break
+                        continue
+                    elif kind == "END":
+                        break
+                    self.advance()
+        else:
+            self.parse_simple_statement()
+            self._end_of_line()
+        return self._node(Match, tok, subject=subject, body=[])
+
+    def _parse_async(self, tok, decorators):
+        if self.at_name("def"):
+            return self._parse_function(tok, decorators, AsyncFunctionDef)
+        if self.at_name("for"):
+            node = self._parse_for(tok)
+            return self._node(AsyncFor, tok, target=node.target,
+                              iter=node.iter, body=node.body,
+                              orelse=node.orelse)
+        return self._parse_with(tok, AsyncWith)
+
+    def _parse_function(self, tok, decorators, cls):
+        self.advance()  # def
+        name_tok = self.expect_name("a function name")
+        self.expect_op("(", "add ( after the function name",
+                       "ضيف ( بعد اسم الدالة")
+        args = self._parse_params()
+        self.expect_op(")", "close the parameter list with )",
+                       "اقفل قائمة الوسائط بـ)")
+        returns = None
+        if self.at_op("->"):
+            self.advance()
+            returns = self.parse_expression()
+        self.expect_op(":", "add : at the end of the def line",
+                       "ضيف : في آخر سطر def")
+        body = self.parse_suite(tok)
+        return self._node(cls, tok, name=name_tok.value, args=args,
+                          body=body, decorator_list=decorators,
+                          returns=returns)
+
+    def _parse_params(self, end_op=")"):
+        posonly, args, kwonly = [], [], []
+        defaults, kw_defaults = [], []
+        vararg = kwarg = None
+        seen_star = False
+        current = args
+        while not self.at_op(end_op):
+            if self.at_op("/"):
+                self.advance()
+                posonly, args = args, []
+                current = args
+            elif self.at_op("**"):
+                self.advance()
+                name_tok = self.expect_name("a **kwargs name")
+                annotation = self._maybe_annotation() \
+                    if end_op == ")" else None
+                kwarg = self._node(arg, name_tok, arg=name_tok.value,
+                                   annotation=annotation)
+            elif self.at_op("*"):
+                self.advance()
+                seen_star = True
+                current = kwonly
+                if self.peek().kind == "NAME" and \
+                        self.peek().value not in KEYWORDS:
+                    name_tok = self.advance()
+                    annotation = self._maybe_annotation() \
+                        if end_op == ")" else None
+                    vararg = self._node(arg, name_tok, arg=name_tok.value,
+                                        annotation=annotation)
+            else:
+                is_mut = False
+                if self.onyx_syntax and self.at_name("mut") and \
+                        self.peek(1).kind == "NAME" and \
+                        self.peek(2).kind == "OP" and \
+                        self.peek(2).value == ":":
+                    self.advance()
+                    is_mut = True
+                name_tok = self.expect_name("a parameter name")
+                annotation = self._maybe_annotation() \
+                    if end_op == ")" else None
+                pname = ("__onyx_mut_" + name_tok.value) if is_mut \
+                    else name_tok.value
+                param = self._node(arg, name_tok, arg=pname,
+                                   annotation=annotation)
+                current.append(param)
+                if self.at_op("="):
+                    self.advance()
+                    default = self.parse_expression()
+                    if current is kwonly:
+                        kw_defaults.append(default)
+                    else:
+                        defaults.append(default)
+                elif current is kwonly:
+                    kw_defaults.append(None)
+            if self.at_op(","):
+                self.advance()
+                continue
+            break
+        return arguments(posonlyargs=posonly, args=args, vararg=vararg,
+                         kwonlyargs=kwonly, kw_defaults=kw_defaults,
+                         kwarg=kwarg, defaults=defaults)
+
+    def _maybe_annotation(self):
+        if self.at_op(":"):
+            self.advance()
+            return self.parse_expression()
+        return None
+
+    def _parse_class(self, tok):
+        self.advance()
+        name_tok = self.expect_name("a class name")
+        bases, keywords = [], []
+        if self.at_op("("):
+            self.advance()
+            while not self.at_op(")"):
+                if self.peek().kind == "NAME" and self.peek(1).kind == "OP" \
+                        and self.peek(1).value == "=":
+                    key = self.advance()
+                    self.advance()
+                    keywords.append(self._node(
+                        keyword, key, arg=key.value,
+                        value=self.parse_expression()))
+                else:
+                    bases.append(self.parse_expression())
+                if self.at_op(","):
+                    self.advance()
+                    continue
+                break
+            self.expect_op(")")
+        self.expect_op(":", "add : at the end of the class line",
+                       "ضيف : في آخر سطر class")
+        body = self.parse_suite(tok)
+        return self._node(ClassDef, tok, name=name_tok.value, bases=bases,
+                          keywords=keywords, body=body, decorator_list=[])
+
+    def _parse_if(self, tok):
+        self.advance()
+        test = self.parse_expression()
+        self.expect_op(":", "add : after the if condition",
+                       "ضيف : بعد شرط if")
+        body = self.parse_suite(tok)
+        orelse = []
+        if self.at_name("elif"):
+            orelse = [self._parse_if(self.peek())]
+        elif self.at_name("else"):
+            else_tok = self.advance()
+            self.expect_op(":", "add : after else", "ضيف : بعد else")
+            orelse = self.parse_suite(else_tok)
+        return self._node(If, tok, test=test, body=body, orelse=orelse)
+
+    def _parse_while(self, tok):
+        self.advance()
+        test = self.parse_expression()
+        self.expect_op(":", "add : after the while condition",
+                       "ضيف : بعد شرط while")
+        body = self.parse_suite(tok)
+        orelse = []
+        if self.at_name("else"):
+            else_tok = self.advance()
+            self.expect_op(":")
+            orelse = self.parse_suite(else_tok)
+        return self._node(While, tok, test=test, body=body, orelse=orelse)
+
+    def _parse_for(self, tok):
+        self.advance()  # for
+        target = self._parse_target_list()
+        _set_store(target)
+        if not self.at_name("in"):
+            self.error("expected 'in' after the for variable",
+                       fix_en="write: for x in ...",
+                       fix_ar="اكتب: for x in ...")
+        self.advance()
+        iterable = self.parse_expression()
+        self.expect_op(":", "add : at the end of the for line",
+                       "ضيف : في آخر سطر for")
+        body = self.parse_suite(tok)
+        orelse = []
+        if self.at_name("else"):
+            else_tok = self.advance()
+            self.expect_op(":")
+            orelse = self.parse_suite(else_tok)
+        return self._node(For, tok, target=target, iter=iterable, body=body,
+                          orelse=orelse)
+
+    def _parse_try(self, tok):
+        self.advance()
+        self.expect_op(":", "add : after try", "ضيف : بعد try")
+        body = self.parse_suite(tok)
+        handlers = []
+        while self.at_name("except"):
+            except_tok = self.advance()
+            exc_type, exc_name = None, None
+            if not self.at_op(":"):
+                exc_type = self.parse_expression()
+                if self.at_name("as"):
+                    self.advance()
+                    exc_name = self.expect_name("a name after as").value
+            self.expect_op(":", "add : after except", "ضيف : بعد except")
+            handlers.append(self._node(
+                ExceptHandler, except_tok, type=exc_type, name=exc_name,
+                body=self.parse_suite(except_tok)))
+        orelse, finalbody = [], []
+        if self.at_name("else"):
+            else_tok = self.advance()
+            self.expect_op(":")
+            orelse = self.parse_suite(else_tok)
+        if self.at_name("finally"):
+            fin_tok = self.advance()
+            self.expect_op(":", "add : after finally", "ضيف : بعد finally")
+            finalbody = self.parse_suite(fin_tok)
+        if not handlers and not finalbody:
+            self.error("try needs except or finally", tok,
+                       "add an except: block", "ضيف بلوك except:")
+        return self._node(Try, tok, body=body, handlers=handlers,
+                          orelse=orelse, finalbody=finalbody)
+
+    def _parse_with(self, tok, cls):
+        self.advance()  # with
+        items = []
+        while True:
+            context_expr = self.parse_expression()
+            optional_vars = None
+            if self.at_name("as"):
+                self.advance()
+                optional_vars = self._parse_target()
+                _set_store(optional_vars)
+            items.append(self._node(withitem, tok,
+                                    context_expr=context_expr,
+                                    optional_vars=optional_vars))
+            if self.at_op(","):
+                self.advance()
+                continue
+            break
+        self.expect_op(":", "add : at the end of the with line",
+                       "ضيف : في آخر سطر with")
+        body = self.parse_suite(tok)
+        return self._node(cls, tok, items=items, body=body)
+
+    def parse_simple_statement(self):
+        stmts = [self._parse_small_statement()]
+        while self.at_op(";"):
+            self.advance()
+            if self.peek().kind in ("NEWLINE", "END", "DEDENT"):
+                break
+            stmts.append(self._parse_small_statement())
+        return stmts
+
+    def _parse_small_statement(self):
+        tok = self.peek()
+        if self.onyx_syntax and self.at_name("requires", "ensures") and \
+                self.peek(1).kind not in ("OP",) or \
+                (self.onyx_syntax and self.at_name("requires", "ensures")
+                 and self.peek(1).kind == "OP"
+                 and self.peek(1).value not in ("=", "(", ".", ":")
+                 and self.peek(1).value not in _AUG_OPS):
+            return self._parse_contract(tok)
+        if self.at_name("return"):
+            self.advance()
+            value = None
+            if self.peek().kind not in ("NEWLINE", "END", "DEDENT") and \
+                    not self.at_op(";"):
+                value = self._parse_value_list()
+            return self._node(Return, tok, value=value)
+        if self.at_name("pass"):
+            self.advance()
+            return self._node(Pass, tok)
+        if self.at_name("break"):
+            self.advance()
+            return self._node(Break, tok)
+        if self.at_name("continue"):
+            self.advance()
+            return self._node(Continue, tok)
+        if self.at_name("assert"):
+            self.advance()
+            test = self.parse_expression()
+            msg = None
+            if self.at_op(","):
+                self.advance()
+                msg = self.parse_expression()
+            return self._node(Assert, tok, test=test, msg=msg)
+        if self.at_name("import"):
+            self.advance()
+            names = self._parse_import_names()
+            return self._node(Import, tok, names=names)
+        if self.at_name("from"):
+            self.advance()
+            level = 0
+            while self.at_op("."):
+                self.advance()
+                level += 1
+            module = None
+            if self.peek().kind == "NAME" and \
+                    self.peek().value != "import":
+                module = self.advance().value
+                while self.at_op("."):
+                    self.advance()
+                    module += "." + self.expect_name("a module name").value
+            if not self.at_name("import"):
+                self.error("expected 'import' in a from-import",
+                           fix_en="write: from module import name",
+                           fix_ar="اكتب: from module import name")
+            self.advance()
+            if self.at_op("*"):
+                self.advance()
+                names = ["*"]
+            elif self.at_op("("):
+                self.advance()
+                names = self._parse_import_names()
+                self.expect_op(")")
+            else:
+                names = self._parse_import_names()
+            return self._node(ImportFrom, tok, module=module, names=names,
+                              level=level)
+        if self.at_name("global", "nonlocal"):
+            kind = self.advance().value
+            names = [self.expect_name("a variable name").value]
+            while self.at_op(","):
+                self.advance()
+                names.append(self.expect_name("a variable name").value)
+            cls = Global if kind == "global" else Nonlocal
+            return self._node(cls, tok, names=names)
+        if self.at_name("del"):
+            self.advance()
+            targets = [self._parse_target()]
+            while self.at_op(","):
+                self.advance()
+                if self.peek().kind in ("NEWLINE", "END", "DEDENT"):
+                    break
+                targets.append(self._parse_target())
+            for target in targets:
+                _set_store(target, Del)
+            return self._node(Delete, tok, targets=targets)
+        if self.at_name("raise"):
+            self.advance()
+            exc = cause = None
+            if self.peek().kind not in ("NEWLINE", "END", "DEDENT") and \
+                    not self.at_op(";"):
+                exc = self.parse_expression()
+                if self.at_name("from"):
+                    self.advance()
+                    cause = self.parse_expression()
+            return self._node(Raise, tok, exc=exc, cause=cause)
+        if self.at_name("elif", "else", "except", "finally"):
+            self.error(f"{tok.value!r} without a matching block start", tok,
+                       f"remove this {tok.value} or add its if/try above",
+                       f"شيل {tok.value} ده أو ضيف الـif/try بتاعه فوقه")
+        # Expression / assignment family.
+        first = self._parse_value_list(allow_tuple=True)
+        if self.at_op(":") and isinstance(first, (Name, Attribute,
+                                                  Subscript)):
+            _set_store(first)
+            self.advance()
+            annotation = self.parse_expression()
+            value = None
+            if self.at_op("="):
+                self.advance()
+                value = self._parse_value_list()
+            return self._node(AnnAssign, tok, target=first,
+                              annotation=annotation, value=value,
+                              simple=1 if isinstance(first, Name) else 0)
+        if self.peek().kind == "OP" and self.peek().value in _AUG_OPS:
+            op_tok = self.advance()
+            _set_store(first)
+            value = self._parse_value_list()
+            return self._node(AugAssign, tok, target=first,
+                              op=_AUG_OPS[op_tok.value](), value=value)
+        if self.at_op("="):
+            _set_store(first)
+            targets = [first]
+            while self.at_op("="):
+                self.advance()
+                value = self._parse_value_list()
+                if self.at_op("="):
+                    _set_store(value)
+                    targets.append(value)
+                else:
+                    return self._node(Assign, tok, targets=targets,
+                                      value=value)
+        return self._node(Expr, tok, value=first)
+
+    def _parse_contract(self, tok):
+        kind = self.advance().value
+        start = self.peek()
+        cond = self.parse_expression()
+        end = self.tokens[self.pos - 1]
+        text = self.source[start.start:end.end].strip()
+        call = self._node(
+            Call, tok,
+            func=self._node(Name, tok, id=f"__onyx_{kind}__", ctx=Load()),
+            args=[cond, self._node(Constant, tok, value=text)],
+            keywords=[])
+        return self._node(Expr, tok, value=call)
+
+    def _parse_import_names(self):
+        names = []
+        while True:
+            name = self.expect_name("a module name").value
+            while self.at_op("."):
+                self.advance()
+                name += "." + self.expect_name("a module name").value
+            if self.at_name("as"):
+                self.advance()
+                self.expect_name("an alias name")
+            names.append(name)
+            if self.at_op(","):
+                self.advance()
+                if self.at_op(")"):
+                    break
+                continue
+            break
+        return names
+
+    def _parse_target_list(self):
+        first = self._parse_target()
+        if self.at_op(","):
+            elts = [first]
+            while self.at_op(","):
+                self.advance()
+                if self.at_name("in") or self.at_op(")", "]", ":"):
+                    break
+                elts.append(self._parse_target())
+            return self._node(Tuple, self.peek(), elts=elts, ctx=Store())
+        return first
+
+    def _parse_target(self):
+        tok = self.peek()
+        if self.at_op("*"):
+            self.advance()
+            return self._node(Starred, tok, value=self._parse_target(),
+                              ctx=Store())
+        if self.at_op("("):
+            self.advance()
+            if self.at_op(")"):
+                self.advance()
+                return self._node(Tuple, tok, elts=[], ctx=Store())
+            inner = self._parse_target_list()
+            self.expect_op(")")
+            return inner
+        if self.at_op("["):
+            self.advance()
+            elts = []
+            while not self.at_op("]"):
+                elts.append(self._parse_target())
+                if self.at_op(","):
+                    self.advance()
+                    continue
+                break
+            self.expect_op("]")
+            return self._node(List, tok, elts=elts, ctx=Store())
+        expr = self._parse_postfix(self._parse_atom())
+        return expr
+
+    def _parse_value_list(self, allow_tuple=False):
+        first = self.parse_expression()
+        if self.at_op(","):
+            elts = [first]
+            while self.at_op(","):
+                self.advance()
+                if self.peek().kind in ("NEWLINE", "END", "DEDENT") or \
+                        self.at_op(";", ")", "]", "}", "="):
+                    break
+                elts.append(self.parse_expression())
+            tok = self.peek()
+            return self._node(Tuple, tok, elts=elts, ctx=Load())
+        return first
+
+    # -- expressions ----------------------------------------------------------
+    def parse_expression(self):
+        tok = self.peek()
+        self._enter(tok)
+        try:
+            if self.at_name("lambda"):
+                return self._parse_lambda(tok)
+            if self.at_name("yield"):
+                self.advance()
+                if self.at_name("from"):
+                    self.advance()
+                    return self._node(YieldFrom, tok,
+                                      value=self.parse_expression())
+                value = None
+                if self.peek().kind not in ("NEWLINE", "END", "DEDENT") and \
+                        not self.at_op(";", ")", "]", "}", ",", ":"):
+                    value = self._parse_value_list()
+                return self._node(Yield, tok, value=value)
+            body = self._parse_or()
+            if self.at_name("if"):
+                self.advance()
+                test = self._parse_or()
+                if not self.at_name("else"):
+                    self.error("a conditional expression needs else",
+                               fix_en="write: a if condition else b",
+                               fix_ar="اكتب: a if condition else b")
+                self.advance()
+                orelse = self.parse_expression()
+                return self._node(IfExp, tok, test=test, body=body,
+                                  orelse=orelse)
+            return body
+        finally:
+            self._leave()
+
+    def _parse_lambda(self, tok):
+        self.advance()
+        args = self._parse_params(end_op=":") \
+            if not self.at_op(":") else arguments(
+            posonlyargs=[], args=[], vararg=None, kwonlyargs=[],
+            kw_defaults=[], kwarg=None, defaults=[])
+        self.expect_op(":", "add : after the lambda parameters",
+                       "ضيف : بعد وسائط lambda")
+        body = self.parse_expression()
+        return self._node(Lambda, tok, args=args, body=body)
+
+    def _parse_or(self):
+        first = self._parse_and()
+        if not self.at_name("or"):
+            return first
+        values = [first]
+        while self.at_name("or"):
+            self.advance()
+            values.append(self._parse_and())
+        return self._node(BoolOp, self.peek(), op=Or(), values=values)
+
+    def _parse_and(self):
+        first = self._parse_not()
+        if not self.at_name("and"):
+            return first
+        values = [first]
+        while self.at_name("and"):
+            self.advance()
+            values.append(self._parse_not())
+        return self._node(BoolOp, self.peek(), op=And(), values=values)
+
+    def _parse_not(self):
+        tok = self.peek()
+        if self.at_name("not"):
+            self.advance()
+            operand = self._parse_not()
+            return self._node(UnaryOp, tok, op=Not(), operand=operand)
+        return self._parse_comparison()
+
+    def _parse_comparison(self):
+        left = self._parse_bitor()
+        ops, comparators = [], []
+        while True:
+            tok = self.peek()
+            if tok.kind == "OP" and tok.value in _CMP_OPS:
+                self.advance()
+                ops.append(_CMP_OPS[tok.value]())
+            elif self.at_name("in"):
+                self.advance()
+                ops.append(In())
+            elif self.at_name("is"):
+                self.advance()
+                if self.at_name("not"):
+                    self.advance()
+                    ops.append(IsNot())
+                else:
+                    ops.append(Is())
+            elif self.at_name("not") and self.peek(1).kind == "NAME" and \
+                    self.peek(1).value == "in":
+                self.advance()
+                self.advance()
+                ops.append(NotIn())
+            else:
+                break
+            comparators.append(self._parse_bitor())
+        if not ops:
+            return left
+        return self._node(Compare, self.peek(), left=left, ops=ops,
+                          comparators=comparators)
+
+    def _binary_level(self, sub, ops):
+        left = sub()
+        while self.peek().kind == "OP" and self.peek().value in ops:
+            op_tok = self.advance()
+            right = sub()
+            left = self._node(BinOp, op_tok, left=left,
+                              op=ops[op_tok.value](), right=right)
+        return left
+
+    def _parse_bitor(self):
+        return self._binary_level(self._parse_bitxor, {"|": BitOr})
+
+    def _parse_bitxor(self):
+        return self._binary_level(self._parse_bitand, {"^": BitXor})
+
+    def _parse_bitand(self):
+        return self._binary_level(self._parse_shift, {"&": BitAnd})
+
+    def _parse_shift(self):
+        return self._binary_level(self._parse_arith,
+                                  {"<<": LShift, ">>": RShift})
+
+    def _parse_arith(self):
+        return self._binary_level(self._parse_term, {"+": Add, "-": Sub})
+
+    def _parse_term(self):
+        return self._binary_level(
+            self._parse_factor,
+            {"*": Mult, "@": MatMult, "/": Div, "//": FloorDiv, "%": Mod})
+
+    def _parse_factor(self):
+        tok = self.peek()
+        if self.at_op("+", "-", "~"):
+            self.advance()
+            self._enter(tok)
+            try:
+                operand = self._parse_factor()
+            finally:
+                self._leave()
+            op = {"+": UAdd, "-": USub, "~": Invert}[tok.value]()
+            return self._node(UnaryOp, tok, op=op, operand=operand)
+        if self.at_name("await"):
+            self.advance()
+            return self._node(Await, tok, value=self._parse_factor())
+        return self._parse_power()
+
+    def _parse_power(self):
+        base = self._parse_postfix(self._parse_atom())
+        if self.at_op("**"):
+            op_tok = self.advance()
+            self._enter(op_tok)
+            try:
+                exponent = self._parse_factor()
+            finally:
+                self._leave()
+            return self._node(BinOp, op_tok, left=base, op=Pow(),
+                              right=exponent)
+        return base
+
+    def _parse_postfix(self, node):
+        while True:
+            tok = self.peek()
+            if self.at_op("."):
+                self.advance()
+                attr = self.peek()
+                if attr.kind != "NAME":
+                    self.error("expected an attribute name after .", attr,
+                               "write .name after the dot",
+                               "اكتب اسم بعد النقطة")
+                self.advance()
+                node = self._node(Attribute, tok, value=node,
+                                  attr=attr.value, ctx=Load())
+            elif self.at_op("("):
+                node = self._parse_call(node, tok)
+            elif self.at_op("["):
+                node = self._parse_subscript(node, tok)
+            else:
+                return node
+
+    def _parse_call(self, func, tok):
+        self.advance()  # (
+        args, keywords = [], []
+        while not self.at_op(")"):
+            if self.at_op("**"):
+                star_tok = self.advance()
+                keywords.append(self._node(
+                    keyword, star_tok, arg=None,
+                    value=self.parse_expression()))
+            elif self.at_op("*"):
+                star_tok = self.advance()
+                args.append(self._node(Starred, star_tok,
+                                       value=self.parse_expression(),
+                                       ctx=Load()))
+            elif self.peek().kind == "NAME" and \
+                    self.peek().value not in KEYWORDS and \
+                    self.peek(1).kind == "OP" and \
+                    self.peek(1).value == "=":
+                key = self.advance()
+                self.advance()
+                keywords.append(self._node(
+                    keyword, key, arg=key.value,
+                    value=self.parse_expression()))
+            else:
+                value = self.parse_expression()
+                if self.at_name("for"):
+                    generators = self._parse_generators()
+                    value = self._node(GeneratorExp, tok, elt=value,
+                                       generators=generators)
+                args.append(value)
+            if self.at_op(","):
+                self.advance()
+                continue
+            break
+        self.expect_close(")", tok, "close the call with )", "اقفل الاستدعاء بـ)")
+        return self._node(Call, tok, func=func, args=args, keywords=keywords)
+
+    def _parse_subscript(self, value, tok):
+        self.advance()  # [
+        parts = []
+        while True:
+            if self.at_op(":") or self._slice_ahead():
+                parts.append(self._parse_slice())
+            else:
+                parts.append(self.parse_expression())
+            if self.at_op(","):
+                self.advance()
+                if self.at_op("]"):
+                    break
+                continue
+            break
+        self.expect_close("]", tok, "close the index with ]", "اقفل الفهرس بـ]")
+        if len(parts) == 1:
+            index = parts[0]
+        else:
+            index = self._node(Tuple, tok, elts=parts, ctx=Load())
+        return self._node(Subscript, tok, value=value, slice=index,
+                          ctx=Load())
+
+    def _slice_ahead(self):
+        # expr ':' at bracket depth 0 before the closing ] means a slice.
+        depth = 0
+        idx = self.pos
+        while idx < len(self.tokens):
+            tok = self.tokens[idx]
+            if tok.kind == "OP":
+                if tok.value in "([{":
+                    depth += 1
+                elif tok.value in ")]}":
+                    if depth == 0:
+                        return False
+                    depth -= 1
+                elif tok.value == ":" and depth == 0:
+                    return True
+                elif tok.value == "," and depth == 0:
+                    return False
+            elif tok.kind in ("NEWLINE", "END"):
+                return False
+            idx += 1
+        return False
+
+    def _parse_slice(self):
+        tok = self.peek()
+        lower = None
+        if not self.at_op(":"):
+            lower = self.parse_expression()
+        self.expect_op(":")
+        upper = step = None
+        if not self.at_op(":", "]", ","):
+            upper = self.parse_expression()
+        if self.at_op(":"):
+            self.advance()
+            if not self.at_op("]", ","):
+                step = self.parse_expression()
+        return self._node(Slice, tok, lower=lower, upper=upper, step=step)
+
+    def _parse_generators(self):
+        generators = []
+        while self.at_name("for") or self.at_name("async"):
+            is_async = 0
+            if self.at_name("async"):
+                self.advance()
+                is_async = 1
+            tok = self.peek()
+            if not self.at_name("for"):
+                self.error("expected 'for' in the comprehension",
+                           fix_en="write: [x for x in xs]",
+                           fix_ar="اكتب: [x for x in xs]")
+            self.advance()
+            target = self._parse_target_list()
+            _set_store(target)
+            if not self.at_name("in"):
+                self.error("expected 'in' in the comprehension",
+                           fix_en="write: [x for x in xs]",
+                           fix_ar="اكتب: [x for x in xs]")
+            self.advance()
+            iterable = self._parse_or()
+            ifs = []
+            while self.at_name("if"):
+                self.advance()
+                ifs.append(self._parse_or())
+            generators.append(self._node(
+                comprehension, tok, target=target, iter=iterable, ifs=ifs,
+                is_async=is_async))
+        return generators
+
+    def _parse_atom(self):
+        tok = self.peek()
+        if tok.kind == "NUMBER":
+            self.advance()
+            return self._node(Constant, tok, value=tok.value)
+        if tok.kind == "STRING":
+            return self._parse_string_atom()
+        if tok.kind == "NAME":
+            if tok.value in ("True", "False", "None"):
+                self.advance()
+                value = {"True": True, "False": False, "None": None}[tok.value]
+                return self._node(Constant, tok, value=value)
+            if tok.value in KEYWORDS:
+                self.error(f"unexpected keyword {tok.value!r}", tok,
+                           "a keyword cannot be used as a value here",
+                           "الكلمة المحجوزة ما تنفعش قيمة هنا")
+            self.advance()
+            if self.at_op(":="):
+                self.advance()
+                target = self._node(Name, tok, id=tok.value, ctx=Store())
+                return self._node(NamedExpr, tok, target=target,
+                                  value=self.parse_expression())
+            return self._node(Name, tok, id=tok.value, ctx=Load())
+        if self.at_op("("):
+            return self._parse_paren(tok)
+        if self.at_op("["):
+            return self._parse_list(tok)
+        if self.at_op("{"):
+            return self._parse_dict_set(tok)
+        if self.at_op("..."):
+            self.advance()
+            return self._node(Constant, tok, value=Ellipsis)
+        if self.at_op("*"):
+            self.advance()
+            return self._node(Starred, tok,
+                              value=self._parse_postfix(self._parse_atom()),
+                              ctx=Load())
+        self.error(f"expected an expression, found {self._describe(tok)}",
+                   tok, "write a value here (number, string, name, ...)",
+                   "اكتب قيمة هنا (رقم، نص، اسم، ...)")
+
+    def _parse_string_atom(self):
+        # Implicit concatenation of adjacent string literals, f-strings
+        # included, matching CPython.
+        parts = []
+        saw_fstring = False
+        first_tok = self.peek()
+        while self.peek().kind == "STRING":
+            tok = self.advance()
+            if isinstance(tok.value, JoinedStr):
+                saw_fstring = True
+                parts.extend(tok.value.values)
+            else:
+                parts.append(self._node(Constant, tok, value=tok.value))
+        if len(parts) == 1 and isinstance(parts[0], Constant) and \
+                not saw_fstring:
+            return parts[0]
+        if not saw_fstring and all(
+                isinstance(p, Constant) and isinstance(p.value, str)
+                for p in parts):
+            return self._node(Constant, first_tok,
+                              value="".join(p.value for p in parts))
+        if all(isinstance(p, Constant) and isinstance(p.value, bytes)
+               for p in parts):
+            return self._node(Constant, first_tok,
+                              value=b"".join(p.value for p in parts))
+        if any(isinstance(p, Constant) and isinstance(p.value, bytes)
+               for p in parts):
+            self.error("cannot mix bytes and string literals", first_tok,
+                       "use one kind of string", "استعمل نوع نص واحد")
+        values = []
+        for part in parts:
+            if isinstance(part, Constant) and values and \
+                    isinstance(values[-1], Constant):
+                values[-1] = self._node(
+                    Constant, first_tok,
+                    value=values[-1].value + part.value)
+            else:
+                values.append(part)
+        return self._node(JoinedStr, first_tok, values=values)
+
+    def _parse_paren(self, tok):
+        self.advance()  # (
+        if self.at_op(")"):
+            self.advance()
+            return self._node(Tuple, tok, elts=[], ctx=Load())
+        first = self.parse_expression()
+        if self.at_name("for"):
+            generators = self._parse_generators()
+            self.expect_close(")", tok, "close the generator with )",
+                              "اقفل المولّد بـ)")
+            return self._node(GeneratorExp, tok, elt=first,
+                              generators=generators)
+        if self.at_op(","):
+            elts = [first]
+            while self.at_op(","):
+                self.advance()
+                if self.at_op(")"):
+                    break
+                if self.at_op("*"):
+                    star = self.advance()
+                    elts.append(self._node(
+                        Starred, star, value=self.parse_expression(),
+                        ctx=Load()))
+                else:
+                    elts.append(self.parse_expression())
+            self.expect_close(")", tok, "close the tuple with )",
+                              "اقفل الـtuple بـ)")
+            return self._node(Tuple, tok, elts=elts, ctx=Load())
+        self.expect_close(")", tok, "close the parenthesis with )",
+                          "اقفل القوس بـ)")
+        return first
+
+    def _parse_list(self, tok):
+        self.advance()  # [
+        elts = []
+        while not self.at_op("]"):
+            if self.at_op("*"):
+                star = self.advance()
+                elts.append(self._node(Starred, star,
+                                       value=self.parse_expression(),
+                                       ctx=Load()))
+            else:
+                elts.append(self.parse_expression())
+            if len(elts) == 1 and self.at_name("for"):
+                generators = self._parse_generators()
+                self.expect_op("]", "close the comprehension with ]",
+                               "اقفل الـcomprehension بـ]")
+                return self._node(ListComp, tok, elt=elts[0],
+                                  generators=generators)
+            if self.at_op(","):
+                self.advance()
+                continue
+            break
+        self.expect_close("]", tok, "close the list with ]", "اقفل القائمة بـ]")
+        return self._node(List, tok, elts=elts, ctx=Load())
+
+    def _parse_dict_set(self, tok):
+        self.advance()  # {
+        if self.at_op("}"):
+            self.advance()
+            return self._node(Dict, tok, keys=[], values=[])
+        keys, values, elts = [], [], []
+        is_dict = None
+        while not self.at_op("}"):
+            if self.at_op("**"):
+                self.advance()
+                keys.append(None)
+                values.append(self.parse_expression())
+                is_dict = True
+            else:
+                first = self.parse_expression()
+                if self.at_op(":"):
+                    self.advance()
+                    value = self.parse_expression()
+                    if is_dict is False:
+                        self.error("cannot mix set and dict entries", tok)
+                    is_dict = True
+                    keys.append(first)
+                    values.append(value)
+                    if len(keys) == 1 and self.at_name("for"):
+                        generators = self._parse_generators()
+                        self.expect_op("}")
+                        return self._node(DictComp, tok, key=first,
+                                          value=value,
+                                          generators=generators)
+                else:
+                    if is_dict:
+                        self.error("cannot mix dict and set entries", tok)
+                    is_dict = False
+                    elts.append(first)
+                    if len(elts) == 1 and self.at_name("for"):
+                        generators = self._parse_generators()
+                        self.expect_op("}")
+                        return self._node(SetComp, tok, elt=first,
+                                          generators=generators)
+            if self.at_op(","):
+                self.advance()
+                continue
+            break
+        self.expect_op("}", "close with }", "اقفل بـ}")
+        if is_dict:
+            return self._node(Dict, tok, keys=keys, values=values)
+        return self._node(Set, tok, elts=elts)
+
+
+# ---------------------------------------------------------------------------
+# Public entry points
+# ---------------------------------------------------------------------------
+def parse_module(source, onyx_syntax=True):
+    """Parse a whole ONYX file -> (Module, [(test_name, line), ...])."""
+    parser = Parser(source, onyx_syntax=onyx_syntax)
+    return parser.parse_module(), parser.test_names
+
+
+def parse_expression(source, line_offset=0):
+    parser = Parser(source, onyx_syntax=False, line_offset=line_offset)
+    expr = parser.parse_expression()
+    if parser.peek().kind not in ("NEWLINE", "END"):
+        parser.error(f"unexpected {parser._describe(parser.peek())} "
+                     "after the expression")
+    return expr
+
+
+def parse_statements(source, line_offset=0):
+    parser = Parser(source, onyx_syntax=False, line_offset=line_offset)
+    return parser.parse_module().body
+
+
+def literal_value(source):
+    """Value of a plain literal (UI state/props), or raise syntax error."""
+    expr = parse_expression(source.strip())
+    if isinstance(expr, Constant) and isinstance(
+            expr.value, (int, float, bool, str)):
+        return expr.value
+    if isinstance(expr, UnaryOp) and isinstance(expr.op, (USub, UAdd)) and \
+            isinstance(expr.operand, Constant) and isinstance(
+                expr.operand.value, (int, float)) and not isinstance(
+                expr.operand.value, bool):
+        value = expr.operand.value
+        return -value if isinstance(expr.op, USub) else value
+    raise _syntax("not a plain literal", 1, 1,
+                  "write a number, True/False or a quoted string",
+                  "اكتب رقم أو True/False أو نص بين علامات تنصيص")

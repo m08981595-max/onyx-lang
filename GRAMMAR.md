@@ -1,0 +1,127 @@
+# مرجع Grammar لغة ONYX
+
+ده مرجع النحو اللي الـfrontend الخاص (`frontend.py`: lexer + parser + IR)
+بيقرأه فعليًا من إنجاز 1، بلا اعتماد على `ast` بتاع Python. الـgrammar
+دي هي المصدر المرجعي لشكل اللغة؛ `SPEC.md` توثق الدلالات والحدود،
+و`PLAN.md` ترتيب الإنجازات.
+
+اللغة Python-like عمدًا (سهولة Python ركن)، فالنحو قريب من Python في
+المجموعة المدعومة، مع إضافات ONYX الأصلية: عقود `requires/ensures`،
+اختبارات `test "name":`، وسيط `mut`، وبلوك `ui`. أي تركيب Python-like
+خارج المجموعة المدعومة (dict، lambda، class، import، try،
+comprehensions، slicing، match...) **يُقرأ إلى عقدة IR باسمها ثم يُرفض
+صراحة** من فاحص الأنواع برسالة ورقم سطر — ما بيعديش بصمت ولا ينهار
+المترجم. أخطاء النحو نفسها تطلع بسطر وعمود وإصلاح مقترح عربي/إنجليزي.
+
+## بنية الملف
+
+```ebnf
+module        := { statement }
+statement     := compound_stmt | simple_stmt NEWLINE
+simple_stmt   := small_stmt { ";" small_stmt } [";"]
+small_stmt    := contract | return_stmt | assert_stmt | pass | break
+               | continue | assignment | expression
+compound_stmt := function_def | test_block | if_stmt | while_stmt
+               | for_stmt | ui_block
+```
+
+المسافة البادئة (indentation) هي بنية البلوكات زي Python: `INDENT`/
+`DEDENT` من الـlexer، الأسطر الفارغة والتعليقات (`#`) لا تؤثر،
+والاستمرار الضمني جوّه الأقواس أو الصريح بـ`\` في آخر السطر.
+
+## دوال وعقود واختبارات
+
+```ebnf
+function_def  := "def" NAME "(" [params] ")" ["->" type] ":" suite
+params        := param { "," param } [","]
+param         := ["mut"] NAME ":" type          (* نوع الوسيط إجباري *)
+type          := "int" | "float" | "bool" | "str" | "list" "[" type "]"
+contract      := ("requires" | "ensures") expression
+                 (* في أول الدالة فقط؛ result اسم قيمة الإرجاع في ensures *)
+test_block    := "test" STRING ":" suite        (* أعلى مستوى فقط *)
+suite         := simple_stmt NEWLINE | NEWLINE INDENT statement+ DEDENT
+```
+
+- `mut` قبل وسيط قائمة فقط: التعديل يبان للمستدعي؛ بلا `mut` القائمة
+  للقراءة فقط. `mut` مع `ensures` مرفوض (العقد يقصد القيمة اللي دخلت).
+- نوع الإرجاع يُستنتج أو يُكتب؛ `-> None` يعني لا قيمة راجعة.
+- اتفاقية دخول: `def main()` بلا وسائط يُستدعى تلقائيًا، ولا يجتمع مع
+  كود أعلى مستوى ولا مع بلوك `ui`.
+
+## جمل
+
+```ebnf
+assignment    := NAME [":" type] ["=" expression]
+               | NAME aug_op expression        (* += -= *= /= //= %= **= ... *)
+return_stmt   := "return" [expression]
+assert_stmt   := "assert" expression ["," STRING]
+if_stmt       := "if" expression ":" suite
+                 {"elif" expression ":" suite} ["else" ":" suite]
+while_stmt    := "while" expression ":" suite
+for_stmt      := "for" NAME "in" expression ":" suite
+                 (* range(...) أو قائمة؛ متغير الحلقة لا يُعاد إسناده *)
+```
+
+## تعبيرات (بترتيب الأسبقية، الأضعف أولًا)
+
+```ebnf
+expression    := or_expr ["if" or_expr "else" expression]
+or_expr       := and_expr {"or" and_expr}
+and_expr      := not_expr {"and" not_expr}
+not_expr      := "not" not_expr | comparison
+comparison    := bitor {comp_op bitor}   (* المتسلسلة تُرفض صراحة *)
+comp_op       := "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "not" "in"
+bitor         := bitxor {"|" bitxor}
+bitxor        := bitand {"^" bitand}
+bitand        := shift {"&" shift}
+shift         := arith {("<<" | ">>") arith}
+arith         := term {("+" | "-") term}
+term          := factor {("*" | "/" | "//" | "%") factor}
+factor        := ("+" | "-" | "~") factor | power
+power         := postfix ["**" factor]   (* يمينية الترابط: -2**2 = -(2**2) *)
+postfix       := atom { "(" [args] ")" | "[" expression "]" | "." NAME }
+args          := expression {"," expression} [","]
+atom          := NUMBER | STRING | fstring | "True" | "False" | "None"
+               | NAME | "(" expression ")" | list_literal
+list_literal  := "[" [expression {"," expression} [","]] "]"
+fstring       := "f" STRING_WITH_FIELDS   (* {expr} فقط؛ بلا format spec *)
+```
+
+- لا truthiness: الشرط لازم `bool` صريح، و`and/or/not` على `bool` فقط.
+- `/` قسمة عشرية دايمًا، `//` و`%` بدلالات Python حتى مع السالب،
+  `int` هو i64 و`float` هو f64، ولا تحويل صامت int→float خارج
+  العمليات الحسابية والمقارنات.
+- طرق مدعومة: `xs.append(v)`، `xs.copy()`، `s.upper()/lower()/strip()`.
+  مدمجات: `print, len, abs, min, max, int, float, str, bool, range`
+  (`range` في `for` فقط، خطوة موجبة حرفية).
+- نصوص: اقتباس مفرد/مزدوج/ثلاثي، escapes بمعنى Python
+  (`\n \x41 \u0042`...)، لصق ضمني للنصوص المتجاورة، f-strings بحقول
+  `{expr}` و`{{`/`}}` حرفية. أرقام: عشرية و`0x/0o/0b` وشرطة سفلية
+  بين الأرقام، وfloat بأس اختياري.
+
+## واجهة `ui`
+
+```ebnf
+ui_block      := "ui" NAME ":" NEWLINE INDENT ui_item+ DEDENT
+ui_item       := "window" props | "state" NAME "=" literal
+               | element | action
+element       := ("column" | "row") props ":" suite_elements
+               | "text" (STRING | fstring | NAME) props
+               | "button" STRING props        (* on_click إجباري *)
+action        := "action" NAME ":" suite     (* جمل ONYX عادية *)
+props         := { NAME "=" (STRING | NUMBER | NAME) }
+```
+
+زر رئيسي واحد لكل شاشة، ومفيش زر ميت (كل زر `on_click` لفعل موجود)،
+وخصائص مجهولة تُرفض. توليد الويب مرحلة انتقالية موثقة في `SPEC.md`.
+
+## الـIR والمراحل بعد الـparser
+
+الـparser ينتج شجرة IR (`frontend.py`) بعقد مسماة (`FunctionDef`،
+`BinOp`، `Compare`...) وكل عقدة بسطر وعمود. بعدها: فاحص الأنواع
+والدلالات في `onyx.py` (استنتاج إرجاع، عقود، قرارات القوائم الستة،
+تحليل إشارة) ثم توليد Rust آمن (لا `unsafe`) أو JavaScript للواجهة.
+التحقق من مكافأة الشجرة لما كان يستهلكه المترجم من Python `ast`:
+`tests/test_frontend.py` يقارن الشجرة بشجرة CPython على corpus
+وكل حالات المقارنة التفاضلية الصالحة في Python، و`tools/fuzz_frontend.py`
+هو بوابة الـfuzz (100 ألف مدخل مشوّه بلا انهيار مترجم).

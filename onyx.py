@@ -5,7 +5,9 @@ The language is ONYX (symbol: a silver falcon with a ribbon and an orange
 lightning bolt); source files use the `.onx` extension and the command is
 `onx` (legacy `.onyx` files are still accepted as input).
 
-Transpiles a documented, Python-like subset to safe Rust (no `unsafe`),
+Its own frontend (frontend.py) lexes/parses ONYX into an IR;
+the type checker then transpiles a documented, Python-like subset to
+safe Rust (no `unsafe`),
 then invokes rustc. Contracts (`requires` / `ensures`) are runtime checks
 in v0.1; embedded `test "name":` blocks run mandatorily before every
 build and are excluded from the final binary.
@@ -13,7 +15,7 @@ build and are excluded from the final binary.
 This is a proof-of-concept bootstrap, not a claim of being the fastest
 or most stable language. See SPEC.md for scope, trade-offs and limits.
 """
-import ast
+import frontend as ir
 import json
 import os
 import re
@@ -96,31 +98,11 @@ def rust_str_literal(s):
 
 
 # --------------------------------------------------------------------------
-# Preprocessing: `test "name":` headers and `requires/ensures <cond>` lines
-# become Python-parseable forms, preserving line numbers exactly.
+# The frontend (frontend.py: lexer, parser, IR; grammar in GRAMMAR.md)
+# reads ONYX itself, including `test "name":`, `requires/ensures` and
+# `mut` parameters natively. No Python `ast` anywhere in the compiler.
+# _lines_inside_strings only helps extract_ui find the ui block.
 # --------------------------------------------------------------------------
-TEST_HEADER = re.compile(r'^test\s+"([^"]*)"\s*:\s*$')
-CONTRACT_LINE = re.compile(r"^(\s*)(requires|ensures)\s+(?!=)(.+?)\s*$")
-
-
-def _strip_comment(line):
-    quote = None
-    i = 0
-    while i < len(line):
-        ch = line[i]
-        if quote:
-            if ch == "\\":
-                i += 1
-            elif ch == quote:
-                quote = None
-        elif ch in "\"'":
-            quote = ch
-        elif ch == "#":
-            return line[:i].rstrip()
-        i += 1
-    return line
-
-
 def _lines_inside_strings(source):
     """Line numbers (1-based) that start inside a multiline string."""
     inside = set()
@@ -173,41 +155,6 @@ def _lines_inside_strings(source):
     return inside
 
 
-def preprocess(source):
-    """Return (python_source, [(test_name, line), ...])."""
-    lines = source.split("\n")
-    tests = []
-    out = []
-    inside_strings = _lines_inside_strings(source)
-    for idx, raw in enumerate(lines, start=1):
-        if idx in inside_strings:
-            out.append(raw)
-            continue
-        stripped = raw.strip()
-        m = TEST_HEADER.match(stripped)
-        if m:
-            if raw[:1] in (" ", "\t"):
-                raise OnyxError('test blocks must be at the top level (no indentation)', idx)
-            name = m.group(1)
-            if any(n == name for n, _ in tests):
-                raise OnyxError(f'duplicate test name "{name}"', idx)
-            tests.append((name, idx))
-            out.append(f"def __onyx_test_{len(tests) - 1}():")
-            continue
-        if re.match(r"^test\s+\S+\s*:\s*$", stripped):
-            raise OnyxError('test syntax is:  test "name":   (name in double quotes)', idx)
-        if re.match(r"^def\s+[A-Za-z_]\w*\s*\(", stripped):
-            raw = re.sub(r"([(,]\s*)mut\s+([A-Za-z_]\w*)\s*:",
-                         r"\1__onyx_mut_\2:", raw)
-        cm = CONTRACT_LINE.match(_strip_comment(raw))
-        if cm and not cm.group(3).startswith("("):
-            indent, kind, cond = cm.group(1), cm.group(2), cm.group(3)
-            out.append(f"{indent}__onyx_{kind}__(({cond}), {cond!r})")
-            continue
-        out.append(raw)
-    return "\n".join(out), tests
-
-
 # --------------------------------------------------------------------------
 # Compiler
 # --------------------------------------------------------------------------
@@ -256,13 +203,13 @@ def _sign_of_value(v):
 
 def _int_literal(node):
     """Value of an int literal node (including -5), else None."""
-    if (isinstance(node, ast.Constant) and isinstance(node.value, int)
+    if (isinstance(node, ir.Constant) and isinstance(node.value, int)
             and not isinstance(node.value, bool)):
         return node.value
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+    if isinstance(node, ir.UnaryOp) and isinstance(node.op, (ir.USub, ir.UAdd)):
         inner = _int_literal(node.operand)
         if inner is not None:
-            return -inner if isinstance(node.op, ast.USub) else inner
+            return -inner if isinstance(node.op, ir.USub) else inner
     return None
 
 
@@ -276,53 +223,53 @@ def _const_int_expr(node):
     lit = _int_literal(node)
     if lit is not None:
         return lit
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd, ast.Invert)):
+    if isinstance(node, ir.UnaryOp) and isinstance(node.op, (ir.USub, ir.UAdd, ir.Invert)):
         v = _const_int_expr(node.operand)
         if v is None:
             return None
-        if isinstance(node.op, ast.USub):
+        if isinstance(node.op, ir.USub):
             return -v
-        if isinstance(node.op, ast.UAdd):
+        if isinstance(node.op, ir.UAdd):
             return v
         return ~v
-    if isinstance(node, ast.BinOp):
+    if isinstance(node, ir.BinOp):
         a = _const_int_expr(node.left)
         b = _const_int_expr(node.right)
         if a is None or b is None:
             return None
         op = node.op
         try:
-            if isinstance(op, ast.Add):
+            if isinstance(op, ir.Add):
                 return a + b
-            if isinstance(op, ast.Sub):
+            if isinstance(op, ir.Sub):
                 return a - b
-            if isinstance(op, ast.Mult):
+            if isinstance(op, ir.Mult):
                 if a and b and a.bit_length() + b.bit_length() > 128:
                     return 2**65 if (a > 0) == (b > 0) else -(2**65)
                 return a * b
-            if isinstance(op, ast.FloorDiv):
+            if isinstance(op, ir.FloorDiv):
                 return None if b == 0 else a // b
-            if isinstance(op, ast.Mod):
+            if isinstance(op, ir.Mod):
                 return None if b == 0 else a % b
-            if isinstance(op, ast.Pow):
+            if isinstance(op, ir.Pow):
                 if b < 0 or b > 10000:
                     return None
                 if abs(a) > 1 and b * max(1, a.bit_length()) > 128:
                     return 2**65  # certainly outside i64
                 return a ** b
-            if isinstance(op, ast.LShift):
+            if isinstance(op, ir.LShift):
                 if b < 0 or b > 10000:
                     return None
                 if a != 0 and b > 64:
                     return 2**65 if a > 0 else -(2**65)
                 return a << b
-            if isinstance(op, ast.RShift):
+            if isinstance(op, ir.RShift):
                 return None if b < 0 else a >> b
-            if isinstance(op, ast.BitAnd):
+            if isinstance(op, ir.BitAnd):
                 return a & b
-            if isinstance(op, ast.BitOr):
+            if isinstance(op, ir.BitOr):
                 return a | b
-            if isinstance(op, ast.BitXor):
+            if isinstance(op, ir.BitXor):
                 return a ^ b
         except Exception:
             return None
@@ -339,27 +286,27 @@ def _check_const_int_overflow(node):
 
 def _compare_sign(op, c):
     """Sign set of x given `x <op> c` for a literal c (real-valued logic)."""
-    if isinstance(op, ast.Lt):
+    if isinstance(op, ir.Lt):
         return SIGN_NEG if c <= 0 else SIGN_UNKNOWN
-    if isinstance(op, ast.LtE):
+    if isinstance(op, ir.LtE):
         if c < 0:
             return SIGN_NEG
         return SIGN_NONPOS if c == 0 else SIGN_UNKNOWN
-    if isinstance(op, ast.Gt):
+    if isinstance(op, ir.Gt):
         return SIGN_POS if c >= 0 else SIGN_UNKNOWN
-    if isinstance(op, ast.GtE):
+    if isinstance(op, ir.GtE):
         if c > 0:
             return SIGN_POS
         return SIGN_NONNEG if c == 0 else SIGN_UNKNOWN
-    if isinstance(op, ast.Eq):
+    if isinstance(op, ir.Eq):
         return _sign_of_value(c)
-    if isinstance(op, ast.NotEq):
+    if isinstance(op, ir.NotEq):
         return SIGN_NONZERO if c == 0 else SIGN_UNKNOWN
     return SIGN_UNKNOWN
 
 
-_FLIP_OP = {ast.Lt: ast.Gt, ast.LtE: ast.GtE, ast.Gt: ast.Lt,
-            ast.GtE: ast.LtE, ast.Eq: ast.Eq, ast.NotEq: ast.NotEq}
+_FLIP_OP = {ir.Lt: ir.Gt, ir.LtE: ir.GtE, ir.Gt: ir.Lt,
+            ir.GtE: ir.LtE, ir.Eq: ir.Eq, ir.NotEq: ir.NotEq}
 
 
 def _contract_sign(cond, target):
@@ -367,7 +314,7 @@ def _contract_sign(cond, target):
 
     Handles `target >= 0`, `0 <= target`, and `and` combinations.
     """
-    if isinstance(cond, ast.BoolOp) and isinstance(cond.op, ast.And):
+    if isinstance(cond, ir.BoolOp) and isinstance(cond.op, ir.And):
         result = SIGN_UNKNOWN
         found = False
         for part in cond.values:
@@ -376,14 +323,14 @@ def _contract_sign(cond, target):
                 result = result & s
                 found = True
         return result if found else None
-    if isinstance(cond, ast.Compare) and len(cond.ops) == 1:
+    if isinstance(cond, ir.Compare) and len(cond.ops) == 1:
         op = cond.ops[0]
         left, right = cond.left, cond.comparators[0]
-        if isinstance(left, ast.Name) and left.id == target:
+        if isinstance(left, ir.Name) and left.id == target:
             c = _int_literal(right)
             if c is not None:
                 return _compare_sign(op, c)
-        if isinstance(right, ast.Name) and right.id == target:
+        if isinstance(right, ir.Name) and right.id == target:
             c = _int_literal(left)
             if c is not None and type(op) in _FLIP_OP:
                 return _compare_sign(_FLIP_OP[type(op)](), c)
@@ -428,20 +375,18 @@ class Compiler:
         self.overflow_checks = overflow_checks
         self._ret_sign_cache = {}
         source, self.ui = extract_ui(source)
-        py_source, self.test_names = preprocess(source)
         try:
-            try:
-                self.tree = ast.parse(py_source)
-            except (RecursionError, MemoryError, ValueError):
-                raise OnyxError("expression is nested too deeply; split it "
-                                "into smaller steps", 1)
-        except SyntaxError as e:
-            raise OnyxError(f"syntax error: {e.msg}", e.lineno or 1)
+            self.tree, self.test_names = ir.parse_module(source)
+        except ir.FrontendSyntaxError as e:
+            raise OnyxError(str(e), e.line)
+        except (RecursionError, MemoryError):
+            raise OnyxError("expression is nested too deeply; split it "
+                            "into smaller steps", 1)
         # Reject absurd expression depth with an ONYX error, not RecursionError.
         stack = [(self.tree, 0)]
         while stack:
             node, depth = stack.pop()
-            if isinstance(node, ast.BoolOp) and len(node.values) > 500:
+            if isinstance(node, ir.BoolOp) and len(node.values) > 500:
                 raise OnyxError("expression is nested too deeply; split it "
                                 "into smaller steps",
                                 getattr(node, "lineno", None))
@@ -449,10 +394,10 @@ class Compiler:
                 raise OnyxError("expression is nested too deeply; split it "
                                 "into smaller steps",
                                 getattr(node, "lineno", None))
-            for child in ast.iter_child_nodes(node):
+            for child in ir.iter_child_nodes(node):
                 stack.append((child, depth + 1))
-        for node in ast.walk(self.tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        for node in ir.walk(self.tree):
+            if isinstance(node, ir.Constant) and isinstance(node.value, str):
                 if any(0xD800 <= ord(c) <= 0xDFFF for c in node.value):
                     raise OnyxError("lone surrogate in string literal is not "
                                     "supported", node.lineno)
@@ -469,16 +414,16 @@ class Compiler:
         # A top-level call must not reach a function defined later.
         calls_of = {}
         for name, sig in self.functions.items():
-            calls_of[name] = {n.func.id for n in ast.walk(sig.node)
-                              if isinstance(n, ast.Call)
-                              and isinstance(n.func, ast.Name)
+            calls_of[name] = {n.func.id for n in ir.walk(sig.node)
+                              if isinstance(n, ir.Call)
+                              and isinstance(n.func, ir.Name)
                               and n.func.id in self.functions}
         for stmt in self.tree.body:
-            if isinstance(stmt, ast.FunctionDef):
+            if isinstance(stmt, ir.FunctionDef):
                 continue
-            direct = {n.func.id for n in ast.walk(stmt)
-                      if isinstance(n, ast.Call)
-                      and isinstance(n.func, ast.Name)
+            direct = {n.func.id for n in ir.walk(stmt)
+                      if isinstance(n, ir.Call)
+                      and isinstance(n.func, ir.Name)
                       and n.func.id in self.functions}
             seen, stack = set(), list(direct)
             while stack:
@@ -500,7 +445,7 @@ class Compiler:
 
     def _collect(self):
         for stmt in self.tree.body:
-            if isinstance(stmt, ast.FunctionDef):
+            if isinstance(stmt, ir.FunctionDef):
                 if stmt.name.startswith("__onyx_test_"):
                     self.test_nodes[stmt.name] = stmt
                     continue
@@ -540,19 +485,19 @@ class Compiler:
                     sig.ret = self._annotation(stmt.returns, stmt, allow_void=True)
                     sig.ret_annotated = True
                 self.functions[stmt.name] = sig
-            elif isinstance(stmt, ast.AsyncFunctionDef):
+            elif isinstance(stmt, ir.AsyncFunctionDef):
                 raise err(stmt, "async functions are not supported in v0.1")
             else:
                 self.top_stmts.append(stmt)
         defined_at = {}
         for idx, stmt in enumerate(self.tree.body):
-            if isinstance(stmt, ast.FunctionDef):
+            if isinstance(stmt, ir.FunctionDef):
                 defined_at.setdefault(stmt.name, idx)
         for idx, stmt in enumerate(self.tree.body):
-            if isinstance(stmt, ast.FunctionDef):
+            if isinstance(stmt, ir.FunctionDef):
                 continue
-            for sub in ast.walk(stmt):
-                if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+            for sub in ir.walk(stmt):
+                if (isinstance(sub, ir.Call) and isinstance(sub.func, ir.Name)
                         and sub.func.id in defined_at
                         and defined_at[sub.func.id] > idx):
                     raise err(sub, f'function "{sub.func.id}" is called before '
@@ -574,12 +519,12 @@ class Compiler:
     def _annotation(self, node, ctx, allow_void=False):
         if node is None:
             return None
-        if isinstance(node, ast.Name) and node.id in ("int", "float", "bool", "str"):
+        if isinstance(node, ir.Name) and node.id in ("int", "float", "bool", "str"):
             return node.id
-        if allow_void and isinstance(node, ast.Constant) and node.value is None:
+        if allow_void and isinstance(node, ir.Constant) and node.value is None:
             return "void"
-        if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
-                and node.value.id == "list" and isinstance(node.slice, ast.Name)
+        if (isinstance(node, ir.Subscript) and isinstance(node.value, ir.Name)
+                and node.value.id == "list" and isinstance(node.slice, ir.Name)
                 and node.slice.id in ("int", "float", "bool", "str")):
             return "list_" + node.slice.id
         raise err(ctx, "unsupported type annotation; use int, float, bool, str or list[...]")
@@ -587,7 +532,7 @@ class Compiler:
     # -- type inference (pure, best-effort) ---------------------------------
     def infer(self, node, env):
         """env: name -> type. Returns a type string or 'unknown'."""
-        if isinstance(node, ast.Constant):
+        if isinstance(node, ir.Constant):
             v = node.value
             if isinstance(v, bool):
                 return "bool"
@@ -598,41 +543,41 @@ class Compiler:
             if isinstance(v, str):
                 return "str"
             return "unknown"
-        if isinstance(node, ast.Name):
+        if isinstance(node, ir.Name):
             return env.get(node.id, "unknown")
-        if isinstance(node, ast.JoinedStr):
+        if isinstance(node, ir.JoinedStr):
             return "str"
-        if isinstance(node, ast.List):
+        if isinstance(node, ir.List):
             if not node.elts:
                 return "unknown"
             elem = self.infer(node.elts[0], env)
             return "list_" + elem if elem in ("int", "float", "bool", "str") else "unknown"
-        if isinstance(node, ast.BinOp):
+        if isinstance(node, ir.BinOp):
             lt, rt = self.infer(node.left, env), self.infer(node.right, env)
-            if isinstance(node.op, ast.Add) and lt in ("str", "str_ref") and rt in ("str", "str_ref"):
+            if isinstance(node.op, ir.Add) and lt in ("str", "str_ref") and rt in ("str", "str_ref"):
                 return "str"
-            if isinstance(node.op, ast.Div):
+            if isinstance(node.op, ir.Div):
                 return "float" if lt in ("int", "float") and rt in ("int", "float") else "unknown"
             if lt == "float" or rt == "float":
                 return "float" if lt in ("int", "float") and rt in ("int", "float") else "unknown"
             if lt == "int" and rt == "int":
                 return "int"
             return "unknown"
-        if isinstance(node, ast.UnaryOp):
-            if isinstance(node.op, ast.Not):
+        if isinstance(node, ir.UnaryOp):
+            if isinstance(node.op, ir.Not):
                 return "bool"
             return self.infer(node.operand, env)
-        if isinstance(node, (ast.Compare, ast.BoolOp)):
+        if isinstance(node, (ir.Compare, ir.BoolOp)):
             return "bool"
-        if isinstance(node, ast.IfExp):
+        if isinstance(node, ir.IfExp):
             a, b = self.infer(node.body, env), self.infer(node.orelse, env)
             if a == b:
                 return a
             return "unknown"
-        if isinstance(node, ast.Subscript):
+        if isinstance(node, ir.Subscript):
             t = self.infer(node.value, env)
             return t[5:] if t.startswith("list_") else "unknown"
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if isinstance(node, ir.Call) and isinstance(node.func, ir.Attribute):
             if node.func.attr in ("upper", "lower", "strip"):
                 return "str"
             if node.func.attr == "copy":
@@ -640,7 +585,7 @@ class Compiler:
             if node.func.attr == "append":
                 return "void"
             return "unknown"
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        if isinstance(node, ir.Call) and isinstance(node.func, ir.Name):
             name = node.func.id
             if name in self.functions:
                 return self.functions[name].ret or "unknown"
@@ -669,8 +614,8 @@ class Compiler:
                 found = set()
                 has_value_return = False
                 for stmt in sig.node.body:
-                    for sub in ast.walk(stmt):
-                        if isinstance(sub, ast.Return) and sub.value is not None:
+                    for sub in ir.walk(stmt):
+                        if isinstance(sub, ir.Return) and sub.value is not None:
                             has_value_return = True
                             t = self.infer(sub.value, env)
                             if t not in ("unknown", "void"):
@@ -722,35 +667,35 @@ class Compiler:
         lit = _int_literal(node)
         if lit is not None:
             return _sign_of_value(lit)
-        if isinstance(node, ast.Constant):
+        if isinstance(node, ir.Constant):
             if isinstance(node.value, float):
                 return _sign_of_value(node.value)
             return SIGN_UNKNOWN
-        if isinstance(node, ast.Name):
+        if isinstance(node, ir.Name):
             return var_signs.get(node.id, SIGN_UNKNOWN)
-        if isinstance(node, ast.UnaryOp):
+        if isinstance(node, ir.UnaryOp):
             inner = self.sign_of(node.operand, var_signs)
-            if isinstance(node.op, ast.USub):
+            if isinstance(node.op, ir.USub):
                 return _sign_flip(inner)
-            if isinstance(node.op, ast.UAdd):
+            if isinstance(node.op, ir.UAdd):
                 return inner
-            if isinstance(node.op, ast.Invert):  # ~x == -x - 1
+            if isinstance(node.op, ir.Invert):  # ~x == -x - 1
                 return frozenset(
                     {"pos": "neg", "zero": "neg"}.get(s, "pos") if s != "neg"
                     else "pos" for s in inner) | (
                     SIGN_ZERO if "neg" in inner else frozenset())
             return SIGN_UNKNOWN
-        if isinstance(node, ast.BinOp):
+        if isinstance(node, ir.BinOp):
             a = self.sign_of(node.left, var_signs)
             b = self.sign_of(node.right, var_signs)
             op = node.op
-            if isinstance(op, ast.Add):
+            if isinstance(op, ir.Add):
                 return _sign_add(a, b)
-            if isinstance(op, ast.Sub):
+            if isinstance(op, ir.Sub):
                 return _sign_add(a, _sign_flip(b))
-            if isinstance(op, ast.Mult):
+            if isinstance(op, ir.Mult):
                 return _sign_mul(a, b)
-            if isinstance(op, ast.Mod):
+            if isinstance(op, ir.Mod):
                 if a == SIGN_ZERO and b != SIGN_ZERO:
                     return SIGN_ZERO
                 if b and b <= SIGN_NONNEG:
@@ -758,7 +703,7 @@ class Compiler:
                 if b and b <= SIGN_NONPOS:
                     return SIGN_NONPOS
                 return SIGN_UNKNOWN
-            if isinstance(op, (ast.FloorDiv, ast.Div)):
+            if isinstance(op, (ir.FloorDiv, ir.Div)):
                 if a == SIGN_ZERO and b != SIGN_ZERO:
                     return SIGN_ZERO
                 out = set()
@@ -767,12 +712,12 @@ class Compiler:
                         if x == "zero" or y == "zero":
                             out.add("zero")
                         elif x == y:
-                            out.update({"zero", "pos"} if isinstance(op, ast.FloorDiv)
+                            out.update({"zero", "pos"} if isinstance(op, ir.FloorDiv)
                                        else {"pos"})
                         else:
                             out.add("neg")
                 return frozenset(out)
-            if isinstance(op, ast.Pow):
+            if isinstance(op, ir.Pow):
                 if a <= SIGN_NONNEG:
                     return SIGN_NONNEG
                 exp = _int_literal(node.right)
@@ -781,17 +726,17 @@ class Compiler:
                         return SIGN_NONNEG
                     return a
                 return SIGN_UNKNOWN
-            if isinstance(op, ast.BitAnd):
+            if isinstance(op, ir.BitAnd):
                 for side in (node.left, node.right):
                     lit = _int_literal(side)
                     if lit is not None and lit >= 0:
                         return SIGN_NONNEG
                 return SIGN_UNKNOWN
             return SIGN_UNKNOWN
-        if isinstance(node, ast.IfExp):
+        if isinstance(node, ir.IfExp):
             return (self.sign_of(node.body, var_signs)
                     | self.sign_of(node.orelse, var_signs))
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        if isinstance(node, ir.Call) and isinstance(node.func, ir.Name):
             name = node.func.id
             if name in ("abs", "len"):
                 return SIGN_NONNEG
@@ -831,28 +776,28 @@ class Compiler:
         """Flow-insensitive variable signs: union over every assignment."""
         assignments = []  # (name, rhs node or None for unknown)
         for stmt in body:
-            for sub in ast.walk(stmt):
-                if (isinstance(sub, ast.Assign) and len(sub.targets) == 1
-                        and isinstance(sub.targets[0], ast.Name)):
+            for sub in ir.walk(stmt):
+                if (isinstance(sub, ir.Assign) and len(sub.targets) == 1
+                        and isinstance(sub.targets[0], ir.Name)):
                     assignments.append((sub.targets[0].id, sub.value))
-                elif (isinstance(sub, ast.AnnAssign)
-                        and isinstance(sub.target, ast.Name)
+                elif (isinstance(sub, ir.AnnAssign)
+                        and isinstance(sub.target, ir.Name)
                         and sub.value is not None):
                     assignments.append((sub.target.id, sub.value))
-                elif (isinstance(sub, ast.AugAssign)
-                        and isinstance(sub.target, ast.Name)):
-                    fake = ast.BinOp(
-                        left=ast.Name(id=sub.target.id, ctx=ast.Load()),
+                elif (isinstance(sub, ir.AugAssign)
+                        and isinstance(sub.target, ir.Name)):
+                    fake = ir.BinOp(
+                        left=ir.Name(id=sub.target.id, ctx=ir.Load()),
                         op=sub.op, right=sub.value)
                     assignments.append((sub.target.id, fake))
-                elif (isinstance(sub, ast.For)
-                        and isinstance(sub.target, ast.Name)):
+                elif (isinstance(sub, ir.For)
+                        and isinstance(sub.target, ir.Name)):
                     start = None
-                    if (isinstance(sub.iter, ast.Call)
-                            and isinstance(sub.iter.func, ast.Name)
+                    if (isinstance(sub.iter, ir.Call)
+                            and isinstance(sub.iter.func, ir.Name)
                             and sub.iter.func.id == "range" and sub.iter.args):
                         start = (sub.iter.args[0] if len(sub.iter.args) >= 2
-                                 else ast.Constant(value=0))
+                                 else ir.Constant(value=0))
                     assignments.append((sub.target.id, ("range_start", start)))
         signs = dict(initial)
         for name, _rhs in assignments:
@@ -926,13 +871,13 @@ class Compiler:
 
     @staticmethod
     def _is_docstring(stmt):
-        return (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+        return (isinstance(stmt, ir.Expr) and isinstance(stmt.value, ir.Constant)
                 and isinstance(stmt.value.value, str))
 
     @staticmethod
     def _contract_kind(stmt):
-        if (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
-                and isinstance(stmt.value.func, ast.Name)):
+        if (isinstance(stmt, ir.Expr) and isinstance(stmt.value, ir.Call)
+                and isinstance(stmt.value.func, ir.Name)):
             name = stmt.value.func.id
             if name in ("__onyx_requires__", "requires"):
                 return "requires"
@@ -942,10 +887,10 @@ class Compiler:
 
     def _contract_parts(self, stmt):
         call = stmt.value
-        if len(call.args) == 2 and isinstance(call.args[1], ast.Constant):
+        if len(call.args) == 2 and isinstance(call.args[1], ir.Constant):
             return call.args[0], str(call.args[1].value)
         if len(call.args) == 1 and not call.keywords:
-            return call.args[0], ast.unparse(call.args[0])
+            return call.args[0], ir.unparse(call.args[0])
         raise err(stmt, "a contract takes exactly one condition")
 
     def _gen_function(self, sig):
@@ -976,18 +921,18 @@ class Compiler:
                                         f'parameter cannot change here — drop '
                                         f'ensures or drop mut')
             for stmt in body:
-                for sub in ast.walk(stmt):
+                for sub in ir.walk(stmt):
                     target = None
-                    if isinstance(sub, ast.Assign) and sub.targets and \
-                            isinstance(sub.targets[0], ast.Name):
+                    if isinstance(sub, ir.Assign) and sub.targets and \
+                            isinstance(sub.targets[0], ir.Name):
                         target = sub.targets[0].id
-                    elif isinstance(sub, (ast.AnnAssign, ast.AugAssign, ast.For)) \
-                            and isinstance(sub.target, ast.Name):
+                    elif isinstance(sub, (ir.AnnAssign, ir.AugAssign, ir.For)) \
+                            and isinstance(sub.target, ir.Name):
                         target = sub.target.id
-                    elif isinstance(sub, ast.Call) and \
-                            isinstance(sub.func, ast.Attribute) and \
+                    elif isinstance(sub, ir.Call) and \
+                            isinstance(sub.func, ir.Attribute) and \
                             sub.func.attr == "append" and \
-                            isinstance(sub.func.value, ast.Name):
+                            isinstance(sub.func.value, ir.Name):
                         target = sub.func.value.id
                     if target in param_names:
                         raise err(sub, f'parameter "{target}" cannot change '
@@ -1047,13 +992,13 @@ def _ends_with_return(body):
     if not body:
         return False
     last = body[-1]
-    if isinstance(last, ast.Return):
+    if isinstance(last, ir.Return):
         return True
-    if isinstance(last, ast.If) and last.orelse:
+    if isinstance(last, ir.If) and last.orelse:
         return _ends_with_return(last.body) and _ends_with_return(last.orelse)
-    if (isinstance(last, ast.While) and isinstance(last.test, ast.Constant)
+    if (isinstance(last, ir.While) and isinstance(last.test, ir.Constant)
             and last.test.value is True):
-        return any(isinstance(s, ast.Return) for s in ast.walk(last))
+        return any(isinstance(s, ir.Return) for s in ir.walk(last))
     return False
 
 
@@ -1122,28 +1067,28 @@ class Ctx:
     # -- statements -------------------------------------------------------------
     def gen_stmt(self, stmt, depth):
         pad = "    " * (depth + 1)
-        if isinstance(stmt, ast.Expr):
+        if isinstance(stmt, ir.Expr):
             if self.c._is_docstring(stmt):
                 return []
             if self.c._contract_kind(stmt):
                 raise err(stmt, "requires/ensures are only allowed at the start "
                                 "of a function")
-            if isinstance(stmt.value, ast.Call):
+            if isinstance(stmt.value, ir.Call):
                 code, _t = self.gen_expr(stmt.value, depth)
                 return [f"{pad}{code};"]
             raise err(stmt, "a bare expression statement does nothing; "
                             "assign it, print it, or assert it")
-        if isinstance(stmt, ast.Assign):
+        if isinstance(stmt, ir.Assign):
             return self._gen_assign(stmt, depth)
-        if isinstance(stmt, ast.AnnAssign):
+        if isinstance(stmt, ir.AnnAssign):
             return self._gen_ann_assign(stmt, depth)
-        if isinstance(stmt, ast.AugAssign):
+        if isinstance(stmt, ir.AugAssign):
             return self._gen_aug_assign(stmt, depth)
-        if isinstance(stmt, ast.Return):
+        if isinstance(stmt, ir.Return):
             return self._gen_return(stmt, depth)
-        if isinstance(stmt, ast.If):
+        if isinstance(stmt, ir.If):
             return self._gen_if(stmt, depth)
-        if isinstance(stmt, ast.While):
+        if isinstance(stmt, ir.While):
             cond, t = self.gen_expr(stmt.test, depth)
             if t != "bool":
                 raise err(stmt, "a while condition must be bool (write an explicit comparison)")
@@ -1158,26 +1103,26 @@ class Ctx:
             if stmt.orelse:
                 raise err(stmt, "while/else is not supported in v0.1")
             return lines
-        if isinstance(stmt, ast.For):
+        if isinstance(stmt, ir.For):
             return self._gen_for(stmt, depth)
-        if isinstance(stmt, ast.Assert):
+        if isinstance(stmt, ir.Assert):
             cond, t = self.gen_expr(stmt.test, depth)
             if t != "bool":
                 raise err(stmt, "assert needs a bool condition")
             detail = ""
             if stmt.msg is not None:
-                if isinstance(stmt.msg, ast.Constant) and isinstance(stmt.msg.value, str):
+                if isinstance(stmt.msg, ir.Constant) and isinstance(stmt.msg.value, str):
                     detail = ": " + stmt.msg.value
                 else:
                     raise err(stmt, "an assert message must be a plain string in v0.1")
             msg = f'assertion failed in {self.fn_name} (line {stmt.lineno}){detail}'
             return [f"{pad}if !({cond}) {{ __onyx_fail({rust_str_literal(msg)}); }}"]
-        if isinstance(stmt, (ast.Break, ast.Continue)):
+        if isinstance(stmt, (ir.Break, ir.Continue)):
             if self.loop_depth == 0:
-                kw = "break" if isinstance(stmt, ast.Break) else "continue"
+                kw = "break" if isinstance(stmt, ir.Break) else "continue"
                 raise err(stmt, f'"{kw}" outside a loop')
-            return [pad + ("break;" if isinstance(stmt, ast.Break) else "continue;")]
-        if isinstance(stmt, ast.Pass):
+            return [pad + ("break;" if isinstance(stmt, ir.Break) else "continue;")]
+        if isinstance(stmt, ir.Pass):
             return []
         raise err(stmt, f"unsupported in v0.1: {_friendly(stmt)} "
                         f"(see SPEC.md for the supported subset)")
@@ -1190,13 +1135,13 @@ class Ctx:
 
     def _check_list_value(self, stmt, value_node, t):
         """A list value must be fresh (literal/call/copy), never an alias."""
-        if t.startswith("list_") and not isinstance(value_node, (ast.List, ast.Call)):
+        if t.startswith("list_") and not isinstance(value_node, (ir.List, ir.Call)):
             raise err(stmt, "assigning a list variable would alias or silently "
                             "copy it; write xs.copy() for an explicit copy / "
                             "إسناد قائمة مرفوض؛ اكتب xs.copy() للنسخ الصريح")
 
     def _gen_assign(self, stmt, depth):
-        if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+        if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ir.Name):
             raise err(stmt, "only simple assignment to one variable is supported in v0.1")
         name = stmt.targets[0].id
         self._declare_check(stmt, name)
@@ -1229,7 +1174,7 @@ class Ctx:
         return [f"{pad}let mut {name}: {RUST_TYPES[stored]} = {code};"]
 
     def _gen_ann_assign(self, stmt, depth):
-        if not isinstance(stmt.target, ast.Name):
+        if not isinstance(stmt.target, ir.Name):
             raise err(stmt, "only simple annotated assignment is supported in v0.1")
         name = stmt.target.id
         self._declare_check(stmt, name)
@@ -1261,7 +1206,7 @@ class Ctx:
                 f"{self.coerce(stmt, code, t, declared)};"]
 
     def _gen_aug_assign(self, stmt, depth):
-        if not isinstance(stmt.target, ast.Name):
+        if not isinstance(stmt.target, ir.Name):
             raise err(stmt, "only +=, -=, ... on a plain variable is supported in v0.1")
         name = stmt.target.id
         entry = self.check_visible(stmt, name, depth)
@@ -1272,13 +1217,13 @@ class Ctx:
             raise err(stmt, f'variable "{name}" may be used before it is '
                             f'assigned; assign it on every path first')
         pad = "    " * (depth + 1)
-        if entry[0] == "str" and isinstance(stmt.op, ast.Add):
+        if entry[0] == "str" and isinstance(stmt.op, ir.Add):
             code, t = self.gen_expr(stmt.value, depth)
             if t not in ("str", "str_ref"):
                 raise err(stmt, "can only append a string to a string")
             arg = code if t == "str_ref" else f"&({code})"
             return [f"{pad}{entry[2]}.push_str({arg});"]
-        fake = ast.BinOp(left=ast.Name(id=name, ctx=ast.Load()), op=stmt.op,
+        fake = ir.BinOp(left=ir.Name(id=name, ctx=ir.Load()), op=stmt.op,
                          right=stmt.value)
         fake.lineno = stmt.lineno
         code, t = self.gen_expr(fake, depth)
@@ -1325,7 +1270,7 @@ class Ctx:
         after_body = self._assigned_snapshot()
         self._assigned_restore(before)
         if stmt.orelse:
-            if len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If):
+            if len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ir.If):
                 inner = self._gen_if(stmt.orelse[0], depth)
                 inner[0] = f"{pad}}} else " + inner[0].strip()
                 lines.extend(inner)
@@ -1343,7 +1288,7 @@ class Ctx:
         return lines
 
     def _gen_for(self, stmt, depth):
-        if not isinstance(stmt.target, ast.Name):
+        if not isinstance(stmt.target, ir.Name):
             raise err(stmt, "for loop variable must be a plain name in v0.1")
         if stmt.orelse:
             raise err(stmt, "for/else is not supported in v0.1")
@@ -1356,7 +1301,7 @@ class Ctx:
         previous = self.env.get(var)
         header = None
         var_type = None
-        if (isinstance(stmt.iter, ast.Call) and isinstance(stmt.iter.func, ast.Name)
+        if (isinstance(stmt.iter, ir.Call) and isinstance(stmt.iter.func, ir.Name)
                 and stmt.iter.func.id == "range"):
             header, var_type = self._range_header(stmt, var, depth)
         else:
@@ -1371,7 +1316,7 @@ class Ctx:
                 lines = [f"{pad}{header}",
                          f"{pad}    let {var}: &str = {var}.as_str();"]
                 self.env[var] = [var_type, depth + 1, var, "loop"]
-                if isinstance(stmt.iter, ast.Name):
+                if isinstance(stmt.iter, ir.Name):
                     self.iterating.append(stmt.iter.id)
                 before = self._assigned_snapshot()
                 self.loop_depth += 1
@@ -1379,7 +1324,7 @@ class Ctx:
                     lines.extend(self.gen_stmt(s, depth + 1))
                 self.loop_depth -= 1
                 self._assigned_restore(before)
-                if isinstance(stmt.iter, ast.Name):
+                if isinstance(stmt.iter, ir.Name):
                     self.iterating.pop()
                 lines.append(f"{pad}}}")
                 self._restore_loop_var(var, previous, var_type, depth)
@@ -1388,7 +1333,7 @@ class Ctx:
             var_type = elem
             lines = [f"{pad}{header}", f"{pad}    let {var}: {RUST_TYPES[elem]} = *{var};"]
             self.env[var] = [var_type, depth + 1, var, "loop"]
-            if isinstance(stmt.iter, ast.Name):
+            if isinstance(stmt.iter, ir.Name):
                 self.iterating.append(stmt.iter.id)
             before = self._assigned_snapshot()
             self.loop_depth += 1
@@ -1396,7 +1341,7 @@ class Ctx:
                 lines.extend(self.gen_stmt(s, depth + 1))
             self.loop_depth -= 1
             self._assigned_restore(before)
-            if isinstance(stmt.iter, ast.Name):
+            if isinstance(stmt.iter, ir.Name):
                 self.iterating.pop()
             lines.append(f"{pad}}}")
             self._restore_loop_var(var, previous, var_type, depth)
@@ -1437,7 +1382,7 @@ class Ctx:
         else:
             start, end = codes[0], codes[1]
             step_node = call.args[2]
-            if not (isinstance(step_node, ast.Constant)
+            if not (isinstance(step_node, ir.Constant)
                     and isinstance(step_node.value, int)
                     and not isinstance(step_node.value, bool)
                     and step_node.value > 0):
@@ -1449,9 +1394,9 @@ class Ctx:
 
     # -- expressions ------------------------------------------------------------
     def gen_expr(self, node, depth):
-        if isinstance(node, ast.Constant):
+        if isinstance(node, ir.Constant):
             return self._gen_constant(node)
-        if isinstance(node, ast.Name):
+        if isinstance(node, ir.Name):
             entry = self.check_visible(node, node.id, depth)
             if len(entry) > 4 and not entry[4]:
                 raise err(node, f'variable "{node.id}" may be used before it '
@@ -1462,11 +1407,11 @@ class Ctx:
             elif entry[0] in ("str",) or entry[0].startswith("list_"):
                 code = f"{code}.clone()"  # v0.1 value semantics; see SPEC.md
             return code, entry[0]
-        if isinstance(node, ast.BinOp):
+        if isinstance(node, ir.BinOp):
             return self._gen_binop(node, depth)
-        if isinstance(node, ast.UnaryOp):
+        if isinstance(node, ir.UnaryOp):
             return self._gen_unary(node, depth)
-        if isinstance(node, ast.BoolOp):
+        if isinstance(node, ir.BoolOp):
             parts = []
             for v in node.values:
                 code, t = self.gen_expr(v, depth)
@@ -1474,11 +1419,11 @@ class Ctx:
                     raise err(node, "and/or need bool operands in v0.1 "
                                     "(no Python-style truthiness)")
                 parts.append(f"({code})")
-            joiner = " && " if isinstance(node.op, ast.And) else " || "
+            joiner = " && " if isinstance(node.op, ir.And) else " || "
             return "(" + joiner.join(parts) + ")", "bool"
-        if isinstance(node, ast.Compare):
+        if isinstance(node, ir.Compare):
             return self._gen_compare(node, depth)
-        if isinstance(node, ast.IfExp):
+        if isinstance(node, ir.IfExp):
             cond, t = self.gen_expr(node.test, depth)
             if t != "bool":
                 raise err(node, "a conditional expression needs a bool condition")
@@ -1490,13 +1435,13 @@ class Ctx:
                 self.coerce(node, a_code, a_t, "float")  # raises fix-it error
                 self.coerce(node, b_code, b_t, "float")
             raise err(node, f"conditional branches have different types: {a_t} and {b_t}")
-        if isinstance(node, ast.JoinedStr):
+        if isinstance(node, ir.JoinedStr):
             return self._gen_fstring(node, depth)
-        if isinstance(node, ast.List):
+        if isinstance(node, ir.List):
             return self._gen_list(node, depth)
-        if isinstance(node, ast.Subscript):
+        if isinstance(node, ir.Subscript):
             return self._gen_index(node, depth)
-        if isinstance(node, ast.Call):
+        if isinstance(node, ir.Call):
             return self._gen_call(node, depth)
         raise err(node, f"unsupported in v0.1: {_friendly(node)} "
                         f"(see SPEC.md for the supported subset)")
@@ -1549,7 +1494,7 @@ class Ctx:
     def _gen_binop(self, node, depth):
         _check_const_int_overflow(node)
         op = node.op
-        if isinstance(op, ast.Add):
+        if isinstance(op, ir.Add):
             lt = self.c.infer(node.left, {k: v[0] for k, v in self.env.items()})
             rt = self.c.infer(node.right, {k: v[0] for k, v in self.env.items()})
             if lt in ("str", "str_ref") or rt in ("str", "str_ref"):
@@ -1564,15 +1509,15 @@ class Ctx:
             raise err(node, "arithmetic on bool is not allowed; convert with int(...)")
         if lt not in ("int", "float") or rt not in ("int", "float"):
             raise err(node, f"arithmetic needs numbers, got {lt} and {rt}")
-        if isinstance(op, (ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)):
+        if isinstance(op, (ir.BitAnd, ir.BitOr, ir.BitXor, ir.LShift, ir.RShift)):
             if lt != "int" or rt != "int":
                 raise err(node, "bitwise/shift operators need int operands")
-            if isinstance(op, (ast.LShift, ast.RShift)):
-                helper = "__onyx_shl" if isinstance(op, ast.LShift) else "__onyx_shr"
+            if isinstance(op, (ir.LShift, ir.RShift)):
+                helper = "__onyx_shl" if isinstance(op, ir.LShift) else "__onyx_shr"
                 return f"{helper}({lc}, {rc}, {node.lineno})", "int"
-            sym = {ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^"}[type(op)]
+            sym = {ir.BitAnd: "&", ir.BitOr: "|", ir.BitXor: "^"}[type(op)]
             return f"({lc} {sym} {rc})", "int"
-        if isinstance(op, ast.Div):
+        if isinstance(op, ir.Div):
             if lt == "int" and rt == "int":
                 return f"__onyx_int_div({lc}, {rc}, {node.lineno})", "float"
             return (f"__onyx_fdiv({self.coerce(node, lc, lt, 'float', allow_int_float=True)}, "
@@ -1580,38 +1525,38 @@ class Ctx:
         if lt == "float" or rt == "float":
             lc = self.coerce(node, lc, lt, "float", allow_int_float=True)
             rc = self.coerce(node, rc, rt, "float", allow_int_float=True)
-            if isinstance(op, ast.FloorDiv):
+            if isinstance(op, ir.FloorDiv):
                 return f"__onyx_ffloordiv({lc}, {rc}, {node.lineno})", "float"
-            if isinstance(op, ast.Mod):
+            if isinstance(op, ir.Mod):
                 return f"__onyx_fmod({lc}, {rc}, {node.lineno})", "float"
-            if isinstance(op, ast.Pow):
+            if isinstance(op, ir.Pow):
                 return f"__onyx_fpow({lc}, {rc}, {node.lineno})", "float"
-            sym = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*"}[type(op)] \
-                if isinstance(op, (ast.Add, ast.Sub, ast.Mult)) else None
+            sym = {ir.Add: "+", ir.Sub: "-", ir.Mult: "*"}[type(op)] \
+                if isinstance(op, (ir.Add, ir.Sub, ir.Mult)) else None
             if sym is None:
                 raise err(node, f"unsupported operator: {type(op).__name__}")
             return f"({lc} {sym} {rc})", "float"
         # int op int
-        if isinstance(op, (ast.FloorDiv, ast.Mod)):
+        if isinstance(op, (ir.FloorDiv, ir.Mod)):
             if self.c.overflow_checks and self._sign_proves_floor(node):
                 # Signs prove Rust's truncating / and % already match
                 # Python's floor semantics here, so no correction is
                 # needed. Safe mode only: the proof assumes overflow
                 # fails instead of wrapping (see sign analysis above).
-                sym = "/" if isinstance(op, ast.FloorDiv) else "%"
+                sym = "/" if isinstance(op, ir.FloorDiv) else "%"
                 return f"({lc} {sym} {rc})", "int"
-            helper = "__onyx_floordiv" if isinstance(op, ast.FloorDiv) else "__onyx_mod"
+            helper = "__onyx_floordiv" if isinstance(op, ir.FloorDiv) else "__onyx_mod"
             return f"{helper}({lc}, {rc}, {node.lineno})", "int"
-        if isinstance(op, ast.Pow):
-            if not (isinstance(node.right, ast.Constant)
+        if isinstance(op, ir.Pow):
+            if not (isinstance(node.right, ir.Constant)
                     and isinstance(node.right.value, int)
                     and node.right.value >= 0):
                 raise err(node, "int ** int needs a non-negative constant "
                                 "exponent in v0.1 (a negative exponent gives "
                                 "a float in Python); use float(base) ** exp")
             return f"__onyx_pow({lc}, {rc}, {node.lineno})", "int"
-        helper = {ast.Add: "__onyx_add", ast.Sub: "__onyx_sub",
-                  ast.Mult: "__onyx_mul"}.get(type(op))
+        helper = {ir.Add: "__onyx_add", ir.Sub: "__onyx_sub",
+                  ir.Mult: "__onyx_mul"}.get(type(op))
         if helper is None:
             raise err(node, f"unsupported operator: {type(op).__name__} "
                             f"(note: @ and string repetition are not in v0.1)")
@@ -1619,24 +1564,24 @@ class Ctx:
 
     def _gen_unary(self, node, depth):
         _check_const_int_overflow(node)
-        if (isinstance(node.op, ast.USub)
-                and isinstance(node.operand, ast.Constant)
+        if (isinstance(node.op, ir.USub)
+                and isinstance(node.operand, ir.Constant)
                 and isinstance(node.operand.value, int)
                 and not isinstance(node.operand.value, bool)
                 and node.operand.value == 2 ** 63):
             return "i64::MIN", "int"
         code, t = self.gen_expr(node.operand, depth)
-        if isinstance(node.op, ast.Not):
+        if isinstance(node.op, ir.Not):
             if t != "bool":
                 raise err(node, "not needs a bool operand in v0.1")
             return f"(!({code}))", "bool"
-        if isinstance(node.op, (ast.USub, ast.UAdd)):
+        if isinstance(node.op, (ir.USub, ir.UAdd)):
             if t not in ("int", "float"):
                 raise err(node, "unary +/- needs a number")
-            if isinstance(node.op, ast.USub) and t == "int":
+            if isinstance(node.op, ir.USub) and t == "int":
                 return f"__onyx_neg({code}, {node.lineno})", t
-            return (f"(-({code}))" if isinstance(node.op, ast.USub) else f"({code})"), t
-        if isinstance(node.op, ast.Invert):
+            return (f"(-({code}))" if isinstance(node.op, ir.USub) else f"({code})"), t
+        if isinstance(node.op, ir.Invert):
             if t != "int":
                 raise err(node, "~ needs an int operand")
             return f"(!({code}))", "int"
@@ -1649,8 +1594,8 @@ class Ctx:
         op = node.ops[0]
         lc, lt = self.gen_expr(node.left, depth)
         rc, rt = self.gen_expr(node.comparators[0], depth)
-        if isinstance(op, (ast.In, ast.NotIn)):
-            neg = "!" if isinstance(op, ast.NotIn) else ""
+        if isinstance(op, (ir.In, ir.NotIn)):
+            neg = "!" if isinstance(op, ir.NotIn) else ""
             if rt.startswith("list_"):
                 elem = rt[5:]
                 if elem == "float":
@@ -1664,10 +1609,10 @@ class Ctx:
                 return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
                         f"{neg}__onyx_r.contains(&*__onyx_l) }})"), "bool"
             raise err(node, "in works on a list or a string in v0.1")
-        if isinstance(op, (ast.Is, ast.IsNot)):
+        if isinstance(op, (ir.Is, ir.IsNot)):
             raise err(node, "is/is not are not supported; use == / !=")
-        sym = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=",
-               ast.Gt: ">", ast.GtE: ">="}[type(op)]
+        sym = {ir.Eq: "==", ir.NotEq: "!=", ir.Lt: "<", ir.LtE: "<=",
+               ir.Gt: ">", ir.GtE: ">="}[type(op)]
         if lt in ("int", "float") and rt in ("int", "float"):
             if lt != rt:
                 # Exact int/float comparison (no lossy conversion).
@@ -1677,9 +1622,9 @@ class Ctx:
                     cmp_code = ("({ let __c = __onyx_cmp_int_float(__onyx_r, __onyx_l); "
                                 "if __c == 2 { 2 } else { -__c } })")
                 # cmp == 2 means NaN: == and ordering are False, != is True.
-                if isinstance(op, ast.NotEq):
+                if isinstance(op, ir.NotEq):
                     expr = f"__c == 2 || __c != 0"
-                elif isinstance(op, ast.Eq):
+                elif isinstance(op, ir.Eq):
                     expr = f"__c == 0"
                 else:
                     expr = f"__c != 2 && __c {sym} 0"
@@ -1691,18 +1636,18 @@ class Ctx:
             lref = lc if lt == "str_ref" else f"({lc}).as_str()"
             rref = rc if rt == "str_ref" else f"({rc}).as_str()"
             return f"({lref} {sym} {rref})", "bool"
-        if lt == "bool" and rt == "bool" and isinstance(op, (ast.Eq, ast.NotEq)):
+        if lt == "bool" and rt == "bool" and isinstance(op, (ir.Eq, ir.NotEq)):
             return f"({lc} {sym} {rc})", "bool"
         raise err(node, f"cannot compare {lt} with {rt}")
 
     def _gen_fstring(self, node, depth):
         fmt_parts, args = [], []
         for part in node.values:
-            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            if isinstance(part, ir.Constant) and isinstance(part.value, str):
                 if any(0xD800 <= ord(c) <= 0xDFFF for c in part.value):
                     raise err(node, "lone surrogate in string literal is not supported")
                 fmt_parts.append(part.value.replace("{", "{{").replace("}", "}}"))
-            elif isinstance(part, ast.FormattedValue):
+            elif isinstance(part, ir.FormattedValue):
                 if part.format_spec is not None or part.conversion != -1:
                     raise err(node, "f-string format specs/conversions are not "
                                     "supported in v0.1; use a plain {expr}")
@@ -1717,7 +1662,7 @@ class Ctx:
             fmt = rust_str_literal("".join(fmt_parts))
             return f"format!({fmt}, {', '.join(args)})", "str"
         plain = "".join(part.value for part in node.values
-                        if isinstance(part, ast.Constant))
+                        if isinstance(part, ir.Constant))
         return f"{rust_str_literal(plain)}.to_string()", "str"
 
     def _gen_list(self, node, depth):
@@ -1747,13 +1692,13 @@ class Ctx:
 
     def gen_typed_value(self, node, depth, expected):
         """gen_expr, but an empty list literal takes the expected list type."""
-        if (isinstance(node, ast.List) and not node.elts
+        if (isinstance(node, ir.List) and not node.elts
                 and expected is not None and expected.startswith("list_")):
             return f"Vec::<{RUST_TYPES[expected[5:]]}>::new()", expected
         return self.gen_expr(node, depth)
 
     def _gen_index(self, node, depth):
-        if isinstance(node.slice, ast.Slice):
+        if isinstance(node.slice, ir.Slice):
             raise err(node, "slicing is not supported in v0.1")
         code, t = self.gen_expr(node.value, depth)
         if t in ("str", "str_ref"):
@@ -1764,7 +1709,7 @@ class Ctx:
         icode, it = self.gen_expr(node.slice, depth)
         if it != "int":
             raise err(node, "a list index must be int")
-        if isinstance(node.value, ast.Name):
+        if isinstance(node.value, ir.Name):
             return (f"{{ let __onyx_idx = {icode}; "
                     f"__onyx_get(&({code}), __onyx_idx, {node.lineno}) }}"), t[5:]
         return (f"{{ let __onyx_list = {code}; let __onyx_idx = {icode}; "
@@ -1774,9 +1719,9 @@ class Ctx:
         if node.keywords:
             raise err(node, "keyword arguments are not supported in v0.1")
         func = node.func
-        if isinstance(func, ast.Attribute):
+        if isinstance(func, ir.Attribute):
             return self._gen_method_call(node, depth)
-        if not isinstance(func, ast.Name):
+        if not isinstance(func, ir.Name):
             raise err(node, "only calling a named function is supported in v0.1")
         name = func.id
         if name in ("requires", "ensures", "__onyx_requires__", "__onyx_ensures__"):
@@ -1819,16 +1764,16 @@ class Ctx:
             # expression, in any argument order or nested call: the read
             # would silently see a snapshot instead of the mutation.
             mut_bound = {}
-            for sub in ast.walk(node):
-                if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+            for sub in ir.walk(node):
+                if (isinstance(sub, ir.Call) and isinstance(sub.func, ir.Name)
                         and sub.func.id in self.c.functions):
                     sub_sig = self.c.functions[sub.func.id]
                     for (_pn, _pt, _pm), _arg in zip(sub_sig.params, sub.args):
-                        if _pm and isinstance(_arg, ast.Name):
+                        if _pm and isinstance(_arg, ir.Name):
                             mut_bound[_arg.id] = mut_bound.get(_arg.id, 0) + 1
             for var, bound_count in mut_bound.items():
-                total = sum(1 for sub in ast.walk(node)
-                            if isinstance(sub, ast.Name) and sub.id == var)
+                total = sum(1 for sub in ir.walk(node)
+                            if isinstance(sub, ir.Name) and sub.id == var)
                 if total > bound_count or bound_count > 1:
                     raise err(node, f'"{var}" is mutated by this call and also '
                                     f'read by it; split the call so the order '
@@ -1837,7 +1782,7 @@ class Ctx:
             mut_vars = []
             for (pname, ptype, is_mut), arg in zip(sig.params, node.args):
                 if is_mut:
-                    if not isinstance(arg, ast.Name):
+                    if not isinstance(arg, ir.Name):
                         raise err(arg, f'parameter "{pname}" is mut, so pass a '
                                        f'list variable (its changes must be '
                                        f'visible to you), not an expression')
@@ -1861,7 +1806,7 @@ class Ctx:
                     else:
                         codes.append(f"&mut {entry[2]}")
                 else:
-                    if isinstance(arg, ast.Name) and arg.id in mut_vars:
+                    if isinstance(arg, ir.Name) and arg.id in mut_vars:
                         raise err(arg, f'"{arg.id}" is mutated by this call '
                                        f'and also read by it; split the call')
                     code, t = self.gen_typed_value(arg, depth, ptype)
@@ -1921,7 +1866,7 @@ class Ctx:
         method = node.func.attr
         target = node.func.value
         if method == "append":
-            if not isinstance(target, ast.Name):
+            if not isinstance(target, ir.Name):
                 raise err(node, "append is only supported on a list variable")
             entry = self.check_visible(node, target.id, depth)
             if not entry[0].startswith("list_"):
@@ -2986,8 +2931,8 @@ def _ui_entries(block, first_line):
 
 def _safe_literal(raw, line):
     try:
-        return ast.literal_eval(raw)
-    except (RecursionError, MemoryError, ValueError, SyntaxError) as e:
+        return ir.literal_value(raw)
+    except (RecursionError, MemoryError, ir.FrontendSyntaxError) as e:
         raise OnyxError(f"invalid literal: {e}", line)
 
 
@@ -3144,13 +3089,15 @@ def _parse_action_body(body, action_line):
     min_indent = min(e[0] for e in body)
     src = "\n".join(" " * (e[0] - min_indent) + e[1] for e in body)
     try:
-        tree = ast.parse(src)
-    except (RecursionError, MemoryError, ValueError):
+        stmts = ir.parse_statements(src)
+    except (RecursionError, MemoryError):
         raise OnyxError("expression is nested too deeply", action_line)
-    except SyntaxError as e:
-        raise OnyxError(f"syntax error in action: {e.msg}",
-                        body[0][2] + (e.lineno or 1) - 1)
-    return {"stmts": tree.body, "line_offset": body[0][2] - 1, "line": action_line}
+    except ir.FrontendSyntaxError as e:
+        raise OnyxError(f"syntax error in action: {e.message} "
+                        f"(column {e.col}); fix: {e.fix_en} / "
+                        f"إصلاح: {e.fix_ar}",
+                        body[0][2] + e.line - 1)
+    return {"stmts": stmts, "line_offset": body[0][2] - 1, "line": action_line}
 
 
 def _parse_ui_element(entries, i, indent, depth=0):
@@ -3201,12 +3148,15 @@ def _parse_ui_element(entries, i, indent, depth=0):
         props = _parse_props(props_src, keyword, line)
         _check_ui_props(keyword, props, line)
         try:
-            expr = ast.parse(expr_src, mode="eval").body
-        except (RecursionError, MemoryError, ValueError):
+            expr = ir.parse_expression(expr_src)
+        except (RecursionError, MemoryError):
             raise OnyxError("expression is nested too deeply", line)
-        except SyntaxError:
-            raise OnyxError(f"cannot parse {keyword} content: {expr_src[:80]!r}", line)
-        if keyword == "button" and not (isinstance(expr, ast.Constant)
+        except ir.FrontendSyntaxError as e:
+            raise OnyxError(f"cannot parse {keyword} content: "
+                            f"{expr_src[:80]!r} ({e.message}, column "
+                            f"{e.col}); fix: {e.fix_en} / إصلاح: {e.fix_ar}",
+                            line)
+        if keyword == "button" and not (isinstance(expr, ir.Constant)
                                         and isinstance(expr.value, str)):
             raise OnyxError("a button label must be a plain string in v0.1", line)
         return ({"kind": keyword, "props": props, "expr": expr, "line": line},
@@ -3370,8 +3320,8 @@ class JsGen:
             for el in elements:
                 _scan(el.get("props", {}), el.get("line"))
                 if "expr" in el:
-                    for node in ast.walk(el["expr"]):
-                        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    for node in ir.walk(el["expr"]):
+                        if isinstance(node, ir.Constant) and isinstance(node.value, str):
                             _scan(node.value, el.get("line"))
                 _scan_elements(el.get("children", []))
         def _depth_check(node, line):
@@ -3380,7 +3330,7 @@ class JsGen:
                 n, d = stack.pop()
                 if d > 200:
                     raise OnyxError("expression is nested too deeply", line)
-                for ch in ast.iter_child_nodes(n):
+                for ch in ir.iter_child_nodes(n):
                     stack.append((ch, d + 1))
         def _el_depth(elements, d=0):
             if d > 101:
@@ -3396,9 +3346,9 @@ class JsGen:
                 _depth_check(_st, _act.get("line", 1))
         _scan_elements(compiler.ui.get("elements", []))
         for action in compiler.ui.get("actions", {}).values():
-            for node in ast.walk(ast.Module(body=action["stmts"],
-                                            type_ignores=[])):
-                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for node in ir.walk(ir.Module(body=action["stmts"],
+                                            )):
+                if isinstance(node, ir.Constant) and isinstance(node.value, str):
                     _scan(node.value, action.get("line_offset", 0)
                           + getattr(node, "lineno", 1))
         self.states = set(self.ui["states"])
@@ -3423,8 +3373,8 @@ class JsGen:
         seen = set()
 
         def visit_stmts(stmts):
-            for node in ast.walk(ast.Module(body=stmts, type_ignores=[])):
-                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            for node in ir.walk(ir.Module(body=stmts)):
+                if (isinstance(node, ir.Call) and isinstance(node.func, ir.Name)
                         and node.func.id in compiler.functions
                         and node.func.id not in seen):
                     seen.add(node.func.id)
@@ -3436,7 +3386,7 @@ class JsGen:
         def visit_elements(elements):
             for el in elements:
                 if "expr" in el:
-                    visit_stmts([ast.Expr(value=el["expr"])])
+                    visit_stmts([ir.Expr(value=el["expr"])])
                 visit_elements(el.get("children", []))
         visit_elements(self.ui["elements"])
         for name in self.reachable:
@@ -3541,8 +3491,8 @@ class JsGen:
                             f'expected {expected}, got {got}')
 
     def _gen_stmt(self, stmt, locals_, ensures, offset, ret_type):
-        if isinstance(stmt, ast.Assign):
-            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+        if isinstance(stmt, ir.Assign):
+            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ir.Name):
                 raise self._err(stmt, offset, "only simple assignment is supported in ui actions/functions")
             name = stmt.targets[0].id
             self._check_js_name(stmt, offset, name)
@@ -3568,7 +3518,7 @@ class JsGen:
             locals_[name] = [t, True]
             self._hoist.append(name)
             return [f"{name} = {code};"]
-        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        if isinstance(stmt, ir.AnnAssign) and isinstance(stmt.target, ir.Name):
             name = stmt.target.id
             self._check_js_name(stmt, offset, name)
             declared = self.c._annotation(stmt.annotation, stmt)
@@ -3608,7 +3558,7 @@ class JsGen:
             locals_[name] = [declared, True]
             self._hoist.append(name)
             return [f"{name} = {code};"]
-        if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+        if isinstance(stmt, ir.AugAssign) and isinstance(stmt.target, ir.Name):
             name = stmt.target.id
             if name in locals_ and len(locals_[name]) > 2 and locals_[name][2] == "loop":
                 raise self._err(stmt, offset, f'loop variable "{name}" cannot '
@@ -3619,14 +3569,14 @@ class JsGen:
                 expected = locals_[name][0]
             else:
                 raise self._err(stmt, offset, f'undefined variable "{name}" in ui code')
-            fake = ast.BinOp(left=ast.Name(id=name, ctx=ast.Load()), op=stmt.op,
+            fake = ir.BinOp(left=ir.Name(id=name, ctx=ir.Load()), op=stmt.op,
                              right=stmt.value)
             fake.lineno = stmt.lineno
             code, t = self._gen_expr_t(fake, locals_, offset)
             self._check_assign_type(stmt, offset, name, expected, t)
             target = f"state.{name}" if name in self.states else name
             return [f"{target} = {code};"]
-        if isinstance(stmt, ast.Return):
+        if isinstance(stmt, ir.Return):
             if stmt.value is None:
                 if ret_type not in ("void", None):
                     raise self._err(stmt, offset, "return needs a value")
@@ -3641,36 +3591,36 @@ class JsGen:
                 lines.append(f"  if (!({cond_code})) {{ throw new Error({json.dumps(msg, ensure_ascii=False)}); }}")
             lines += ["  return result;", "}"]
             return lines
-        if isinstance(stmt, (ast.If, ast.While)):
+        if isinstance(stmt, (ir.If, ir.While)):
             cond, t = self._gen_expr_t(stmt.test, locals_, offset)
             if t != "bool":
                 raise self._err(stmt, offset, "a condition must be bool in ui code")
-            kw = "if" if isinstance(stmt, ast.If) else "while"
+            kw = "if" if isinstance(stmt, ir.If) else "while"
             before = {n for n, v in locals_.items() if v[1]}
             before_keys = set(locals_)
             lines = [f"{kw} ({cond}) {{"]
-            if isinstance(stmt, ast.While):
+            if isinstance(stmt, ir.While):
                 self.loop_depth += 1
             lines += ["  " + ln for ln in self._gen_stmts(stmt.body, locals_, ensures, offset, ret_type)]
-            if isinstance(stmt, ast.While):
+            if isinstance(stmt, ir.While):
                 self.loop_depth -= 1
             after_body = {n for n, v in locals_.items() if v[1]}
             for n, v in locals_.items():
                 v[1] = n in before
-            if isinstance(stmt, ast.If) and stmt.orelse:
+            if isinstance(stmt, ir.If) and stmt.orelse:
                 lines.append("} else {")
                 lines += ["  " + ln for ln in self._gen_stmts(stmt.orelse, locals_, ensures, offset, ret_type)]
                 after_else = {n for n, v in locals_.items() if v[1]}
                 for n, v in locals_.items():
                     v[1] = n in (after_body & after_else)
-            if isinstance(stmt, ast.While) and stmt.orelse:
+            if isinstance(stmt, ir.While) and stmt.orelse:
                 raise self._err(stmt, offset, "while/else is not supported in ui code")
             lines.append("}")
             return lines
-        if isinstance(stmt, ast.For):
-            if not (isinstance(stmt.target, ast.Name)
-                    and isinstance(stmt.iter, ast.Call)
-                    and isinstance(stmt.iter.func, ast.Name)
+        if isinstance(stmt, ir.For):
+            if not (isinstance(stmt.target, ir.Name)
+                    and isinstance(stmt.iter, ir.Call)
+                    and isinstance(stmt.iter.func, ir.Name)
                     and stmt.iter.func.id == "range"
                     and 1 <= len(stmt.iter.args) <= 3):
                 raise self._err(stmt, offset, "ui code supports for over range(...)")
@@ -3691,7 +3641,7 @@ class JsGen:
                 start, end, step = args[0], args[1], "1"
             else:
                 step_node = stmt.iter.args[2]
-                if not (isinstance(step_node, ast.Constant)
+                if not (isinstance(step_node, ir.Constant)
                         and isinstance(step_node.value, int)
                         and step_node.value > 0):
                     raise self._err(stmt, offset, "range step must be a positive int literal")
@@ -3711,7 +3661,7 @@ class JsGen:
                 v[1] = n in before
             lines.append("} }")
             return lines
-        if isinstance(stmt, ast.Assert):
+        if isinstance(stmt, ir.Assert):
             cond, t = self._gen_expr_t(stmt.test, locals_, offset)
             if t != "bool":
                 raise self._err(stmt, offset, "assert needs a bool condition")
@@ -3721,14 +3671,14 @@ class JsGen:
                 extra = f' + ": " + {self._format(mc, mt)}'
             msg = f"assertion failed (line {stmt.lineno + offset})"
             return [f"if (!({cond})) {{ throw new Error({json.dumps(msg)}{extra}); }}"]
-        if isinstance(stmt, (ast.Break, ast.Continue)):
+        if isinstance(stmt, (ir.Break, ir.Continue)):
             if self.loop_depth == 0:
-                kw = "break" if isinstance(stmt, ast.Break) else "continue"
+                kw = "break" if isinstance(stmt, ir.Break) else "continue"
                 raise self._err(stmt, offset, f'"{kw}" outside a loop')
-            return ["break;" if isinstance(stmt, ast.Break) else "continue;"]
-        if isinstance(stmt, ast.Pass):
+            return ["break;" if isinstance(stmt, ir.Break) else "continue;"]
+        if isinstance(stmt, ir.Pass):
             return []
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        if isinstance(stmt, ir.Expr) and isinstance(stmt.value, ir.Call):
             return [self._gen_expr_t(stmt.value, locals_, offset)[0] + ";"]
         raise self._err(stmt, offset,
                         f"unsupported in ui actions/functions in v0.1: {_friendly(stmt)}")
@@ -3754,7 +3704,7 @@ class JsGen:
 
     def _gen_expr_t(self, node, locals_, offset):
         line = getattr(node, "lineno", 1) + offset
-        if isinstance(node, ast.Constant):
+        if isinstance(node, ir.Constant):
             v = node.value
             if isinstance(v, bool):
                 return ("true" if v else "false"), "bool"
@@ -3767,7 +3717,7 @@ class JsGen:
             if isinstance(v, str):
                 return json.dumps(v, ensure_ascii=False), "str"
             raise self._err(node, offset, f"unsupported literal in ui code: {v!r}")
-        if isinstance(node, ast.Name):
+        if isinstance(node, ir.Name):
             if node.id in self.states:
                 return f"state.{node.id}", self.state_types[node.id]
             if node.id in locals_:
@@ -3778,30 +3728,30 @@ class JsGen:
                 return node.id, locals_[node.id][0]
             raise self._err(node, offset, f'undefined name "{node.id}" in ui code '
                                           f'(declare it with state, or assign it first)')
-        if isinstance(node, ast.BinOp):
+        if isinstance(node, ir.BinOp):
             lc, lt = self._gen_expr_t(node.left, locals_, offset)
             rc, rt = self._gen_expr_t(node.right, locals_, offset)
             self._no_void(node, offset, lt); self._no_void(node, offset, rt)
-            if isinstance(node.op, ast.Add) and lt == "str" and rt == "str":
+            if isinstance(node.op, ir.Add) and lt == "str" and rt == "str":
                 return f"({lc} + {rc})", "str"
             if lt == "bool" or rt == "bool" or lt not in ("int", "float") or rt not in ("int", "float"):
                 raise self._err(node, offset, f"arithmetic needs numbers, got {lt} and {rt}")
-            if isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)):
+            if isinstance(node.op, (ir.BitAnd, ir.BitOr, ir.BitXor, ir.LShift, ir.RShift)):
                 if lt != "int" or rt != "int":
                     raise self._err(node, offset, "bitwise/shift operators need int")
-                sym = {ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^",
-                       ast.LShift: "<<", ast.RShift: ">>"}[type(node.op)]
+                sym = {ir.BitAnd: "&", ir.BitOr: "|", ir.BitXor: "^",
+                       ir.LShift: "<<", ir.RShift: ">>"}[type(node.op)]
                 return f'__onyxBit("{sym}", {lc}, {rc}, {line})', "int"
-            if isinstance(node.op, ast.Div):
+            if isinstance(node.op, ir.Div):
                 return f"__onyxDiv({lc}, {rc}, {line})", "float"
             result_t = "float" if "float" in (lt, rt) else "int"
-            if isinstance(node.op, ast.FloorDiv):
+            if isinstance(node.op, ir.FloorDiv):
                 code = f"__onyxFloorDiv({lc}, {rc}, {line})"
-            elif isinstance(node.op, ast.Mod):
+            elif isinstance(node.op, ir.Mod):
                 code = f"__onyxMod({lc}, {rc}, {line})"
-            elif isinstance(node.op, ast.Pow):
+            elif isinstance(node.op, ir.Pow):
                 if lt == "int" and rt == "int" and not (
-                        isinstance(node.right, ast.Constant)
+                        isinstance(node.right, ir.Constant)
                         and isinstance(node.right.value, int)
                         and node.right.value >= 0):
                     raise self._err(node, offset, "int ** int needs a "
@@ -3809,39 +3759,39 @@ class JsGen:
                                     "use float(base) ** exp")
                 code = f"__onyxPow({lc}, {rc}, {line})"
             else:
-                sym = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*"}.get(type(node.op))
+                sym = {ir.Add: "+", ir.Sub: "-", ir.Mult: "*"}.get(type(node.op))
                 if sym is None:
                     raise self._err(node, offset, "unsupported operator in ui code")
                 code = f"({lc} {sym} {rc})"
             if result_t == "int":
                 code = f"__onyxCheckInt({code}, {line})"
             return code, result_t
-        if isinstance(node, ast.UnaryOp):
+        if isinstance(node, ir.UnaryOp):
             code, t = self._gen_expr_t(node.operand, locals_, offset)
-            if isinstance(node.op, ast.Not):
+            if isinstance(node.op, ir.Not):
                 if t != "bool":
                     raise self._err(node, offset, "not needs a bool operand")
                 return f"(!({code}))", "bool"
             if t not in ("int", "float"):
                 raise self._err(node, offset, "unary +/- needs a number")
-            if isinstance(node.op, ast.USub):
+            if isinstance(node.op, ir.USub):
                 out = f"(-({code}))"
                 return (f"__onyxCheckInt({out}, {line})" if t == "int" else out), t
-            if isinstance(node.op, ast.UAdd):
+            if isinstance(node.op, ir.UAdd):
                 return f"({code})", t
-            if isinstance(node.op, ast.Invert) and t == "int":
+            if isinstance(node.op, ir.Invert) and t == "int":
                 return f"__onyxCheckInt(Number(~BigInt({code})), {line})", "int"
             raise self._err(node, offset, "unsupported unary operator in ui code")
-        if isinstance(node, ast.BoolOp):
+        if isinstance(node, ir.BoolOp):
             parts = []
             for v in node.values:
                 code, t = self._gen_expr_t(v, locals_, offset)
                 if t != "bool":
                     raise self._err(node, offset, "and/or need bool operands")
                 parts.append(f"({code})")
-            joiner = " && " if isinstance(node.op, ast.And) else " || "
+            joiner = " && " if isinstance(node.op, ir.And) else " || "
             return "(" + joiner.join(parts) + ")", "bool"
-        if isinstance(node, ast.Compare):
+        if isinstance(node, ir.Compare):
             if len(node.ops) != 1:
                 raise self._err(node, offset, "chained comparisons are not supported in ui code")
             lc, lt = self._gen_expr_t(node.left, locals_, offset)
@@ -3850,14 +3800,14 @@ class JsGen:
             numeric = lt in ("int", "float") and rt in ("int", "float")
             if not (numeric or lt == rt):
                 raise self._err(node, offset, f"cannot compare {lt} with {rt}")
-            sym = {ast.Eq: "===", ast.NotEq: "!==", ast.Lt: "<", ast.LtE: "<=",
-                   ast.Gt: ">", ast.GtE: ">="}.get(type(node.ops[0]))
+            sym = {ir.Eq: "===", ir.NotEq: "!==", ir.Lt: "<", ir.LtE: "<=",
+                   ir.Gt: ">", ir.GtE: ">="}.get(type(node.ops[0]))
             if sym is None:
                 raise self._err(node, offset, "unsupported comparison in ui code")
             if lt == "str" and rt == "str":
                 return f"(__onyxStrCmp({lc}, {rc}) {sym} 0)", "bool"
             return f"({lc} {sym} {rc})", "bool"
-        if isinstance(node, ast.IfExp):
+        if isinstance(node, ir.IfExp):
             cond, ct = self._gen_expr_t(node.test, locals_, offset)
             if ct != "bool":
                 raise self._err(node, offset, "a conditional expression needs a bool condition")
@@ -3866,12 +3816,12 @@ class JsGen:
             if at != bt:
                 raise self._err(node, offset, f"conditional branches have different types: {at} and {bt}")
             return f"({cond} ? {ac} : {bc})", at
-        if isinstance(node, ast.JoinedStr):
+        if isinstance(node, ir.JoinedStr):
             parts = []
             for part in node.values:
-                if isinstance(part, ast.Constant):
+                if isinstance(part, ir.Constant):
                     parts.append(json.dumps(str(part.value), ensure_ascii=False))
-                elif isinstance(part, ast.FormattedValue):
+                elif isinstance(part, ir.FormattedValue):
                     if part.format_spec is not None or part.conversion != -1:
                         raise self._err(node, offset, "f-string format specs are not supported in v0.1")
                     code, t = self._gen_expr_t(part.value, locals_, offset)
@@ -3880,7 +3830,7 @@ class JsGen:
                 else:
                     raise self._err(node, offset, "unsupported f-string part in ui code")
             return "(" + " + ".join(parts or ['""']) + ")", "str"
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+        if isinstance(node, ir.Call) and isinstance(node.func, ir.Name) and not node.keywords:
             name = node.func.id
             if name in self.c.functions:
                 sig = self.c.functions[name]
@@ -3956,7 +3906,7 @@ def generate_ui_html(compiler):
     counters = {"text": 0, "button": 0}
 
     def is_dynamic(expr):
-        return not (isinstance(expr, ast.Constant) and isinstance(expr.value, str))
+        return not (isinstance(expr, ir.Constant) and isinstance(expr.value, str))
 
     def render_element(el):
         kind, props = el["kind"], el["props"]

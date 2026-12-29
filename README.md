@@ -89,6 +89,8 @@ print(f"balance = {balance}")
 python3 tests/test_onyx.py        # اختبارات آلية للمترجم نفسه
 python3 tests/test_differential.py # مقارنة مع CPython (إنجاز 0)
 python3 tests/test_ui_js.py       # تنفيذ JavaScript الواجهة في Node
+python3 tests/test_frontend.py    # frontend خاص: مكافأة شجرة + fuzz مصغر
+python3 tools/fuzz_frontend.py    # بوابة fuzz: 100 ألف مدخل مشوّه
 python3 benchmarks/bench.py       # بنشمارك عادل -> BENCHMARK.md
 ```
 
@@ -101,10 +103,13 @@ overflow) وRust يدوي وC++ ‏`-O3`، تسع تشغيلات وmedian وأر
 - `logo.png` — شعار الصقر الفضي
 - `LICENSE` — رخصة MIT
 - `onyx.py` — المترجم الداخلي (bootstrap) اللي `onx` بيندهه
+- `frontend.py` — lexer/parser/IR خاص بلا Python `ast` (إنجاز 1)
+- `GRAMMAR.md` — مرجع نحو اللغة
 - `examples/` — hello، fib، contracts، lists، counter (واجهة)
 - `tests/` — اختبارات المترجم والمقارنة وJavaScript الواجهة
 - `benchmarks/bench.py` — البنشمارك
 - `PLAN.md` — خطة الإنجازات الحاكمة والقرارات الستة وتدقيق v0.1
 - `tools/differential.py` — مقارنة تفاضلية مع CPython (إنجاز 0)
+- `tools/fuzz_frontend.py` — fuzz الـfrontend (إنجاز 1)
 - `SPEC.md` — المواصفة والمقايضات وNOT YET
 - `BENCHMARK.md` — القياس بأرقامه الخام وقبل/بعد
