@@ -442,3 +442,7 @@ location/top وNFKC)، آخر دفعة 9e148cda وCI ويندوز سيرفر أ�
 
 المراجعة 24 وجدت length آخر accessor متصفح وجمع upper مرفوضًا.
 حُجز length وأُصلح استنتاج نوع طرق النص؛ مراجعة 25 وCI.
+
+المراجعة 25 وجدت ترتيب in نصي، int() على str_ref، اسم action
+²، أسماء LegacyUnforgeable أخرى، shift JS ضخم. أُصلحت كلها؛
+مراجعة 26 وCI.

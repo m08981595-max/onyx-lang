@@ -1663,8 +1663,8 @@ class Ctx:
                 return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
                         f"{neg}__onyx_r.contains(&__onyx_l) }})"), "bool"
             if rt in ("str", "str_ref") and lt in ("str", "str_ref"):
-                needle = lc if lt == "str_ref" else f"&*({lc})"
-                return f"({neg}({rc}).contains({needle}))", "bool"
+                return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
+                        f"{neg}__onyx_r.contains(&*__onyx_l) }})"), "bool"
             raise err(node, "in works on a list or a string in v0.1")
         if isinstance(op, (ast.Is, ast.IsNot)):
             raise err(node, "is/is not are not supported; use == / !=")
@@ -1897,7 +1897,7 @@ class Ctx:
             if t == "bool":
                 return f"(if {code} {{ 1i64 }} else {{ 0i64 }})", "int"
             if t in ("str", "str_ref"):
-                return f"__onyx_parse_int(({code}).as_str(), {node.lineno})", "int"
+                return f"__onyx_parse_int(&({code}), {node.lineno})", "int"
             raise err(node, f"cannot convert {t} to int")
         if name == "float":
             if t == "float":
@@ -1905,7 +1905,7 @@ class Ctx:
             if t == "int":
                 return f"({code} as f64)", "float"
             if t in ("str", "str_ref"):
-                return f"__onyx_parse_float(({code}).as_str(), {node.lineno})", "float"
+                return f"__onyx_parse_float(&({code}), {node.lineno})", "float"
             raise err(node, f"cannot convert {t} to float")
         if name == "str":
             if t in SCALARS:
@@ -3086,7 +3086,7 @@ def _parse_ui_block(name, block, first_line):
             spec.setdefault("state_lines", {})[var] = line
             i += 1
         elif keyword == "action":
-            m = re.match(r"^action\s+([A-Za-z_]\w*)\s*:\s*$", text)
+            m = re.match(r"^action\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$", text)
             if not m:
                 raise OnyxError("action syntax is:  action increment:", line)
             action_name = m.group(1)
@@ -3290,8 +3290,8 @@ function __onyxBit(op, a, b, line) {
   if (op === "&") v = x & y;
   else if (op === "|") v = x | y;
   else if (op === "^") v = x ^ y;
-  else if (op === "<<") { if (b < 0) __onyxFail("negative shift count (line " + line + ")"); v = x << y; }
-  else { if (b < 0) __onyxFail("negative shift count (line " + line + ")"); v = x >> y; }
+  else if (op === "<<") { if (b < 0) __onyxFail("negative shift count (line " + line + ")"); if (b > 10000) __onyxFail("integer overflow beyond exact JS range (line " + line + ")"); v = x << y; }
+  else { if (b < 0) __onyxFail("negative shift count (line " + line + ")"); v = b > 10000 ? (x < 0n ? -1n : 0n) : x >> y; }
   return __onyxCheckInt(Number(v), line);
 }
 function __onyxStrCmp(a, b) {
@@ -3447,7 +3447,9 @@ class JsGen:
                     "parseInt", "parseFloat", "NaN", "Infinity", "undefined",
                     "Array", "Boolean", "Symbol", "Promise", "JSON", "Reflect",
                     "Proxy", "globalThis", "window", "alert", "console",
-                    "document", "state", "render")):
+                    "document", "state", "render", "name", "status",
+                    "customElements", "locationbar", "menubar", "personalbar",
+                    "scrollbars", "statusbar", "toolbar", "frameElement")):
                 raise OnyxError(f'"{name}" is a reserved name in ONYX',
                                 compiler.functions[name].node.lineno)
             sig = compiler.functions[name]
