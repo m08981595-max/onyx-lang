@@ -42,12 +42,17 @@ RESERVED_NAMES = BUILTINS | {"result", "requires", "ensures", "test",
     "Math", "String", "Number", "BigInt", "Error", "Object", "parseInt",
     "parseFloat", "NaN", "Infinity", "undefined", "Array", "Boolean",
     "Symbol", "Promise", "JSON", "Reflect", "Proxy", "alert",
-    "Some", "Ok", "Err", "None", "Option", "Result", "Vec", "String_"}
+    "Some", "Ok", "Err", "None", "Option", "Result", "Vec", "String_",
+    "location", "top", "self", "parent", "frames", "opener", "closed",
+    "history", "navigator", "screen", "innerWidth", "innerHeight"}
 
 
 def _is_reserved(name):
-    low = name.lower()
-    return (name in RESERVED_NAMES or low.startswith("_onyx")
+    import unicodedata
+    norm = unicodedata.normalize("NFKC", name)
+    low = norm.lower()
+    return (name in RESERVED_NAMES or norm in RESERVED_NAMES
+            or low.startswith("_onyx")
             or low.startswith("__onyx") or low.startswith("__action"))
 RUST_TYPES = {
     "int": "i64", "float": "f64", "bool": "bool", "str": "String",
