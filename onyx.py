@@ -24,7 +24,18 @@ import tempfile
 
 VERSION = "0.1.0"
 BUILTINS = {"print", "len", "abs", "min", "max", "int", "float", "str", "bool", "range"}
-RESERVED_NAMES = BUILTINS | {"result", "requires", "ensures", "test"}
+RESERVED_NAMES = BUILTINS | {"result", "requires", "ensures", "test",
+    # Rust keywords / generated-code names: rejected explicitly instead of
+    # letting rustc reject generated code.
+    "match", "type", "ref", "move", "box", "loop", "fn", "let", "mut",
+    "crate", "where", "impl", "trait", "struct", "enum", "const", "static",
+    "dyn", "pub", "self", "super", "macro", "override", "priv", "typeof",
+    "unsized", "virtual", "async", "await", "abstract", "become", "do",
+    "final", "gen", "try", "unsafe", "use", "mod", "in", "for", "while",
+    "if", "else", "return", "break", "continue", "as", "extern", "true",
+    "false", "render", "new", "delete", "function", "var", "class",
+    "extends", "instanceof", "void", "yield", "this", "default", "switch",
+    "case", "throw", "catch", "finally", "debugger", "export", "import"}
 RUST_TYPES = {
     "int": "i64", "float": "f64", "bool": "bool", "str": "String",
     "str_ref": "&str", "list_int": "Vec<i64>", "list_float": "Vec<f64>",
@@ -57,7 +68,8 @@ def rust_str_literal(s):
             out.append("\\r")
         elif ch == "\t":
             out.append("\\t")
-        elif ord(ch) < 0x20:
+        elif ord(ch) < 0x20 or 0x202a <= ord(ch) <= 0x202e \
+                or 0x2066 <= ord(ch) <= 0x2069:
             out.append("\\u{%x}" % ord(ch))
         else:
             out.append(ch)
@@ -95,7 +107,17 @@ def preprocess(source):
     lines = source.split("\n")
     tests = []
     out = []
+    in_triple = None
     for idx, raw in enumerate(lines, start=1):
+        if in_triple is not None:
+            out.append(raw)
+            if in_triple in raw:
+                in_triple = None
+            continue
+        for q in (chr(34)*3, chr(39)*3):
+            if raw.count(q) % 2 == 1:
+                in_triple = q
+                break
         stripped = raw.strip()
         m = TEST_HEADER.match(stripped)
         if m:
@@ -360,8 +382,8 @@ class Compiler:
                 if stmt.name.startswith("__onyx_test_"):
                     self.test_nodes[stmt.name] = stmt
                     continue
-                if stmt.name in BUILTINS:
-                    raise err(stmt, f'"{stmt.name}" is a built-in and cannot be redefined')
+                if stmt.name in RESERVED_NAMES or stmt.name.startswith("__onyx_"):
+                    raise err(stmt, f'"{stmt.name}" is a reserved name in ONYX')
                 if stmt.name in self.functions:
                     raise err(stmt, f'duplicate function "{stmt.name}"')
                 if stmt.decorator_list:
@@ -705,7 +727,7 @@ class Compiler:
             # starting from unknown would poison self-referential
             # assignments like `i += 1` forever.
             signs.setdefault(name, frozenset())
-        for _ in range(12):
+        for _ in range(len(assignments) + 2):
             new = dict(initial)
             for name, rhs in assignments:
                 if rhs is None:
@@ -795,6 +817,7 @@ class Compiler:
         raise err(stmt, "a contract takes exactly one condition")
 
     def _gen_function(self, sig):
+        self.in_function = True
         contracts, body = self._split_contracts(sig.node.body, sig.name)
         initial_signs = {}
         for kind, stmt in contracts:
@@ -1029,7 +1052,7 @@ class Ctx:
                         f"(see SPEC.md for the supported subset)")
 
     def _declare_check(self, node, name):
-        if name in RESERVED_NAMES:
+        if name in RESERVED_NAMES or name.startswith("__onyx_"):
             raise err(node, f'"{name}" is a reserved name in ONYX')
         if name in self.c.functions:
             raise err(node, f'"{name}" is already a function name')
@@ -1047,6 +1070,9 @@ class Ctx:
         name = stmt.targets[0].id
         self._declare_check(stmt, name)
         existing = self.env.get(name)
+        if existing is not None and len(existing) > 3 and existing[3] == "loop":
+            raise err(stmt, f'loop variable "{name}" cannot be reassigned; '
+                            f'use a new variable')
         if existing is not None and len(existing) > 3 and existing[3] == "param_mut":
             raise err(stmt, f'parameter "{name}" is mut and cannot be '
                             f'reassigned; append to it or use a new variable '
@@ -1108,9 +1134,9 @@ class Ctx:
             raise err(stmt, "only +=, -=, ... on a plain variable is supported in v0.1")
         name = stmt.target.id
         entry = self.check_visible(stmt, name, depth)
-        if len(entry) > 3 and entry[3] == "param_mut":
-            raise err(stmt, f'parameter "{name}" is mut and cannot be '
-                            f'reassigned; append to it or use a new variable')
+        if len(entry) > 3 and entry[3] in ("param_mut", "loop"):
+            raise err(stmt, f'"{name}" cannot be reassigned here; '
+                            f'use a new variable')
         if len(entry) > 4 and not entry[4]:
             raise err(stmt, f'variable "{name}" may be used before it is '
                             f'assigned; assign it on every path first')
@@ -1213,7 +1239,7 @@ class Ctx:
                 # bind a &str view under the loop variable name
                 lines = [f"{pad}{header}",
                          f"{pad}    let {var}: &str = {var}.as_str();"]
-                self.env[var] = [var_type, depth + 1, var]
+                self.env[var] = [var_type, depth + 1, var, "loop"]
                 before = self._assigned_snapshot()
                 self.loop_depth += 1
                 for s in stmt.body:
@@ -1226,7 +1252,7 @@ class Ctx:
             header = f"for {var} in ({code}).iter() {{"
             var_type = elem
             lines = [f"{pad}{header}", f"{pad}    let {var}: {RUST_TYPES[elem]} = *{var};"]
-            self.env[var] = [var_type, depth + 1, var]
+            self.env[var] = [var_type, depth + 1, var, "loop"]
             if isinstance(stmt.iter, ast.Name):
                 self.iterating.append(stmt.iter.id)
             before = self._assigned_snapshot()
@@ -1241,7 +1267,7 @@ class Ctx:
             self._restore_loop_var(var, previous, var_type, depth)
             return lines
         lines = [f"{pad}{header}"]
-        self.env[var] = [var_type, depth + 1, var]
+        self.env[var] = [var_type, depth + 1, var, "loop"]
         before = self._assigned_snapshot()
         self.loop_depth += 1
         for s in stmt.body:
@@ -1256,7 +1282,7 @@ class Ctx:
         if previous is not None:
             self.env[var] = previous
         else:
-            self.env[var] = [var_type, depth + 1, var]  # not visible after loop
+            self.env[var] = [var_type, depth + 1, var, "loop"]  # not visible after loop
 
     def _range_header(self, stmt, var, depth):
         call = stmt.iter
@@ -1371,6 +1397,8 @@ class Ctx:
         """
         a = self.c.sign_of(node.left, self.var_signs)
         b = self.c.sign_of(node.right, self.var_signs)
+        if not a or not b:
+            return False
         if a <= SIGN_NONNEG and b == SIGN_POS:
             return True
         if a == SIGN_ZERO and "zero" not in b:
@@ -1407,6 +1435,8 @@ class Ctx:
             sym = {ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^"}[type(op)]
             return f"({lc} {sym} {rc})", "int"
         if isinstance(op, ast.Div):
+            if lt == "int" and rt == "int":
+                return f"__onyx_int_div({lc}, {rc}, {node.lineno})", "float"
             return (f"__onyx_fdiv({self.coerce(node, lc, lt, 'float', allow_int_float=True)}, "
                     f"{self.coerce(node, rc, rt, 'float', allow_int_float=True)}, {node.lineno})"), "float"
         if lt == "float" or rt == "float":
@@ -2069,6 +2099,41 @@ fn __onyx_fpow(a: f64, b: f64, line: i64) -> f64 {
     v
 }
 
+fn __onyx_int_div(a: i64, b: i64, line: i64) -> f64 {
+    // Correctly-rounded int/int like CPython (no double rounding).
+    if b == 0 {
+        __onyx_fail_line("division by zero", line);
+    }
+    if a == 0 {
+        return 0.0f64.copysign((a as f64) / (b as f64));
+    }
+    let sign = if (a < 0) != (b < 0) { -1.0 } else { 1.0 };
+    let (mut ma, mut ea) = ((a as i128).unsigned_abs(), 0i32);
+    while ma >= (1u128 << 53) { ma = (ma + 1) >> 1; ea += 1; }
+    while ma < (1u128 << 52) { ma <<= 1; ea -= 1; }
+    let (mut mb, mut eb) = ((b as i128).unsigned_abs(), 0i32);
+    while mb >= (1u128 << 53) { mb = (mb + 1) >> 1; eb += 1; }
+    while mb < (1u128 << 52) { mb <<= 1; eb -= 1; }
+    // quotient mantissa with 2 extra bits + remainder for rounding
+    let scaled = ma << 55;
+    let mut q = scaled / mb;
+    let rem = scaled % mb;
+    let mut exp = ea - eb - 55;
+    // round q to 53 bits, ties to even, using dropped bits + remainder
+    let dropped = q & 0b11;
+    q >>= 2;
+    exp += 2;
+    let round_up = dropped > 0b10
+        || (dropped == 0b10 && (rem > 0 || q % 2 == 1));
+    if round_up {
+        q += 1;
+        if q >= (1u128 << 53) {
+            q >>= 1;
+            exp += 1;
+        }
+    }
+    sign * (q as f64) * (2f64).powi(exp)
+}
 fn __onyx_fdiv(a: f64, b: f64, line: i64) -> f64 {
     if b == 0.0 {
         __onyx_fail_line("division by zero", line);
@@ -2163,22 +2228,60 @@ fn __onyx_fmin(a: f64, b: f64) -> f64 {
 fn __onyx_fmax(a: f64, b: f64) -> f64 {
     if b > a { b } else { a }
 }
+fn __onyx_normalize_digits(s: &str) -> String {
+    s.chars().map(|c| {
+        let cp = c as u32;
+        for base in [0x660u32, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6,
+                     0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xe50, 0xed0,
+                     0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946,
+                     0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40,
+                     0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
+                     0xaa50, 0xabf0, 0xff10] {
+            if (base..base + 10).contains(&cp) {
+                return char::from_digit(cp - base, 10).unwrap();
+            }
+        }
+        c
+    }).collect()
+}
+fn __onyx_valid_underscores(s: &str) -> bool {
+    // Python: underscores only between digits.
+    let chars: Vec<char> = s.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if *c == '_' {
+            let prev_ok = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_ok = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
+            if !prev_ok || !next_ok {
+                return false;
+            }
+        }
+    }
+    true
+}
 fn __onyx_parse_int(s: &str, line: i64) -> i64 {
-    let cleaned: String = s.trim().chars().filter(|c| *c != '_')
-        .map(|c| match c {
-            '\\u{660}'..='\\u{669}' => char::from_digit(c as u32 - 0x660, 10).unwrap(),
-            '\\u{6f0}'..='\\u{6f9}' => char::from_digit(c as u32 - 0x6f0, 10).unwrap(),
-            '\\u{ff10}'..='\\u{ff19}' => char::from_digit(c as u32 - 0xff10, 10).unwrap(),
-            _ => c,
-        }).collect();
-    match cleaned.parse::<i64>() {
+    let cleaned = __onyx_normalize_digits(s.trim());
+    if !__onyx_valid_underscores(&cleaned) {
+        __onyx_fail_line("invalid integer literal in int(...) conversion", line);
+    }
+    let digits = cleaned.strip_prefix(['+', '-']).unwrap_or(&cleaned);
+    let valid = !digits.is_empty()
+        && digits.split('_').all(|part| !part.is_empty()
+            && part.chars().all(|c| c.is_ascii_digit()));
+    if !valid {
+        __onyx_fail_line("invalid integer literal in int(...) conversion", line);
+    }
+    match cleaned.replace('_', "").parse::<i64>() {
         Ok(v) => v,
         Err(_) => __onyx_fail_line("invalid integer literal in int(...) conversion", line),
     }
 }
 
 fn __onyx_parse_float(s: &str, line: i64) -> f64 {
-    let cleaned: String = s.trim().chars().filter(|c| *c != '_').collect();
+    let raw = __onyx_normalize_digits(s.trim());
+    if !__onyx_valid_underscores(&raw) {
+        __onyx_fail_line("invalid float literal in float(...) conversion", line);
+    }
+    let cleaned: String = raw.chars().filter(|c| *c != '_').collect();
     let lowered = cleaned.to_lowercase();
     let normalized = match lowered.as_str() {
         "inf" | "+inf" | "infinity" | "+infinity" => "inf",
@@ -2572,13 +2675,31 @@ function __onyxStrCmp(a, b) {
 function __onyxFMin(a, b) { return b < a ? b : a; }
 function __onyxFMax(a, b) { return b > a ? b : a; }
 function __onyxMod(a, b, line) { return __onyxFDivMod(a, b, line)[1]; }
+function __onyxNormDigits(s) {
+  return String(s).replace(/[\u0660-\u0669\u06f0-\u06f9\u0966-\u096f\u09e6-\u09ef\uff10-\uff19]/g,
+    function (c) { return String(c.codePointAt(0) % 16 > 9 ? c.codePointAt(0) - 0x660 : c.codePointAt(0) % 16); });
+}
+function __onyxValidUnderscores(s) {
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "_") {
+      const prev = i > 0 && /\d/.test(s[i - 1]);
+      const next = i + 1 < s.length && /\d/.test(s[i + 1]);
+      if (!prev || !next) return false;
+    }
+  }
+  return true;
+}
 function __onyxParseInt(s, line) {
-  const t = String(s).trim().replace(/_/g, "");
+  const raw = __onyxNormDigits(String(s).trim());
+  if (!__onyxValidUnderscores(raw)) __onyxFail("invalid int literal (line " + line + ")");
+  const t = raw.replace(/_/g, "");
   if (!/^[+-]?\d+$/.test(t)) __onyxFail("invalid int literal (line " + line + ")");
   const v = Number(t); return __onyxCheckInt(v, line);
 }
 function __onyxParseFloat(s, line) {
-  const t = String(s).trim().replace(/_/g, "");
+  const raw = __onyxNormDigits(String(s).trim());
+  if (!__onyxValidUnderscores(raw)) __onyxFail("invalid float literal (line " + line + ")");
+  const t = raw.replace(/_/g, "");
   const low = t.toLowerCase();
   if (low === "inf" || low === "+inf" || low === "infinity" || low === "+infinity") return Infinity;
   if (low === "-inf" || low === "-infinity") return -Infinity;
@@ -2625,6 +2746,12 @@ class JsGen:
 
         for action in self.ui["actions"].values():
             visit_stmts(action["stmts"])
+        def visit_elements(elements):
+            for el in elements:
+                if "expr" in el:
+                    visit_stmts([ast.Expr(value=el["expr"])])
+                visit_elements(el.get("children", []))
+        visit_elements(self.ui["elements"])
         for name in self.reachable:
             sig = compiler.functions[name]
             for pname, ptype, is_mut in sig.params:
@@ -2644,6 +2771,7 @@ class JsGen:
         for name in self.reachable:
             parts.append(self._gen_function(self.c.functions[name]))
         for action_name, action in self.ui["actions"].items():
+            self.in_function = False
             lines = self._gen_stmts(action["stmts"], {}, [], action["line_offset"], "void")
             body = "\n".join("  " + ln for ln in lines)
             parts.append(f"function __action_{action_name}() {{\n{body}\n}}")
@@ -2651,6 +2779,10 @@ class JsGen:
 
     def _gen_function(self, sig):
         contracts, body = self.c._split_contracts(sig.node.body, sig.name)
+        for pname, _t, _m in sig.params:
+            if pname in self.states:
+                raise OnyxError(f'parameter "{pname}" shadows a ui state; '
+                                f'use a different name', sig.node.lineno)
         locals_ = {name: [t, True] for name, t, _m in sig.params}
         lines, ensures = [], []
         for kind, stmt in contracts:
@@ -2700,25 +2832,33 @@ class JsGen:
             if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
                 raise self._err(stmt, offset, "only simple assignment is supported in ui actions/functions")
             name = stmt.targets[0].id
+            if name in locals_ and len(locals_[name]) > 2 and locals_[name][2] == "loop":
+                raise self._err(stmt, offset, f'loop variable "{name}" cannot '
+                                f'be reassigned; use a new variable')
             code, t = self._gen_expr_t(stmt.value, locals_, offset)
             if t == "void" or t.startswith("list_"):
                 raise self._err(stmt, offset, f"cannot assign a {t} in ui code")
-            if name in self.states:
+            if name in self.states and name not in locals_:
                 self._check_assign_type(stmt, offset, name, self.state_types[name], t)
                 return [f"state.{name} = {code};"]
             if name in locals_:
                 self._check_assign_type(stmt, offset, name, locals_[name][0], t)
                 locals_[name] = [t, True]
                 return [f"{name} = {code};"]
+            if getattr(self, "in_function", False) and name in self.states:
+                raise self._err(stmt, offset, f'local "{name}" shadows a ui '
+                                f'state; use a different name')
             locals_[name] = [t, True]
             return [f"let {name} = {code};"]
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
             declared = self.c._annotation(stmt.annotation, stmt)
             if stmt.value is None:
-                if name not in locals_:
-                    locals_[name] = [declared, False]
-                return [f"let {name};"] if name not in self.states else []
+                if name in locals_:
+                    raise self._err(stmt, offset, f'variable "{name}" is '
+                                    f'already declared')
+                locals_[name] = [declared, False]
+                return [f"let {name};"]
             code, t = self._gen_expr_t(stmt.value, locals_, offset)
             self._check_assign_type(stmt, offset, name, declared, t)
             if name in self.states:
@@ -2730,7 +2870,10 @@ class JsGen:
             return [f"let {name} = {code};"]
         if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
-            if name in self.states:
+            if name in locals_ and len(locals_[name]) > 2 and locals_[name][2] == "loop":
+                raise self._err(stmt, offset, f'loop variable "{name}" cannot '
+                                f'be reassigned; use a new variable')
+            if name in self.states and name not in locals_:
                 expected = self.state_types[name]
             elif name in locals_:
                 expected = locals_[name][0]
@@ -2764,6 +2907,7 @@ class JsGen:
                 raise self._err(stmt, offset, "a condition must be bool in ui code")
             kw = "if" if isinstance(stmt, ast.If) else "while"
             before = {n for n, v in locals_.items() if v[1]}
+            before_keys = set(locals_)
             lines = [f"{kw} ({cond}) {{"]
             if isinstance(stmt, ast.While):
                 self.loop_depth += 1
@@ -2781,6 +2925,9 @@ class JsGen:
                     v[1] = n in (after_body & after_else)
             if isinstance(stmt, ast.While) and stmt.orelse:
                 raise self._err(stmt, offset, "while/else is not supported in ui code")
+            for n in list(locals_):
+                if n not in before_keys:
+                    del locals_[n]
             lines.append("}")
             return lines
         if isinstance(stmt, ast.For):
@@ -2812,15 +2959,18 @@ class JsGen:
                     raise self._err(stmt, offset, "range step must be a positive int literal")
                 start, end, step = args[0], args[1], str(step_node.value)
             env = {n: list(v) for n, v in locals_.items()}
-            env[var] = ["int", True]
+            env[var] = ["int", True, "loop"]
             before = {n for n, v in locals_.items() if v[1]}
-            lines = [f"for (let {var} = {start}; {var} < {end}; {var} += {step}) {{"]
+            self.range_counter = getattr(self, "range_counter", 0) + 1
+            end_name = f"__onyx_end_{self.range_counter}"
+            lines = [f"{{ const {end_name} = {end};",
+                     f"for (let {var} = {start}; {var} < {end_name}; {var} += {step}) {{"]
             self.loop_depth += 1
             lines += ["  " + ln for ln in self._gen_stmts(stmt.body, env, ensures, offset, ret_type)]
             self.loop_depth -= 1
             for n, v in locals_.items():
                 v[1] = n in before
-            lines.append("}")
+            lines.append("} }")
             return lines
         if isinstance(stmt, ast.Assert):
             cond, t = self._gen_expr_t(stmt.test, locals_, offset)

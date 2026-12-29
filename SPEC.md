@@ -310,3 +310,5 @@ MIT، مترجم self-hosting، LLVM native + WebAssembly. **إحنا ما
 - الواجهة توليد ويب انتقالي، لا محرك أصلي، ولا مراجعة بصرية
   في متصفح حقيقي بعد.
 - إثبات Windows: GitHub Actions على `windows-latest` (Windows Server) فقط عند تشغيله وتوثيقه في PLAN.md؛ لا Windows 11 ولا جهاز شخصي.
+
+- اتفاقية دخول معلنة: `def main()` يُستدعى تلقائيًا عند التشغيل (انحراف مقصود عن CPython، موثق هنا).

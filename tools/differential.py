@@ -241,6 +241,13 @@ CASES += [
     ("return_in_while_true", "def f(n: int) -> int:\n    while True:\n        return n\nprint(f(3))\n"),
     ("reject_duplicate_mut_param", "def f(mut xs: list[int], xs: list[int]) -> int:\n    return len(xs)\nprint(1)\n"),
     ("string_loop_vars_compare", "xs = ['a', 'Z']\nfor a in xs:\n    for b in xs:\n        print(a < b)\n"),
+    ("reject_parse_underscore", "print(int(\"1__2\"))\n"),
+    ("parse_unicode_digits", "print(int(\"१२३\"))\nprint(float(\"١.٥\"))\n"),
+    ("multiline_string_untouched", "s = \"\"\"line\nrequires x > 0\n\"\"\"\nprint(len(s))\n"),
+    ("reject_loop_var_reassign", "for i in range(3):\n    i = 99\n    print(i)\n"),
+    ("reject_rust_keyword_name", "match = 1\nprint(match)\n"),
+    ("bidi_literal", "print(len(\"\\u202e x\"))\n"),
+    ("int_division_exact", "print(8261657684473197624 / 2784249659845191438)\n"),
     ("reject_return_list_alias", "def f(xs: list[int]) -> list[int]:\n    return xs\nxs = [1]\nys = f(xs)\nys.append(2)\nprint(len(xs))\n"),
 ]
 
