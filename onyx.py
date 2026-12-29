@@ -3266,14 +3266,49 @@ def _check_ui_props(kind, props, line, positions=None):
                         "write color=#7b1e2b", "اكتب color=#7b1e2b")
 
 
+def _surrogate_escape_pos(raw):
+    """(line, col) of the first surrogate escape/char in raw, or None.
+
+    Lines/cols are relative to raw's first line; an escaped backslash
+    (\\\\ud800 in the source is literal text, not a surrogate) is
+    skipped as a pair."""
+    i, line, col = 0, 1, 1
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "\n":
+            line, col, i = line + 1, 1, i + 1
+            continue
+        if 0xD800 <= ord(ch) <= 0xDFFF:
+            return line, col
+        if ch == "\\" and i + 1 < len(raw):
+            nxt = raw[i + 1]
+            if nxt == "u" and re.match(
+                    r"[dD][89aAbB][0-9a-fA-F]{2}", raw[i + 2:i + 6]):
+                return line, col
+            if nxt == "U" and re.match(
+                    r"0000[dD][89aAbB][0-9a-fA-F]{2}", raw[i + 2:i + 10]):
+                return line, col
+            # Skip the escape pair so \\u... is not mistaken for \u...
+            if nxt == "\n":
+                line, col = line + 1, 1
+            else:
+                col += 2
+            i += 2
+            continue
+        col += 1
+        i += 1
+    return None
+
+
 def _structural_error(entry):
     return _ui_error(
         "a multiline string or unclosed bracket is only supported "
-        "inside an action in v0.1", entry.line, entry.col,
-        "close the string/bracket on the same line, or move the "
-        "multiline text into an action",
-        "اقفل النص أو القوس في نفس السطر، أو انقل النص متعدد "
-        "الأسطر جوه action")
+        "as a state initial value or inside an action in v0.1",
+        entry.line, entry.col,
+        "close the string/bracket on the same line, or put the "
+        "multiline text in a state value or an action",
+        "اقفل النص أو القوس في نفس السطر، أو حط النص متعدد "
+        "الأسطر في قيمة state أو جوه action")
 
 
 def _parse_ui_block(name, block, first_line, contexts=None):
@@ -3341,7 +3376,12 @@ def _parse_ui_block(name, block, first_line, contexts=None):
                                 line, entry.col,
                                 "write state count = 0",
                                 "اكتب state count = 0")
-            raw_value = m.group(1)
+            # The raw line, not entry.text: trailing spaces on the
+            # first line of a triple-quoted value are string content.
+            raw_line = entry.raw[entry.indent:]
+            if raw_line.endswith("\r"):
+                raw_line = raw_line[:-1]
+            raw_value = raw_line[var_end + m.start(1):]
             var_col = entry.col + head.end()
             var = _ui_name(raw_var, line, var_col)
             value_col = entry.col + var_end + m.start(1)
@@ -3350,8 +3390,26 @@ def _parse_ui_block(name, block, first_line, contexts=None):
                                 var_col)
             if var in spec["states"]:
                 raise _ui_error(f'duplicate state "{var}"', line, var_col)
+            # A triple-quoted state value may span lines (the grammar
+            # says state = literal, and triple-quoted strings are
+            # string literals): consume exactly the continuation
+            # lines that start inside the string / unclosed brackets,
+            # raw and byte-for-byte (blank lines and leading spaces
+            # are content), and resume at the first line after the
+            # closing line, so following ui items keep their real
+            # line/column and are never swallowed. An unclosed string
+            # consumes to the end of the block and the literal parser
+            # then reports it at the value's own line/column.
+            parts = [raw_value]
+            j = i + 1
+            while j < len(entries) and entries[j].continuation:
+                raw_cont = entries[j].raw
+                if raw_cont.endswith("\r"):
+                    raw_cont = raw_cont[:-1]
+                parts.append(raw_cont)
+                j += 1
             try:
-                value = _safe_literal(raw_value, line, value_col)
+                value = _safe_literal("\n".join(parts), line, value_col)
             except OnyxError as e:
                 raise _ui_error(
                     "a state initial value must be a literal (int, "
@@ -3365,7 +3423,19 @@ def _parse_ui_block(name, block, first_line, contexts=None):
             spec["states"][var] = value
             spec.setdefault("state_lines", {})[var] = line
             spec.setdefault("state_cols", {})[var] = value_col
-            i += 1
+            if isinstance(value, str) and any(
+                    0xD800 <= ord(c) <= 0xDFFF for c in value):
+                # Point the later surrogate rejection at the escape
+                # itself, which may sit on a continuation line of a
+                # triple-quoted value, not at the state line.
+                joined = "\n".join(parts)
+                pos = _surrogate_escape_pos(joined)
+                if pos is not None:
+                    rel_line, rel_col = pos
+                    spec.setdefault("state_surrogate_pos", {})[var] = (
+                        line + rel_line - 1,
+                        rel_col + (value_col - 1 if rel_line == 1 else 0))
+            i = j
         elif keyword == "action":
             head = re.match(r"^action\s+", text)
             raw_action, action_end = _scan_ui_name(
@@ -3802,8 +3872,12 @@ class JsGen:
         _scan(compiler.ui.get("title"), compiler.ui.get("title_line"),
               compiler.ui.get("title_col", 1))
         for _name, _val in compiler.ui.get("states", {}).items():
-            _scan(_val, compiler.ui.get("state_lines", {}).get(_name),
-                  compiler.ui.get("state_cols", {}).get(_name, 1))
+            _sline, _scol = compiler.ui.get(
+                "state_surrogate_pos", {}).get(
+                    _name,
+                    (compiler.ui.get("state_lines", {}).get(_name),
+                     compiler.ui.get("state_cols", {}).get(_name, 1)))
+            _scan(_val, _sline, _scol)
         def _scan_elements(elements):
             for el in elements:
                 _scan(el.get("props", {}), el.get("line"),
@@ -4441,7 +4515,11 @@ def generate_ui_html(compiler):
         if kind == "text":
             style = [f"font-size:{props.get('size', 16)}px",
                      f"font-weight:{'700' if props.get('weight') == 'bold' else '400'}",
-                     "margin:0", "line-height:1.5"]
+                     "margin:0", "line-height:1.5",
+                     # A state string may contain real newlines (e.g. a
+                     # triple-quoted initial value); show them as lines
+                     # instead of collapsing them to spaces.
+                     "white-space:pre-wrap"]
             if "color" in props:
                 style.append(f"color:{props['color']}")
             expr = el["expr"]
@@ -4626,9 +4704,45 @@ def _same_path(a, b):
         return False
 
 
+def read_source(path):
+    """Read a .onx source file as UTF-8, or reject it explicitly.
+
+    Every command that reads source (build/run/test/emit-rust/
+    emit-ui) goes through here, so a file saved in another encoding
+    (e.g. latin-1) is one clear ONYX error with the line and column
+    of the first undecodable byte and a fix -- never a raw Python
+    UnicodeDecodeError with no position. The column counts
+    characters, not bytes, from the start of the line (the one
+    allowed BOM does not count, matching compiler columns), and
+    CRLF/CR line endings are normalized exactly as text-mode
+    reading did before."""
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        source = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        # The bytes before the first bad byte decode cleanly; use
+        # them to locate it. e.start is that byte's offset.
+        prefix = data[:e.start].decode("utf-8", errors="replace")
+        prefix = prefix.replace("\r\n", "\n").replace("\r", "\n")
+        line = prefix.count("\n") + 1
+        col = len(prefix.rsplit("\n", 1)[-1]) + 1
+        if line == 1 and prefix.startswith("\ufeff"):
+            col -= 1
+        bad = data[e.start] if e.start < len(data) else 0
+        raise OnyxError(
+            f"the source file is not valid UTF-8: byte 0x{bad:02x} "
+            "here cannot be decoded as UTF-8 (the file was probably "
+            "saved in another encoding, e.g. latin-1)",
+            line, col=col,
+            fix_en="save the file as UTF-8 in your editor "
+                   "(choose UTF-8 encoding) and build again",
+            fix_ar="احفظ الملف بترميز UTF-8 من المحرر وابنِ تاني")
+    return source.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def cmd_build(path, output, overflow_checks=True, quiet=False):
-    with open(path, encoding="utf-8") as f:
-        source = f.read()
+    source = read_source(path)
     rust, compiler = compile_source(source, include_tests=False,
                                     overflow_checks=overflow_checks)
     if not run_embedded_tests(compiler, source, quiet=quiet):
@@ -4683,11 +4797,10 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
 
 
 def cmd_run(path, overflow_checks=True, quiet=False):
-    with open(path, encoding="utf-8") as f:
-        if Compiler(f.read()).ui is not None:
-            print("error: this file has a ui block; build it and open the "
-                  "generated HTML file:  onx build " + path, file=sys.stderr)
-            return 1
+    if Compiler(read_source(path)).ui is not None:
+        print("error: this file has a ui block; build it and open the "
+              "generated HTML file:  onx build " + path, file=sys.stderr)
+        return 1
     with tempfile.TemporaryDirectory(prefix="onyx-run-") as tmp:
         exe = os.path.join(tmp, "program.exe" if sys.platform == "win32" else "program")
         rc = cmd_build(path, exe, overflow_checks=overflow_checks, quiet=quiet)
@@ -4699,8 +4812,7 @@ def cmd_run(path, overflow_checks=True, quiet=False):
 
 
 def cmd_test(path):
-    with open(path, encoding="utf-8") as f:
-        source = f.read()
+    source = read_source(path)
     _rust, compiler = compile_source(source, include_tests=False)
     if not compiler.test_names:
         print("error: no embedded tests in this file", file=sys.stderr)
@@ -4709,8 +4821,7 @@ def cmd_test(path):
 
 
 def cmd_emit_ui(path):
-    with open(path, encoding="utf-8") as f:
-        source = f.read()
+    source = read_source(path)
     _rust, compiler = compile_source(source, include_tests=False)
     if compiler.ui is None:
         print("error: no ui block in this file", file=sys.stderr)
@@ -4722,8 +4833,7 @@ def cmd_emit_ui(path):
 
 
 def cmd_emit_rust(path, include_tests=False, overflow_checks=True):
-    with open(path, encoding="utf-8") as f:
-        source = f.read()
+    source = read_source(path)
     rust, _compiler = compile_source(source, include_tests=include_tests,
                                      overflow_checks=overflow_checks)
     sys.stdout.write(rust)

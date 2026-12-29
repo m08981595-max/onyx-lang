@@ -30,7 +30,8 @@ import differential  # noqa: E402
 # triple-quoted test names, unquoted window titles, bad underscores,
 # surrogate escapes, triple-quoted strings in actions, BOM, raw NUL,
 # Arabic ui names, a comment after the ui header, tab/space mixing,
-# doubled BOM, combining-mark ui names):
+# doubled BOM, combining-mark ui names, multiline triple-quoted
+# state values):
 # mutated inputs containing them must be accepted or explicitly
 # rejected, never crash.
 _CHARS = (list("abcxyz01_ \t\n()[]{}:;,.=+-*/%<>!&|^~'\"#@$\\")
@@ -47,7 +48,10 @@ _TOKENS = ["def ", "if ", "else:", "return ", "requires ", "ensures ",
            "state عدد = 0", "on_click=زود", "\t        ", "        \t",
            "\ufeff\ufeffprint(1)", "\ufeff\ufeffui App:",
            "ui ت\u064eطبيق:", "state ع\u064eدد = 0",
-           "on_click=ز\u064eو\u0651د", "action ز\u064eو\u0651د:"]
+           "on_click=ز\u064eو\u0651د", "action ز\u064eو\u0651د:",
+           'state msg = """hello\n\nworld"""',
+           "state msg = '''hello\nworld'''",
+           'state msg = """</script>\n"""']
 
 
 def _seeds():

@@ -207,6 +207,39 @@ class TestUiJsSemantics(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "0\n1\n")
 
+    def test_multiline_triple_quoted_state_runs_in_js(self):
+        # Both triple-quote kinds as state initial values, built and
+        # run in Node: the full multiline value (blank line, Arabic,
+        # quotes, a backslash and a literal </script>) reaches the
+        # rendered text exactly, and an action can extend it.
+        source = (
+            "ui App:\n"
+            '    window title="فحص"\n'
+            '    state msg = """hello\n'
+            "\n"
+            'مرحبا "q" \\ </script>"""\n'
+            "    state other = '''one\n"
+            "two'''\n"
+            "    column:\n"
+            "        text msg\n"
+            "        text other\n"
+            '        button "Go" on_click=go\n'
+            "    action go:\n"
+            '        msg = msg + "!"\n'
+        )
+        rc, out, err = run_js(
+            source,
+            "console.log(JSON.stringify(el('onyx-text-1').textContent));\n"
+            "console.log(JSON.stringify(el('onyx-text-2').textContent));\n"
+            "el('onyx-button-1')._click();\n"
+            "console.log(JSON.stringify(el('onyx-text-1').textContent));")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            out,
+            '"hello\\n\\nمرحبا \\"q\\" \\\\ </script>"\n'
+            '"one\\ntwo"\n'
+            '"hello\\n\\nمرحبا \\"q\\" \\\\ </script>!"\n')
+
     def test_silent_int_float_in_ui_rejected_at_build(self):
         source = (
             "ui App:\n"

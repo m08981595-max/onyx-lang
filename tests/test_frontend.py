@@ -13,6 +13,7 @@ import ast
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -625,6 +626,137 @@ class Milestone1ThirdReviewBreaksTest(unittest.TestCase):
         self.assert_rejected(
             "ui App:\n    state count = 0\n    column:\n"
             f"        text {count_bad}\n", 4, 18)
+
+
+class Milestone1FourthReviewBreaksTest(unittest.TestCase):
+    """Permanent cases for the fourth milestone-1 review breaks."""
+
+    def assert_rejected(self, src, line, col):
+        with self.assertRaises(onyx.OnyxError) as ctx:
+            compiler = onyx.Compiler(src)
+            compiler.generate()
+            if compiler.ui is not None:
+                onyx.generate_ui_html(compiler)
+        message = str(ctx.exception)
+        self.assertIn(f"line {line}:", message)
+        self.assertIn(f"(column {col})", message)
+        self.assertIn("fix:", message)
+        self.assertIn("إصلاح:", message)
+        return message
+
+    def test_multiline_triple_quoted_state_accepted_exactly(self):
+        # GRAMMAR says state = literal and triple-quoted strings are
+        # string literals, so a multiline one is a state value --
+        # both quote kinds, blank lines and raw leading/trailing
+        # spaces preserved, following ui items not swallowed.
+        compiler = onyx.Compiler(
+            "ui App:\n"
+            '    window title="T"\n'
+            '    state msg = """hello   \n'
+            "\n"
+            '  world"""\n'
+            "    state other = '''one\n"
+            "two'''\n"
+            "    state n = 3\n"
+            "    column:\n"
+            "        text msg\n"
+            "        text other\n"
+            "        text n\n"
+            '        button "Go" on_click=go\n'
+            "    action go:\n"
+            '        msg = msg + "!"\n')
+        compiler.generate()
+        self.assertEqual(compiler.ui["states"]["msg"],
+                         "hello   \n\n  world")
+        self.assertEqual(compiler.ui["states"]["other"], "one\ntwo")
+        self.assertEqual(compiler.ui["states"]["n"], 3)
+        html = onyx.generate_ui_html(compiler)
+        self.assertIn('"msg": "hello   \\n\\n  world"', html)
+        self.assertIn("white-space:pre-wrap", html)
+
+    def test_error_after_multiline_state_keeps_real_line_and_col(self):
+        # Element, column-child, button and action errors after a
+        # multiline state point at their own line/column.
+        self.assert_rejected(
+            'ui App:\n    state msg = """hello\n\nworld"""\n'
+            "    bogus x\n    text msg\n", 5, 5)
+        self.assert_rejected(
+            'ui App:\n    state msg = """a\n\nb"""\n'
+            "    column:\n        bogus x\n", 6, 9)
+        self.assert_rejected(
+            'ui App:\n    state msg = """a\nb"""\n'
+            '    text msg\n    button "Go" on_click=nope\n'
+            "    action go:\n        pass\n", 5, 26)
+        self.assert_rejected(
+            'ui App:\n    state msg = """hello\nworld"""\n'
+            '    text msg\n    button "Go" on_click=go\n'
+            "    action go:\n        msg = undefined_name\n", 7, 15)
+        # Junk after the closing quotes is rejected on its own line.
+        self.assert_rejected(
+            'ui App:\n    state msg = """a\nb""" junk\n'
+            "    text msg\n", 3, 6)
+        # A surrogate escape on a continuation line is reported
+        # there, not on the state line.
+        self.assert_rejected(
+            'ui App:\n    state msg = """a\n\\ud800"""\n'
+            "    text msg\n", 3, 1)
+        # Unclosed: the fix really is to close the string, reported
+        # at the value's own line/column.
+        message = self.assert_rejected(
+            'ui App:\n    state msg = """hello\nworld\n'
+            "    text msg\n", 2, 17)
+        self.assertIn("close the string", message)
+
+    def test_non_utf8_source_rejected_with_line_col_and_fix(self):
+        # A latin-1 file used to leak a raw Python UnicodeDecodeError
+        # with no line/column/fix from every command. Now every
+        # source-reading entry point rejects it explicitly, the
+        # column counting characters (Arabic before the bad byte),
+        # not bytes.
+        data = 'x = 1\nprint("مرحبا'.encode("utf-8") + b"\xe9\")\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "latin1.onx")
+            with open(path, "wb") as f:
+                f.write(data)
+            with self.assertRaises(onyx.OnyxError) as ctx:
+                onyx.read_source(path)
+            message = str(ctx.exception)
+            self.assertIn("line 2:", message)
+            self.assertIn("(column 13)", message)
+            self.assertIn("not valid UTF-8", message)
+            self.assertIn("save the file as UTF-8", message)
+            self.assertIn("احفظ الملف بترميز UTF-8", message)
+            self.assertNotIn("codec can't decode", message)
+            for argv in (["build", path, "-o", os.path.join(tmp, "x")],
+                         ["run", path], ["test", path],
+                         ["emit-rust", path], ["emit-ui", path]):
+                with self.subTest(argv=argv[0]):
+                    proc = subprocess.run(
+                        [sys.executable, os.path.join(ROOT, "onyx.py")]
+                        + argv, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertIn("line 2:", proc.stderr)
+                    self.assertIn("(column 13)", proc.stderr)
+                    self.assertIn("احفظ الملف بترميز UTF-8",
+                                  proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+        # Position details: truncated UTF-8 at EOF, a bad byte after
+        # the one allowed BOM (BOM does not count in the column),
+        # and CRLF line endings.
+        for data, line, col in (
+                (b'print("caf\xc3', 1, 11),
+                (b"\xef\xbb\xbf" + b'print("caf\xe9")\n', 1, 11),
+                (b'x = 1\r\nprint("caf\xe9")\r\n', 2, 11)):
+            with self.subTest(data=data):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "bad.onx")
+                    with open(path, "wb") as f:
+                        f.write(data)
+                    with self.assertRaises(onyx.OnyxError) as ctx:
+                        onyx.read_source(path)
+                    self.assertEqual(
+                        (ctx.exception.line, ctx.exception.col),
+                        (line, col))
 
 
 class NoPythonAstTest(unittest.TestCase):
