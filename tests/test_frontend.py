@@ -376,6 +376,131 @@ class Milestone1ReviewBreaksTest(unittest.TestCase):
         self.assertIn("nested too deeply", message)
 
 
+class Milestone1SecondReviewBreaksTest(unittest.TestCase):
+    """Permanent cases for the second milestone-1 review breaks."""
+
+    def assert_rejected(self, src, line, col):
+        with self.assertRaises(onyx.OnyxError) as ctx:
+            compiler = onyx.Compiler(src)
+            compiler.generate()
+            if compiler.ui is not None:
+                onyx.generate_ui_html(compiler)
+        message = str(ctx.exception)
+        self.assertIn(f"line {line}:", message)
+        self.assertIn(f"(column {col})", message)
+        self.assertIn("fix:", message)
+        self.assertIn("إصلاح:", message)
+        return message
+
+    def test_bom_offsets_unified_ui_test_and_contract(self):
+        bom = "\ufeff"
+        # A ui block after a BOM is still a ui block, and its errors
+        # keep their real line/column (columns count from the first
+        # real character, not from the BOM).
+        html = onyx.generate_ui_html(onyx.Compiler(
+            bom + 'ui App:\n    column:\n        text "hi"\n'))
+        self.assertIn("<p", html)
+        self.assert_rejected(
+            bom + 'ui App:\n    column:\n        slider "x"\n', 3, 9)
+        # A test block after a BOM parses (the name slice used to
+        # shift by one and reject it).
+        compiler = onyx.Compiler(
+            bom + 'test "t":\n    assert True\nprint(1)\n')
+        self.assertEqual(compiler.test_names, [("t", 1)])
+        compiler.generate()
+        # Contract condition text is complete after a BOM: the slice
+        # used to lose its last character ("x > 10" for "x > 100").
+        rust = onyx.Compiler(
+            bom + "def f(x: int) -> int:\n"
+            "    requires x > 100\n"
+            "    ensures result > 100\n"
+            "    return x\n"
+            "print(f(1))\n").generate()
+        self.assertIn("requires x > 100 in function", rust)
+        self.assertIn("ensures result > 100 in function", rust)
+        # Plain code and its error columns agree with the no-BOM file.
+        onyx.Compiler(bom + "print(1)\n").generate()
+        self.assert_rejected(bom + "x = ²\n", 1, 5)
+
+    def test_depth_errors_in_normal_code_carry_column_and_fix(self):
+        # Flat chains build a deep tree without parser recursion;
+        # they used to report a line with no column and no fix.
+        for src in ("x = " + "1 + " * 5000 + "1\n",
+                    "x = " + "True and " * 5000 + "True\n",
+                    "x = " + "not " * 5000 + "True\n",
+                    "x = a" + ".b" * 5000 + "\n"):
+            with self.subTest(src=src[:30]):
+                with self.assertRaises(onyx.OnyxError) as ctx:
+                    onyx.Compiler(src).generate()
+                message = str(ctx.exception)
+                self.assertIn("line 1:", message)
+                self.assertIn("nested too deeply", message)
+                self.assertIn("(column ", message)
+                self.assertNotIn("(column 1)", message)
+                self.assertIn("fix:", message)
+                self.assertIn("إصلاح:", message)
+        # The and-chain points at the start of the expression.
+        self.assert_rejected(
+            "x = " + "True and " * 5000 + "True\n", 1, 5)
+
+    def test_surrogate_errors_in_normal_code_carry_column_and_fix(self):
+        self.assert_rejected('x = "\\ud800"\nprint(x)\n', 1, 5)
+        self.assert_rejected('x = f"ab\\udfff"\nprint(x)\n', 1, 7)
+        self.assert_rejected('assert True, "\\ud800"\n', 1, 14)
+        self.assert_rejected('x = 1\ny = "ab\\ud800cd"\n', 2, 5)
+
+    def test_tab_space_mixing_rejected_like_cpython_taberror(self):
+        for src in ("if True:\n\tprint(1)\n        print(2)\n",
+                    "if True:\n        print(1)\n\tprint(2)\n",
+                    "if True:\n \tprint(1)\n\t print(2)\n",
+                    "if True:\n    if True:\n\tprint(1)\n"):
+            with self.subTest(src=repr(src)):
+                message = self.assert_rejected(src, 3, 1)
+                self.assertIn("inconsistent use of tabs and spaces",
+                              message)
+                self.assertIn("TabError", message)
+        # Consistent tabs, consistent spaces, the same mixture on
+        # every line, blank/comment lines and bracket continuations
+        # are all accepted, as in CPython.
+        for src in ("if True:\n\tprint(1)\n\tprint(2)\n",
+                    "if True:\n    print(1)\n    print(2)\n",
+                    "if True:\n \t print(1)\n \t print(2)\n",
+                    "if True:\n\tprint(1)\n        # note\n\tprint(2)\n",
+                    "x = (1 +\n\t2)\nprint(x)\n"):
+            with self.subTest(src=repr(src)):
+                onyx.Compiler(src).generate()
+
+    def test_arabic_ui_names_and_comment_after_header(self):
+        html = onyx.generate_ui_html(onyx.Compiler(
+            "ui تطبيق: # تعليق بعد الترويسة\n"
+            "    state عدد = 0\n"
+            "    column:\n"
+            "        text عدد\n"
+            '        button "زود" on_click=زود\n'
+            "    action زود:\n"
+            "        عدد = عدد + 1\n"))
+        self.assertIn("function __action_زود()", html)
+        self.assertIn("state.عدد", html)
+        self.assertIn('lang="ar"', html)
+        # A comment after an English header is accepted too.
+        onyx.generate_ui_html(onyx.Compiler(
+            'ui App: # hello: world\n    column:\n        text "hi"\n'))
+        # A non-XID ui name is still rejected explicitly, with the
+        # column of the name.
+        self.assert_rejected(
+            'ui App:\n    state x² = 0\n    column:\n        text "hi"\n',
+            2, 12)
+
+    def test_nul_in_source_rejected(self):
+        self.assert_rejected("x = 1\x00\nprint(x)\n", 1, 6)
+        self.assert_rejected('x = "a\x00b"\nprint(x)\n', 1, 7)
+        self.assert_rejected("# hi\x00\nprint(1)\n", 1, 5)
+        self.assert_rejected(
+            'ui App:\n    column:\n        text "a\x00b"\n', 3, 16)
+        # An escaped NUL inside a string is text, not source NUL.
+        onyx.Compiler('x = "a\\x00b"\nprint(x)\n').generate()
+
+
 class NoPythonAstTest(unittest.TestCase):
     def test_compiler_does_not_import_ast(self):
         code = ("import sys; sys.path.insert(0, %r); import onyx; "

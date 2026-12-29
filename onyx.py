@@ -140,8 +140,14 @@ def err(node, message):
     if "ui block" in message or "ui code" in message:
         return _ui_error(message, getattr(node, "lineno", None),
                          col + 1 if col is not None else 1)
+    # Depth and surrogate errors always carry a column and a fix,
+    # in normal code as well as in the ui block.
+    fix_en = fix_ar = None
+    if "nested too deeply" in message or "surrogate" in message:
+        fix_en, fix_ar = _fix_for_ui_message(message)
     return OnyxError(message, getattr(node, "lineno", None),
-                     col=col + 1 if col is not None else None)
+                     col=col + 1 if col is not None else None,
+                     fix_en=fix_en, fix_ar=fix_ar)
 
 
 def rust_str_literal(s):
@@ -481,27 +487,32 @@ class Compiler:
             raise OnyxError(f"syntax error: {e.message}", e.line,
                             col=e.col, fix_en=e.fix_en, fix_ar=e.fix_ar)
         except (RecursionError, MemoryError):
-            raise OnyxError("expression is nested too deeply; split it "
-                            "into smaller steps", 1)
-        # Reject absurd expression depth with an ONYX error, not RecursionError.
+            fix_en, fix_ar = _fix_for_ui_message("nested too deeply")
+            raise OnyxError("expression is nested too deeply", 1, col=1,
+                            fix_en=fix_en, fix_ar=fix_ar)
+        # Reject absurd expression depth with an ONYX error, not
+        # RecursionError. The parser guards parenthesized nesting;
+        # flat chains (1 + 1 + ..., not not not ..., a.b.b...) build a
+        # deep tree without recursing, so they are caught here -- at
+        # the deep node's own line/column, with a fix, like every
+        # other depth error.
         stack = [(self.tree, 0)]
         while stack:
             node, depth = stack.pop()
-            if isinstance(node, ir.BoolOp) and len(node.values) > 500:
-                raise OnyxError("expression is nested too deeply; split it "
-                                "into smaller steps",
-                                getattr(node, "lineno", None))
-            if depth > 200:
-                raise OnyxError("expression is nested too deeply; split it "
-                                "into smaller steps",
-                                getattr(node, "lineno", None))
+            if depth > 200 or (isinstance(node, ir.BoolOp)
+                               and len(node.values) > 500):
+                raise err(node, "expression is nested too deeply")
             for child in ir.iter_child_nodes(node):
-                stack.append((child, depth + 1))
+                # Operator/context leaves carry no source position and
+                # are not nesting; counting them would report the
+                # depth error at line 1 column 1.
+                if not isinstance(child, ir._Op):
+                    stack.append((child, depth + 1))
         for node in ir.walk(self.tree):
             if isinstance(node, ir.Constant) and isinstance(node.value, str):
                 if any(0xD800 <= ord(c) <= 0xDFFF for c in node.value):
-                    raise OnyxError("lone surrogate in string literal is not "
-                                    "supported", node.lineno)
+                    raise err(node, "lone surrogate in string literal is "
+                                    "not supported")
         self.functions = {}       # name -> FnSig (user functions, incl. main)
         self.test_nodes = {}      # mangled name -> node
         self.top_stmts = []
@@ -2980,7 +2991,13 @@ fn __onyx_get<T: Clone>(xs: &Vec<T>, index: i64, line: i64) -> T {
 # transitional stage. The end goal is a native UI engine with our own
 # layout/rendering and no browser or web stack at all; see SPEC.md.
 # --------------------------------------------------------------------------
-UI_HEADER = re.compile(r"^ui\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$")
+# A ui name is an ONYX name: Arabic (and any XID) names are accepted
+# and NFKC-normalized exactly like names in normal code, so a state
+# declared here and referenced in an action always agree. The regex
+# only captures a candidate; ir.normalize_name validates it.
+_UI_NAME = r"(?:[^\W\d_]|_)\w*"
+UI_HEADER = re.compile(
+    r"^ui\s+(" + _UI_NAME + r")\s*:\s*(?:#.*)?$")
 UI_PROPS = {
     "window": {"title"},
     "column": {"padding", "gap", "align"},
@@ -2988,7 +3005,14 @@ UI_PROPS = {
     "text": {"size", "weight", "color"},
     "button": {"on_click", "style", "size"},
 }
-_UI_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+
+
+def _ui_name(raw, line, col):
+    """Validate/normalize a ui name like a name in normal code."""
+    try:
+        return ir.normalize_name(raw, line, col)
+    except ir.FrontendSyntaxError as e:
+        raise _ui_error(e.message, e.line, e.col, e.fix_en, e.fix_ar)
 
 
 class _UiEntry:
@@ -3032,7 +3056,19 @@ class _UiEntry:
 
 
 def extract_ui(source):
-    """Remove a top-level `ui Name:` block; return (source, ui_spec|None)."""
+    """Remove a top-level `ui Name:` block; return (source, ui_spec|None).
+
+    The BOM is stripped here, once, exactly as the lexer/parser
+    strip it: a ui block after a BOM is still a ui block, and every
+    line/column below counts from the same stripped text. A raw NUL
+    anywhere in the file is rejected here too, so ui text cannot
+    smuggle one past the lexer's check."""
+    source = ir.strip_bom(source)
+    try:
+        ir.check_no_nul(source)
+    except ir.FrontendSyntaxError as e:
+        raise OnyxError(e.message, e.line, col=e.col,
+                        fix_en=e.fix_en, fix_ar=e.fix_ar)
     lines = source.split("\n")
     contexts = _line_contexts(source)
 
@@ -3057,7 +3093,8 @@ def extract_ui(source):
                         "remove the second ui block",
                         "شيل بلوك الواجهة التاني")
     start = starts[0]
-    name = UI_HEADER.match(lines[start]).group(1)
+    header = UI_HEADER.match(lines[start])
+    name = _ui_name(header.group(1), start + 1, header.start(1) + 1)
     end = start + 1
     while end < len(lines):
         ln = lines[end]
@@ -3279,8 +3316,9 @@ def _parse_ui_block(name, block, first_line, contexts=None):
                                 line, entry.col,
                                 "write state count = 0",
                                 "اكتب state count = 0")
-            var, raw_value = m.group(1), m.group(2)
+            raw_value = m.group(2)
             var_col = entry.col + m.start(1)
+            var = _ui_name(m.group(1), line, var_col)
             value_col = entry.col + m.start(2)
             if _is_reserved(var):
                 raise _ui_error(f'"{var}" is a reserved name', line,
@@ -3311,8 +3349,8 @@ def _parse_ui_block(name, block, first_line, contexts=None):
                                 "write action increment: with a plain "
                                 "name and a colon",
                                 "اكتب action increment: باسم ونقطتين")
-            action_name = m.group(1)
             name_col = entry.col + m.start(1)
+            action_name = _ui_name(m.group(1), line, name_col)
             if _is_reserved(action_name):
                 raise _ui_error(f'"{action_name}" is a reserved name',
                                 line, name_col)
@@ -3367,9 +3405,14 @@ def _validate_button(spec, el):
         raise _ui_error(
             "every button needs on_click=<action> in v0.1 "
             "(no dead buttons)", el["line"], el.get("col", 1))
+    col = positions["on_click"][1] if "on_click" in positions \
+        else el.get("col", 1)
+    if isinstance(action, str):
+        # Same validation/normalization as the action declaration,
+        # so on_click=زود (or a fullwidth spelling) finds its action.
+        action = _ui_name(action, el["line"], col)
+        el["props"]["on_click"] = action
     if action not in spec["actions"]:
-        col = positions["on_click"][1] if "on_click" in positions \
-            else el.get("col", 1)
         raise _ui_error(f'button refers to unknown action "{action}"',
                         el["line"], col)
 
@@ -3746,7 +3789,8 @@ class JsGen:
                         getattr(n, "lineno", 1),
                         getattr(n, "col_offset", 0) + 1)
                 for ch in ir.iter_child_nodes(n):
-                    stack.append((ch, d + 1))
+                    if not isinstance(ch, ir._Op):
+                        stack.append((ch, d + 1))
         def _el_depth(elements, d=0):
             for el in elements:
                 if d > 101:

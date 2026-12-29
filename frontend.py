@@ -419,17 +419,86 @@ def _decode_escapes(raw, line, col, bytes_mode=False):
     return text
 
 
+def strip_bom(source):
+    """Remove one leading UTF-8 BOM.
+
+    Every component that reads source (lexer, parser, extract_ui)
+    strips it exactly once at entry, so token offsets, columns and
+    source slices (test names, contract condition text) all refer to
+    the same stripped text. Columns therefore count from the first
+    real character, never from the BOM."""
+    return source[1:] if source.startswith("\ufeff") else source
+
+
+def check_no_nul(source):
+    """Reject a raw NUL byte anywhere in the source, like CPython
+    ("source code string cannot contain null bytes") -- in code, in a
+    string literal and in a comment alike. An escaped \\x00 inside a
+    string is fine; only the raw character is rejected."""
+    index = source.find("\x00")
+    if index >= 0:
+        line, col = _line_col_at(source, index, 1, 1)
+        raise _syntax(
+            "source code cannot contain null bytes (NUL)", line, col,
+            "remove the NUL character; write \\x00 inside a string "
+            "if you need a null character in text",
+            "شيل حرف الـNUL؛ واكتب \\x00 جوه نص لو محتاج حرف null "
+            "في النص")
+
+
+def normalize_name(word, line, col):
+    """Validate a raw name as XID and return its NFKC normal form.
+
+    CPython normalizes identifiers with NFKC, so ｘ and x (or ﬁ and
+    fi) are the same name; without normalizing here they would be
+    two different variables in the generated Rust/JS -- a silent
+    collision. The raw spelling must still be XID_Start followed by
+    XID_Continue: x² is rejected even though NFKC would turn it
+    into x2, exactly as CPython rejects it. Shared by the lexer and
+    the ui block parser so a ui state/action name and a reference to
+    it in code always agree."""
+    for index, ch in enumerate(word):
+        ok = _is_xid_start(ch) if index == 0 else _is_xid_continue(ch)
+        if not ok:
+            kind = "XID_Start" if index == 0 else "XID_Continue"
+            raise _syntax(
+                f"invalid name {word!r}: {ch!r} is not {kind}",
+                line, col + index,
+                "rename it using letters, digits and _ "
+                "(e.g. x2 instead of x²)",
+                "غيّر الاسم لحروف وأرقام و_ (زي x2 بدل x²)")
+    normalized = unicodedata.normalize("NFKC", word)
+    if normalized != word and normalized in (
+            KEYWORDS | {"test", "requires", "ensures", "mut"}):
+        raise _syntax(
+            f"invalid name {word!r}: it normalizes to the keyword "
+            f"{normalized!r}", line, col,
+            "rename it so it does not look like a keyword",
+            "غيّر الاسم عشان ما يبقاش شبه كلمة محجوزة")
+    if not normalized or not _is_xid_start(normalized[0]) or any(
+            not _is_xid_continue(c) for c in normalized[1:]):
+        raise _syntax(f"invalid name {word!r}", line, col,
+                      "rename it using letters, digits and _",
+                      "غيّر الاسم لحروف وأرقام و_")
+    return normalized
+
+
 class Lexer:
     def __init__(self, source):
-        if source.startswith("\ufeff"):
-            source = source[1:]
+        source = strip_bom(source)
+        check_no_nul(source)
         self.src = source
         self.n = len(source)
         self.i = 0
         self.line = 1
         self.line_start = 0
         self.tokens = []
-        self.indent_stack = [0]
+        # (col, altcol) pairs, CPython's tokenizer model: col expands
+        # a tab to the next multiple of 8, altcol counts every
+        # indentation character as one. Comparing both is what makes
+        # mixing tabs and spaces a TabError instead of a silent
+        # alignment guess.
+        self.indent_stack = [(0, 0)]
         self.bracket_depth = 0
         self.at_line_start = True
         self.pending_newline = False
@@ -505,12 +574,16 @@ class Lexer:
         Returns False when the line is blank/comment-only (already
         consumed), True when a real token follows on this line."""
         start = self.i
-        col = 0
+        col = altcol = 0
         while self.i < self.n and self.src[self.i] in " \t\f":
             if self.src[self.i] == "\t":
                 col = (col // 8 + 1) * 8
+                altcol += 1
             elif self.src[self.i] == " ":
                 col += 1
+                altcol += 1
+            else:  # form feed resets the column, as in CPython
+                col = altcol = 0
             self.i += 1
         if self.i >= self.n:
             return False
@@ -522,54 +595,46 @@ class Lexer:
             while self.i < self.n and self.src[self.i] not in "\r\n":
                 self.i += 1
             return False
-        if col > self.indent_stack[-1]:
-            self.indent_stack.append(col)
+        # CPython's TabError rule: the expanded column and the raw
+        # character count must agree about whether this line indents,
+        # dedents or stays level. A tab and eight spaces reach the
+        # same column with different altcols, so swapping one for the
+        # other inside a block is rejected instead of guessed.
+        def tab_error():
+            self.error(
+                "inconsistent use of tabs and spaces in indentation "
+                "(TabError)", start,
+                "indent this block with spaces only (or tabs only), "
+                "the same way on every line",
+                "اعمل مسافة بادئة للبلوك بمسافات بس (أو تابات بس)، "
+                "بنفس الطريقة في كل سطر")
+        indent, altindent = self.indent_stack[-1]
+        if col == indent:
+            if altcol != altindent:
+                tab_error()
+        elif col > indent:
+            if altcol <= altindent:
+                tab_error()
+            self.indent_stack.append((col, altcol))
             self.emit("INDENT", None, start)
-        elif col < self.indent_stack[-1]:
-            while len(self.indent_stack) > 1 and self.indent_stack[-1] > col:
+        else:
+            while len(self.indent_stack) > 1 \
+                    and self.indent_stack[-1][0] > col:
                 self.indent_stack.pop()
                 self.emit("DEDENT", None, start)
-            if self.indent_stack[-1] != col:
+            indent, altindent = self.indent_stack[-1]
+            if indent != col:
                 self.error("unindent does not match any outer indentation",
                            start,
                            "align this line with the block it belongs to",
                            "ظبط محاذاة السطر مع البلوك اللي هو فيه")
+            if altcol != altindent:
+                tab_error()
         self.at_line_start = False
         return True
 
     def _checked_name(self, word, start):
-        """Validate a raw name as XID and return its NFKC normal form.
-
-        CPython normalizes identifiers with NFKC, so ｘ and x (or ﬁ and
-        fi) are the same name; without normalizing here they would be
-        two different variables in the generated Rust/JS -- a silent
-        collision. The raw spelling must still be XID_Start followed by
-        XID_Continue: x² is rejected even though NFKC would turn it
-        into x2, exactly as CPython rejects it."""
-        for index, ch in enumerate(word):
-            ok = _is_xid_start(ch) if index == 0 else _is_xid_continue(ch)
-            if not ok:
-                kind = "XID_Start" if index == 0 else "XID_Continue"
-                self.error(
-                    f"invalid name {word!r}: {ch!r} is not {kind}",
-                    start + index,
-                    "rename it using letters, digits and _ "
-                    "(e.g. x2 instead of x²)",
-                    "غيّر الاسم لحروف وأرقام و_ (زي x2 بدل x²)")
-        normalized = unicodedata.normalize("NFKC", word)
-        if normalized != word and normalized in (
-                KEYWORDS | {"test", "requires", "ensures", "mut"}):
-            self.error(
-                f"invalid name {word!r}: it normalizes to the keyword "
-                f"{normalized!r}", start,
-                "rename it so it does not look like a keyword",
-                "غيّر الاسم عشان ما يبقاش شبه كلمة محجوزة")
-        if not normalized or not _is_xid_start(normalized[0]) or any(
-                not _is_xid_continue(c) for c in normalized[1:]):
-            self.error(f"invalid name {word!r}", start,
-                       "rename it using letters, digits and _",
-                       "غيّر الاسم لحروف وأرقام و_")
-        return normalized
+        return normalize_name(word, self.line, self.col_of(start))
 
     def _token(self):
         ch = self.src[self.i]
@@ -1017,6 +1082,12 @@ def _set_store(node, ctx=None):
 class Parser:
     def __init__(self, source, onyx_syntax=True, line_offset=0,
                  col_offset=0):
+        # Strip the BOM here too, not only in the lexer: token
+        # start/end offsets index into the stripped text, and the
+        # parser slices self.source with them (test names, contract
+        # condition text). One stripped text for both, or every
+        # slice after a BOM shifts by one character.
+        source = strip_bom(source)
         self.source = source
         self.onyx_syntax = onyx_syntax
         self.line_offset = line_offset
@@ -1814,6 +1885,7 @@ class Parser:
         return self._node(Lambda, tok, args=args, body=body)
 
     def _parse_or(self):
+        tok = self.peek()
         first = self._parse_and()
         if not self.at_name("or"):
             return first
@@ -1821,9 +1893,10 @@ class Parser:
         while self.at_name("or"):
             self.advance()
             values.append(self._parse_and())
-        return self._node(BoolOp, self.peek(), op=Or(), values=values)
+        return self._node(BoolOp, tok, op=Or(), values=values)
 
     def _parse_and(self):
+        tok = self.peek()
         first = self._parse_not()
         if not self.at_name("and"):
             return first
@@ -1831,7 +1904,7 @@ class Parser:
         while self.at_name("and"):
             self.advance()
             values.append(self._parse_not())
-        return self._node(BoolOp, self.peek(), op=And(), values=values)
+        return self._node(BoolOp, tok, op=And(), values=values)
 
     def _parse_not(self):
         tok = self.peek()
@@ -1842,6 +1915,7 @@ class Parser:
         return self._parse_comparison()
 
     def _parse_comparison(self):
+        start_tok = self.peek()
         left = self._parse_bitor()
         ops, comparators = [], []
         while True:
@@ -1869,7 +1943,7 @@ class Parser:
             comparators.append(self._parse_bitor())
         if not ops:
             return left
-        return self._node(Compare, self.peek(), left=left, ops=ops,
+        return self._node(Compare, start_tok, left=left, ops=ops,
                           comparators=comparators)
 
     def _binary_level(self, sub, ops):

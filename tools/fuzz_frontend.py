@@ -28,10 +28,12 @@ import differential  # noqa: E402
 # The trailing characters/tokens are the milestone-1 review breaks
 # (Unicode digits, non-XID names, NFKC lookalikes, empty f-strings,
 # triple-quoted test names, unquoted window titles, bad underscores,
-# surrogate escapes, triple-quoted strings in actions): mutated inputs
-# containing them must be accepted or explicitly rejected, never crash.
+# surrogate escapes, triple-quoted strings in actions, BOM, raw NUL,
+# Arabic ui names, a comment after the ui header, tab/space mixing):
+# mutated inputs containing them must be accepted or explicitly
+# rejected, never crash.
 _CHARS = (list("abcxyz01_ \t\n()[]{}:;,.=+-*/%<>!&|^~'\"#@$\\")
-          + list("²①١٢٣·℘ｘﬁµª"))
+          + list("²①١٢٣·℘ｘﬁµª") + ["\ufeff", "\x00"])
 _TOKENS = ["def ", "if ", "else:", "return ", "requires ", "ensures ",
            "test \"t\":", "mut ", "ui App:", "column:", "print(", "for ",
            "while ", "lambda ", "import ", "class ", "try:", "f\"{x}\"",
@@ -39,7 +41,9 @@ _TOKENS = ["def ", "if ", "else:", "return ", "requires ", "ensures ",
            "**", "//", "==", ":=", "...", "'''", '"""', "\\n", "مرحبا",
            'f""', "f''", 'test """t""":', 'test "\\ud800":',
            "window title=Hello", 'window title="A"', "0x__1", "0_1",
-           "x²", "ｘ", "١٢٣", 'msg = """\nhello\n"""']
+           "x²", "ｘ", "١٢٣", 'msg = """\nhello\n"""',
+           "\ufeffui App:", "ui تطبيق:", "ui App: # تعليق",
+           "state عدد = 0", "on_click=زود", "\t        ", "        \t"]
 
 
 def _seeds():
