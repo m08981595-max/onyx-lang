@@ -1,0 +1,37 @@
+# Contracts: the language checks itself.
+# requires = what the caller must guarantee (checked on entry)
+# ensures  = what the function guarantees about `result` (checked on return)
+# In v0.1 these are runtime checks. The roadmap goal is proving them at
+# compile time (proof-carrying, like Rattle) so the check costs nothing
+# in the final binary. See SPEC.md.
+
+def withdraw(balance: int, amount: int) -> int:
+    requires amount > 0
+    requires amount <= balance
+    ensures result >= 0
+    ensures result == balance - amount
+    return balance - amount
+
+def clamp(value: int, low: int, high: int) -> int:
+    requires low <= high
+    ensures result >= low
+    ensures result <= high
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
+
+test "withdraw subtracts the amount":
+    assert withdraw(100, 30) == 70
+    assert withdraw(50, 50) == 0
+
+test "clamp keeps the value inside the range":
+    assert clamp(5, 0, 10) == 5
+    assert clamp(-3, 0, 10) == 0
+    assert clamp(99, 0, 10) == 10
+
+balance = 250
+balance = withdraw(balance, 70)
+print(f"balance after withdraw = {balance}")
+print(f"clamped score = {clamp(120, 0, 100)}")

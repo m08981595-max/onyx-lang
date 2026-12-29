@@ -1,0 +1,40 @@
+name: Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    # windows-latest is Windows Server, not Windows 11 and not a
+    # personal device; this is CI proof at that level only.
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Show tool versions
+        shell: pwsh
+        run: |
+          python --version
+          rustc --version
+      - name: Compiler tests
+        run: python tests/test_onyx.py
+      - name: Differential tool tests
+        run: python tests/test_differential.py
+      - name: Run examples
+        shell: pwsh
+        run: |
+          python onx run examples/hello.onx
+          python onx run examples/fib.onx
+          python onx run examples/contracts.onx
+          python onx run examples/lists.onx
+      - name: Build UI example
+        shell: pwsh
+        run: |
+          python onx build examples/counter.onx -o counter-ci.html
+          if (-not (Test-Path counter-ci.html)) { throw "counter-ci.html was not produced" }

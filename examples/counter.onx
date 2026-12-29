@@ -1,0 +1,32 @@
+# One language for logic, contracts, tests AND the interface.
+# The programmer writes no HTML, CSS or JavaScript.
+# v0.1 generates one self-contained HTML file mechanically — a documented
+# transitional stage. The end goal is a native UI engine with our own
+# layout/rendering and no browser or web stack at all. See SPEC.md.
+#
+# Build it:  ./onx build examples/counter.onx
+# (embedded tests run first, mandatorily; then counter.html is produced)
+
+def next_count(n: int) -> int:
+    requires n >= 0
+    ensures result == n + 1
+    return n + 1
+
+test "next_count adds exactly one":
+    assert next_count(0) == 1
+    assert next_count(41) == 42
+
+ui App:
+    window title="عداد ONYX"
+    state count = 0
+    column padding=28 gap=16 align=center:
+        text "لغة واحدة للواجهة والمنطق" size=27 weight=bold
+        text "اكتب العداد والعقود والاختبارات في ملف واحد، من غير ما تكتب HTML أو CSS أو JavaScript بإيدك." size=16
+        text f"العداد الآن: {count}" size=40 weight=bold
+        button "زوّد العداد" on_click=increment
+        button "ارجع لصفر" on_click=reset style=secondary
+        text "نسخة v0.1 تولّد ملف واجهة واحدًا آليًا كمرحلة انتقالية؛ المحرك الأصلي بلا متصفح هو الهدف." size=13
+    action increment:
+        count = next_count(count)
+    action reset:
+        count = 0

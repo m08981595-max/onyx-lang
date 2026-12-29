@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""onx — the ONYX command.
+
+ONYX source files use the `.onx` extension (legacy `.onyx` files are
+still accepted as input). This launcher delegates to the bootstrap
+compiler in onyx.py next to it:
+
+    onx build <file.onx> [-o <output>] [--unchecked-overflow]
+    onx run <file.onx> [--unchecked-overflow]
+    onx test <file.onx>
+    onx emit-rust <file.onx> [--tests] [--unchecked-overflow]
+    onx emit-ui <file.onx>
+    onx --version
+"""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import onyx
+
+if __name__ == "__main__":
+    sys.exit(onyx.main(sys.argv[1:]))

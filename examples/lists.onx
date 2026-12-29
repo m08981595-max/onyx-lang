@@ -1,0 +1,43 @@
+# Lists, conditions, strings and a small grade report.
+
+def grade(score: int) -> str:
+    requires score >= 0
+    requires score <= 100
+    if score >= 90:
+        return "excellent"
+    elif score >= 75:
+        return "very good"
+    elif score >= 60:
+        return "good"
+    else:
+        return "needs work"
+
+def average(scores: list[int]) -> float:
+    requires len(scores) > 0
+    total = 0
+    for s in scores:
+        total += s
+    return total / len(scores)
+
+test "grade boundaries":
+    assert grade(90) == "excellent"
+    assert grade(75) == "very good"
+    assert grade(59) == "needs work"
+
+test "average of a list":
+    assert average([10, 20, 30]) == 20.0
+
+names = ["Abdullah", "Onyx", "Rawi"]
+scores: list[int] = []
+scores.append(95)
+scores.append(82)
+scores.append(67)
+
+for name in names:
+    print(f"student: {name}")
+
+for score in scores:
+    print(f"score {score}: {grade(score)}")
+
+print(f"average = {average(scores)}")
+print(f"best = {scores[0]}, count = {len(scores)}")
