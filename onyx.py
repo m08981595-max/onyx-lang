@@ -29,6 +29,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 VERSION = "0.1.0"
 BUILTINS = {"print", "len", "abs", "min", "max", "int", "float", "str",
@@ -7814,6 +7816,137 @@ def find_rustc():
     raise OnyxError("rustc not found (looked in ~/.cargo/bin and PATH)")
 
 
+# Declared per-stream output caps for child processes whose output
+# the compiler captures.  Capturing without a cap lets a flooding
+# child (an embedded test printing in a loop) inflate the compiler
+# parent's memory without bound until the timeout -- measured
+# 956 MB in 3.7 s before this cap existed.  Output is streamed and
+# discarded past the cap, the child is killed as soon as either
+# stream exceeds it, and the build fails explicitly.  The caps are
+# declared in SPEC.md.
+TEST_RUNNER_OUTPUT_LIMIT_BYTES = 1024 * 1024
+RUSTC_OUTPUT_LIMIT_BYTES = 8 * 1024 * 1024
+
+
+class _CappedResult:
+    __slots__ = ("stdout", "stderr", "returncode", "timed_out",
+                 "overflow", "completed", "totals")
+
+    def __init__(self, stdout, stderr, returncode, timed_out,
+                 overflow, completed, totals):
+        self.stdout = stdout          # retained bytes, <= cap
+        self.stderr = stderr          # retained bytes, <= cap
+        self.returncode = returncode
+        self.timed_out = timed_out
+        self.overflow = overflow      # stream names that exceeded
+        self.completed = completed    # test marker indexes, in order
+        self.totals = totals          # true byte counts per stream
+
+
+def _run_capped(argv, cwd=None, stdin=None, timeout=None,
+                output_limit=TEST_RUNNER_OUTPUT_LIMIT_BYTES,
+                marker_prefix=None):
+    """Run a child, streaming both pipes with a hard output cap.
+
+    Parent memory stays bounded by the cap per stream however much
+    the child prints: reader threads retain only the first
+    ``output_limit`` bytes of each stream and discard the rest,
+    and the child is killed the moment either stream exceeds the
+    cap (or the timeout expires).  Test completion markers are
+    counted incrementally from the stdout stream as it flows --
+    across chunk boundaries, and only when the full
+    ``<prefix><index>\\n`` has arrived -- so the completed count
+    stays exact even when the retained output is truncated.
+    Threads (not selectors) keep this working on Windows pipes.
+    """
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, stdin=stdin,
+                            cwd=cwd)
+    retained = {"stdout": bytearray(), "stderr": bytearray()}
+    totals = {"stdout": 0, "stderr": 0}
+    overflow = []
+    overflow_event = threading.Event()
+    completed = []
+    marker = marker_prefix.encode("utf-8") if marker_prefix else None
+    pending = bytearray()   # un-scanned stdout tail (marker search)
+
+    def feed_markers(chunk):
+        pending.extend(chunk)
+        while True:
+            idx = pending.find(marker)
+            if idx < 0:
+                # Keep only a tail that could be a split prefix.
+                keep = len(marker) - 1
+                if len(pending) > keep:
+                    del pending[:len(pending) - keep]
+                return
+            rest = pending[idx + len(marker):]
+            i = 0
+            while i < len(rest) and 48 <= rest[i] <= 57:
+                i += 1
+            if i == len(rest) and i <= 20:
+                # Digits (or the newline) may continue in the
+                # next chunk; wait for it before counting.
+                del pending[:idx]
+                return
+            if 0 < i <= 20 and rest[i:i + 1] == b"\n":
+                completed.append(int(bytes(rest[:i])))
+                del pending[:idx + len(marker) + i + 1]
+                continue
+            # Not a complete marker; drop through the prefix.
+            del pending[:idx + len(marker)]
+
+    def reader(name, stream):
+        try:
+            while True:
+                chunk = stream.read1(65536)
+                if not chunk:
+                    break
+                totals[name] += len(chunk)
+                room = output_limit - len(retained[name])
+                if room > 0:
+                    retained[name].extend(chunk[:room])
+                if totals[name] > output_limit \
+                        and name not in overflow:
+                    overflow.append(name)
+                    overflow_event.set()
+                if marker is not None and name == "stdout":
+                    feed_markers(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+    threads = [threading.Thread(target=reader, args=(name, stream),
+                                 daemon=True)
+               for name, stream in (("stdout", proc.stdout),
+                                    ("stderr", proc.stderr))]
+    for thread in threads:
+        thread.start()
+    deadline = None if timeout is None \
+        else time.monotonic() + timeout
+    timed_out = False
+    while proc.poll() is None:
+        if overflow_event.is_set():
+            proc.kill()
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            timed_out = True
+            proc.kill()
+            break
+        overflow_event.wait(0.01)
+    returncode = proc.wait()
+    for thread in threads:
+        thread.join(timeout=10)
+    return _CappedResult(bytes(retained["stdout"]),
+                         bytes(retained["stderr"]), returncode,
+                         timed_out, tuple(overflow),
+                         list(completed), dict(totals))
+
+
 def rustc_build(rust_source, output_path, overflow_checks=True):
     rustc = find_rustc()
     with tempfile.TemporaryDirectory(prefix="onyx-build-") as tmp:
@@ -7826,14 +7959,24 @@ def rustc_build(rust_source, output_path, overflow_checks=True):
         cmd = [rustc, "--edition", "2021", "-O",
                "-C", f"overflow-checks={'on' if overflow_checks else 'off'}",
                "-C", "debuginfo=0", "-C", "strip=symbols", src, "-o", rustc_output]
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace")
+        # Capped like the test runner: rustc diagnostics for a
+        # huge generated file must not inflate the parent either.
+        proc = _run_capped(cmd,
+                           output_limit=RUSTC_OUTPUT_LIMIT_BYTES)
+        stderr = proc.stderr.decode("utf-8", errors="replace")
+        if proc.overflow:
+            raise OnyxError(
+                "rustc produced more than "
+                f"{RUSTC_OUTPUT_LIMIT_BYTES} bytes of output and "
+                "was stopped (this is a compiler bug; inspect "
+                "with emit-rust); first output:\n"
+                + stderr.strip())
         if proc.returncode == 0 and rustc_output != output_path:
             os.replace(rustc_output, output_path)
         if proc.returncode != 0:
             raise OnyxError("rustc rejected the generated code (this is a compiler "
                             "bug or an unsupported pattern that slipped through; "
-                            "inspect with emit-rust):\n" + proc.stderr.strip())
+                            "inspect with emit-rust):\n" + stderr.strip())
 
 
 # Total wall-clock budget for one embedded-test run.  A hanging
@@ -7856,10 +7999,19 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     leaves markers missing and fails the build explicitly: no
     successful build with tests that did not all run.  Tests run
     in an empty temporary working directory (relative file
-    writes land there and are discarded), and the source file
-    plus every imported module are re-checked afterwards, so a
-    test that rewrites its own source fails the build instead
-    of leaving an artifact that no longer matches the disk.
+    writes land there and are discarded).  Output is streamed
+    under a declared per-stream cap
+    (TEST_RUNNER_OUTPUT_LIMIT_BYTES): a test printing without
+    bound is killed at the cap and fails explicitly with the
+    completed count, instead of inflating the compiler parent's
+    memory until the timeout.  The source file plus every
+    imported module are snapshotted before the run and restored
+    afterwards if anything rewrote them (an absolute-path
+    write_file from a test included), and the build fails
+    explicitly: no artifact that no longer matches the disk,
+    and no destroyed module.  This is build safety, not a
+    sandbox -- the test is the user's code with the user's
+    permissions (see SPEC.md).
     """
     if not compiler.test_names:
         print("warning: no embedded tests in this file "
@@ -7880,45 +8032,74 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
         compiler.overflow_checks = saved
     _assert_no_unsafe(rust)
     limit = TEST_RUNNER_TIMEOUT_SECONDS if timeout is None else timeout
-    timed_out = False
-    returncode = None
+    result = None
+    snapshot = {}
+    stale = []
     with tempfile.TemporaryDirectory(prefix="onyx-tests-") as tmp, \
             tempfile.TemporaryDirectory(prefix="onyx-test-work-") as work:
         exe = os.path.join(tmp, "onyx-tests.exe" if sys.platform == "win32" else "onyx-tests")
         rustc_build(rust, exe, overflow_checks=True)  # tests always run safe
-        try:
-            proc = subprocess.run(
-                [exe], capture_output=True, text=True,
-                encoding="utf-8", errors="replace", cwd=work,
-                stdin=subprocess.DEVNULL, timeout=limit)
-            stdout, stderr, returncode = proc.stdout, proc.stderr, \
-                proc.returncode
-        except subprocess.TimeoutExpired as e:
-            timed_out = True
-            stdout = e.stdout or ""
-            stderr = e.stderr or ""
-            if isinstance(stdout, bytes):
-                stdout = stdout.decode("utf-8", errors="replace")
-            if isinstance(stderr, bytes):
-                stderr = stderr.decode("utf-8", errors="replace")
-    completed = []
+        # Snapshot the exact bytes of the source and every
+        # imported module immediately before the tests run.
+        # If a file already differs from what was compiled
+        # (edited since), fail before running anything and do
+        # not touch it -- that newer content is the user's.
+        snapshot, stale = _snapshot_sources(compiler, source,
+                                            source_path)
+        if not stale:
+            result = _run_capped(
+                [exe], cwd=work, stdin=subprocess.DEVNULL,
+                timeout=limit,
+                output_limit=TEST_RUNNER_OUTPUT_LIMIT_BYTES,
+                marker_prefix=marker_prefix)
+    if stale:
+        print("error: embedded tests FAILED — the source changed "
+              "after it was compiled ("
+              + ", ".join(stale)
+              + "); build aborted, no binary produced. Build "
+              "again from the source now on disk", file=sys.stderr)
+        return False
+    # Restore before reporting anything: a test that rewrote
+    # the source or a module by absolute path must not leave
+    # it destroyed, whatever the test outcome was.
+    changed, restore_failed = _restore_snapshot(snapshot)
+    timed_out = result.timed_out
+    returncode = result.returncode
+    completed = result.completed
+    stdout = result.stdout.decode("utf-8", errors="replace")
+    stderr = result.stderr.decode("utf-8", errors="replace")
     visible = []
     for line in stdout.splitlines(keepends=True):
         # Substring, not whole-line: a test that printed a
         # partial line (no newline) must not merge with and
         # hide the marker.  The token is the secret, not the
-        # line shape.
+        # line shape.  (Counting itself happened incrementally
+        # in _run_capped; this only strips markers for display.
+        # A marker truncated by the output cap has no complete
+        # index line and stays visible as flood output.)
         idx = line.find(marker_prefix)
         rest = line[idx + len(marker_prefix):].strip() \
             if idx >= 0 else ""
         if idx >= 0 and rest.isdigit():
-            completed.append(int(rest))
             if line[:idx].strip():
                 visible.append(line[:idx])
         else:
             visible.append(line)
-    passed = (not timed_out and returncode == 0
-              and completed == list(range(declared)))
+    passed = (not timed_out and not result.overflow
+              and returncode == 0
+              and completed == list(range(declared))
+              and not changed)
+    if result.overflow:
+        # Show the head of the flood, not the whole retained
+        # cap, in the build log.
+        shown = "".join(visible)
+        if len(shown) > 65536:
+            shown = shown[:65536] + \
+                "\n[test output truncated at the declared cap]\n"
+        visible = [shown]
+        if len(stderr) > 65536:
+            stderr = stderr[:65536] + \
+                "\n[test stderr truncated at the declared cap]\n"
     if not quiet or not passed:
         sys.stdout.write("".join(visible))
         sys.stdout.flush()
@@ -7927,7 +8108,13 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
         done = len([i for i in completed if 0 <= i < declared])
         missing = [compiler.test_names[i][0]
                    for i in range(declared) if i not in completed]
-        if timed_out:
+        if result.overflow:
+            streams = " and ".join(result.overflow)
+            reason = (f"the test runner exceeded the declared "
+                      f"{TEST_RUNNER_OUTPUT_LIMIT_BYTES}-byte "
+                      f"{streams} output limit and was stopped "
+                      f"(a test is printing without bound)")
+        elif timed_out:
             reason = (f"the test runner timed out after {limit} "
                       f"seconds (a test is hanging)")
         elif returncode is not None and returncode < 0:
@@ -7944,51 +8131,146 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
         if missing:
             detail += (f'; first test that did not complete: '
                        f'"{missing[0]}"')
+        if changed:
+            # Source integrity: the artifact is written after
+            # the tests from the already-generated code, so a
+            # test overwriting the output path cannot corrupt
+            # it -- but a test (or an editor) rewriting the
+            # source or an imported module during the run would
+            # leave an artifact that no longer matches the
+            # source on disk, and a destroyed module.  The
+            # snapshot was restored above; fail explicitly.
+            detail += ("; the source changed while the tests "
+                       "were running ("
+                       + ", ".join(changed) + ")")
+            if restore_failed:
+                detail += (" and could not be restored ("
+                           + ", ".join(restore_failed) + ")")
+            else:
+                detail += (" and was restored to its pre-test "
+                           "content")
+            detail += ("; tests must not rewrite their own "
+                       "source")
+            if completed == list(range(declared)) \
+                    and returncode == 0 and not timed_out \
+                    and not result.overflow:
+                reason = "every test completed, but the source " \
+                         "was rewritten during the run"
         print(f"error: embedded tests FAILED — {reason}; {detail}. "
               f"Build aborted, no binary produced; every declared "
               f"test must run and pass", file=sys.stderr)
-        return False
-    # Source integrity: the artifact is written after the tests
-    # from the already-generated code, so a test overwriting the
-    # output path cannot corrupt it -- but a test (or an editor)
-    # rewriting the source or an imported module during the run
-    # would leave an artifact that no longer matches the source
-    # on disk.  Fail explicitly instead.
-    changed = []
-    if source_path is not None:
-        try:
-            if read_source(source_path) != source:
-                changed.append(source_path)
-        except OSError:
-            changed.append(source_path)
-    for path, digest in compiler._module_files.items():
-        try:
-            current = hashlib.sha256(
-                read_source(path).encode("utf-8")).hexdigest()
-        except OSError:
-            current = None
-        if current != digest:
-            changed.append(path)
-    if changed:
-        print("error: embedded tests FAILED — the source changed "
-              "while the tests were running ("
-              + ", ".join(changed)
-              + "); build aborted, no binary produced. Tests must "
-              "not rewrite their own source; build again from the "
-              "source now on disk", file=sys.stderr)
         return False
     if not quiet:
         print(f"all {declared} embedded test(s) passed")
     return True
 
 
+def _snapshot_sources(compiler, source, source_path):
+    """Exact bytes of the source + every imported module.
+
+    Returns (snapshot, stale): snapshot maps path -> raw bytes
+    as they are now; stale lists files whose current content no
+    longer matches what was compiled (edited between compile
+    and test run).  A stale file is never restored over -- its
+    newer content is the user's -- the build fails before the
+    tests run instead.
+    """
+    paths = []
+    if source_path is not None:
+        paths.append(source_path)
+    for path in compiler._module_files:
+        if path not in paths:
+            paths.append(path)
+    snapshot = {}
+    stale = []
+    for path in paths:
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            raw = None
+        snapshot[path] = raw
+        try:
+            normalized = raw.decode("utf-8") \
+                .replace("\r\n", "\n").replace("\r", "\n")
+        except (AttributeError, UnicodeDecodeError):
+            normalized = None
+        if path == source_path:
+            matches = normalized == source
+        else:
+            matches = normalized is not None and hashlib.sha256(
+                normalized.encode("utf-8")).hexdigest() \
+                == compiler._module_files[path]
+        if not matches:
+            stale.append(path)
+    return snapshot, stale
+
+
+def _restore_snapshot(snapshot):
+    """Restore any snapshotted file that changed during tests.
+
+    Returns (changed, restore_failed).  A symlink planted at a
+    module path is unlinked, never written through, so the
+    restore cannot destroy the link's target.
+    """
+    changed = []
+    restore_failed = []
+    for path, original in snapshot.items():
+        if original is None:
+            continue
+        try:
+            with open(path, "rb") as f:
+                current = f.read()
+        except OSError:
+            current = None
+        if current == original:
+            continue
+        changed.append(path)
+        try:
+            if os.path.islink(path):
+                os.unlink(path)
+            with open(path, "wb") as f:
+                f.write(original)
+        except OSError:
+            restore_failed.append(path)
+    return changed, restore_failed
+
+
 def _same_path(a, b):
+    """True when two paths name the same file.
+
+    realpath resolves symlinks (the file itself and any parent
+    directory), normcase folds case on Windows (where
+    HELPER.ONX is helper.onx) and is the identity on POSIX
+    (where they are genuinely different files), and samefile
+    catches hardlinks, whose paths differ but whose inode is
+    one.  A not-yet-existing output still compares by its
+    resolved absolute path.
+    """
     if os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b)):
         return True
     try:
         return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
     except OSError:
         return False
+
+
+def _output_clash(output, source_path, compiler):
+    """(kind, path) if writing output would destroy a source.
+
+    The build output must never be the source file or any
+    imported module -- local, transitive, or stdlib; all of
+    them are in compiler._module_files.  Checked before any
+    writing (before the embedded tests even run), for the
+    native and the UI path alike, explicit -o and default
+    output alike.
+    """
+    if _same_path(output, source_path):
+        return ("source", source_path)
+    for module_path in compiler._module_files:
+        if _same_path(output, module_path):
+            return ("module", module_path)
+    return None
 
 
 def read_source(path):
@@ -8050,25 +8332,46 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         rust, compiler = compile_source(
             source, include_tests=False,
             overflow_checks=overflow_checks, base_dir=base_dir)
+    if compiler.ui is not None and not overflow_checks:
+        # The generated JavaScript has no unchecked mode: its
+        # integer arithmetic and contract checks always stay.
+        # Accepting the flag would print a report claiming
+        # checks are kept while silently changing nothing (or,
+        # worse, removing a proven contract check the report
+        # said was kept), so reject it explicitly for ui files.
+        print("error: --unchecked-overflow is not valid for ui "
+              "files: the generated JavaScript always keeps its "
+              "overflow and contract checks; build without the "
+              "flag", file=sys.stderr)
+        return 1
+    if output is None:
+        output = os.path.splitext(os.path.basename(path))[0]
+        if compiler.ui is not None:
+            output += ".html"
+        elif sys.platform == "win32":
+            output += ".exe"
+    # The output must never be the source or an imported module
+    # (local, transitive, or stdlib -- symlink, hardlink, and
+    # Windows case variants included): building used to succeed
+    # and silently replace the module with the binary/HTML.
+    # Checked here, after compiling (so every imported module
+    # is known) and before any writing or test run, on the
+    # native and UI paths alike.  run's temp executable goes
+    # through this same check; emit-rust/emit-ui write only to
+    # stdout and take no -o.
+    clash = _output_clash(output, path, compiler)
+    if clash is not None:
+        kind, clash_path = clash
+        what = "the source file" if kind == "source" \
+            else "an imported module"
+        print(f"error: output path {output} is {what} itself "
+              f"({clash_path}); building would overwrite it — "
+              f"choose a different -o path / مسار المخرجات هو "
+              f"{'ملف المصدر' if kind == 'source' else 'وحدة مستوردة'} "
+              f"نفسه والبناء هيمحوه؛ اختر مسار -o تاني",
+              file=sys.stderr)
+        return 1
     if compiler.ui is not None:
-        if not overflow_checks:
-            # The generated JavaScript has no unchecked mode: its
-            # integer arithmetic and contract checks always stay.
-            # Accepting the flag would print a report claiming
-            # checks are kept while silently changing nothing (or,
-            # worse, removing a proven contract check the report
-            # said was kept), so reject it explicitly for ui files.
-            print("error: --unchecked-overflow is not valid for ui "
-                  "files: the generated JavaScript always keeps its "
-                  "overflow and contract checks; build without the "
-                  "flag", file=sys.stderr)
-            return 1
-        if output is None:
-            output = os.path.splitext(os.path.basename(path))[0] + ".html"
-        if _same_path(output, path):
-            print("error: output path is the source file itself; use -o",
-                  file=sys.stderr)
-            return 1
         # Generate the UI before the report (and before writing):
         # a JS-generation rejection is a failed build, no report.
         html = generate_ui_html(compiler)
@@ -8091,14 +8394,6 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
                 f"HTML/CSS/JS generated mechanically — transitional stage, "
                 f"native UI engine is the goal; see SPEC.md)")
         return 0
-    if output is None:
-        output = os.path.splitext(os.path.basename(path))[0]
-        if sys.platform == "win32":
-            output += ".exe"
-    if _same_path(output, path):
-        print("error: output path is the source file itself; use -o",
-              file=sys.stderr)
-        return 1
     if not run_embedded_tests(compiler, source, quiet=quiet,
                                    source_path=path):
         return 1
@@ -8186,6 +8481,11 @@ Source files use the .onx extension (legacy .onyx files still accepted).
 usage:
   onx build <file.onx> [-o <output>] [--unchecked-overflow]
       Run embedded tests first (mandatory, no skip flag), then build.
+      The output path must not be the source file or any imported
+      module (symlink/hardlink/Windows-case included); such a build
+      is rejected before anything is written.  Embedded-test output
+      is capped per stream (1 MiB); exceeding it stops the runner
+      and fails the build explicitly.
       Default mode is safe: integer overflow checks are ON.
       --unchecked-overflow turns overflow checks off (faster, wraps silently).
       Proven contracts lose their runtime check in safe mode (the

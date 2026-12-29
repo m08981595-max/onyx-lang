@@ -8,10 +8,12 @@ through realistic command scenarios.
 
 Run:  python3 tests/test_milestone3.py
 """
+import ntpath
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1455,6 +1457,357 @@ class TestReview3ExitInTests(RejectMixin, unittest.TestCase):
                                     cwd=tmp))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, "real program\n")
+
+
+class TestReview4OutputClashAndFlood(unittest.TestCase):
+    """Review 4 breaks: (1) `onx build main.onx -o helper.onx`
+    succeeded and silently replaced the imported module with
+    the ELF binary; (2) a test printing without bound inflated
+    the compiler parent's memory (956 MB in 3.7 s) because the
+    runner's output was captured with no cap.  Now the output
+    path is rejected before any writing if it is the source or
+    any imported module (local/transitive/stdlib, symlink,
+    hardlink, Windows case), and runner output is streamed
+    under a declared per-stream cap that kills the runner and
+    fails explicitly with the completed count.  A test that
+    rewrites its source/module by absolute path leaves it
+    restored, not destroyed."""
+
+    HELPER = ('def value() -> int:\n'
+              '    return 1\n'
+              'test "helper value":\n'
+              '    assert value() == 1\n')
+    MAIN = ('import helper\n'
+            'test "main value":\n'
+            '    assert helper.value() == 1\n'
+            'def main():\n'
+            '    print(helper.value())\n')
+
+    def make(self, files):
+        tmp = tempfile.mkdtemp(prefix="onyx-m3-r4-")
+        for name, content in files.items():
+            with open(os.path.join(tmp, name), "wb") as f:
+                f.write(content.encode("utf-8"))
+        return tmp
+
+    def build(self, tmp, source="main.onx", output="program"):
+        out = output if os.path.isabs(output) \
+            else os.path.join(tmp, output)
+        proc = _Proc(subprocess.run(
+            [sys.executable, ONYX, "build",
+             os.path.join(tmp, source), "-o", out, "--quiet"],
+            capture_output=True, cwd=tmp))
+        return proc, out
+
+    def bytes_of(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def test_output_is_imported_module_rejected(self):
+        tmp = self.make({"main.onx": self.MAIN,
+                         "helper.onx": self.HELPER})
+        helper = os.path.join(tmp, "helper.onx")
+        before = self.bytes_of(helper)
+        proc, _ = self.build(tmp, output="helper.onx")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("imported module", proc.stderr)
+        self.assertEqual(self.bytes_of(helper), before)
+        # Control: a normal output still builds and runs.
+        proc, exe = self.build(tmp)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.bytes_of(helper), before)
+        run = _Proc(subprocess.run([exe], capture_output=True,
+                                   cwd=tmp))
+        self.assertEqual(run.stdout, "1\n")
+
+    def test_output_is_transitive_module_rejected(self):
+        tmp = self.make({
+            "main.onx": self.MAIN,
+            "helper.onx": ('import deep\n'
+                           'def value() -> int:\n'
+                           '    return deep.value()\n'),
+            "deep.onx": self.HELPER})
+        deep = os.path.join(tmp, "deep.onx")
+        before = self.bytes_of(deep)
+        proc, _ = self.build(tmp, output="deep.onx")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("imported module", proc.stderr)
+        self.assertEqual(self.bytes_of(deep), before)
+
+    def test_output_is_stdlib_module_rejected(self):
+        tmp = self.make({
+            "main.onx": ('import nums\n'
+                         'test "clamp":\n'
+                         '    assert nums.clamp(99, 0, 10) == 10\n'
+                         'def main():\n'
+                         '    print(nums.clamp(99, 0, 10))\n')})
+        stdlib = os.path.join(ROOT, "stdlib", "nums.onx")
+        before = self.bytes_of(stdlib)
+        proc, _ = self.build(tmp, output=stdlib)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("imported module", proc.stderr)
+        self.assertEqual(self.bytes_of(stdlib), before)
+
+    def test_output_symlink_to_module_rejected(self):
+        tmp = self.make({"main.onx": self.MAIN,
+                         "helper.onx": self.HELPER})
+        helper = os.path.join(tmp, "helper.onx")
+        before = self.bytes_of(helper)
+        link = os.path.join(tmp, "link-out")
+        try:
+            os.symlink(helper, link)
+        except OSError:
+            self.skipTest("symlinks not available here")
+        proc, _ = self.build(tmp, output=link)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("imported module", proc.stderr)
+        self.assertEqual(self.bytes_of(helper), before)
+        self.assertTrue(os.path.islink(link))
+        # A symlinked parent directory resolves the same way.
+        linkdir = os.path.join(tmp, "linkdir")
+        try:
+            os.symlink(tmp, linkdir, target_is_directory=True)
+        except OSError:
+            self.skipTest("directory symlinks not available here")
+        proc, _ = self.build(
+            tmp, output=os.path.join(linkdir, "helper.onx"))
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(self.bytes_of(helper), before)
+
+    def test_output_hardlink_to_module_rejected(self):
+        tmp = self.make({"main.onx": self.MAIN,
+                         "helper.onx": self.HELPER})
+        helper = os.path.join(tmp, "helper.onx")
+        before = self.bytes_of(helper)
+        hard = os.path.join(tmp, "hard-out")
+        try:
+            os.link(helper, hard)
+        except OSError:
+            self.skipTest("hardlinks not available here")
+        proc, _ = self.build(tmp, output=hard)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("imported module", proc.stderr)
+        self.assertEqual(self.bytes_of(helper), before)
+        self.assertEqual(self.bytes_of(hard), before)
+
+    def test_output_windows_case_variant_rejected(self):
+        # On Windows HELPER.ONX is helper.onx (normcase folds
+        # case); simulate that normcase on any platform and
+        # check the clash logic, then the real build on Windows.
+        tmp = self.make({"main.onx": self.MAIN,
+                         "helper.onx": self.HELPER})
+        compiler = onyx.Compiler(self.MAIN, base_dir=tmp)
+        upper = os.path.join(tmp, "HELPER.ONX")
+        import unittest.mock
+        with unittest.mock.patch.object(
+                onyx.os.path, "normcase", ntpath.normcase):
+            clash = onyx._output_clash(
+                upper, os.path.join(tmp, "main.onx"), compiler)
+        self.assertIsNotNone(clash)
+        self.assertEqual(clash[0], "module")
+        if sys.platform == "win32":
+            helper = os.path.join(tmp, "helper.onx")
+            before = self.bytes_of(helper)
+            proc, _ = self.build(tmp, output=upper)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertEqual(self.bytes_of(helper), before)
+
+    def test_ui_output_clash_rejected(self):
+        ui = ('def next_count(n: int) -> int:\n'
+              '    return n + 1\n'
+              'test "next":\n'
+              '    assert next_count(0) == 1\n'
+              'ui App:\n'
+              '    window title="T"\n'
+              '    state count = 0\n'
+              '    column padding=28 gap=16 align=center:\n'
+              '        text f"count: {count}" size=40 weight=bold\n'
+              '        button "go" on_click=increment\n'
+              '    action increment:\n'
+              '        count = next_count(count)\n')
+        tmp = self.make({"app.onx": ui, "helper.onx": self.HELPER})
+        app = os.path.join(tmp, "app.onx")
+        before = self.bytes_of(app)
+        # -o over the UI source itself, and via a symlink to it.
+        proc, _ = self.build(tmp, source="app.onx",
+                             output="app.onx")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("source file", proc.stderr)
+        self.assertEqual(self.bytes_of(app), before)
+        link = os.path.join(tmp, "link.html")
+        try:
+            os.symlink(app, link)
+        except OSError:
+            link = None
+        if link is not None:
+            proc, _ = self.build(tmp, source="app.onx",
+                                 output=link)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertEqual(self.bytes_of(app), before)
+        # Control: the UI still builds to a real HTML file.
+        proc, html = self.build(tmp, source="app.onx",
+                                output="app.html")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(b"<html", self.bytes_of(html))
+        # A ui file importing a module is rejected before any
+        # writing, so -o over that module destroys nothing.
+        tmp2 = self.make({
+            "app.onx": "import helper\n" + ui,
+            "helper.onx": self.HELPER})
+        helper = os.path.join(tmp2, "helper.onx")
+        before = self.bytes_of(helper)
+        proc, _ = self.build(tmp2, source="app.onx",
+                             output="helper.onx")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(self.bytes_of(helper), before)
+
+    def test_test_rewriting_module_restores_it(self):
+        # Absolute-path write_file/append_file over a module or
+        # the source: build fails explicitly AND the file is
+        # restored byte-for-byte, not left destroyed.
+        for target, fn in (("helper.onx", "write_file"),
+                           ("helper.onx", "append_file"),
+                           ("main.onx", "write_file")):
+            with self.subTest(target=target, fn=fn):
+                tmp = tempfile.mkdtemp(prefix="onyx-m3-r4-")
+                shown = tmp.replace("\\", "/")
+                main = (
+                    'import helper\n'
+                    'test "rewrites":\n'
+                    f'    match {fn}("{shown}/{target}", "junk\\n"):\n'
+                    '        case ok(v):\n'
+                    '            assert True\n'
+                    '        case err(e):\n'
+                    '            assert False\n'
+                    'def main():\n'
+                    '    print(helper.value())\n')
+                with open(os.path.join(tmp, "main.onx"), "wb") as f:
+                    f.write(main.encode("utf-8"))
+                with open(os.path.join(tmp, "helper.onx"), "wb") as f:
+                    f.write(self.HELPER.encode("utf-8"))
+                victim = os.path.join(tmp, target)
+                before = self.bytes_of(victim)
+                proc, exe = self.build(tmp)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertIn("source changed", proc.stderr)
+                self.assertIn("restored", proc.stderr)
+                self.assertEqual(self.bytes_of(victim), before)
+                self.assertFalse(os.path.exists(exe))
+
+    def test_stale_source_not_reverted(self):
+        # Edited between compile and test run: fail before
+        # running, and the newer content is left alone.
+        import contextlib
+        import io
+        tmp = self.make({"main.onx": self.MAIN,
+                         "helper.onx": self.HELPER})
+        compiler = onyx.Compiler(self.MAIN, base_dir=tmp)
+        edited = self.HELPER.replace("return 1", "return 2")
+        helper = os.path.join(tmp, "helper.onx")
+        with open(helper, "wb") as f:
+            f.write(edited.encode("utf-8"))
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(stderr):
+            passed = onyx.run_embedded_tests(
+                compiler, self.MAIN,
+                source_path=os.path.join(tmp, "main.onx"))
+        self.assertFalse(passed)
+        self.assertIn("changed after it was compiled",
+                      stderr.getvalue())
+        self.assertEqual(self.bytes_of(helper),
+                         edited.encode("utf-8"))
+
+    def test_flooding_test_stopped_at_cap(self):
+        # Short timeout proves the cap, not the 120 s timeout,
+        # stops it: explicit failure, exact completed count
+        # (first test done, flooding test not), bounded output.
+        import contextlib
+        import io
+        source = ('test "passes first":\n'
+                  '    assert 1 == 1\n'
+                  'test "floods":\n'
+                  '    while True:\n'
+                  '        print("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+                  'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")\n'
+                  'def main():\n'
+                  '    print("m")\n')
+        compiler = onyx.Compiler(source)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        start = time.monotonic()
+        with contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            passed = onyx.run_embedded_tests(compiler, source,
+                                             timeout=10)
+        elapsed = time.monotonic() - start
+        self.assertFalse(passed)
+        self.assertLess(elapsed, 8)
+        self.assertIn("output limit", stderr.getvalue())
+        self.assertIn("only 1 of 2", stderr.getvalue())
+        self.assertIn('"floods"', stderr.getvalue())
+        self.assertNotIn("timed out", stderr.getvalue())
+        self.assertLess(len(stdout.getvalue()), 200000)
+
+    def test_flooding_build_fails_without_binary(self):
+        tmp = self.make({
+            "main.onx": ('test "floods":\n'
+                         '    while True:\n'
+                         '        print("xxxxxxxxxxxxxxxxxxxxxx'
+                         'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")\n'
+                         'def main():\n'
+                         '    print("m")\n')})
+        start = time.monotonic()
+        proc, exe = self.build(tmp)
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("output limit", proc.stderr)
+        self.assertIn("only 0 of 1", proc.stderr)
+        self.assertFalse(os.path.exists(exe))
+        self.assertLess(len(proc.stdout), 200000)
+
+    def test_capped_runner_stderr_flood_and_markers(self):
+        # stderr floods while a stdout marker arrives split
+        # across writes: overflow is stderr, retained bytes are
+        # capped, and the marker still counts exactly.
+        script = (
+            "import sys, time\n"
+            "sys.stdout.write('__ONYX_TEST_DONE__ tok ')\n"
+            "sys.stdout.flush(); time.sleep(0.05)\n"
+            "sys.stdout.write('1')\n"
+            "sys.stdout.flush(); time.sleep(0.05)\n"
+            "sys.stdout.write('2\\n')\n"
+            "sys.stdout.flush()\n"
+            "while True:\n"
+            "    sys.stderr.write('e' * 4096)\n")
+        start = time.monotonic()
+        result = onyx._run_capped(
+            [sys.executable, "-c", script], timeout=10,
+            output_limit=65536,
+            marker_prefix="__ONYX_TEST_DONE__ tok ")
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(result.overflow, ("stderr",))
+        self.assertFalse(result.timed_out)
+        self.assertLessEqual(len(result.stderr), 65536)
+        self.assertGreater(result.totals["stderr"], 65536)
+        self.assertEqual(result.completed, [12])
+
+    def test_capped_runner_exact_limit_boundary(self):
+        limit = 65536
+        ok_script = ("import sys\n"
+                     f"sys.stdout.write('x' * {limit})\n")
+        result = onyx._run_capped(
+            [sys.executable, "-c", ok_script], timeout=10,
+            output_limit=limit)
+        self.assertEqual(result.overflow, ())
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(result.stdout), limit)
+        over_script = ("import sys\n"
+                       f"sys.stdout.write('x' * {limit + 1})\n")
+        result = onyx._run_capped(
+            [sys.executable, "-c", over_script], timeout=10,
+            output_limit=limit)
+        self.assertEqual(result.overflow, ("stdout",))
+        self.assertEqual(len(result.stdout), limit)
 
 
 class TestStudyTasksProgram(unittest.TestCase):
