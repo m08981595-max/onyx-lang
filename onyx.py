@@ -8117,17 +8117,26 @@ def _linker_companion_paths(rustc_output):
 
     rustc's own output is one file, but the linker behind it
     is not: on Windows the MSVC/LLD linker writes a .pdb
-    beside the .exe even with debuginfo=0 (Windows CI run
-    52568373294 left .onx-out-<tmp>.pdb in the project after
-    a refused build), and may add .exp/.lib/.ilk/.iobj/.ipdb;
-    a manifest step may leave .manifest, macOS a .dSYM
+    beside the .exe even with debuginfo=0 (rustc passes
+    /DEBUG; Windows CI run 52568373294 left
+    .onx-out-<tmp>.pdb in the project after a refused
+    build), and may add .exp/.lib/.ilk/.iobj/.ipdb; a
+    manifest step may leave .manifest, macOS a .dSYM
     directory, split DWARF a .dwp.  Companions are named from
     the output stem (.exe stripped), except .manifest/.dSYM
     which append to the full output name; both spellings are
-    listed.  The ONYX product is the single binary, so every
-    companion this build created is build junk to remove --
-    on success, refusal, and failure alike, on every
-    platform, not only where the linker happens to make one.
+    listed.  The ONYX product is the single binary, so the
+    linker never writes beside the destination at all:
+    rustc_build links inside a private temporary directory
+    and installs only the binary, so a companion already
+    sitting beside the destination (a user's own .pdb, or a
+    planted/corrupt one -- an invalid pre-existing .pdb is
+    exactly what made the Windows linker fail LNK1201 in CI
+    run 52572246687) can neither break the build nor be
+    overwritten by it.  This list is for removing the
+    companions from that private directory, and for
+    cmd_build's sweep of anything planted beside its temp
+    output while a build runs.
     """
     stem = rustc_output[:-4] \
         if rustc_output.lower().endswith(".exe") else rustc_output
@@ -8193,6 +8202,57 @@ def _remove_created_or_changed(snapshot):
             pass
 
 
+def _install_built_binary(built, output_path):
+    """Install the linked binary at output_path, and only it.
+
+    The copy goes through a staging temp in the destination
+    directory, so the final os.replace is same-filesystem
+    (atomic) even though the linker ran in a private temp
+    directory that may be on another volume, and a failed
+    copy leaves any previous output byte-for-byte intact.
+    The staging temp is removed by identity on every failure
+    path.  The destination is re-checked immediately before
+    the replace: a directory/FIFO/device planted there while
+    rustc ran is refused, never replaced or written through;
+    a symlink to a regular file is replaced as a link, its
+    target untouched (the same rule cmd_build documents for
+    the final output).  The built file's permission bits
+    (the executable bit above all) are carried over, since
+    mkstemp creates the staging file 0600."""
+    dest_dir = os.path.dirname(os.path.abspath(output_path))
+    try:
+        fd, staging = tempfile.mkstemp(prefix=".onx-install-",
+                                       dir=dest_dir)
+    except OSError as e:
+        raise OnyxError(
+            f"could not write the binary to {output_path}: {e} "
+            f"/ تعذّرت كتابة الملف التنفيذي في {output_path}")
+    staging_stat = os.fstat(fd)
+    staging_identity = (staging_stat.st_dev, staging_stat.st_ino)
+    try:
+        with os.fdopen(fd, "wb") as dst, \
+                open(built, "rb") as src:
+            shutil.copyfileobj(src, dst)
+        os.chmod(staging,
+                 stat.S_IMODE(os.stat(built).st_mode))
+        if os.path.lexists(output_path) \
+                and not _is_regular_file(output_path):
+            raise OnyxError(
+                f"output path {output_path} is not a regular "
+                f"file; refusing to write the binary there / "
+                f"مسار المخرجات {output_path} ليس ملفًا "
+                f"عاديًا؛ لن نكتب الملف التنفيذي هناك")
+        os.replace(staging, output_path)
+    except OnyxError:
+        _unlink_if_identity(staging, staging_identity)
+        raise
+    except OSError as e:
+        _unlink_if_identity(staging, staging_identity)
+        raise OnyxError(
+            f"could not write the binary to {output_path}: {e} "
+            f"/ تعذّرت كتابة الملف التنفيذي في {output_path}")
+
+
 def rustc_build(rust_source, output_path, overflow_checks=True):
     if os.path.lexists(output_path) \
             and not _is_regular_file(output_path):
@@ -8206,21 +8266,31 @@ def rustc_build(rust_source, output_path, overflow_checks=True):
         src = os.path.join(tmp, "main.rs")
         with open(src, "w", encoding="utf-8") as f:
             f.write(rust_source)
-        rustc_output = output_path
-        if sys.platform == "win32" and not output_path.lower().endswith(".exe"):
-            rustc_output = output_path + ".exe"
+        # Link inside the private build directory, never
+        # beside the destination.  The linker writes its
+        # companions (.pdb on Windows even with debuginfo=0,
+        # .exp/.lib/.ilk/...; see _linker_companion_paths)
+        # beside whatever -o names, and it also *reads* a
+        # pre-existing .pdb there: an invalid one -- a user's
+        # own file, a leftover, a planted file -- fails the
+        # whole build (LNK1201, Windows CI run 52572246687)
+        # or is overwritten by the linker.  With -o in here,
+        # companions are created and removed in here on
+        # success, refusal, and failure alike, the destination
+        # directory gains only the installed binary, and
+        # nothing already beside the destination is read,
+        # overwritten, or deleted by the build.  The previous
+        # output is likewise untouched until the new binary
+        # is fully linked and staged (see
+        # _install_built_binary).
+        built = os.path.join(
+            tmp, "onyx-build-output.exe"
+            if sys.platform == "win32" else "onyx-build-output")
         cmd = [rustc, "--edition", "2021", "-O",
                "-C", f"overflow-checks={'on' if overflow_checks else 'off'}",
-               "-C", "debuginfo=0", "-C", "strip=symbols", src, "-o", rustc_output]
-        # Snapshot the linker companions (and the output
-        # itself) before rustc runs, so cleanup below removes
-        # exactly what this build created or overwrote -- the
-        # .pdb beside a Windows .exe included -- and never a
-        # same-named file that was already there untouched.
+               "-C", "debuginfo=0", "-C", "strip=symbols", src, "-o", built]
         companions = _snapshot_paths(
-            _linker_companion_paths(rustc_output))
-        output_before = _path_state(rustc_output)
-        succeeded = False
+            _linker_companion_paths(built))
         try:
             # Capped like the test runner: rustc diagnostics
             # for a huge generated file must not inflate the
@@ -8235,29 +8305,24 @@ def rustc_build(rust_source, output_path, overflow_checks=True):
                     "was stopped (this is a compiler bug; inspect "
                     "with emit-rust); first output:\n"
                     + stderr.strip())
-            if proc.returncode == 0 and rustc_output != output_path:
-                os.replace(rustc_output, output_path)
             if proc.returncode != 0:
                 raise OnyxError("rustc rejected the generated code (this is a compiler "
                                 "bug or an unsupported pattern that slipped through; "
                                 "inspect with emit-rust):\n" + stderr.strip())
-            succeeded = True
+            if not _is_regular_file(built):
+                raise OnyxError(
+                    "rustc reported success but produced no "
+                    "binary (this is a compiler bug; inspect "
+                    "with emit-rust)")
+            _install_built_binary(built, output_path)
         finally:
+            # Companions and the linked binary itself are
+            # build junk in the private directory; remove
+            # them explicitly (best effort) so the directory
+            # cleanup that follows has nothing of the
+            # linker's left to trip over.
             _remove_created_or_changed(companions)
-            if not succeeded:
-                # No partial binary left behind either: remove
-                # the output/intermediate only if this build
-                # created or overwrote it.  An output rustc
-                # never touched (it failed before writing)
-                # stays exactly as it was.
-                _remove_created_or_changed(
-                    {rustc_output: output_before})
-            elif rustc_output != output_path:
-                # The intermediate .exe was replaced onto
-                # output_path; if anything of it remains (it
-                # should not), it is a temp, not a product.
-                _remove_created_or_changed(
-                    {rustc_output: output_before})
+            _remove_created_or_changed({built: None})
 
 
 # Total wall-clock budget for one embedded-test run.  A hanging
@@ -9137,13 +9202,14 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
     fd, tmp_out = tempfile.mkstemp(prefix=".onx-out-", dir=out_dir)
     os.close(fd)
     # The temp output has a unique random stem in the output
-    # directory, and the linker may drop companions beside it
-    # (.exe intermediate and .pdb/.exp/.lib/... on Windows).
-    # rustc_build removes its own companions; this snapshot
-    # is the second sweep, owned by the temp's creator, so
-    # success, refusal, and failure all leave the output (and,
-    # after a redirection, the project) directory with no
-    # .onx-out-* leftover -- while a companion-named file
+    # directory.  The linker itself never writes beside it
+    # (rustc_build links in a private directory and installs
+    # only the binary), but this snapshot is the sweep, owned
+    # by the temp's creator, for anything planted beside the
+    # temp while the build runs (.exe/.pdb/.exp/.lib/...):
+    # success, refusal, and failure all leave the output
+    # (and, after a redirection, the project) directory with
+    # no .onx-out-* leftover -- while a companion-named file
     # that pre-existed untouched is still never deleted.
     tmp_companions = _snapshot_paths(
         [tmp_out + ".exe"]

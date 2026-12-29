@@ -3425,28 +3425,47 @@ class TestReview6FifoAndOutputRedirect(unittest.TestCase):
         # Windows CI run 52568373294: the MSVC linker dropped
         # .onx-out-<tmp>.pdb beside the temp .exe, and the
         # refusal cleanup removed only the temp itself, so
-        # the .pdb stayed in the project.  Simulate the
-        # linker companions (.pdb/.exp/.lib/.ilk/.iobj/.ipdb/
-        # .dwp/.manifest + a .dSYM directory) during rustc on
-        # every platform: success, refusal (redirect and
-        # move), rustc failure, output overflow, and an
-        # exception out of rustc_build must all leave no
-        # companion and no temp behind -- and a same-named
-        # file that pre-existed untouched must survive.
+        # the .pdb stayed in the project.  The fix links in a
+        # private temp directory and installs only the
+        # binary, so companions never land beside the
+        # destination at all.
+        #
+        # Simulation note (CI run 52572246687): companions
+        # are linker *output*, so the fake below creates them
+        # after the real rustc returns, not before.  Planting
+        # an invalid .pdb before the real linker runs -- the
+        # previous simulation -- is something a real linker
+        # never does to itself in its fresh output directory,
+        # and on Windows it fails the build outright
+        # (LNK1201: the linker tries to write into the
+        # corrupt pre-existing .pdb).  That planted-at-the-
+        # destination case is realistic, though, and is
+        # covered separately below: invalid companions beside
+        # the final output must neither fail the build nor be
+        # overwritten or deleted.
+        #
+        # Simulate the linker companions (.pdb/.exp/.lib/
+        # .ilk/.iobj/.ipdb/.dwp/.manifest + a .dSYM
+        # directory) on every platform: success, refusal
+        # (redirect and move), rustc failure, output
+        # overflow, and an exception out of rustc_build must
+        # all leave no companion and no temp behind -- and a
+        # same-named file that pre-existed untouched must
+        # survive.
         import contextlib
         import io
         import unittest.mock
         real_run = onyx._run_capped
+        rustc_outputs = []
 
-        def make_companions(rustc_output, skip=()):
+        def make_companions(rustc_output):
             stem = rustc_output[:-4] \
                 if rustc_output.lower().endswith(".exe") \
                 else rustc_output
             for ext in (".pdb", ".exp", ".lib", ".ilk",
                         ".iobj", ".ipdb", ".dwp", ".manifest"):
-                if ext not in skip:
-                    with open(stem + ext, "wb") as f:
-                        f.write(b"linker companion")
+                with open(stem + ext, "wb") as f:
+                    f.write(b"linker companion")
             with open(rustc_output + ".manifest", "wb") as f:
                 f.write(b"linker companion")
             dsym = rustc_output + ".dSYM"
@@ -3454,26 +3473,32 @@ class TestReview6FifoAndOutputRedirect(unittest.TestCase):
             with open(os.path.join(dsym, "debug"), "wb") as f:
                 f.write(b"linker companion")
 
-        def fake_run(mode, tamper=None, skip=()):
+        def fake_run(mode, tamper=None):
             def run(argv, **kwargs):
                 if kwargs.get("marker_prefix") \
                         or "-o" not in argv:
                     return real_run(argv, **kwargs)
                 rustc_output = argv[argv.index("-o") + 1]
+                rustc_outputs.append(rustc_output)
                 if tamper is not None:
                     tamper()
-                make_companions(rustc_output, skip=skip)
                 if mode == "failure":
+                    make_companions(rustc_output)
                     with open(rustc_output, "wb") as f:
                         f.write(b"partial binary")
                     return onyx._CappedResult(
                         b"", b"boom", 1, False, (),
                         [], {"stdout": 0, "stderr": 4})
                 if mode == "overflow":
+                    make_companions(rustc_output)
                     return onyx._CappedResult(
                         b"", b"flood", 1, False, ("stderr",),
                         [], {"stdout": 0, "stderr": 5})
-                return real_run(argv, **kwargs)
+                result = real_run(argv, **kwargs)
+                # Companions are what the linker leaves
+                # behind, so they appear only now.
+                make_companions(rustc_output)
+                return result
             return run
 
         def build(main, out, run):
@@ -3492,8 +3517,9 @@ class TestReview6FifoAndOutputRedirect(unittest.TestCase):
             return sorted(os.listdir(os.path.join(tmp, rel)))
 
         # Refusal: output dir redirected onto the project
-        # during rustc; companions land in the project and
-        # must be removed from there.
+        # during rustc; the project must end up exactly as it
+        # was (companions were in the private build dir, the
+        # installed temp is swept by the refusal).
         tmp = self.make_tmp()
         main, out = self.redirect_setup(
             tmp, {"proj/main.onx": self.MAIN,
@@ -3513,8 +3539,8 @@ class TestReview6FifoAndOutputRedirect(unittest.TestCase):
             self.HELPER.encode("utf-8"))
 
         # Refusal: module moved onto the output during rustc;
-        # companions in the output dir must be removed, the
-        # moved module itself stays.
+        # no companion or temp in the output dir, the moved
+        # module itself stays.
         tmp = self.make_tmp()
         main, out = self.redirect_setup(
             tmp, {"proj/main.onx": self.MAIN,
@@ -3529,23 +3555,45 @@ class TestReview6FifoAndOutputRedirect(unittest.TestCase):
         self.assertEqual(self.bytes_of(out),
                          self.HELPER.encode("utf-8"))
 
-        # Success: only the artifact remains, and the user's
-        # own program.pdb (final-output stem, not the temp
-        # stem) is untouched.
+        # Success with invalid companions already beside the
+        # final output (the planted/user case that failed
+        # LNK1201 on Windows): the build succeeds, only the
+        # artifact is added, and every pre-existing companion
+        # -- .pdb/.ilk/... files and a .dSYM directory -- is
+        # byte-for-byte untouched.
         tmp = self.make_tmp()
         main, out = self.redirect_setup(
             tmp, {"proj/main.onx": self.MAIN,
                   "proj/helper.onx": self.HELPER},
             out_rel="out/program")
-        self.write(os.path.join(tmp, "out", "program.pdb"),
-                   "user pdb")
+        planted = []
+        for ext in (".pdb", ".exp", ".lib", ".ilk", ".iobj",
+                    ".ipdb", ".dwp", ".manifest"):
+            name = "program" + ext
+            self.write(os.path.join(tmp, "out", name),
+                       "user " + ext)
+            planted.append(name)
+        self.write(os.path.join(tmp, "out",
+                                "program.exe.manifest"),
+                   "user manifest")
+        planted.append("program.exe.manifest")
+        os.makedirs(os.path.join(tmp, "out", "program.dSYM"))
+        self.write(os.path.join(tmp, "out", "program.dSYM",
+                                "debug"),
+                   "user dsym")
+        planted.append("program.dSYM")
         rc, stderr = build(main, out, fake_run("success"))
         self.assertEqual(rc, 0, stderr)
         self.assertEqual(listing(tmp, "out"),
-                         ["program", "program.pdb"])
+                         sorted(planted + ["program"]))
+        for ext in (".pdb", ".exp", ".lib", ".ilk", ".iobj",
+                    ".ipdb", ".dwp", ".manifest"):
+            self.assertEqual(self.bytes_of(
+                os.path.join(tmp, "out", "program" + ext)),
+                ("user " + ext).encode("utf-8"))
         self.assertEqual(self.bytes_of(
-            os.path.join(tmp, "out", "program.pdb")),
-            b"user pdb")
+            os.path.join(tmp, "out", "program.dSYM",
+                         "debug")), b"user dsym")
         self.assertEqual(listing(tmp, "proj"),
                          ["helper.onx", "main.onx"])
 
@@ -3590,30 +3638,35 @@ class TestReview6FifoAndOutputRedirect(unittest.TestCase):
                 onyx.cmd_build(main, out, quiet=True)
         self.assertEqual(listing(tmp, "out"), [])
 
-        # rustc_build directly, Windows-style .exe output:
-        # companions removed on success, a pre-existing
-        # untouched companion preserved.
+        # rustc_build directly, Windows-style .exe output,
+        # with invalid companions already beside it: success,
+        # and the pre-existing .pdb/.ilk are preserved
+        # byte-for-byte (the linker never saw them; on
+        # Windows an invalid .pdb beside its -o is LNK1201).
         rust = 'fn main() { println!("hi"); }\n'
         tmp = self.make_tmp()
         exe = os.path.join(tmp, "program.exe")
+        self.write(os.path.join(tmp, "program.pdb"),
+                   "not a pdb")
         self.write(os.path.join(tmp, "program.ilk"),
                    "user ilk")
         with unittest.mock.patch.object(
-                onyx, "_run_capped",
-                fake_run("success", skip=(".ilk",))):
+                onyx, "_run_capped", fake_run("success")):
             onyx.rustc_build(rust, exe)
         self.assertEqual(sorted(os.listdir(tmp)),
-                         ["program.exe", "program.ilk"])
+                         ["program.exe", "program.ilk",
+                          "program.pdb"])
+        self.assertEqual(self.bytes_of(
+            os.path.join(tmp, "program.pdb")), b"not a pdb")
         self.assertEqual(self.bytes_of(
             os.path.join(tmp, "program.ilk")), b"user ilk")
 
-        # rustc_build failure with a pre-existing output the
-        # linker never touched: output preserved, the .pdb
-        # it did create removed.  (The fake writes a partial
-        # binary, so use a variant that only makes
-        # companions.)
+        # rustc_build failure with a pre-existing output:
+        # output and its pre-existing .pdb preserved, the
+        # companions the linker made in its private dir gone.
         def companions_only(argv, **kwargs):
             rustc_output = argv[argv.index("-o") + 1]
+            rustc_outputs.append(rustc_output)
             make_companions(rustc_output)
             return onyx._CappedResult(
                 b"", b"boom", 1, False, (),
@@ -3622,24 +3675,63 @@ class TestReview6FifoAndOutputRedirect(unittest.TestCase):
         tmp = self.make_tmp()
         exe = os.path.join(tmp, "program.exe")
         self.write(exe, "previous binary")
+        self.write(os.path.join(tmp, "program.pdb"),
+                   "not a pdb")
         with unittest.mock.patch.object(
                 onyx, "_run_capped", companions_only):
             with self.assertRaises(onyx.OnyxError):
                 onyx.rustc_build(rust, exe)
         self.assertEqual(sorted(os.listdir(tmp)),
-                         ["program.exe"])
+                         ["program.exe", "program.pdb"])
         self.assertEqual(self.bytes_of(exe),
                          b"previous binary")
+        self.assertEqual(self.bytes_of(
+            os.path.join(tmp, "program.pdb")), b"not a pdb")
 
         # rustc_build failure with no pre-existing output:
-        # the partial binary and companions are removed.
+        # no partial binary installed, no companion left, and
+        # a pre-existing .pdb still preserved.
         tmp = self.make_tmp()
         exe = os.path.join(tmp, "program.exe")
+        self.write(os.path.join(tmp, "program.pdb"),
+                   "not a pdb")
         with unittest.mock.patch.object(
                 onyx, "_run_capped", fake_run("failure")):
             with self.assertRaises(onyx.OnyxError):
                 onyx.rustc_build(rust, exe)
-        self.assertEqual(os.listdir(tmp), [])
+        self.assertEqual(sorted(os.listdir(tmp)),
+                         ["program.pdb"])
+        self.assertEqual(self.bytes_of(
+            os.path.join(tmp, "program.pdb")), b"not a pdb")
+
+        # A directory planted at the destination while rustc
+        # runs: explicit refusal at install time, the
+        # directory preserved, no staging temp left behind.
+        tmp = self.make_tmp()
+        exe = os.path.join(tmp, "program.exe")
+        with unittest.mock.patch.object(
+                onyx, "_run_capped",
+                fake_run("success",
+                         tamper=lambda: os.makedirs(exe))):
+            with self.assertRaises(onyx.OnyxError):
+                onyx.rustc_build(rust, exe)
+        self.assertEqual(sorted(os.listdir(tmp)),
+                         ["program.exe"])
+        self.assertTrue(os.path.isdir(exe))
+        self.assertEqual(os.listdir(exe), [])
+
+        # Every rustc invocation above linked in a private
+        # temp directory -- never in a destination/project
+        # directory -- and that directory is gone afterwards,
+        # companions and all.
+        self.assertTrue(rustc_outputs)
+        for rustc_output in rustc_outputs:
+            self.assertTrue(
+                os.path.basename(rustc_output).startswith(
+                    "onyx-build-output"), rustc_output)
+            self.assertFalse(
+                os.path.exists(os.path.dirname(rustc_output)),
+                rustc_output)
 
 
 class TestStudyTasksProgram(unittest.TestCase):
