@@ -1833,6 +1833,20 @@ class Path:
         return clone
 
 
+
+def _disp_type(t):
+    """Human spelling of an encoded ONYX type (see onyx.py)."""
+    if isinstance(t, str) and t.startswith("list_"):
+        return f"list[{_disp_type(t[5:])}]"
+    if isinstance(t, str) and t.startswith("dict<"):
+        return "dict[" + t[5:-1].replace(",", ", ") + "]"
+    if isinstance(t, str) and t.startswith("result<"):
+        return f"result[{_disp_type(t[7:-1])}]"
+    if isinstance(t, str) and (t.startswith("struct:")
+                               or t.startswith("enum:")):
+        return t.split(":", 1)[1].replace("__", ".")
+    return t
+
 class Verifier:
     def __init__(self, compiler, time_budget=None):
         self.c = compiler
@@ -2035,10 +2049,11 @@ class Verifier:
         """Symbolic return paths, or (None, scope, reason) if out of scope."""
         sig = self.functions[name]
         if sig.ret not in ("int", "bool"):
-            return None, None, f"return type {sig.ret} is out of proof scope"
+            return None, None, f"return type {_disp_type(sig.ret)} is out of proof scope"
         for pname, ptype, is_mut in sig.params:
             if ptype not in ("int", "bool") or is_mut:
-                return None, None, (f'parameter "{pname}" of type {ptype} '
+                return None, None, (f'parameter "{pname}" of type '
+                                    f'{_disp_type(ptype)} '
                                     "is out of proof scope")
         body = self.body_of(name)
         param_names = {pname for pname, _t, _m in sig.params}

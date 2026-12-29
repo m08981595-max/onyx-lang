@@ -30,6 +30,8 @@ jobs:
         run: python tests/test_frontend.py
       - name: Contract verifier tests (milestone 2)
         run: python tests/test_verifier.py
+      - name: Milestone 3 tests (result/struct/dict/import/files + study_tasks)
+        run: python tests/test_milestone3.py
       - name: Generated UI JavaScript tests (Node)
         run: python tests/test_ui_js.py
       - name: Run examples
@@ -39,6 +41,7 @@ jobs:
           python onx run examples/fib.onx
           python onx run examples/contracts.onx
           python onx run examples/lists.onx
+          python onx run examples/milestone3.onx
       - name: Build UI example
         shell: pwsh
         run: |

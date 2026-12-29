@@ -7,9 +7,11 @@
 
 اللغة Python-like عمدًا (سهولة Python ركن)، فالنحو قريب من Python في
 المجموعة المدعومة، مع إضافات ONYX الأصلية: عقود `requires/ensures`،
-اختبارات `test "name":`، وسيط `mut`، وبلوك `ui`. أي تركيب Python-like
-خارج المجموعة المدعومة (dict، lambda، class، import، try،
-comprehensions، slicing، match...) **يُقرأ إلى عقدة IR باسمها ثم يُرفض
+اختبارات `test "name":`، وسيط `mut`، وبلوك `ui`، ومن إنجاز 3:
+`struct`/`enum`/`match`/`dict`/`import` وأخطاء قيم `result[T]`
+(قسمها في آخر الملف). أي تركيب Python-like
+خارج المجموعة المدعومة (lambda، class، try،
+comprehensions، slicing...) **يُقرأ إلى عقدة IR باسمها ثم يُرفض
 صراحة** من فاحص الأنواع برسالة ورقم سطر — ما بيعديش بصمت ولا ينهار
 المترجم. أخطاء النحو نفسها تطلع بسطر وعمود وإصلاح مقترح عربي/إنجليزي.
 
@@ -22,7 +24,7 @@ simple_stmt   := small_stmt { ";" small_stmt } [";"]
 small_stmt    := contract | return_stmt | assert_stmt | pass | break
                | continue | assignment | expression
 compound_stmt := function_def | test_block | if_stmt | while_stmt
-               | for_stmt | ui_block
+               | for_stmt | ui_block | struct_def | enum_def | match_stmt
 ```
 
 المسافة البادئة (indentation) هي بنية البلوكات زي Python: `INDENT`/
@@ -49,6 +51,7 @@ function_def  := "def" NAME "(" [params] ")" ["->" type] ":" suite
 params        := param { "," param } [","]
 param         := ["mut"] NAME ":" type          (* نوع الوسيط إجباري *)
 type          := "int" | "float" | "bool" | "str" | "list" "[" type "]"
+               | (* وأنواع إنجاز 3 في آخر الملف *)
 contract      := ("requires" | "ensures") expression
                  (* في أول الدالة فقط؛ result اسم قيمة الإرجاع في ensures *)
 test_block    := "test" STRING ":" suite        (* أعلى مستوى فقط *)
@@ -156,3 +159,80 @@ v0.1 (الثلاثي هناك مرفوض صراحة)؛ النص متعدد ال�
 `tests/test_frontend.py` يقارن الشجرة بشجرة CPython على corpus
 وكل حالات المقارنة التفاضلية الصالحة في Python، و`tools/fuzz_frontend.py`
 هو بوابة الـfuzz (100 ألف مدخل مشوّه بلا انهيار مترجم).
+
+## إنجاز 3: أخطاء قيم وstruct/enum/match وdict وimport وملفات
+
+```ebnf
+type          := "int" | "float" | "bool" | "str" | NAME (* struct/enum *)
+               | "list" "[" type "]"
+               | "dict" "[" ("int"|"str"|"bool") "," type "]"
+               | "result" "[" type "]"
+               | NAME "." NAME            (* module.Task بعد import *)
+struct_def    := "struct" NAME ":" NEWLINE INDENT
+                 { NAME ":" type NEWLINE } DEDENT
+enum_def      := "enum" NAME ":" NEWLINE INDENT { NAME NEWLINE } DEDENT
+match_stmt    := "match" expression ":" NEWLINE INDENT
+                 { "case" pattern {"|" pattern} ":" suite } DEDENT
+pattern       := "_" | NAME | NAME "." NAME        (* Enum.variant *)
+               | "ok" "(" (NAME|"_") ")" | "err" "(" (NAME|"_") ")"
+               | NUMBER | STRING | "True" | "False"
+import_stmt   := "import" NAME ["as" NAME]
+               | "from" NAME "import" NAME ["as" NAME]
+                 { "," NAME ["as" NAME] }
+dict_literal  := "{" [expression ":" expression
+                 { "," expression ":" expression } [","]] "}"
+assignment    := NAME "=" expression
+               | target "." NAME "=" expression     (* حقل struct *)
+               | target "[" expression "]" "=" expression
+                                                    (* list/dict *)
+```
+
+- **أخطاء قيم (قرار 5):** `result[T]` في التوقيع يعني `ok(T)` أو
+  `err("رسالة")`. المترجم **يرفض تجاهلها**: استدعاء نتيجته result
+  كجملة وحده مرفوض، ومتغير result لم يُقرأ (match/تمرير/إرجاع)
+  قبل نهاية الجسم أو قبل الكتابة فوقه مرفوض. المعالجة بـ`match`
+  شامل: `case ok(v)` و`case err(e)` معًا، أو `case _:` صريح.
+  `err(...)` يحتاج نوع result معلنًا (توقيع أو متغير) ليعرف نوع ok.
+- **struct:** حقول بأنواع إجبارية، إنشاء بكل الحقول
+  (`Task(title="x", done=False)` أو بالترتيب)، وصول `t.title`،
+  تعديل `t.done = True`. دلالات قيمة: `u = t` مرفوض والنسخ صريح
+  `t.copy()` (روح قراري القوائم)، ووسيط struct للقراءة فقط إلا
+  بـ`mut` فيبان التعديل للمستدعي. struct يحتوي نفسه مباشرة مرفوض
+  (حجم لا نهائي)؛ عبر `list[...]` مقبول.
+- **enum:** variants بلا قيم في هذه المرحلة، `Status.todo`،
+  مساواة `==`/`!=`، طباعة باسم الـvariant، و`match` شامل يرفض
+  المترجم نقصه ويذكر الحالات الناقصة. `case _:` يكفي صراحة.
+- **match:** على enum/result/قيم بسيطة (int/str/bool بحالات حرفية
+  و`_` إجباري). أنماط `|` بلا ربط، ولا guards (`case ... if`)
+  — الشرط جوّه الجسم. ربط `ok(v)` يملك نسخته: تعديله لا يغيّر
+  القيمة المطابَقة. متغيرات الحالة تنتهي بنهايتها.
+- **dict:** مفاتيح int/str/bool، ترتيب تكرار = ترتيب الإدراج
+  (إعادة الإدراج تثبّت الموضع وتستبدل القيمة، زي CPython)،
+  `d[k] = v` إدراج، `k in d`، `len(d)`، `d.keys()/values()`،
+  `d.remove(k)` يرجع `result[V]`، و`d[k]` نفسه **`result[V]`**:
+  المفتاح الغائب خطأ قيمة يُعالج، لا انهيار ولا قيمة صامتة.
+  `e = d` مرفوض والنسخ `d.copy()`. مفاتيح حرفية مكررة في literal
+  واحد مرفوضة.
+- **import:** وحدات ONYX محلية فقط: `import tasks` ثم
+  `tasks.add(...)` و`tasks.Task` و`tasks.Status.todo`، أو
+  `from tasks import add, Task`. البحث: ملف `<name>.onx` جنب
+  الملف المستورِد أولًا، ثم مكتبة `stdlib/` القياسية
+  (`nums`/`text`/`lists`). دورات الاستيراد مرفوضة بسلسلة الدورة،
+  و`import *` والنقطي والنسبي مرفوضة صراحة. الوحدة المستوردة
+  تعريفات فقط (def/struct/enum/test/import): الاستيراد لا يشغّل
+  كودًا. عقود واختبارات الوحدات المستوردة تعمل مع البناء.
+- **ملفات وinput ووسائط:** `read_file(path) -> result[str]`،
+  `write_file/append_file(path, content) -> result[int]` (بايتات
+  مكتوبة)، `file_exists(path) -> bool`، `input()` أو
+  `input(prompt) -> result[str]` (نهاية الإدخال err صريح، خلاف
+  Python الموثق)، `args() -> list[str]` بلا اسم البرنامج،
+  `parse_int/parse_float -> result[...]`، `exit(code)`.
+  الملفات UTF-8: القراءة تطبّع CRLF/CR إلى `\n`، والكتابة تكتب
+  البايتات كما هي بلا ترجمة نهايات — نفس الدلالات Windows/Linux.
+  `onx run file.onx -- a b` يمرر الوسائط، وstdin موروث لـinput.
+- طرق إضافية: list `insert/pop/remove_at/sort/reverse/copy`
+  ‏(pop/remove_at يرجعان result)، str
+  `split/join/startswith/endswith/replace` (و`starts_with` اسم
+  بديل). `del` مرفوض صراحة لصالح remove/remove_at بقيم خطأ.
+- ملف فيه `ui` لا يقبل ميزات إنجاز 3 بعد (JavaScript المولّد لا
+  ينفذها) — رفض صريح، لا توليد ناقص صامت.

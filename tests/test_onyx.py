@@ -142,10 +142,17 @@ class TestEmbeddedTests(OnyxTestCase):
 
 class TestSafety(OnyxTestCase):
     def test_generated_rust_has_no_unsafe(self):
-        for name in os.listdir(os.path.join(ROOT, "examples")):
-            proc = run_cli(["emit-rust", os.path.join(ROOT, "examples", name)])
+        examples = os.path.join(ROOT, "examples")
+        paths = []
+        for dirpath, _dirs, files in os.walk(examples):
+            for name in files:
+                if name.endswith(".onx"):
+                    paths.append(os.path.join(dirpath, name))
+        self.assertTrue(paths)
+        for path in paths:
+            proc = run_cli(["emit-rust", path])
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertNotIn("unsafe", proc.stdout, name)
+            self.assertNotIn("unsafe", proc.stdout, path)
 
     def test_overflow_checked_in_safe_mode(self):
         proc = self.run_source(
@@ -355,9 +362,13 @@ class TestListDecisionsAndTypes(OnyxTestCase):
 
 class TestIdentity(OnyxTestCase):
     def test_examples_use_onx_extension(self):
-        names = os.listdir(os.path.join(ROOT, "examples"))
+        names = []
+        for dirpath, _dirs, files in os.walk(os.path.join(ROOT, "examples")):
+            names.extend(files)
         self.assertTrue(names)
-        self.assertTrue(all(n.endswith(".onx") for n in names), names)
+        self.assertTrue(
+            all(n.endswith((".onx", ".md")) for n in names), names)
+        self.assertFalse(any(n.endswith(".onyx") for n in names), names)
 
     def test_onx_command_runs(self):
         onx = os.path.join(ROOT, "onx")
@@ -393,14 +404,19 @@ class TestRejections(OnyxTestCase):
         self.assertIn(needle, proc.stderr)
         self.assertFalse(os.path.exists(out))
 
-    def test_import_rejected(self):
-        self.assert_rejected("import os\nprint(1)\n", "unsupported in v0.1: import")
+    def test_import_unknown_module_rejected(self):
+        # Milestone 3: local ONYX modules import fine; a module that
+        # is neither a sibling .onx file nor stdlib is rejected.
+        self.assert_rejected("import os\nprint(1)\n",
+                             'cannot find module "os"')
 
     def test_class_rejected(self):
-        self.assert_rejected("class Foo:\n    pass\n", "unsupported in v0.1: class")
+        self.assert_rejected("class Foo:\n    pass\n", "unsupported: class")
 
-    def test_dict_rejected(self):
-        self.assert_rejected('d = {"a": 1}\nprint(1)\n', "dict literal")
+    def test_dict_missing_key_must_be_handled(self):
+        # d[key] is a result: printing it directly is refused.
+        self.assert_rejected('d = {"a": 1}\nprint(d["a"])\n',
+                             "print cannot print a result[int]")
 
     def test_comprehension_rejected(self):
         self.assert_rejected("xs = [i * 2 for i in range(3)]\nprint(xs)\n",

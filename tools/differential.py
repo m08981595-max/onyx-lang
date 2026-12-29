@@ -105,7 +105,26 @@ print(grade(10))
     ("negative_index", "xs = [10, 20, 30]\nprint(xs[-1])\n"),
     ("div_zero", "print(1 // 0)\n"),
     ("int_overflow", "print(9223372036854775807 + 1)\n"),
-    ("unsupported_dict", 'd = {"a": 1}\nprint(d["a"])\n'),
+    # Milestone 3: d[key] is a result that must be handled, so
+    # printing it directly is an explicit reject (Python prints 1).
+    ("dict_index_is_result", 'd = {"a": 1}\nprint(d["a"])\n'),
+    ("dict_insert_and_iterate",
+     'd = {"a": 1}\nd["b"] = 2\nd["a"] = 10\n'
+     'print(len(d))\nprint("a" in d)\n'
+     'for k in d:\n    print(k)\n'),
+    ("dict_keys_values",
+     'd = {"a": 1, "b": 2}\nprint(len(d.keys()))\n'
+     'print(len(d.values()))\n'),
+    ("list_index_assign",
+     "xs = [1, 2, 3]\nxs[0] = 9\nxs[-1] += 10\n"
+     "print(xs[0])\nprint(xs[2])\n"),
+    ("list_insert_sort_reverse",
+     "xs = [3, 1]\nxs.insert(1, 2)\nxs.sort()\n"
+     "print(xs[0])\nprint(xs[2])\nxs.reverse()\nprint(xs[0])\n"),
+    ("string_methods_m3",
+     's = "a,b,c"\nparts = s.split(",")\nprint(len(parts))\n'
+     'print("-".join(parts))\nprint(s.startswith("a"))\n'
+     'print(s.replace(",", ";"))\n'),
     ("unsupported_try", "try:\n    print(1)\nexcept:\n    print(2)\n"),
 ]
 

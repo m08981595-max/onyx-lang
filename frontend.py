@@ -87,6 +87,10 @@ If = _node("If", ["test", "body", "orelse"])
 With = _node("With", ["items", "body"])
 AsyncWith = _node("AsyncWith", ["items", "body"])
 Match = _node("Match", ["subject", "body"])
+MatchCase = _node("MatchCase", ["pattern", "body"])
+StructDef = _node("StructDef", ["name", "body"])
+EnumDef = _node("EnumDef", ["name", "body"])
+alias = _node("alias", ["name", "asname"])
 Raise = _node("Raise", ["exc", "cause"])
 Try = _node("Try", ["body", "handlers", "orelse", "finalbody"])
 ExceptHandler = _node("ExceptHandler", ["type", "name", "body"])
@@ -215,6 +219,12 @@ def unparse(node):
         return f"{unparse(node.value)}.{node.attr}"
     if isinstance(node, Subscript):
         return f"{unparse(node.value)}[{unparse(node.slice)}]"
+    if isinstance(node, Dict):
+        parts = []
+        for k, v in zip(node.keys, node.values):
+            parts.append(("**" + unparse(v)) if k is None
+                         else f"{unparse(k)}: {unparse(v)}")
+        return "{" + ", ".join(parts) + "}"
     if isinstance(node, List):
         return "[" + ", ".join(unparse(e) for e in node.elts) + "]"
     if isinstance(node, Tuple):
@@ -1313,6 +1323,11 @@ class Parser:
                        "حط سطر @ فوق def على طول")
         if self.at_name("class"):
             return [self._parse_class(tok)]
+        if self.onyx_syntax and self.at_name("struct", "enum") and \
+                self.peek(1).kind == "NAME" and \
+                self.peek(1).value not in KEYWORDS and \
+                self.peek(2).kind == "OP" and self.peek(2).value == ":":
+            return [self._parse_struct_enum(tok)]
         if self.at_name("if"):
             return [self._parse_if(tok)]
         if self.at_name("while"):
@@ -1406,34 +1421,146 @@ class Parser:
             idx += 1
         return False
 
+    def _parse_struct_enum(self, tok):
+        kind = self.advance().value  # struct / enum
+        name_tok = self.expect_name(f"a {kind} name")
+        self.expect_op(":", f"add : after the {kind} name",
+                       f"ضيف : بعد اسم الـ{kind}")
+        body = self.parse_suite(tok)
+        cls = StructDef if kind == "struct" else EnumDef
+        return self._node(cls, tok, name=name_tok.value, body=body)
+
     def _parse_match(self, tok):
-        self.advance()
+        # ONYX match (milestone 3): exhaustive patterns over enum
+        # variants, result ok(v)/err(e), literals, a binding name, or
+        # the wildcard _.  Or-patterns with | are allowed (no binding
+        # inside an or-pattern).  Guards (case ... if ...) are
+        # rejected explicitly: use an if inside the case body.
+        self.advance()  # match
         subject = self.parse_expression()
-        self.expect_op(":")
-        # Patterns are not ONYX: consume the indented block as statements
-        # best-effort is wrong, so skip the balanced block and let the
-        # checker reject `match` by name with its line.
-        if self.peek().kind == "NEWLINE":
+        self.expect_op(":", "add : after the match subject",
+                       "ضيف : بعد قيمة الـmatch")
+        if self.peek().kind != "NEWLINE":
+            self.error("match cases go on indented lines below",
+                       tok,
+                       "write each case on its own indented line: "
+                       "case Status.todo:",
+                       "اكتب كل case في سطر لوحده بمسافة بادئة")
+        self.advance()
+        if self.peek().kind != "INDENT":
+            self.error("expected indented case lines under match", tok,
+                       "indent the case lines under match",
+                       "اعمل مسافة بادئة لأسطر الـcase تحت match")
+        self.advance()
+        cases = []
+        while self.peek().kind not in ("DEDENT", "END"):
+            if self.peek().kind == "NEWLINE":
+                self.advance()
+                continue
+            case_tok = self.peek()
+            if not self.at_name("case"):
+                self.error("expected a case line inside match", case_tok,
+                           "write: case <pattern>:",
+                           "اكتب: case <pattern>:")
             self.advance()
-            if self.peek().kind == "INDENT":
-                depth = 0
-                while True:
-                    kind = self.peek().kind
-                    if kind == "INDENT":
-                        depth += 1
-                    elif kind == "DEDENT":
-                        depth -= 1
-                        self.advance()
-                        if depth == 0:
-                            break
-                        continue
-                    elif kind == "END":
-                        break
+            pattern = self._parse_pattern()
+            if self.at_name("if"):
+                self.error("match guards (case ... if ...) are not "
+                           "supported; put an if inside the case body",
+                           self.peek(),
+                           "move the condition into the case body "
+                           "as an if statement",
+                           "انقل الشرط جوّه جسم الـcase كجملة if")
+            self.expect_op(":", "add : after the case pattern",
+                           "ضيف : بعد نمط الـcase")
+            body = self.parse_suite(case_tok)
+            cases.append(self._node(MatchCase, case_tok,
+                                    pattern=pattern, body=body))
+        if self.peek().kind == "DEDENT":
+            self.advance()
+        if not cases:
+            self.error("match needs at least one case", tok,
+                       "add a case line, e.g. case _:",
+                       "ضيف سطر case")
+        return self._node(Match, tok, subject=subject, body=cases)
+
+    def _parse_pattern(self):
+        first = self._parse_single_pattern()
+        if not self.at_op("|"):
+            return first
+        parts = [first]
+        while self.at_op("|"):
+            self.advance()
+            parts.append(self._parse_single_pattern())
+        tok = self.peek()
+        return self._node(Tuple, tok, elts=parts, ctx=Load())
+
+    def _parse_single_pattern(self):
+        tok = self.peek()
+        if tok.kind == "STRING" or tok.kind == "NUMBER":
+            self.advance()
+            if isinstance(tok.value, JoinedStr):
+                self.error("a case pattern cannot be an f-string", tok,
+                           "match on a plain literal, an enum variant, "
+                           "ok(v), err(e) or _",
+                           "طابِق على قيمة ثابتة أو variant أو ok(v) "
+                           "أو err(e) أو _")
+            return self._node(Constant, tok, value=tok.value)
+        if self.at_op("-", "+"):
+            sign = self.advance()
+            num = self.peek()
+            if num.kind != "NUMBER":
+                self.error("expected a number after the sign in a "
+                           "case pattern", num,
+                           "write a plain number pattern, e.g. case -1:",
+                           "اكتب رقم ثابت")
+            self.advance()
+            value = -num.value if sign.value == "-" else num.value
+            return self._node(Constant, sign, value=value)
+        if tok.kind == "NAME" and tok.value in ("True", "False", "None"):
+            self.advance()
+            value = {"True": True, "False": False, "None": None}[tok.value]
+            return self._node(Constant, tok, value=value)
+        if tok.kind == "NAME" and tok.value not in KEYWORDS:
+            self.advance()
+            node = self._node(Name, tok, id=tok.value, ctx=Load())
+            while self.at_op("."):
+                dot = self.advance()
+                attr = self.peek()
+                if attr.kind != "NAME":
+                    self.error("expected a variant name after .", attr,
+                               "write Enum.variant",
+                               "اكتب Enum.variant")
+                self.advance()
+                node = self._node(Attribute, dot, value=node,
+                                  attr=attr.value, ctx=Load())
+            if self.at_op("("):
+                # ok(v) / err(e) binding pattern.
+                self.advance()
+                inner_tok = self.peek()
+                if inner_tok.kind == "NAME" and \
+                        inner_tok.value not in KEYWORDS:
                     self.advance()
-        else:
-            self.parse_simple_statement()
-            self._end_of_line()
-        return self._node(Match, tok, subject=subject, body=[])
+                    inner = self._node(Name, inner_tok,
+                                       id=inner_tok.value, ctx=Load())
+                    args = [inner]
+                elif self.at_op(")"):
+                    args = []
+                else:
+                    self.error("a pattern like ok(v) binds one name",
+                               inner_tok,
+                               "write ok(value) or err(message)",
+                               "اكتب ok(value) أو err(message)")
+                self.expect_op(")", "close the pattern with )",
+                               "اقفل النمط بـ)")
+                return self._node(Call, tok, func=node, args=args,
+                                  keywords=[])
+            return node
+        self.error("unsupported case pattern", tok,
+                   "match on a literal, Enum.variant, ok(v), err(e), "
+                   "a name, or _",
+                   "طابِق على قيمة ثابتة أو Enum.variant أو ok(v) "
+                   "أو err(e) أو اسم أو _")
 
     def _parse_async(self, tok, decorators):
         if self.at_name("def"):
@@ -1732,7 +1859,7 @@ class Parser:
             self.advance()
             if self.at_op("*"):
                 self.advance()
-                names = ["*"]
+                names = [self._node(alias, tok, name="*", asname=None)]
             elif self.at_op("("):
                 self.advance()
                 names = self._parse_import_names()
@@ -1824,14 +1951,17 @@ class Parser:
     def _parse_import_names(self):
         names = []
         while True:
+            tok = self.peek()
             name = self.expect_name("a module name").value
             while self.at_op("."):
                 self.advance()
                 name += "." + self.expect_name("a module name").value
+            asname = None
             if self.at_name("as"):
                 self.advance()
-                self.expect_name("an alias name")
-            names.append(name)
+                asname = self.expect_name("an alias name").value
+            names.append(self._node(alias, tok, name=name,
+                                    asname=asname))
             if self.at_op(","):
                 self.advance()
                 if self.at_op(")"):

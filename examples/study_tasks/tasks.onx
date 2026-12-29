@@ -1,0 +1,249 @@
+# study_tasks / tasks.onx -- the task model.
+#
+# A real program written in ONYX (milestone 3): struct + enum +
+# match + result error values + contracts + embedded tests.
+# Storage format is one task per line, tab separated:
+#   id <TAB> title <TAB> subject <TAB> priority <TAB> status
+#      <TAB> minutes <TAB> due (YYYY-MM-DD)
+# Titles and subjects therefore may not contain tabs or newlines;
+# that is validated here and reported as an error value, never
+# silently mangled.
+
+enum Status:
+    todo
+    doing
+    done
+
+struct Task:
+    id: int
+    title: str
+    subject: str
+    priority: int
+    status: Status
+    minutes: int
+    due: str
+
+def status_name(status: Status) -> str:
+    ensures len(result) > 0
+    match status:
+        case Status.todo:
+            return "todo"
+        case Status.doing:
+            return "doing"
+        case Status.done:
+            return "done"
+    return "todo"
+
+def parse_status(text: str) -> result[Status]:
+    match text:
+        case "todo":
+            return ok(Status.todo)
+        case "doing":
+            return ok(Status.doing)
+        case "done":
+            return ok(Status.done)
+        case _:
+            return err(f"unknown status: {text} (use todo, doing or done)")
+
+def priority_label(priority: int) -> str:
+    requires priority >= 1
+    requires priority <= 5
+    ensures len(result) > 0
+    match priority:
+        case 5:
+            return "urgent"
+        case 4:
+            return "high"
+        case 3:
+            return "normal"
+        case 2:
+            return "low"
+        case _:
+            return "someday"
+
+def valid_due(due: str) -> bool:
+    parts = due.split("-")
+    if len(parts) != 3:
+        return False
+    if len(parts[0]) != 4 or len(parts[1]) != 2 or len(parts[2]) != 2:
+        return False
+    year = 0
+    month = 0
+    day = 0
+    match parse_int(parts[0]):
+        case ok(v):
+            year = v
+        case err(e):
+            return False
+    match parse_int(parts[1]):
+        case ok(v):
+            month = v
+        case err(e):
+            return False
+    match parse_int(parts[2]):
+        case ok(v):
+            day = v
+        case err(e):
+            return False
+    if year < 2000 or year > 2100:
+        return False
+    if month < 1 or month > 12:
+        return False
+    if day < 1 or day > 31:
+        return False
+    return True
+
+def clean_field(text: str) -> str:
+    return text.strip()
+
+def field_problem(name: str, text: str) -> str:
+    if len(text.strip()) == 0:
+        return f"{name} must not be empty"
+    if "\t" in text:
+        return f"{name} must not contain a tab character"
+    if "\n" in text:
+        return f"{name} must not contain a newline"
+    return ""
+
+def new_task(id: int, title: str, subject: str, priority: int,
+             minutes: int, due: str) -> result[Task]:
+    requires id > 0
+    problem = field_problem("title", title)
+    if len(problem) > 0:
+        return err(problem)
+    problem = field_problem("subject", subject)
+    if len(problem) > 0:
+        return err(problem)
+    if priority < 1 or priority > 5:
+        return err("priority must be between 1 and 5")
+    if minutes <= 0:
+        return err("minutes must be positive")
+    if not valid_due(due):
+        return err(f"due date must look like YYYY-MM-DD, got: {due}")
+    return ok(Task(id=id, title=clean_field(title),
+                   subject=clean_field(subject), priority=priority,
+                   status=Status.todo, minutes=minutes, due=due))
+
+def task_to_line(task: Task) -> str:
+    ensures len(result) > 0
+    return (f"{task.id}\t{task.title}\t{task.subject}\t"
+            f"{task.priority}\t{status_name(task.status)}\t"
+            f"{task.minutes}\t{task.due}")
+
+def parse_task_line(line: str) -> result[Task]:
+    parts = line.split("\t")
+    if len(parts) != 7:
+        return err(f"expected 7 tab-separated fields, got {len(parts)}")
+    id = 0
+    priority = 0
+    minutes = 0
+    status = Status.todo
+    match parse_int(parts[0]):
+        case ok(v):
+            id = v
+        case err(e):
+            return err(f"bad id: {parts[0]}")
+    match parse_int(parts[3]):
+        case ok(v):
+            priority = v
+        case err(e):
+            return err(f"bad priority: {parts[3]}")
+    match parse_int(parts[5]):
+        case ok(v):
+            minutes = v
+        case err(e):
+            return err(f"bad minutes: {parts[5]}")
+    match parse_status(parts[4]):
+        case ok(v):
+            status = v
+        case err(e):
+            return err(e)
+    if id <= 0:
+        return err("id must be positive")
+    match new_task(id, parts[1], parts[2], priority, minutes, parts[6]):
+        case ok(task):
+            task.status = status
+            return ok(task.copy())
+        case err(e):
+            return err(e)
+
+def is_open(task: Task) -> bool:
+    return task.status != Status.done
+
+def is_overdue(task: Task, today: str) -> bool:
+    requires len(today) == 10
+    return is_open(task) and task.due < today
+
+test "status names round trip":
+    assert status_name(Status.todo) == "todo"
+    match parse_status("doing"):
+        case ok(v):
+            assert v == Status.doing
+        case err(e):
+            assert False
+    match parse_status("later"):
+        case ok(v):
+            assert False
+        case err(e):
+            assert len(e) > 0
+
+test "priority labels":
+    assert priority_label(5) == "urgent"
+    assert priority_label(1) == "someday"
+
+test "due dates are validated":
+    assert valid_due("2026-12-29")
+    assert not valid_due("29-12-2026")
+    assert not valid_due("2026-13-01")
+    assert not valid_due("tomorrow")
+
+test "new_task validates its fields":
+    match new_task(1, "  Arabic mission 3  ", "Arabic", 4, 90,
+                   "2026-12-30"):
+        case ok(task):
+            assert task.title == "Arabic mission 3"
+            assert task.status == Status.todo
+        case err(e):
+            assert False
+    match new_task(2, "", "Arabic", 4, 90, "2026-12-30"):
+        case ok(task):
+            assert False
+        case err(e):
+            assert len(e) > 0
+    match new_task(3, "x", "Arabic", 9, 90, "2026-12-30"):
+        case ok(task):
+            assert False
+        case err(e):
+            assert len(e) > 0
+
+test "task lines round trip":
+    match new_task(7, "English lecture", "English", 3, 60,
+                   "2027-01-02"):
+        case ok(task):
+            line = task_to_line(task)
+            match parse_task_line(line):
+                case ok(back):
+                    assert back.id == 7
+                    assert back.title == "English lecture"
+                    assert back.priority == 3
+                    assert back.due == "2027-01-02"
+                case err(e):
+                    assert False
+        case err(e):
+            assert False
+    match parse_task_line("not a task line"):
+        case ok(task):
+            assert False
+        case err(e):
+            assert len(e) > 0
+
+test "overdue means open and past due":
+    match new_task(1, "History week 3", "History", 2, 45,
+                   "2026-12-20"):
+        case ok(task):
+            assert is_overdue(task, "2026-12-29")
+            assert not is_overdue(task, "2026-12-01")
+            task.status = Status.done
+            assert not is_overdue(task, "2026-12-29")
+        case err(e):
+            assert False

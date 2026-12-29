@@ -797,9 +797,11 @@ class RobustnessTest(unittest.TestCase):
                 onyx.Compiler(src).generate()
 
     def test_unsupported_constructs_rejected_by_name(self):
+        # match/dict/import became supported in milestone 3; these
+        # remain explicit rejections by name.
         for src, needle in (
-                ("match x:\n    case 1:\n        pass\n", "match"),
-                ("x = {1: 2}\n", "dict"),
+                ("x = {1, 2}\n", "set"),
+                ("class Foo:\n    pass\n", "class"),
                 ("x = lambda a: a\n", "lambda")):
             with self.assertRaises(onyx.OnyxError) as ctx:
                 onyx.Compiler(src).generate()

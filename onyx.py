@@ -29,11 +29,16 @@ import sys
 import tempfile
 
 VERSION = "0.1.0"
-BUILTINS = {"print", "len", "abs", "min", "max", "int", "float", "str", "bool", "range"}
+BUILTINS = {"print", "len", "abs", "min", "max", "int", "float", "str",
+            "bool", "range",
+            # Milestone 3: error values, files, input, program args.
+            "ok", "err", "input", "args", "read_file", "write_file",
+            "append_file", "file_exists", "parse_int", "parse_float",
+            "exit"}
 RESERVED_NAMES = BUILTINS | {"result", "requires", "ensures", "test",
     # Rust keywords / generated-code names: rejected explicitly instead of
     # letting rustc reject generated code.
-    "match", "type", "ref", "move", "box", "loop", "fn", "let", "mut",
+    "match", "case", "type", "ref", "move", "box", "loop", "fn", "let", "mut",
     "crate", "where", "impl", "trait", "struct", "enum", "const", "static",
     "dyn", "pub", "self", "super", "macro", "override", "priv", "typeof",
     "unsized", "virtual", "async", "await", "abstract", "become", "do",
@@ -67,6 +72,98 @@ RUST_TYPES = {
     "list_str": "Vec<String>", "list_bool": "Vec<bool>", "void": "()",
 }
 SCALARS = {"int", "float", "bool", "str", "str_ref"}
+
+# --------------------------------------------------------------------------
+# Milestone 3 type encoding.  A type is a string:
+#   int | float | bool | str | str_ref | void
+#   list_<T>            (legacy spelling; T may itself be composite)
+#   dict<K,V>           insertion-ordered pairs, K in {int, str, bool}
+#   result<T>           ok(T) or err(str); must be handled (decision 5)
+#   struct:<Name>       value type; copy() is explicit, mut is explicit
+#   enum:<Name>         unit variants; exhaustive match required
+# <Name> is the internal (possibly module-mangled) name.
+# --------------------------------------------------------------------------
+def _is_list(t):
+    return isinstance(t, str) and t.startswith("list_")
+
+
+def _list_elem(t):
+    return t[5:]
+
+
+def _is_dict(t):
+    return isinstance(t, str) and t.startswith("dict<") and t.endswith(">")
+
+
+def _dict_kv(t):
+    inner = t[5:-1]
+    depth = 0
+    for i, ch in enumerate(inner):
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return inner[:i], inner[i + 1:]
+    return inner, "unknown"
+
+
+def _is_result(t):
+    return isinstance(t, str) and t.startswith("result<") and t.endswith(">")
+
+
+def _result_inner(t):
+    return t[7:-1]
+
+
+def _is_struct(t):
+    return isinstance(t, str) and t.startswith("struct:")
+
+
+def _is_enum(t):
+    return isinstance(t, str) and t.startswith("enum:")
+
+
+def _type_name(t):
+    return t.split(":", 1)[1]
+
+
+def _is_container(t):
+    """Types with value-copy semantics: aliasing assignment is refused."""
+    return _is_list(t) or _is_dict(t) or _is_struct(t) or _is_result(t)
+
+
+def _needs_clone(t):
+    return t == "str" or _is_container(t)
+
+
+def disp_type(t):
+    """Human spelling of an encoded type, for error messages."""
+    if _is_list(t):
+        return f"list[{disp_type(_list_elem(t))}]"
+    if _is_dict(t):
+        k, v = _dict_kv(t)
+        return f"dict[{disp_type(k)}, {disp_type(v)}]"
+    if _is_result(t):
+        return f"result[{disp_type(_result_inner(t))}]"
+    if _is_struct(t) or _is_enum(t):
+        return _type_name(t).replace("__", ".")
+    return t
+
+
+def rust_type(t):
+    if t in RUST_TYPES:
+        return RUST_TYPES[t]
+    if _is_list(t):
+        return f"Vec<{rust_type(_list_elem(t))}>"
+    if _is_dict(t):
+        k, v = _dict_kv(t)
+        return f"Vec<({rust_type(k)}, {rust_type(v)})>"
+    if _is_result(t):
+        return f"Result<{rust_type(_result_inner(t))}, String>"
+    if _is_struct(t) or _is_enum(t):
+        return _type_name(t)
+    raise AssertionError(f"internal: no Rust type for {t!r}")
 
 
 class OnyxError(Exception):
@@ -480,8 +577,9 @@ def _sign_flip(a):
 
 
 class Compiler:
-    def __init__(self, source, overflow_checks=True):
+    def __init__(self, source, overflow_checks=True, base_dir=None):
         self.source = source
+        self.base_dir = base_dir or os.getcwd()
         self.overflow_checks = overflow_checks
         self._ret_sign_cache = {}
         source, self.ui = extract_ui(source)
@@ -520,7 +618,13 @@ class Compiler:
         self.functions = {}       # name -> FnSig (user functions, incl. main)
         self.test_nodes = {}      # mangled name -> node
         self.top_stmts = []
+        self.structs = {}         # internal name -> {fields, node}
+        self.enums = {}           # internal name -> {variants, node}
+        self.imported_names = set()
+        self.reserved_local_names = set()
+        self._load_modules()
         self._collect()
+        self._check_ui_scope()
         self._check_param_function_names()
         self._check_transitive_calls()
         self._infer_signatures()
@@ -537,6 +641,356 @@ class Compiler:
                        "or correct the contract",
                 fix_ar="غيّر الدالة أو الاستدعاء عشان العقد يتحقق، أو "
                        "صلّح العقد نفسه")
+
+    # -- modules (milestone 3: import) --------------------------------------
+    def _check_tree_shape(self, tree):
+        stack = [(tree, 0)]
+        while stack:
+            node, depth = stack.pop()
+            if depth > 200 or (isinstance(node, ir.BoolOp)
+                               and len(node.values) > 500):
+                raise err(node, "expression is nested too deeply")
+            for child in ir.iter_child_nodes(node):
+                if not isinstance(child, ir._Op):
+                    stack.append((child, depth + 1))
+        for node in ir.walk(tree):
+            if isinstance(node, ir.Constant) and isinstance(node.value, str):
+                if any(0xD800 <= ord(c) <= 0xDFFF for c in node.value):
+                    raise err(node, "lone surrogate in string literal is "
+                                    "not supported")
+
+    def _resolve_module(self, modname, importer_dir, node):
+        """Local .onx next to the importer first, then the stdlib."""
+        candidates = []
+        if importer_dir:
+            candidates.append(os.path.join(importer_dir, modname + ".onx"))
+            candidates.append(os.path.join(importer_dir, modname + ".onyx"))
+        stdlib = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "stdlib", modname + ".onx")
+        candidates.append(stdlib)
+        for path in candidates:
+            if os.path.isfile(path):
+                return os.path.realpath(path)
+        raise err(node, f'cannot find module "{modname}": no {modname}.onx '
+                        f'next to this file and no stdlib module with '
+                        f'that name / مش لاقي وحدة "{modname}"؛ اعمل ملف '
+                        f'{modname}.onx جنب الملف ده أو صلّح الاسم')
+
+    def _load_modules(self):
+        """Resolve imports recursively and merge into one tree.
+
+        Imported definitions are renamed ``module__name``; qualified
+        use ``module.name`` and ``from module import name`` both map
+        to that internal name.  Import cycles are rejected with the
+        chain.  An imported module may only contain definitions
+        (def/struct/enum/test/import) -- no top-level code runs on
+        import, so importing never has a hidden side effect.
+        """
+        records = {}   # canonical path or "<main>" -> record
+        order = []     # records in dependency order (imports first)
+
+        def own_names(tree, modname, is_main):
+            own = {}
+            for stmt in tree.body:
+                if isinstance(stmt, ir.FunctionDef) and \
+                        not stmt.name.startswith("__onyx_test_"):
+                    kind = "function"
+                elif isinstance(stmt, ir.StructDef):
+                    kind = "struct"
+                elif isinstance(stmt, ir.EnumDef):
+                    kind = "enum"
+                else:
+                    continue
+                if stmt.name in own:
+                    raise err(stmt, f'duplicate {kind} "{stmt.name}"'
+                                    + ("" if is_main else
+                                       f' in module "{modname}"'))
+                own[stmt.name] = kind
+            return own
+
+        def load(modname, path, importer_node, chain):
+            key = path or "<main>"
+            if key in chain:
+                cycle = " -> ".join(chain[chain.index(key):] + [key])
+                raise err(importer_node,
+                          f"import cycle detected: {cycle}; break the "
+                          f"cycle by moving the shared definitions "
+                          f"into a third module / دورة استيراد؛ انقل "
+                          f"التعريفات المشتركة لوحدة تالتة")
+            if key in records:
+                return records[key]
+            if path is None:
+                tree, test_names, mod_dir = self.tree, self.test_names, \
+                    self.base_dir
+                is_main = True
+            else:
+                source = read_source(path)
+                _src, ui = extract_ui(source)
+                if ui is not None:
+                    raise err(importer_node,
+                              f'module "{modname}" has a ui block; '
+                              f'imported modules cannot contain ui')
+                try:
+                    tree, test_names = ir.parse_module(source)
+                except ir.FrontendSyntaxError as e:
+                    raise OnyxError(
+                        f'syntax error in module "{modname}" '
+                        f'({os.path.basename(path)}): {e.message}',
+                        e.line, col=e.col, fix_en=e.fix_en,
+                        fix_ar=e.fix_ar)
+                self._check_tree_shape(tree)
+                mod_dir = os.path.dirname(path)
+                is_main = False
+                for stmt in tree.body:
+                    if not isinstance(stmt, (ir.FunctionDef, ir.StructDef,
+                                             ir.EnumDef, ir.Import,
+                                             ir.ImportFrom)):
+                        raise err(stmt, f'module "{modname}" may only '
+                                        f'contain def/struct/enum/test/'
+                                        f'import at the top level; '
+                                        f'importing must not run code '
+                                        f'-- move this into a function')
+            record = {"key": key, "modname": modname, "tree": tree,
+                      "test_names": test_names, "dir": mod_dir,
+                      "is_main": is_main, "own": own_names(tree, modname,
+                                                           is_main),
+                      "from_map": {}, "alias_map": {}, "prefix": ""}
+            records[key] = record
+            # Resolve this module's imports (recursively) before
+            # renaming anything, so cycles surface with their chain.
+            for stmt in tree.body:
+                if isinstance(stmt, ir.Import):
+                    for a in stmt.names:
+                        if "." in a.name:
+                            raise err(stmt, "dotted imports are not "
+                                            "supported; import one "
+                                            "local module: import tasks")
+                        if _is_reserved(a.name):
+                            raise err(stmt, f'"{a.name}" is a reserved '
+                                            f'name in ONYX and cannot '
+                                            f'be a module name')
+                        target_path = self._resolve_module(
+                            a.name, mod_dir, stmt)
+                        target = load(a.name, target_path, stmt,
+                                      chain + [key])
+                        local = a.asname or a.name
+                        self._claim_import_name(record, local, stmt)
+                        record["alias_map"][local] = target
+                elif isinstance(stmt, ir.ImportFrom):
+                    if stmt.level or not stmt.module or \
+                            "." in stmt.module:
+                        raise err(stmt, "only plain local imports are "
+                                        "supported: from tasks import "
+                                        "add_task (no dots, no "
+                                        "relative imports)")
+                    if _is_reserved(stmt.module):
+                        raise err(stmt, f'"{stmt.module}" is a reserved '
+                                        f'name in ONYX and cannot be '
+                                        f'a module name')
+                    target_path = self._resolve_module(
+                        stmt.module, mod_dir, stmt)
+                    target = load(stmt.module, target_path, stmt,
+                                  chain + [key])
+                    for a in stmt.names:
+                        if a.name == "*":
+                            raise err(stmt, "from module import * is "
+                                            "not supported; name what "
+                                            "you import so every name "
+                                            "has a visible origin")
+                        if a.name not in target["own"]:
+                            known = ", ".join(sorted(target["own"])) \
+                                or "(nothing)"
+                            raise err(stmt, f'module "{stmt.module}" '
+                                            f'has no "{a.name}"; it '
+                                            f'defines: {known}')
+                        local = a.asname or a.name
+                        self._claim_import_name(record, local, stmt)
+                        record["from_map"][local] = (target, a.name)
+            order.append(record)
+            return record
+
+        main_record = load("<main>", None, None, [])
+        # Prefixes: main keeps plain names; imported definitions are
+        # module__name (a counter disambiguates same-named modules
+        # from different directories).
+        used_prefixes = set()
+        for record in order:
+            if record["is_main"]:
+                record["prefix"] = ""
+                continue
+            base = record["modname"]
+            prefix = base + "__"
+            n = 2
+            while prefix in used_prefixes:
+                prefix = f"{base}{n}__"
+                n += 1
+            used_prefixes.add(prefix)
+            record["prefix"] = prefix
+            for name in record["own"]:
+                self.imported_names.add(prefix + name)
+            self.reserved_local_names.update(record["alias_map"])
+        self.reserved_local_names.update(main_record["alias_map"])
+        self.has_imports = len(order) > 1
+        for record in order:
+            self._rename_module(record)
+        # Merge: imported definitions first, then the main body with
+        # its import statements removed.  Tests from every module run
+        # mandatorily, reindexed into one sequence.
+        merged = []
+        new_test_names = []
+        for record in order:
+            test_index = {}
+            for old_i, (tname, tline) in enumerate(record["test_names"]):
+                display = tname if record["is_main"] else \
+                    f'{record["modname"]}: {tname}'
+                test_index[old_i] = len(new_test_names)
+                new_test_names.append((display, tline))
+            for stmt in record["tree"].body:
+                if isinstance(stmt, (ir.Import, ir.ImportFrom)):
+                    continue
+                if isinstance(stmt, ir.FunctionDef) and \
+                        stmt.name.startswith("__onyx_test_"):
+                    old_i = int(stmt.name[len("__onyx_test_"):])
+                    stmt.name = f"__onyx_test_{test_index[old_i]}"
+                merged.append(stmt)
+        self.tree.body = merged
+        self.test_names = new_test_names
+
+    def _claim_import_name(self, record, local, stmt):
+        if _is_reserved(local):
+            raise err(stmt, f'"{local}" is a reserved name in ONYX')
+        if local in record["own"]:
+            raise err(stmt, f'imported name "{local}" clashes with a '
+                            f'definition in this file; rename one of '
+                            f'them or use import ... as ...')
+        if local in record["from_map"] or local in record["alias_map"]:
+            raise err(stmt, f'"{local}" is imported twice; keep one '
+                            f'import or alias one with as')
+
+    def _rename_module(self, record):
+        prefix = record["prefix"]
+        rename = {name: prefix + name for name in record["own"]}
+        for local, (target, orig) in record["from_map"].items():
+            rename[local] = target["prefix"] + orig
+        alias_map = record["alias_map"]
+
+        def internal(target, orig):
+            return target["prefix"] + orig
+
+        def visit(node):
+            if isinstance(node, ir.StructDef):
+                node.name = rename.get(node.name, node.name)
+                for stmt in node.body:
+                    if isinstance(stmt, ir.AnnAssign):
+                        if stmt.annotation is not None:
+                            stmt.annotation = visit(stmt.annotation)
+                        if stmt.value is not None:
+                            stmt.value = visit(stmt.value)
+                    else:
+                        visit(stmt)
+                return node
+            if isinstance(node, ir.EnumDef):
+                node.name = rename.get(node.name, node.name)
+                return node
+            if isinstance(node, ir.FunctionDef):
+                if not node.name.startswith("__onyx_test_"):
+                    node.name = rename.get(node.name, node.name)
+                for a in node.args.args:
+                    if a.annotation is not None:
+                        a.annotation = visit(a.annotation)
+                if node.returns is not None:
+                    node.returns = visit(node.returns)
+                node.body = [visit(s) for s in node.body]
+                return node
+            if isinstance(node, ir.Attribute):
+                # module.name  /  module.Enum.variant
+                if isinstance(node.value, ir.Name) and \
+                        node.value.id in alias_map:
+                    target = alias_map[node.value.id]
+                    if node.attr not in target["own"]:
+                        known = ", ".join(sorted(target["own"])) \
+                            or "(nothing)"
+                        raise err(node, f'module '
+                                        f'"{target["modname"]}" has '
+                                        f'no "{node.attr}"; it '
+                                        f'defines: {known}')
+                    return ir.Name(id=internal(target, node.attr),
+                                   ctx=ir.Load(),
+                                   lineno=node.lineno,
+                                   col_offset=node.col_offset)
+                if isinstance(node.value, ir.Attribute) and \
+                        isinstance(node.value.value, ir.Name) and \
+                        node.value.value.id in alias_map:
+                    target = alias_map[node.value.value.id]
+                    enum_name = node.value.attr
+                    if target["own"].get(enum_name) != "enum":
+                        raise err(node, f'"{target["modname"]}.'
+                                        f'{enum_name}" is not an enum, '
+                                        f'so .{node.attr} is not a '
+                                        f'variant access')
+                    return ir.Attribute(
+                        value=ir.Name(id=internal(target, enum_name),
+                                      ctx=ir.Load(),
+                                      lineno=node.lineno,
+                                      col_offset=node.col_offset),
+                        attr=node.attr, ctx=ir.Load(),
+                        lineno=node.lineno,
+                        col_offset=node.col_offset)
+                node.value = visit(node.value)
+                return node
+            if isinstance(node, ir.Name):
+                if node.id in rename:
+                    node.id = rename[node.id]
+                elif node.id in alias_map:
+                    raise err(node, f'module "{node.id}" cannot be '
+                                    f'used as a value; use '
+                                    f'{node.id}.<name> for its '
+                                    f'definitions')
+                return node
+            for field in node._fields:
+                value = getattr(node, field, None)
+                if isinstance(value, ir.Node) and \
+                        not isinstance(value, ir._Op):
+                    setattr(node, field, visit(value))
+                elif isinstance(value, list):
+                    setattr(node, field, [
+                        visit(item) if isinstance(item, ir.Node) and
+                        not isinstance(item, ir._Op) else item
+                        for item in value])
+            return node
+
+        record["tree"].body = [visit(stmt) for stmt in
+                               record["tree"].body
+                               if not isinstance(stmt, (ir.Import,
+                                                        ir.ImportFrom))]
+
+    def _check_ui_scope(self):
+        if self.ui is None:
+            return
+        new_builtins = {"ok", "err", "input", "args", "read_file",
+                        "write_file", "append_file", "file_exists",
+                        "parse_int", "parse_float", "exit"}
+        problem = None
+        if self.has_imports:
+            problem = "import"
+        elif self.structs or self.enums:
+            problem = "struct/enum"
+        else:
+            for node in ir.walk(self.tree):
+                if isinstance(node, (ir.Match, ir.Dict)):
+                    problem = type(node).__name__.lower()
+                    break
+                if isinstance(node, ir.Call) and \
+                        isinstance(node.func, ir.Name) and \
+                        node.func.id in new_builtins:
+                    problem = node.func.id
+                    break
+        if problem:
+            raise err(self.tree.body[0] if self.tree.body else self.tree,
+                      f'"{problem}" is not supported in a file with a '
+                      f'ui block yet (the generated JavaScript does '
+                      f'not implement milestone 3); put this logic in '
+                      f'a non-ui program')
 
     # -- collection ---------------------------------------------------------
     def _check_transitive_calls(self):
@@ -560,7 +1014,8 @@ class Compiler:
                 if name in seen:
                     continue
                 seen.add(name)
-                if self.functions[name].node.lineno > stmt.lineno:
+                if name not in self.imported_names and \
+                        self.functions[name].node.lineno > stmt.lineno:
                     raise err(stmt, f'"{name}" is called before it is defined; '
                                     f'move its def above this line')
                 stack.extend(calls_of.get(name, ()))
@@ -568,12 +1023,84 @@ class Compiler:
     def _check_param_function_names(self):
         for sig in self.functions.values():
             for pname, _t, _m in sig.params:
-                if pname in self.functions:
+                if pname in self.functions or pname in self.structs or \
+                        pname in self.enums:
                     raise err(sig.node, f'parameter "{pname}" has the same name '
-                                        f'as a function; rename it')
+                                        f'as a function, struct, enum or '
+                                        f'imported module; rename it')
 
     def _collect(self):
+        # Structs/enums first: annotations anywhere may name them,
+        # whatever the definition order in the file.
         for stmt in self.tree.body:
+            if isinstance(stmt, ir.StructDef):
+                if _is_reserved(stmt.name.split("__")[-1]):
+                    raise err(stmt, f'"{stmt.name}" is a reserved name in ONYX')
+                if stmt.name in self.structs or stmt.name in self.enums:
+                    raise err(stmt, f'duplicate type "{stmt.name}"')
+                self.structs[stmt.name] = {"fields": None, "node": stmt}
+            elif isinstance(stmt, ir.EnumDef):
+                if _is_reserved(stmt.name.split("__")[-1]):
+                    raise err(stmt, f'"{stmt.name}" is a reserved name in ONYX')
+                if stmt.name in self.structs or stmt.name in self.enums:
+                    raise err(stmt, f'duplicate type "{stmt.name}"')
+                self.enums[stmt.name] = {"variants": None, "node": stmt}
+        for name, info in self.structs.items():
+            stmt = info["node"]
+            fields, seen = [], set()
+            for fstmt in stmt.body:
+                if not (isinstance(fstmt, ir.AnnAssign)
+                        and isinstance(fstmt.target, ir.Name)
+                        and fstmt.value is None
+                        and fstmt.annotation is not None):
+                    raise err(fstmt, "a struct body is one field per "
+                                     "line:  title: str  (no values, "
+                                     "no methods in milestone 3) / "
+                                     "جسم الـstruct حقل في كل سطر: "
+                                     "title: str")
+                fname = fstmt.target.id
+                if _is_reserved(fname):
+                    raise err(fstmt, f'field "{fname}" is a reserved '
+                                     f'name in ONYX; rename it')
+                if fname in seen:
+                    raise err(fstmt, f'duplicate field "{fname}" in '
+                                     f'struct "{disp_type("struct:" + name)}"')
+                seen.add(fname)
+                ftype = self._annotation(fstmt.annotation, fstmt)
+                if ftype is None or ftype == "void":
+                    raise err(fstmt, f'field "{fname}" needs a real type')
+                fields.append((fname, ftype))
+            if not fields:
+                raise err(stmt, f'struct "{disp_type("struct:" + name)}" '
+                                f'needs at least one field')
+            info["fields"] = fields
+        for name, info in self.enums.items():
+            stmt = info["node"]
+            variants, seen = [], set()
+            for vstmt in stmt.body:
+                if not (isinstance(vstmt, ir.Expr)
+                        and isinstance(vstmt.value, ir.Name)):
+                    raise err(vstmt, "an enum body is one variant per "
+                                     "line:  todo  (no values or "
+                                     "payloads in milestone 3) / "
+                                     "جسم الـenum variant في كل سطر")
+                vname = vstmt.value.id
+                if _is_reserved(vname):
+                    raise err(vstmt, f'variant "{vname}" is a reserved '
+                                     f'name in ONYX; rename it')
+                if vname in seen:
+                    raise err(vstmt, f'duplicate variant "{vname}" in '
+                                     f'enum "{disp_type("enum:" + name)}"')
+                seen.add(vname)
+                variants.append(vname)
+            if not variants:
+                raise err(stmt, f'enum "{disp_type("enum:" + name)}" '
+                                f'needs at least one variant')
+            info["variants"] = variants
+        self._check_struct_recursion()
+        for stmt in self.tree.body:
+            if isinstance(stmt, (ir.StructDef, ir.EnumDef)):
+                continue
             if isinstance(stmt, ir.FunctionDef):
                 if stmt.name.startswith("__onyx_test_"):
                     self.test_nodes[stmt.name] = stmt
@@ -582,6 +1109,9 @@ class Compiler:
                     raise err(stmt, f'"{stmt.name}" is a reserved name in ONYX')
                 if stmt.name in self.functions:
                     raise err(stmt, f'duplicate function "{stmt.name}"')
+                if stmt.name in self.structs or stmt.name in self.enums:
+                    raise err(stmt, f'"{stmt.name}" is already a struct/'
+                                    f'enum name; rename the function')
                 if stmt.decorator_list:
                     raise err(stmt, "decorators are not supported in v0.1")
                 sig = FnSig(stmt)
@@ -604,11 +1134,14 @@ class Compiler:
                     if ptype is None:
                         raise err(stmt, f'parameter "{pname}" needs a type: write '
                                         f'def {stmt.name}({pname}: int) (or float, '
-                                        f'bool, str, list[int]) / نوع الوسيط '
+                                        f'bool, str, list[int], dict[str, int], '
+                                        f'result[int], or a struct/enum) / نوع الوسيط '
                                         f'"{pname}" إجباري؛ اكتب {pname}: int')
-                    if is_mut and not ptype.startswith("list_"):
-                        raise err(stmt, f'mut is only for list parameters; '
-                                        f'"{pname}" is {ptype}')
+                    if is_mut and not (_is_list(ptype) or _is_dict(ptype)
+                                       or _is_struct(ptype)):
+                        raise err(stmt, f'mut is only for list, dict or '
+                                        f'struct parameters; "{pname}" '
+                                        f'is {disp_type(ptype)}')
                     sig.params.append([pname, ptype, is_mut])
                 if stmt.returns is not None:
                     sig.ret = self._annotation(stmt.returns, stmt, allow_void=True)
@@ -628,6 +1161,7 @@ class Compiler:
             for sub in ir.walk(stmt):
                 if (isinstance(sub, ir.Call) and isinstance(sub.func, ir.Name)
                         and sub.func.id in defined_at
+                        and sub.func.id not in self.imported_names
                         and defined_at[sub.func.id] > idx):
                     raise err(sub, f'function "{sub.func.id}" is called before '
                                    f'it is defined; move the def above this line')
@@ -645,18 +1179,92 @@ class Compiler:
             raise err(self.functions["main"].node,
                       "a file with a ui block cannot also define main() in v0.1")
 
-    def _annotation(self, node, ctx, allow_void=False):
+    def _check_struct_recursion(self):
+        # A struct containing itself directly (or through result)
+        # would have infinite size in Rust; through list/dict it is
+        # indirect (Vec) and fine.
+        def direct_structs(t):
+            if _is_struct(t):
+                return {_type_name(t)}
+            if _is_result(t):
+                return direct_structs(_result_inner(t))
+            return set()
+        graph = {name: set() for name in self.structs}
+        for name, info in self.structs.items():
+            for _fname, ftype in info["fields"]:
+                graph[name] |= direct_structs(ftype)
+        visiting, done = [], set()
+        def dfs(name):
+            if name in done:
+                return
+            if name in visiting:
+                cycle = " -> ".join(visiting[visiting.index(name):]
+                                     + [name])
+                raise err(self.structs[name]["node"],
+                          f"struct contains itself directly ({cycle}); "
+                          f"use list[...] for recursive data so the "
+                          f"size is finite")
+            visiting.append(name)
+            for nxt in graph.get(name, ()):
+                if nxt in graph:
+                    dfs(nxt)
+            visiting.pop()
+            done.add(name)
+        for name in list(graph):
+            dfs(name)
+
+    def _annotation(self, node, ctx, allow_void=False, _depth=0):
         if node is None:
             return None
-        if isinstance(node, ir.Name) and node.id in ("int", "float", "bool", "str"):
-            return node.id
+        if _depth > 8:
+            raise err(ctx, "type annotation is nested too deeply; "
+                           "split it with a struct")
+        if isinstance(node, ir.Name):
+            if node.id in ("int", "float", "bool", "str"):
+                return node.id
+            if node.id in self.structs:
+                return "struct:" + node.id
+            if node.id in self.enums:
+                return "enum:" + node.id
+            if node.id in ("list", "dict", "result"):
+                raise err(ctx, f'"{node.id}" needs its element type: '
+                               f'write {node.id}[int] / اكتب '
+                               f'{node.id}[int] بنوع العنصر')
+            raise err(ctx, f'unknown type "{node.id}"; use int, float, '
+                           f'bool, str, list[...], dict[K, V], '
+                           f'result[T], or a struct/enum defined or '
+                           f'imported in this program / نوع غير معروف '
+                           f'"{node.id}"')
         if allow_void and isinstance(node, ir.Constant) and node.value is None:
             return "void"
-        if (isinstance(node, ir.Subscript) and isinstance(node.value, ir.Name)
-                and node.value.id == "list" and isinstance(node.slice, ir.Name)
-                and node.slice.id in ("int", "float", "bool", "str")):
-            return "list_" + node.slice.id
-        raise err(ctx, "unsupported type annotation; use int, float, bool, str or list[...]")
+        if isinstance(node, ir.Subscript) and isinstance(node.value, ir.Name):
+            head = node.value.id
+            if head == "list":
+                elem = self._annotation(node.slice, ctx, _depth=_depth + 1)
+                return "list_" + elem
+            if head == "result":
+                inner = self._annotation(node.slice, ctx, _depth=_depth + 1)
+                return f"result<{inner}>"
+            if head == "dict":
+                if not (isinstance(node.slice, ir.Tuple)
+                        and len(node.slice.elts) == 2):
+                    raise err(ctx, "dict needs two types: dict[str, int] "
+                                   "/ اكتب dict[str, int]")
+                key = self._annotation(node.slice.elts[0], ctx,
+                                       _depth=_depth + 1)
+                val = self._annotation(node.slice.elts[1], ctx,
+                                       _depth=_depth + 1)
+                if key not in ("int", "str", "bool"):
+                    raise err(ctx, f"a dict key must be int, str or "
+                                   f"bool, not {disp_type(key)}")
+                return f"dict<{key},{val}>"
+        if isinstance(node, ir.Attribute):
+            raise err(ctx, "a qualified type like module.Task needs "
+                           "the module imported first: import module "
+                           "(then module.Task works)")
+        raise err(ctx, "unsupported type annotation; use int, float, "
+                       "bool, str, list[...], dict[K, V], result[T], "
+                       "or a struct/enum name")
 
     # -- type inference (pure, best-effort) ---------------------------------
     def infer(self, node, env):
@@ -680,7 +1288,31 @@ class Compiler:
             if not node.elts:
                 return "unknown"
             elem = self.infer(node.elts[0], env)
-            return "list_" + elem if elem in ("int", "float", "bool", "str") else "unknown"
+            if elem == "str_ref":
+                elem = "str"
+            return "list_" + elem if elem != "unknown" else "unknown"
+        if isinstance(node, ir.Dict):
+            if not node.keys or node.keys[0] is None:
+                return "unknown"
+            k = self.infer(node.keys[0], env)
+            v = self.infer(node.values[0], env)
+            if k == "str_ref":
+                k = "str"
+            if v == "str_ref":
+                v = "str"
+            if k in ("int", "str", "bool") and v != "unknown":
+                return f"dict<{k},{v}>"
+            return "unknown"
+        if isinstance(node, ir.Attribute):
+            if isinstance(node.value, ir.Name) and \
+                    node.value.id in self.enums:
+                return "enum:" + node.value.id
+            t = self.infer(node.value, env)
+            if _is_struct(t):
+                for fname, ftype in self.structs[_type_name(t)]["fields"]:
+                    if fname == node.attr:
+                        return ftype
+            return "unknown"
         if isinstance(node, ir.BinOp):
             lt, rt = self.infer(node.left, env), self.infer(node.right, env)
             if isinstance(node.op, ir.Add) and lt in ("str", "str_ref") and rt in ("str", "str_ref"):
@@ -705,14 +1337,33 @@ class Compiler:
             return "unknown"
         if isinstance(node, ir.Subscript):
             t = self.infer(node.value, env)
-            return t[5:] if t.startswith("list_") else "unknown"
+            if _is_list(t):
+                return _list_elem(t)
+            if _is_dict(t):
+                return f"result<{_dict_kv(t)[1]}>"
+            return "unknown"
         if isinstance(node, ir.Call) and isinstance(node.func, ir.Attribute):
-            if node.func.attr in ("upper", "lower", "strip"):
+            attr = node.func.attr
+            if attr in ("upper", "lower", "strip", "replace", "join"):
                 return "str"
-            if node.func.attr == "copy":
-                return self.infer(node.func.value, env)
-            if node.func.attr == "append":
+            if attr in ("starts_with", "ends_with", "startswith",
+                        "endswith"):
+                return "bool"
+            if attr == "split":
+                return "list_str"
+            t = self.infer(node.func.value, env)
+            if attr == "copy":
+                return t
+            if attr in ("append", "insert", "sort", "reverse"):
                 return "void"
+            if attr == "keys" and _is_dict(t):
+                return "list_" + _dict_kv(t)[0]
+            if attr == "values" and _is_dict(t):
+                return "list_" + _dict_kv(t)[1]
+            if attr == "remove" and _is_dict(t):
+                return f"result<{_dict_kv(t)[1]}>"
+            if attr in ("pop", "remove_at") and _is_list(t):
+                return f"result<{_list_elem(t)}>"
             return "unknown"
         if isinstance(node, ir.Call) and isinstance(node.func, ir.Name):
             name = node.func.id
@@ -728,6 +1379,28 @@ class Compiler:
                 return "bool"
             if name in ("abs", "min", "max") and node.args:
                 return self.infer(node.args[0], env)
+            if name in self.structs:
+                return "struct:" + name
+            if name == "ok" and node.args:
+                inner = self.infer(node.args[0], env)
+                if inner == "str_ref":
+                    inner = "str"
+                return f"result<{inner}>" if inner != "unknown" \
+                    else "unknown"
+            if name == "err":
+                return "unknown"  # inner type needs context/annotation
+            if name in ("read_file", "input"):
+                return "result<str>"
+            if name in ("write_file", "append_file", "parse_int"):
+                return "result<int>"
+            if name == "parse_float":
+                return "result<float>"
+            if name == "file_exists":
+                return "bool"
+            if name == "args":
+                return "list_str"
+            if name == "exit":
+                return "void"
             return "unknown"
         return "unknown"
 
@@ -953,6 +1626,15 @@ class Compiler:
     # -- code generation ------------------------------------------------------
     def generate(self, include_tests=False):
         parts = [prelude(self.overflow_checks)]
+        for name, info in self.structs.items():
+            fields = ", ".join(f"{fname}: {rust_type(ftype)}"
+                               for fname, ftype in info["fields"])
+            parts.append("#[derive(Clone, PartialEq)]\n"
+                         f"struct {name} {{ {fields} }}")
+        for name, info in self.enums.items():
+            variants = ", ".join(info["variants"])
+            parts.append("#[derive(Clone, Copy, PartialEq, Eq)]\n"
+                         f"enum {name} {{ {variants} }}")
         for sig in self.functions.values():
             parts.append(self._gen_function(sig))
         if include_tests:
@@ -977,6 +1659,7 @@ class Compiler:
             lines = []
             for stmt in self.top_stmts:
                 lines.extend(ctx.gen_stmt(stmt, 0))
+            ctx.finish()
             parts.append("fn main() {\n" + "\n".join(lines) + "\n}")
         return "\n\n".join(parts) + "\n"
 
@@ -1058,11 +1741,28 @@ class Compiler:
                     elif isinstance(sub, (ir.AnnAssign, ir.AugAssign, ir.For)) \
                             and isinstance(sub.target, ir.Name):
                         target = sub.target.id
+                    elif isinstance(sub, (ir.Assign, ir.AugAssign)):
+                        targets = sub.targets if isinstance(
+                            sub, ir.Assign) else [sub.target]
+                        for tgt in targets:
+                            node_ = tgt
+                            while isinstance(node_, (ir.Attribute,
+                                                     ir.Subscript)):
+                                node_ = node_.value
+                            if isinstance(node_, ir.Name):
+                                target = node_.id
                     elif isinstance(sub, ir.Call) and \
                             isinstance(sub.func, ir.Attribute) and \
-                            sub.func.attr == "append" and \
-                            isinstance(sub.func.value, ir.Name):
-                        target = sub.func.value.id
+                            sub.func.attr in ("append", "insert",
+                                              "pop", "remove_at",
+                                              "sort", "reverse",
+                                              "remove"):
+                        node_ = sub.func.value
+                        while isinstance(node_, (ir.Attribute,
+                                                 ir.Subscript)):
+                            node_ = node_.value
+                        if isinstance(node_, ir.Name):
+                            target = node_.id
                     if target in param_names:
                         raise err(sub, f'parameter "{target}" cannot change '
                                        f'inside a function with ensures; '
@@ -1101,15 +1801,16 @@ class Compiler:
                       f'function "{sig.name}" must return a {sig.ret} on every path')
         for stmt in body:
             lines.extend(ctx.gen_stmt(stmt, 0))
+        ctx.finish()
         if sig.ret != "void":
             lines.append('    __onyx_fail("missing return");')
         lines.insert(0, f'    let _onyx_guard = __onyx_guard('
                         f'{rust_str_literal(sig.name)}, {sig.node.lineno});')
         params = ", ".join(
-            f"{name}: &mut {RUST_TYPES[t]}" if is_mut else
-            f"mut {name}: {RUST_TYPES[t]}"
+            f"{name}: &mut {rust_type(t)}" if is_mut else
+            f"mut {name}: {rust_type(t)}"
             for name, t, is_mut in sig.params)
-        ret = "" if sig.ret == "void" else f" -> {RUST_TYPES[sig.ret]}"
+        ret = "" if sig.ret == "void" else f" -> {rust_type(sig.ret)}"
         return f"fn {sig.rust_name}({params}){ret} {{\n" + "\n".join(lines) + "\n}"
 
     def _gen_test(self, index, name):
@@ -1121,6 +1822,7 @@ class Compiler:
             if self._is_docstring(stmt):
                 continue
             lines.extend(ctx.gen_stmt(stmt, 0))
+        ctx.finish()
         return f"fn __onyx_test_{index}() {{\n" + "\n".join(lines) + "\n}"
 
 
@@ -1132,6 +1834,8 @@ def _ends_with_return(body):
         return True
     if isinstance(last, ir.If) and last.orelse:
         return _ends_with_return(last.body) and _ends_with_return(last.orelse)
+    if isinstance(last, ir.Match) and last.body:
+        return all(_ends_with_return(case.body) for case in last.body)
     if (isinstance(last, ir.While) and isinstance(last.test, ir.Constant)
             and last.test.value is True):
         return any(isinstance(s, ir.Return) for s in ir.walk(last))
@@ -1152,6 +1856,59 @@ class Ctx:
         self.env = {}  # name -> [type, block_depth, rust_name, kind?]
         self.iterating = []  # list variables being iterated (snapshot)
         self.loop_depth = 0
+        # Decision 5: a result[T] assigned at the top level of a body
+        # must be read (matched/passed/returned) before the body ends
+        # or before it is overwritten.  name -> [assign_node, used]
+        self.result_pending = {}
+        self._temp_counter = 0
+        self._reads = set()
+
+    def finish(self):
+        for name, (node, used) in self.result_pending.items():
+            if not used:
+                raise err(node, f'the result assigned to "{name}" is '
+                                f'never handled; match it with '
+                                f'case ok(v) / case err(e) so the '
+                                f'error cannot be silently ignored / '
+                                f'النتيجة في "{name}" لم تُعالج؛ '
+                                f'استعمل match بـok/err')
+
+    def _pending_snapshot(self):
+        return {name: [node, used] for name, (node, used)
+                in self.result_pending.items()}
+
+    def _pending_block_exit(self, snapshot):
+        # A result declared inside a block must be handled inside
+        # that block; an outer result read inside stays handled.
+        for name, (node, used) in self.result_pending.items():
+            previous = snapshot.get(name)
+            if not used and (previous is None
+                             or previous[0] is not node):
+                raise err(node, f'the result assigned to "{name}" is '
+                                f'never handled; match it with '
+                                f'case ok(v) / case err(e) so the '
+                                f'error cannot be silently ignored / '
+                                f'النتيجة في "{name}" لم تُعالج؛ '
+                                f'استعمل match بـok/err')
+        merged = {}
+        for name, (node, used) in snapshot.items():
+            current = self.result_pending.get(name)
+            if current is not None and current[0] is node:
+                merged[name] = [node, used or current[1]]
+            else:
+                merged[name] = [node, used]
+        self.result_pending = merged
+
+    def _note_result_assign(self, stmt, name, t, depth):
+        if not _is_result(t):
+            return
+        previous = self.result_pending.get(name)
+        if previous is not None and not previous[1]:
+            raise err(stmt, f'this overwrites the result in "{name}" '
+                            f'before it was handled; match the '
+                            f'previous result first (case ok(v) / '
+                            f'case err(e))')
+        self.result_pending[name] = [stmt, False]
 
     # -- helpers --------------------------------------------------------------
     def lookup(self, node, name):
@@ -1178,6 +1935,30 @@ class Ctx:
                 e.append("local" if len(e) == 3 else True)
             e[4] = name in assigned
 
+    def _scope_snapshot(self):
+        return dict(self.env)
+
+    def _scope_restore(self, snapshot):
+        # Variables declared inside a block end with the block: mark
+        # them invisible at every later depth (a sibling branch at
+        # the same depth must declare its own), and restore any
+        # entry the block replaced.
+        for name in list(self.env):
+            if name not in snapshot:
+                entry = list(self.env[name])
+                entry[1] = 9999
+                self.env[name] = entry
+        for name, entry in snapshot.items():
+            if self.env.get(name) is not entry:
+                # Keep the assigned flag the block computed for a
+                # pre-existing variable; only identity/depth revert.
+                current = self.env.get(name)
+                if current is not None and len(current) > 4 and \
+                        len(entry) > 4:
+                    entry = list(entry)
+                    entry[4] = current[4]
+                self.env[name] = entry
+
     def coerce(self, node, code, frm, to, allow_int_float=False):
         if frm == to:
             return code
@@ -1190,7 +1971,8 @@ class Ctx:
                             "literal like 2.0 or convert explicitly with "
                             "float(...) / لا تحويل صامت من int إلى float؛ "
                             "اكتب 2.0 أو float(...)")
-        raise err(node, f"type mismatch: expected {to}, got {frm}")
+        raise err(node, f"type mismatch: expected {disp_type(to)}, "
+                        f"got {disp_type(frm)}")
 
     def format_scalar(self, code, t):
         """Code producing the Python str() form of a scalar value."""
@@ -1198,6 +1980,12 @@ class Ctx:
             return f"__onyx_fmt_bool({code})"
         if t == "float":
             return f"__onyx_fmt_float({code})"
+        if _is_enum(t):
+            name = _type_name(t)
+            arms = ", ".join(
+                f'{name}::{v} => {rust_str_literal(v)}'
+                for v in self.c.enums[name]["variants"])
+            return f"(match {code} {{ {arms} }})"
         return code
 
     # -- statements -------------------------------------------------------------
@@ -1211,6 +1999,13 @@ class Ctx:
                                 "of a function")
             if isinstance(stmt.value, ir.Call):
                 code, _t = self.gen_expr(stmt.value, depth)
+                if _is_result(_t):
+                    raise err(stmt, f"this {disp_type(_t)} is discarded; "
+                                    f"an error value must be handled "
+                                    f"-- assign it and match it with "
+                                    f"case ok(v) / case err(e) / "
+                                    f"قيمة الخطأ لا تُتجاهل؛ عالِجها "
+                                    f"بـmatch ok/err")
                 return [f"{pad}{code};"]
             raise err(stmt, "a bare expression statement does nothing; "
                             "assign it, print it, or assert it")
@@ -1230,10 +2025,14 @@ class Ctx:
                 raise err(stmt, "a while condition must be bool (write an explicit comparison)")
             lines = [f"{pad}while {cond} {{"]
             before = self._assigned_snapshot()
+            scope_before = self._scope_snapshot()
+            pending_before = self._pending_snapshot()
             self.loop_depth += 1
             for s in stmt.body:
                 lines.extend(self.gen_stmt(s, depth + 1))
             self.loop_depth -= 1
+            self._pending_block_exit(pending_before)
+            self._scope_restore(scope_before)
             self._assigned_restore(before)
             lines.append(f"{pad}}}")
             if stmt.orelse:
@@ -1241,6 +2040,21 @@ class Ctx:
             return lines
         if isinstance(stmt, ir.For):
             return self._gen_for(stmt, depth)
+        if isinstance(stmt, ir.Match):
+            return self._gen_match(stmt, depth)
+        if isinstance(stmt, (ir.StructDef, ir.EnumDef)):
+            kind = "struct" if isinstance(stmt, ir.StructDef) else "enum"
+            raise err(stmt, f"{kind} definitions go at the top level "
+                            f"of the file, not inside a function")
+        if isinstance(stmt, (ir.Import, ir.ImportFrom)):
+            raise err(stmt, "import goes at the top level of the file")
+        if isinstance(stmt, ir.FunctionDef):
+            raise err(stmt, "nested functions are not supported; "
+                            "define the function at the top level")
+        if isinstance(stmt, ir.Delete):
+            raise err(stmt, "del is not supported; use xs.remove_at(i) "
+                            "or d.remove(key), which return a result "
+                            "you must handle")
         if isinstance(stmt, ir.Assert):
             cond, t = self.gen_expr(stmt.test, depth)
             if t != "bool":
@@ -1260,7 +2074,7 @@ class Ctx:
             return [pad + ("break;" if isinstance(stmt, ir.Break) else "continue;")]
         if isinstance(stmt, ir.Pass):
             return []
-        raise err(stmt, f"unsupported in v0.1: {_friendly(stmt)} "
+        raise err(stmt, f"unsupported: {_friendly(stmt)} "
                         f"(see SPEC.md for the supported subset)")
 
     def _declare_check(self, node, name):
@@ -1268,23 +2082,39 @@ class Ctx:
             raise err(node, f'"{name}" is a reserved name in ONYX')
         if name in self.c.functions:
             raise err(node, f'"{name}" is already a function name')
+        if name in self.c.structs or name in self.c.enums:
+            raise err(node, f'"{name}" is already a struct/enum name')
 
     def _check_list_value(self, stmt, value_node, t):
-        """A list value must be fresh (literal/call/copy), never an alias."""
-        if t.startswith("list_") and not isinstance(value_node, (ir.List, ir.Call)):
-            raise err(stmt, "assigning a list variable would alias or silently "
-                            "copy it; write xs.copy() for an explicit copy / "
-                            "إسناد قائمة مرفوض؛ اكتب xs.copy() للنسخ الصريح")
+        """A container value must be fresh (literal/call/copy), never
+        an alias: list/dict/struct/result assignment from a variable,
+        field or index would alias in Python or silently copy here,
+        so the copy must be written: xs.copy()."""
+        if _is_container(t) and not isinstance(
+                value_node, (ir.List, ir.Dict, ir.Call)):
+            raise err(stmt, f"assigning a {disp_type(t)} value here "
+                            f"would alias or silently copy it; write "
+                            f".copy() for an explicit copy / إسناد "
+                            f"{disp_type(t)} مرفوض؛ اكتب .copy() "
+                            f"للنسخ الصريح")
 
     def _gen_assign(self, stmt, depth):
-        if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ir.Name):
-            raise err(stmt, "only simple assignment to one variable is supported in v0.1")
+        if len(stmt.targets) != 1:
+            raise err(stmt, "only assignment to one target is supported")
+        if isinstance(stmt.targets[0], (ir.Attribute, ir.Subscript)):
+            return self._gen_place_assign(stmt, stmt.targets[0],
+                                          stmt.value, depth)
+        if not isinstance(stmt.targets[0], ir.Name):
+            raise err(stmt, "assignment target must be a variable, a "
+                            "struct field (t.done = True), a list "
+                            "index (xs[i] = v) or a dict key "
+                            "(d[key] = v)")
         name = stmt.targets[0].id
         self._declare_check(stmt, name)
         existing = self.env.get(name)
-        if existing is not None and len(existing) > 3 and existing[3] == "loop":
-            raise err(stmt, f'loop variable "{name}" cannot be reassigned; '
-                            f'use a new variable')
+        if existing is not None and len(existing) > 3 and existing[3] in ("loop", "match"):
+            raise err(stmt, f'"{name}" is a loop/match variable and '
+                            f'cannot be reassigned; use a new variable')
         if existing is not None and len(existing) > 3 and existing[3] == "param_mut":
             raise err(stmt, f'parameter "{name}" is mut and cannot be '
                             f'reassigned; append to it or use a new variable '
@@ -1303,11 +2133,13 @@ class Ctx:
             while len(existing) < 5:
                 existing.append("local" if len(existing) == 3 else True)
             existing[4] = True
+            self._note_result_assign(stmt, name, existing[0], depth)
             return [f"{pad}{existing[2]} = {code};"]
         stored = "str" if t == "str_ref" else t
         code = self.coerce(stmt, code, t, stored)
         self.env[name] = [stored, depth, name]
-        return [f"{pad}let mut {name}: {RUST_TYPES[stored]} = {code};"]
+        self._note_result_assign(stmt, name, stored, depth)
+        return [f"{pad}let mut {name}: {rust_type(stored)} = {code};"]
 
     def _gen_ann_assign(self, stmt, depth):
         if not isinstance(stmt.target, ir.Name):
@@ -1317,12 +2149,12 @@ class Ctx:
         declared = self.c._annotation(stmt.annotation, stmt)
         pad = "    " * (depth + 1)
         existing = self.env.get(name)
-        if existing is not None and len(existing) > 3 and existing[3] in ("param_mut", "loop"):
+        if existing is not None and len(existing) > 3 and existing[3] in ("param_mut", "loop", "match"):
             raise err(stmt, f'"{name}" cannot be reassigned here; '
                             f'use a new variable')
         if existing is not None and existing[1] <= depth:
             if existing[0] != declared:
-                raise err(stmt, f'"{name}" is already {existing[0]}, cannot redeclare as {declared}')
+                raise err(stmt, f'"{name}" is already {disp_type(existing[0])}, cannot redeclare as {disp_type(declared)}')
             if stmt.value is None:
                 return []
             code, t = self.gen_typed_value(stmt.value, depth, declared)
@@ -1330,23 +2162,28 @@ class Ctx:
             while len(existing) < 5:
                 existing.append("local" if len(existing) == 3 else True)
             existing[4] = True
+            self._note_result_assign(stmt, name, declared, depth)
             return [f"{pad}{name} = {self.coerce(stmt, code, t, declared)};"]
         self.env[name] = [declared, depth, name, "local", stmt.value is not None]
         if stmt.value is None:
-            return [f"{pad}let mut {name}: {RUST_TYPES[declared]};"]
+            return [f"{pad}let mut {name}: {rust_type(declared)};"]
         code, t = self.gen_typed_value(stmt.value, depth, declared)
         self._check_list_value(stmt, stmt.value, t)
         if t == "void":
             raise err(stmt, "cannot assign the result of a function that returns nothing")
-        return [f"{pad}let mut {name}: {RUST_TYPES[declared]} = "
+        self._note_result_assign(stmt, name, declared, depth)
+        return [f"{pad}let mut {name}: {rust_type(declared)} = "
                 f"{self.coerce(stmt, code, t, declared)};"]
 
     def _gen_aug_assign(self, stmt, depth):
+        if isinstance(stmt.target, (ir.Attribute, ir.Subscript)):
+            return self._gen_place_aug_assign(stmt, depth)
         if not isinstance(stmt.target, ir.Name):
-            raise err(stmt, "only +=, -=, ... on a plain variable is supported in v0.1")
+            raise err(stmt, "+=, -=, ... need a variable, struct field "
+                            "or list index target")
         name = stmt.target.id
         entry = self.check_visible(stmt, name, depth)
-        if len(entry) > 3 and entry[3] in ("param_mut", "loop"):
+        if len(entry) > 3 and entry[3] in ("param_mut", "loop", "match"):
             raise err(stmt, f'"{name}" cannot be reassigned here; '
                             f'use a new variable')
         if len(entry) > 4 and not entry[4]:
@@ -1364,6 +2201,372 @@ class Ctx:
         fake.lineno = stmt.lineno
         code, t = self.gen_expr(fake, depth)
         return [f"{pad}{entry[2]} = {self.coerce(stmt, code, t, entry[0])};"]
+
+
+    # -- place assignment (field / index / dict key) -------------------------
+    def _root_name(self, node):
+        while isinstance(node, (ir.Attribute, ir.Subscript)):
+            node = node.value
+        return node.id if isinstance(node, ir.Name) else None
+
+    def _check_mutable_root(self, stmt, target, depth):
+        root = self._root_name(target)
+        if root is None:
+            raise err(stmt, "this assignment target must start from a "
+                            "variable, e.g. t.done = True or xs[i] = v")
+        entry = self.check_visible(stmt, root, depth)
+        kind = entry[3] if len(entry) > 3 else "local"
+        if kind == "param":
+            raise err(stmt, f'"{root}" is a read-only parameter here; '
+                            f'declare it mut to let this function '
+                            f'change the caller value: def f(mut '
+                            f'{root}: {disp_type(entry[0])}) / '
+                            f'"{root}" للقراءة فقط؛ اكتب mut قبلها')
+        if kind == "loop":
+            raise err(stmt, f'"{root}" is a loop copy, so changing '
+                            f'it would not change the list; copy it '
+                            f'to a variable first: x = {root}.copy()')
+        # A match binding owns its copy: mutating the binding is
+        # explicit and coherent (the matched subject is unchanged).
+        if root in self.iterating:
+            raise err(stmt, f'cannot mutate "{root}" while iterating '
+                            f'over it')
+        if len(entry) > 4 and not entry[4]:
+            raise err(stmt, f'variable "{root}" may be used before it '
+                            f'is assigned; assign it on every path first')
+        return entry
+
+    def _target_type(self, stmt, node, depth):
+        if isinstance(node, ir.Name):
+            return self.check_visible(stmt, node.id, depth)[0]
+        if isinstance(node, ir.Attribute):
+            t = self._target_type(stmt, node.value, depth)
+            if not _is_struct(t):
+                raise err(stmt, f"cannot assign a field on a "
+                                f"{disp_type(t)}; fields belong to "
+                                f"structs")
+            for fname, ftype in self.c.structs[_type_name(t)]["fields"]:
+                if fname == node.attr:
+                    return ftype
+            known = ", ".join(f for f, _ in
+                              self.c.structs[_type_name(t)]["fields"])
+            raise err(stmt, f'struct {disp_type(t)} has no field '
+                            f'"{node.attr}"; its fields are: {known}')
+        if isinstance(node, ir.Subscript):
+            if isinstance(node.slice, ir.Slice):
+                raise err(stmt, "slicing is not supported")
+            t = self._target_type(stmt, node.value, depth)
+            if _is_list(t):
+                return _list_elem(t)
+            if _is_dict(t):
+                return _dict_kv(t)[1]
+            raise err(stmt, f"cannot assign an index on a {disp_type(t)}")
+        raise err(stmt, "unsupported assignment target")
+
+    def _place_code(self, stmt, node, depth, temps):
+        """Rust place expression for a field/index target chain.
+        Index expressions are evaluated once into temps (bounds
+        checked with the ONYX line); the chain itself is side-effect
+        free, so repeating it in .len() is safe."""
+        if isinstance(node, ir.Name):
+            entry = self.check_visible(stmt, node.id, depth)
+            if len(entry) > 3 and entry[3] == "param_mut":
+                return f"(*{entry[2]})"
+            return entry[2]
+        if isinstance(node, ir.Attribute):
+            return f"{self._place_code(stmt, node.value, depth, temps)}.{node.attr}"
+        if isinstance(node, ir.Subscript):
+            base_type = self._target_type(stmt, node.value, depth)
+            if _is_dict(base_type):
+                raise err(stmt, "assigning through a dict value is "
+                                "not supported; read it with match, "
+                                "change the copy, and insert it back: "
+                                "d[key] = value")
+            base = self._place_code(stmt, node.value, depth, temps)
+            icode, itype = self.gen_expr(node.slice, depth)
+            if itype != "int":
+                raise err(stmt, "a list index must be int")
+            self._temp_counter += 1
+            tmp = f"__onyx_idx{self._temp_counter}"
+            temps.append(f"let {tmp} = __onyx_index_usize("
+                         f"{base}.len(), {icode}, {stmt.lineno});")
+            return f"{base}[{tmp}]"
+        raise err(stmt, "unsupported assignment target")
+
+    def _gen_place_assign(self, stmt, target, value_node, depth):
+        pad = "    " * (depth + 1)
+        entry = self._check_mutable_root(stmt, target, depth)
+        target_type = self._target_type(stmt, target, depth)
+        # RHS first, like Python: d[k] = d[k] reads before inserting.
+        code, t = self.gen_typed_value(value_node, depth, target_type)
+        self._check_list_value(stmt, value_node, t)
+        code = self.coerce(stmt, code, t, target_type)
+        if isinstance(target, ir.Subscript):
+            base_type = self._target_type(stmt, target.value, depth)
+            if _is_dict(base_type):
+                key_type, _v = _dict_kv(base_type)
+                kcode, ktype = self.gen_expr(target.slice, depth)
+                kcode = self.coerce(stmt, kcode, ktype, key_type)
+                temps = []
+                place = self._place_code(stmt, target.value, depth,
+                                         temps)
+                body = " ".join(temps + [
+                    f"let __onyx_val = {code};",
+                    f"let __onyx_key = {kcode};",
+                    f"__onyx_dict_insert(&mut {place}, __onyx_key, "
+                    f"__onyx_val);"])
+                return [f"{pad}{{ {body} }}"]
+        temps = []
+        place = self._place_code(stmt, target, depth, temps)
+        body = " ".join([f"let __onyx_val = {code};"] + temps +
+                        [f"{place} = __onyx_val;"])
+        return [f"{pad}{{ {body} }}"]
+
+    def _gen_place_aug_assign(self, stmt, depth):
+        pad = "    " * (depth + 1)
+        target = stmt.target
+        self._check_mutable_root(stmt, target, depth)
+        target_type = self._target_type(stmt, target, depth)
+        if isinstance(target, ir.Subscript):
+            base_type = self._target_type(stmt, target.value, depth)
+            if _is_dict(base_type):
+                raise err(stmt, "augmented assignment on a dict value "
+                                "is not supported because the key "
+                                "may be missing; read it with match "
+                                "on d[key], then insert: d[key] = v")
+            simple_index = isinstance(target.slice, (ir.Name, ir.Constant)) or (
+                isinstance(target.slice, ir.UnaryOp)
+                and isinstance(target.slice.operand, ir.Constant))
+            if not simple_index:
+                raise err(stmt, "augmented assignment needs a simple "
+                                "index (a variable or a number) so it "
+                                "is evaluated once; split it into "
+                                "steps")
+        if _is_container(target_type) or _is_enum(target_type):
+            raise err(stmt, f"augmented assignment is not supported "
+                            f"on a {disp_type(target_type)}")
+        if target_type == "str" and isinstance(stmt.op, ir.Add):
+            code, t = self.gen_expr(stmt.value, depth)
+            if t not in ("str", "str_ref"):
+                raise err(stmt, "can only append a string to a string")
+            arg = code if t == "str_ref" else f"&({code})"
+            temps = []
+            place = self._place_code(stmt, target, depth, temps)
+            body = " ".join(temps + [f"{place}.push_str({arg});"])
+            return [f"{pad}{{ {body} }}"]
+        fake = ir.BinOp(left=target, op=stmt.op, right=stmt.value)
+        fake.lineno = stmt.lineno
+        fake.col_offset = stmt.col_offset
+        code, t = self.gen_expr(fake, depth)
+        code = self.coerce(stmt, code, t, target_type)
+        temps = []
+        place = self._place_code(stmt, target, depth, temps)
+        body = " ".join([f"let __onyx_val = {code};"] + temps +
+                        [f"{place} = __onyx_val;"])
+        return [f"{pad}{{ {body} }}"]
+
+    # -- match ---------------------------------------------------------------
+    def _gen_match(self, stmt, depth):
+        pad = "    " * (depth + 1)
+        code, t = self.gen_expr(stmt.subject, depth)
+        if t == "void" or t == "unknown":
+            raise err(stmt, "match needs a value: an enum, a result, "
+                            "or a scalar")
+        if _is_list(t) or _is_dict(t) or _is_struct(t):
+            raise err(stmt, f"match on a {disp_type(t)} is not "
+                            f"supported; match an enum, a result, or "
+                            f"a scalar, and use if for fields")
+        covered = set()       # enum variants / ok / err / literals
+        has_wildcard = False
+        pre_match_env = dict(self.env)
+        binding_names = set()
+        arms = []
+        before = self._assigned_snapshot()
+        after_sets = []
+        for case in stmt.body:
+            patterns = case.pattern.elts if isinstance(
+                case.pattern, ir.Tuple) else [case.pattern]
+            rust_patterns = []
+            binding = None    # (name, type)
+            for pattern in patterns:
+                rust_pat, key, bind = self._match_pattern(
+                    stmt, pattern, t, len(patterns) > 1)
+                if key is not None:
+                    if key in covered:
+                        raise err(case, f"duplicate case for {key}; "
+                                        f"each case must cover "
+                                        f"something new")
+                    covered.add(key)
+                else:
+                    if has_wildcard:
+                        raise err(case, "duplicate wildcard case _")
+                    has_wildcard = True
+                if bind is not None:
+                    if binding is not None:
+                        raise err(case, "a case binds at most one name")
+                    binding = bind
+                rust_patterns.append(rust_pat)
+            self._assigned_restore(before)
+            saved = None
+            if binding is not None:
+                binding_names.add(binding[0])
+                bname, btype = binding
+                self._declare_check(case, bname)
+                if bname in self.env and self.env[bname][1] <= depth:
+                    raise err(case, f'match variable "{bname}" would '
+                                    f'shadow the existing variable; '
+                                    f'use a new name')
+                saved = self.env.get(bname)
+                self.env[bname] = [btype, depth + 1, bname, "match"]
+            if binding is not None:
+                self._reads.discard(binding[0])
+            case_scope = self._scope_snapshot()
+            case_pending = self._pending_snapshot()
+            lines = []
+            for s in case.body:
+                lines.extend(self.gen_stmt(s, depth + 2))
+            self._pending_block_exit(case_pending)
+            self._scope_restore(case_scope)
+            if binding is not None and _is_result(binding[1]) and \
+                    binding[0] not in self._reads:
+                raise err(case, f'the result bound to "{binding[0]}" '
+                                f'is never handled; match it with '
+                                f'case ok(v) / case err(e)')
+            after_sets.append(self._assigned_snapshot())
+            if binding is not None:
+                if saved is not None:
+                    self.env[binding[0]] = saved
+                else:
+                    self.env[binding[0]] = [binding[1], depth + 1,
+                                            binding[0], "match"]
+            arm_pad = "    " * (depth + 2)
+            arms.append(f"{arm_pad}{' | '.join(rust_patterns)} => {{")
+            arms.extend(lines)
+            arms.append(f"{arm_pad}}}")
+        # Bindings end with the match: restore any shadowed entry,
+        # otherwise mark the name invisible at every later depth.
+        for bname in binding_names:
+            if bname in pre_match_env:
+                self.env[bname] = pre_match_env[bname]
+            elif bname in self.env:
+                entry = list(self.env[bname])
+                entry[1] = 9999
+                self.env[bname] = entry
+        # Exhaustiveness: the compiler refuses a missing case.
+        if _is_enum(t) and not has_wildcard:
+            variants = self.c.enums[_type_name(t)]["variants"]
+            missing = [v for v in variants
+                       if f"{disp_type(t)}.{v}" not in covered]
+            if missing:
+                raise err(stmt, f"match on {disp_type(t)} is not "
+                                f"exhaustive; missing case(s): "
+                                + ", ".join(f"{disp_type(t)}.{v}"
+                                            for v in missing)
+                                + " / الـmatch ناقص حالات؛ ضيف "
+                                  "الحالات الناقصة أو case _:")
+        if _is_result(t) and not has_wildcard:
+            missing = [k for k in ("ok", "err") if k not in covered]
+            if missing:
+                raise err(stmt, f"match on {disp_type(t)} must handle "
+                                f"both ok and err; missing: "
+                                + ", ".join(missing)
+                                + " / لازم تعالج ok وerr معًا")
+        if not _is_enum(t) and not _is_result(t) and not has_wildcard:
+            raise err(stmt, f"match on a {disp_type(t)} needs a "
+                            f"wildcard case _: as the last case, "
+                            f"because literals cannot cover every "
+                            f"value")
+        if t == "str":
+            code = f"({code}).as_str()"
+        if after_sets:
+            merged = after_sets[0]
+            for other in after_sets[1:]:
+                merged = merged & other
+            self._assigned_restore(merged)
+        return [f"{pad}match {code} {{"] + arms + [f"{pad}}}"]
+
+    def _match_pattern(self, stmt, pattern, subject_type, in_or):
+        """-> (rust_pattern, coverage_key_or_None, binding_or_None)"""
+        if isinstance(pattern, ir.Name) and pattern.id == "_":
+            return "_", None, None
+        if isinstance(pattern, ir.Call):
+            if in_or:
+                raise err(pattern, "ok(v)/err(e) cannot be inside an "
+                                   "or-pattern; give each its own case")
+            func = pattern.func
+            if not (isinstance(func, ir.Name)
+                    and func.id in ("ok", "err")):
+                raise err(pattern, "only ok(v) and err(e) patterns "
+                                   "bind a value in a match")
+            if not _is_result(subject_type):
+                raise err(pattern, f"{func.id}(...) pattern needs a "
+                                   f"result subject, not "
+                                   f"{disp_type(subject_type)}")
+            if len(pattern.args) != 1 or not isinstance(
+                    pattern.args[0], ir.Name):
+                raise err(pattern, f"write case {func.id}(value): "
+                                   f"with one name, or "
+                                   f"case {func.id}(_):")
+            inner = pattern.args[0].id
+            bind_type = (_result_inner(subject_type)
+                         if func.id == "ok" else "str")
+            rust_ctor = "Ok" if func.id == "ok" else "Err"
+            if inner == "_":
+                return f"{rust_ctor}(_)", func.id, None
+            return f"{rust_ctor}(mut {inner})", func.id, (inner, bind_type)
+        if isinstance(pattern, ir.Attribute):
+            if not _is_enum(subject_type):
+                raise err(pattern, "an Enum.variant pattern needs an "
+                                   "enum subject")
+            if not (isinstance(pattern.value, ir.Name)
+                    and pattern.value.id == _type_name(subject_type)):
+                raise err(pattern, f"pattern must name a variant of "
+                                   f"{disp_type(subject_type)}, e.g. "
+                                   f"case {disp_type(subject_type)}."
+                                   f"{self.c.enums[_type_name(subject_type)]['variants'][0]}:")
+            variant = pattern.attr
+            if variant not in self.c.enums[_type_name(subject_type)]["variants"]:
+                known = ", ".join(
+                    self.c.enums[_type_name(subject_type)]["variants"])
+                raise err(pattern, f'enum {disp_type(subject_type)} '
+                                   f'has no variant "{variant}"; '
+                                   f'its variants are: {known}')
+            return (f"{_type_name(subject_type)}::{variant}",
+                    f"{disp_type(subject_type)}.{variant}", None)
+        if isinstance(pattern, ir.Constant):
+            v = pattern.value
+            if isinstance(v, bool):
+                if subject_type != "bool":
+                    raise err(pattern, "a True/False pattern needs a "
+                                       "bool subject")
+                return ("true" if v else "false"), f"lit:{v}", None
+            if isinstance(v, int):
+                if subject_type != "int":
+                    raise err(pattern, "an int pattern needs an int "
+                                       "subject")
+                if not (-(2 ** 63) <= v <= 2 ** 63 - 1):
+                    raise err(pattern, "int pattern is outside the "
+                                       "i64 range")
+                return (f"{v}i64" if v != -(2 ** 63) else "i64::MIN",
+                        f"lit:{v}", None)
+            if isinstance(v, str):
+                if subject_type not in ("str", "str_ref"):
+                    raise err(pattern, "a string pattern needs a str "
+                                       "subject")
+                # Subject code is a String; match on its &str view is
+                # handled by the caller shape below.
+                return (rust_str_literal(v), f"lit:{v!r}", None)
+            raise err(pattern, "unsupported literal pattern; use an "
+                               "int, string, True or False literal, "
+                               "or _")
+        if isinstance(pattern, ir.Name):
+            if in_or:
+                raise err(pattern, "a binding name cannot be inside "
+                                   "an or-pattern")
+            bind_type = "str_ref" if subject_type in ("str", "str_ref") \
+                else subject_type
+            return f"mut {pattern.id}", None, (pattern.id, bind_type)
+        raise err(pattern, "unsupported case pattern")
 
     def _gen_return(self, stmt, depth):
         pad = "    " * (depth + 1)
@@ -1386,7 +2589,7 @@ class Ctx:
         if not self.ensures:
             return [f"{pad}return {code};"]
         lines = [f"{pad}{{",
-                 f"{pad}    let __onyx_result: {RUST_TYPES[self.ret_type]} = {code};"]
+                 f"{pad}    let __onyx_result: {rust_type(self.ret_type)} = {code};"]
         for cond_code, msg in self.ensures:
             lines.append(f"{pad}    if !({cond_code}) "
                          f"{{ __onyx_fail({rust_str_literal(msg)}); }}")
@@ -1400,10 +2603,14 @@ class Ctx:
         if t != "bool":
             raise err(stmt, "an if condition must be bool (write an explicit comparison)")
         before = self._assigned_snapshot()
+        scope_before = self._scope_snapshot()
+        pending_before = self._pending_snapshot()
         lines = [f"{pad}if {cond} {{"]
         for s in stmt.body:
             lines.extend(self.gen_stmt(s, depth + 1))
         after_body = self._assigned_snapshot()
+        self._pending_block_exit(pending_before)
+        self._scope_restore(scope_before)
         self._assigned_restore(before)
         if stmt.orelse:
             if len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ir.If):
@@ -1417,6 +2624,8 @@ class Ctx:
             for s in stmt.orelse:
                 lines.extend(self.gen_stmt(s, depth + 1))
             after_else = self._assigned_snapshot()
+            self._pending_block_exit(pending_before)
+            self._scope_restore(scope_before)
             self._assigned_restore(after_body & after_else)
         else:
             self._assigned_restore(before)
@@ -1442,42 +2651,53 @@ class Ctx:
             header, var_type = self._range_header(stmt, var, depth)
         else:
             code, t = self.gen_expr(stmt.iter, depth)
-            if not t.startswith("list_"):
-                raise err(stmt, "for can iterate over range(...) or a list in v0.1")
-            elem = t[5:]
-            if elem == "str":
-                header = f"for {var} in ({code}).iter() {{"
-                var_type = "str_ref"
-                # bind a &str view under the loop variable name
-                lines = [f"{pad}{header}",
-                         f"{pad}    let {var}: &str = {var}.as_str();"]
-                self.env[var] = [var_type, depth + 1, var, "loop"]
-                if isinstance(stmt.iter, ir.Name):
-                    self.iterating.append(stmt.iter.id)
-                before = self._assigned_snapshot()
-                self.loop_depth += 1
-                for s in stmt.body:
-                    lines.extend(self.gen_stmt(s, depth + 1))
-                self.loop_depth -= 1
-                self._assigned_restore(before)
-                if isinstance(stmt.iter, ir.Name):
-                    self.iterating.pop()
-                lines.append(f"{pad}}}")
-                self._restore_loop_var(var, previous, var_type, depth)
-                return lines
-            header = f"for {var} in ({code}).iter() {{"
-            var_type = elem
-            lines = [f"{pad}{header}", f"{pad}    let {var}: {RUST_TYPES[elem]} = *{var};"]
+            if _is_dict(t):
+                # Keys in insertion order.
+                var_type = _dict_kv(t)[0]
+                header = (f"for {var} in ({code}).into_iter()"
+                          f".map(|__p| __p.0) {{")
+                lines = [f"{pad}{header}"]
+            elif _is_list(t):
+                elem = _list_elem(t)
+                if elem == "str":
+                    header = f"for {var} in ({code}).iter() {{"
+                    var_type = "str_ref"
+                    lines = [f"{pad}{header}",
+                             f"{pad}    let {var}: &str = {var}.as_str();"]
+                elif elem in ("int", "float", "bool") or _is_enum(elem):
+                    header = f"for {var} in ({code}).iter() {{"
+                    var_type = elem
+                    lines = [f"{pad}{header}",
+                             f"{pad}    let {var}: {rust_type(elem)} = *{var};"]
+                else:
+                    # Composite elements are owned copies; changing
+                    # the loop variable cannot change the list.
+                    header = f"for {var} in ({code}).into_iter() {{"
+                    var_type = elem
+                    lines = [f"{pad}{header}"]
+            else:
+                raise err(stmt, f"for can iterate over range(...), a "
+                                f"list, or dict keys, not {disp_type(t)}")
             self.env[var] = [var_type, depth + 1, var, "loop"]
-            if isinstance(stmt.iter, ir.Name):
-                self.iterating.append(stmt.iter.id)
+            root = self._root_name(stmt.iter)
+            if root is not None:
+                self.iterating.append(root)
             before = self._assigned_snapshot()
+            scope_before = self._scope_snapshot()
+            pending_before = self._pending_snapshot()
+            self._reads.discard(var)
             self.loop_depth += 1
-            for s in stmt.body:
-                lines.extend(self.gen_stmt(s, depth + 1))
+            for s_ in stmt.body:
+                lines.extend(self.gen_stmt(s_, depth + 1))
             self.loop_depth -= 1
+            self._scope_restore(scope_before)
+            if _is_result(var_type) and var not in self._reads:
+                raise err(stmt, f'the result in loop variable "{var}" '
+                                f'is never handled; match it with '
+                                f'case ok(v) / case err(e)')
+            self._pending_block_exit(pending_before)
             self._assigned_restore(before)
-            if isinstance(stmt.iter, ir.Name):
+            if root is not None:
                 self.iterating.pop()
             lines.append(f"{pad}}}")
             self._restore_loop_var(var, previous, var_type, depth)
@@ -1485,10 +2705,14 @@ class Ctx:
         lines = [f"{pad}{header}"]
         self.env[var] = [var_type, depth + 1, var, "loop"]
         before = self._assigned_snapshot()
+        scope_before = self._scope_snapshot()
+        pending_before = self._pending_snapshot()
         self.loop_depth += 1
         for s in stmt.body:
             lines.extend(self.gen_stmt(s, depth + 1))
         self.loop_depth -= 1
+        self._pending_block_exit(pending_before)
+        self._scope_restore(scope_before)
         self._assigned_restore(before)
         lines.append(f"{pad}}}")
         self._restore_loop_var(var, previous, var_type, depth)
@@ -1498,7 +2722,8 @@ class Ctx:
         if previous is not None:
             self.env[var] = previous
         else:
-            self.env[var] = [var_type, depth + 1, var, "loop"]  # not visible after loop
+            # Not visible after the loop at any later depth.
+            self.env[var] = [var_type, 9999, var, "loop"]
 
     def _range_header(self, stmt, var, depth):
         call = stmt.iter
@@ -1529,7 +2754,7 @@ class Ctx:
         return (f"for {var} in {start}..{end} {{", "int")
 
     # -- expressions ------------------------------------------------------------
-    def gen_expr(self, node, depth):
+    def gen_expr(self, node, depth, expected=None):
         if isinstance(node, ir.Constant):
             return self._gen_constant(node)
         if isinstance(node, ir.Name):
@@ -1537,11 +2762,14 @@ class Ctx:
             if len(entry) > 4 and not entry[4]:
                 raise err(node, f'variable "{node.id}" may be used before it '
                                 f'is assigned; assign it on every path first')
+            self._reads.add(node.id)
+            if node.id in self.result_pending:
+                self.result_pending[node.id][1] = True
             code = entry[2]
             if len(entry) > 3 and entry[3] == "param_mut":
                 code = f"(*{code}).clone()"
-            elif entry[0] in ("str",) or entry[0].startswith("list_"):
-                code = f"{code}.clone()"  # v0.1 value semantics; see SPEC.md
+            elif _needs_clone(entry[0]):
+                code = f"{code}.clone()"  # value semantics; see SPEC.md
             return code, entry[0]
         if isinstance(node, ir.BinOp):
             return self._gen_binop(node, depth)
@@ -1563,24 +2791,114 @@ class Ctx:
             cond, t = self.gen_expr(node.test, depth)
             if t != "bool":
                 raise err(node, "a conditional expression needs a bool condition")
-            a_code, a_t = self.gen_expr(node.body, depth)
-            b_code, b_t = self.gen_expr(node.orelse, depth)
+            a_code, a_t = self.gen_typed_value(node.body, depth, expected)
+            b_code, b_t = self.gen_typed_value(node.orelse, depth, expected)
             if a_t == b_t:
                 return f"(if {cond} {{ {a_code} }} else {{ {b_code} }})", a_t
             if {a_t, b_t} == {"int", "float"}:
                 self.coerce(node, a_code, a_t, "float")  # raises fix-it error
                 self.coerce(node, b_code, b_t, "float")
-            raise err(node, f"conditional branches have different types: {a_t} and {b_t}")
+            raise err(node, f"conditional branches have different types: {disp_type(a_t)} and {disp_type(b_t)}")
         if isinstance(node, ir.JoinedStr):
             return self._gen_fstring(node, depth)
         if isinstance(node, ir.List):
-            return self._gen_list(node, depth)
+            return self._gen_list(node, depth, expected)
+        if isinstance(node, ir.Dict):
+            return self._gen_dict(node, depth, expected)
+        if isinstance(node, ir.Attribute):
+            return self._gen_attribute(node, depth)
         if isinstance(node, ir.Subscript):
             return self._gen_index(node, depth)
         if isinstance(node, ir.Call):
-            return self._gen_call(node, depth)
-        raise err(node, f"unsupported in v0.1: {_friendly(node)} "
+            return self._gen_call(node, depth, expected)
+        raise err(node, f"unsupported: {_friendly(node)} "
                         f"(see SPEC.md for the supported subset)")
+
+    def _gen_attribute(self, node, depth):
+        # Enum.variant
+        if isinstance(node.value, ir.Name) and \
+                node.value.id in self.c.enums and \
+                node.value.id not in self.env:
+            variants = self.c.enums[node.value.id]["variants"]
+            if node.attr not in variants:
+                raise err(node, f'enum {node.value.id.replace("__", ".")} '
+                                f'has no variant "{node.attr}"; its '
+                                f'variants are: {", ".join(variants)}')
+            return (f"{node.value.id}::{node.attr}",
+                    "enum:" + node.value.id)
+        code, t = self.gen_expr(node.value, depth)
+        if _is_struct(t):
+            for fname, ftype in self.c.structs[_type_name(t)]["fields"]:
+                if fname == node.attr:
+                    field_code = f"({code}).{fname}"
+                    if _needs_clone(ftype):
+                        field_code = f"({field_code}).clone()"
+                    return field_code, ftype
+            known = ", ".join(f for f, _ in
+                              self.c.structs[_type_name(t)]["fields"])
+            raise err(node, f'struct {disp_type(t)} has no field '
+                            f'"{node.attr}"; its fields are: {known}')
+        raise err(node, f"a {disp_type(t)} has no field .{node.attr}; "
+                        f"fields belong to structs, variants to enums "
+                        f"(Enum.variant)")
+
+    def _gen_dict(self, node, depth, expected=None):
+        if any(k is None for k in node.keys):
+            raise err(node, "dict unpacking {**d} is not supported; "
+                            "insert keys explicitly with d[key] = value")
+        if not node.keys:
+            if expected is not None and _is_dict(expected):
+                k, v = _dict_kv(expected)
+                return (f"Vec::<({rust_type(k)}, {rust_type(v)})>::new()",
+                        expected)
+            raise err(node, "an empty dict needs a declared type, "
+                            "e.g. d: dict[str, int] = {}")
+        expected_kv = _dict_kv(expected) if expected and _is_dict(expected) \
+            else (None, None)
+        pairs, key_type, val_type = [], None, None
+        seen_const_keys = set()
+        for key_node, val_node in zip(node.keys, node.values):
+            if isinstance(key_node, ir.Constant) and isinstance(
+                    key_node.value, (str, int, bool)):
+                marker = (type(key_node.value).__name__, key_node.value)
+                if marker in seen_const_keys:
+                    raise err(key_node, f"duplicate dict key "
+                                        f"{key_node.value!r} in one "
+                                        f"literal; keep one entry")
+                seen_const_keys.add(marker)
+            kcode, ktype = self.gen_typed_value(key_node, depth,
+                                                expected_kv[0])
+            if ktype == "str_ref":
+                kcode = self.coerce(key_node, kcode, ktype, "str")
+                ktype = "str"
+            if ktype not in ("int", "str", "bool"):
+                raise err(key_node, f"a dict key must be int, str or "
+                                    f"bool, not {disp_type(ktype)}")
+            vcode, vtype = self.gen_typed_value(val_node, depth,
+                                                expected_kv[1])
+            if vtype == "str_ref":
+                vcode = self.coerce(val_node, vcode, vtype, "str")
+                vtype = "str"
+            if vtype in ("void", "unknown"):
+                raise err(val_node, "a dict value needs a real type")
+            self._check_list_value(node, val_node, vtype)
+            if key_type is None:
+                key_type, val_type = ktype, vtype
+            elif ktype != key_type or vtype != val_type:
+                raise err(node, f"a dict holds one key type and one "
+                                f"value type; found "
+                                f"dict[{disp_type(key_type)}, "
+                                f"{disp_type(val_type)}] and "
+                                f"dict[{disp_type(ktype)}, "
+                                f"{disp_type(vtype)}]")
+            pairs.append((kcode, vcode))
+        inserts = " ".join(
+            f"__onyx_dict_insert(&mut __onyx_d, {k}, {v});"
+            for k, v in pairs)
+        code = (f"{{ let mut __onyx_d: Vec<({rust_type(key_type)}, "
+                f"{rust_type(val_type)})> = Vec::new(); {inserts} "
+                f"__onyx_d }}")
+        return code, f"dict<{key_type},{val_type}>"
 
     def _gen_constant(self, node):
         v = node.value
@@ -1732,8 +3050,17 @@ class Ctx:
         rc, rt = self.gen_expr(node.comparators[0], depth)
         if isinstance(op, (ir.In, ir.NotIn)):
             neg = "!" if isinstance(op, ir.NotIn) else ""
-            if rt.startswith("list_"):
-                elem = rt[5:]
+            if _is_dict(rt):
+                key_type, _v = _dict_kv(rt)
+                lc = self.coerce(node, lc, lt, key_type)
+                return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
+                        f"{neg}__onyx_dict_contains(&__onyx_r, &__onyx_l) }})"), "bool"
+            if _is_list(rt):
+                elem = _list_elem(rt)
+                if _is_dict(elem) or _is_result(elem):
+                    raise err(node, f"in on a {disp_type(rt)} is not "
+                                    f"supported; loop and compare "
+                                    f"explicitly")
                 if elem == "float":
                     raise err(node, "in on a list[float] is not supported "
                                     "(NaN identity semantics); loop and "
@@ -1744,7 +3071,7 @@ class Ctx:
             if rt in ("str", "str_ref") and lt in ("str", "str_ref"):
                 return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
                         f"{neg}__onyx_r.contains(&*__onyx_l) }})"), "bool"
-            raise err(node, "in works on a list or a string in v0.1")
+            raise err(node, "in works on a list, a dict (keys) or a string")
         if isinstance(op, (ir.Is, ir.IsNot)):
             raise err(node, "is/is not are not supported; use == / !=")
         sym = {ir.Eq: "==", ir.NotEq: "!=", ir.Lt: "<", ir.LtE: "<=",
@@ -1774,7 +3101,17 @@ class Ctx:
             return f"({lref} {sym} {rref})", "bool"
         if lt == "bool" and rt == "bool" and isinstance(op, (ir.Eq, ir.NotEq)):
             return f"({lc} {sym} {rc})", "bool"
-        raise err(node, f"cannot compare {lt} with {rt}")
+        if lt == rt and (_is_enum(lt) or _is_struct(lt)) and \
+                isinstance(op, (ir.Eq, ir.NotEq)):
+            return f"({lc} {sym} {rc})", "bool"
+        if _is_result(lt) or _is_result(rt):
+            raise err(node, "a result cannot be compared; match it "
+                            "with case ok(v) / case err(e) first")
+        if _is_list(lt) or _is_dict(lt) or _is_list(rt) or _is_dict(rt):
+            raise err(node, f"comparing a {disp_type(lt)} with a "
+                            f"{disp_type(rt)} is not supported; "
+                            f"compare lengths or elements explicitly")
+        raise err(node, f"cannot compare {disp_type(lt)} with {disp_type(rt)}")
 
     def _gen_fstring(self, node, depth):
         fmt_parts, args = [], []
@@ -1788,8 +3125,9 @@ class Ctx:
                     raise err(node, "f-string format specs/conversions are not "
                                     "supported in v0.1; use a plain {expr}")
                 code, t = self.gen_expr(part.value, depth)
-                if t not in SCALARS:
-                    raise err(node, f"cannot put a {t} in an f-string in v0.1")
+                if t not in SCALARS and not _is_enum(t):
+                    raise err(node, f"cannot put a {disp_type(t)} in an "
+                                    f"f-string; use a field or match it")
                 fmt_parts.append("{}")
                 args.append(self.format_scalar(code, t))
             else:
@@ -1801,16 +3139,24 @@ class Ctx:
                         if isinstance(part, ir.Constant))
         return f"{rust_str_literal(plain)}.to_string()", "str"
 
-    def _gen_list(self, node, depth):
+    def _gen_list(self, node, depth, expected=None):
         if not node.elts:
+            if expected is not None and _is_list(expected):
+                return (f"Vec::<{rust_type(_list_elem(expected))}>::new()",
+                        expected)
             raise err(node, "an empty list needs a declared type, "
                             "e.g. xs: list[int] = []")
+        expected_elem = _list_elem(expected) if expected and \
+            _is_list(expected) else None
         codes, elem_type = [], None
         for elt in node.elts:
-            code, t = self.gen_expr(elt, depth)
+            code, t = self.gen_typed_value(elt, depth, expected_elem)
             if t == "str_ref":
                 code = self.coerce(elt, code, t, "str")
                 t = "str"
+            if t in ("void", "unknown"):
+                raise err(elt, "a list element needs a real type")
+            self._check_list_value(node, elt, t)
             if elem_type is None:
                 elem_type = t
             elif t != elem_type:
@@ -1818,59 +3164,78 @@ class Ctx:
                     self.coerce(node, code, t, "float")  # raises fix-it error
                     self.coerce(node, code, elem_type, "float")
                 else:
-                    raise err(node, f"a list must hold one type in v0.1; "
-                                    f"found {elem_type} and {t}")
+                    raise err(node, f"a list must hold one type; "
+                                    f"found {disp_type(elem_type)} and "
+                                    f"{disp_type(t)}")
             codes.append((code, t))
-        if elem_type not in ("int", "float", "bool", "str"):
-            raise err(node, f"lists of {elem_type} are not supported in v0.1")
         final = [self.coerce(node, code, t, elem_type) for code, t in codes]
         return f"vec![{', '.join(final)}]", "list_" + elem_type
 
     def gen_typed_value(self, node, depth, expected):
-        """gen_expr, but an empty list literal takes the expected list type."""
-        if (isinstance(node, ir.List) and not node.elts
-                and expected is not None and expected.startswith("list_")):
-            return f"Vec::<{RUST_TYPES[expected[5:]]}>::new()", expected
-        return self.gen_expr(node, depth)
+        """gen_expr with an expected type: empty list/dict literals
+        and err(...) take their type from the context."""
+        return self.gen_expr(node, depth, expected)
 
     def _gen_index(self, node, depth):
         if isinstance(node.slice, ir.Slice):
-            raise err(node, "slicing is not supported in v0.1")
+            raise err(node, "slicing is not supported; use split, "
+                            "a loop, or list methods")
         code, t = self.gen_expr(node.value, depth)
         if t in ("str", "str_ref"):
-            raise err(node, "indexing a string is not supported in v0.1 "
-                            "(Unicode semantics need a deliberate design)")
-        if not t.startswith("list_"):
-            raise err(node, f"cannot index a {t}")
+            raise err(node, "indexing a string is not supported "
+                            "(Unicode semantics need a deliberate "
+                            "design); use split or len")
+        if _is_dict(t):
+            key_type, val_type = _dict_kv(t)
+            kcode, ktype = self.gen_expr(node.slice, depth)
+            kcode = self.coerce(node, kcode, ktype, key_type)
+            return (f"{{ let __onyx_d = {code}; let __onyx_k = {kcode}; "
+                    f"__onyx_dict_get(&__onyx_d, &__onyx_k) }}"), \
+                f"result<{val_type}>"
+        if not _is_list(t):
+            raise err(node, f"cannot index a {disp_type(t)}")
         icode, it = self.gen_expr(node.slice, depth)
         if it != "int":
             raise err(node, "a list index must be int")
-        if isinstance(node.value, ir.Name):
-            return (f"{{ let __onyx_idx = {icode}; "
-                    f"__onyx_get(&({code}), __onyx_idx, {node.lineno}) }}"), t[5:]
         return (f"{{ let __onyx_list = {code}; let __onyx_idx = {icode}; "
-                f"__onyx_get(&__onyx_list, __onyx_idx, {node.lineno}) }}"), t[5:]
+                f"__onyx_get(&__onyx_list, __onyx_idx, {node.lineno}) }}"), \
+            _list_elem(t)
 
-    def _gen_call(self, node, depth):
-        if node.keywords:
-            raise err(node, "keyword arguments are not supported in v0.1")
+    def _gen_call(self, node, depth, expected=None):
         func = node.func
         if isinstance(func, ir.Attribute):
+            if node.keywords:
+                raise err(node, "keyword arguments are only supported "
+                                "for struct construction: "
+                                "Task(title=..., done=False)")
             return self._gen_method_call(node, depth)
         if not isinstance(func, ir.Name):
-            raise err(node, "only calling a named function is supported in v0.1")
+            raise err(node, "only calling a named function is supported")
         name = func.id
+        if name in self.c.structs:
+            return self._gen_struct_construct(node, name, depth)
+        if node.keywords:
+            raise err(node, "keyword arguments are only supported "
+                            "for struct construction: "
+                            "Task(title=..., done=False)")
         if name in ("requires", "ensures", "__onyx_requires__", "__onyx_ensures__"):
             raise err(node, "requires/ensures are statements at the start of a "
                             "function, not expressions")
         if name == "range":
-            raise err(node, "range(...) is only allowed in a for loop in v0.1")
+            raise err(node, "range(...) is only allowed in a for loop")
+        if name in ("ok", "err"):
+            return self._gen_result_construct(node, name, depth, expected)
+        if name in ("read_file", "write_file", "append_file",
+                    "file_exists", "input", "args", "parse_int",
+                    "parse_float", "exit"):
+            return self._gen_io_builtin(node, name, depth)
         if name == "print":
             codes = []
             for a in node.args:
                 code, t = self.gen_expr(a, depth)
-                if t not in SCALARS:
-                    raise err(node, f"print cannot print a {t} in v0.1")
+                if t not in SCALARS and not _is_enum(t):
+                    raise err(node, f"print cannot print a {disp_type(t)}; "
+                                    f"print a field, or match it first")
                 codes.append(self.format_scalar(code, t))
             fmt = " ".join(["{}"] * len(codes))
             if codes:
@@ -1920,12 +3285,16 @@ class Ctx:
                 if is_mut:
                     if not isinstance(arg, ir.Name):
                         raise err(arg, f'parameter "{pname}" is mut, so pass a '
-                                       f'list variable (its changes must be '
+                                       f'variable (its changes must be '
                                        f'visible to you), not an expression')
                     entry = self.check_visible(arg, arg.id, depth)
                     if entry[0] != ptype:
-                        raise err(arg, f'type mismatch: expected {ptype}, '
-                                       f'got {entry[0]}')
+                        raise err(arg, f'type mismatch: expected {disp_type(ptype)}, '
+                                       f'got {disp_type(entry[0])}')
+                    if len(entry) > 3 and entry[3] == "loop":
+                        raise err(arg, f'"{arg.id}" is a loop copy; '
+                                       f'copy it to a variable '
+                                       f'before passing it as mut')
                     if arg.id in mut_vars:
                         raise err(arg, f'"{arg.id}" cannot be passed to two '
                                        f'mut parameters in one call')
@@ -1948,20 +3317,148 @@ class Ctx:
                     code, t = self.gen_typed_value(arg, depth, ptype)
                     codes.append(self.coerce(arg, code, t, ptype))
             return f"{sig.rust_name}({', '.join(codes)})", sig.ret
+        if name in self.c.enums:
+            raise err(node, f'"{name.replace("__", ".")}" is an enum; '
+                            f'use a variant like '
+                            f'{name.replace("__", ".")}.'
+                            f'{self.c.enums[name]["variants"][0]}')
         if name in self.env:
             raise err(node, f'"{name}" is a variable, not a function')
         raise err(node, f'unknown function "{name}"')
+
+
+    def _gen_result_construct(self, node, name, depth, expected):
+        if len(node.args) != 1:
+            raise err(node, f"{name}(...) takes exactly one argument: "
+                            f"ok(value) or err(message)")
+        if name == "err":
+            code, t = self.gen_expr(node.args[0], depth)
+            if t not in ("str", "str_ref"):
+                raise err(node, "err(...) takes a string message: "
+                                'err("what went wrong")')
+            code = self.coerce(node, code, t, "str")
+            if expected is None or not _is_result(expected):
+                raise err(node, "err(...) needs a declared result "
+                                "type so the ok type is known; "
+                                "annotate the function "
+                                "-> result[int] or the variable "
+                                "r: result[int] = err(...) / "
+                                "err محتاج نوع result معلن")
+            return f"Err({code})", expected
+        inner_expected = _result_inner(expected) if expected and \
+            _is_result(expected) else None
+        code, t = self.gen_typed_value(node.args[0], depth,
+                                       inner_expected)
+        if t in ("void", "unknown"):
+            raise err(node, "ok(...) needs a value with a real type")
+        self._check_list_value(node, node.args[0], t)
+        if inner_expected is not None:
+            code = self.coerce(node, code, t, inner_expected)
+            return f"Ok({code})", expected
+        stored = "str" if t == "str_ref" else t
+        code = self.coerce(node, code, t, stored)
+        return f"Ok({code})", f"result<{stored}>"
+
+    def _gen_struct_construct(self, node, name, depth):
+        fields = self.c.structs[name]["fields"]
+        display = name.replace("__", ".")
+        values = {}
+        if node.args and node.keywords:
+            raise err(node, f"construct {display} either by position "
+                            f"or by field name, not both")
+        if node.keywords:
+            known = {f for f, _ in fields}
+            for kw in node.keywords:
+                if kw.arg is None:
+                    raise err(node, "struct construction does not "
+                                    "support ** unpacking; name each "
+                                    "field")
+                if kw.arg not in known:
+                    raise err(node, f'struct {display} has no field '
+                                    f'"{kw.arg}"; its fields are: '
+                                    + ", ".join(f for f, _ in fields))
+                if kw.arg in values:
+                    raise err(node, f'field "{kw.arg}" is given twice')
+                values[kw.arg] = kw.value
+            missing = [f for f, _ in fields if f not in values]
+            if missing:
+                raise err(node, f"{display}(...) is missing field(s): "
+                                + ", ".join(missing)
+                                + " (every field is required; there "
+                                  "are no defaults)")
+        else:
+            if len(node.args) != len(fields):
+                raise err(node, f"{display}(...) takes {len(fields)} "
+                                f"field value(s) "
+                                f"({', '.join(f for f, _ in fields)}), "
+                                f"got {len(node.args)}")
+            for (fname, _ft), arg in zip(fields, node.args):
+                values[fname] = arg
+        parts = []
+        for fname, ftype in fields:
+            code, t = self.gen_typed_value(values[fname], depth, ftype)
+            self._check_list_value(node, values[fname], t)
+            parts.append(f"{fname}: {self.coerce(node, code, t, ftype)}")
+        return f"{name} {{ {', '.join(parts)} }}", "struct:" + name
+
+    def _gen_io_builtin(self, node, name, depth):
+        def arg_str(index):
+            code, t = self.gen_expr(node.args[index], depth)
+            if t not in ("str", "str_ref"):
+                raise err(node, f"{name}(...) argument {index + 1} "
+                                f"must be str, got {disp_type(t)}")
+            return f"&({code})" if t == "str" else code
+        if name == "args":
+            if node.args:
+                raise err(node, "args() takes no arguments; it "
+                                "returns the program arguments as "
+                                "list[str]")
+            return "__onyx_args()", "list_str"
+        if name == "input":
+            if len(node.args) > 1:
+                raise err(node, "input() takes no argument or one "
+                                "prompt string")
+            prompt = arg_str(0) if node.args else '""'
+            return f"__onyx_input({prompt})", "result<str>"
+        if name == "exit":
+            if len(node.args) != 1:
+                raise err(node, "exit(code) takes one int exit code")
+            code, t = self.gen_expr(node.args[0], depth)
+            if t != "int":
+                raise err(node, "exit(code) needs an int code")
+            return (f"{{ std::process::exit({code} as i32); }}", "void")
+        if name in ("read_file", "file_exists", "parse_int",
+                    "parse_float"):
+            if len(node.args) != 1:
+                raise err(node, f"{name}(...) takes exactly one "
+                                f"string argument")
+            a = arg_str(0)
+            if name == "read_file":
+                return f"__onyx_read_file({a})", "result<str>"
+            if name == "file_exists":
+                return (f"std::path::Path::new({a}).exists()", "bool")
+            if name == "parse_int":
+                return f"__onyx_parse_int_result({a})", "result<int>"
+            return f"__onyx_parse_float_result({a})", "result<float>"
+        # write_file / append_file
+        if len(node.args) != 2:
+            raise err(node, f"{name}(path, content) takes two "
+                            f"string arguments")
+        path, content = arg_str(0), arg_str(1)
+        append = "true" if name == "append_file" else "false"
+        return (f"__onyx_write_file({path}, {content}, {append})",
+                "result<int>")
 
     def _gen_conversion(self, node, name, depth):
         if len(node.args) != 1:
             raise err(node, f"{name} takes exactly one argument in v0.1")
         code, t = self.gen_expr(node.args[0], depth)
         if name == "len":
-            if t.startswith("list_"):
+            if _is_list(t) or _is_dict(t):
                 return f"(({code}).len() as i64)", "int"
             if t in ("str", "str_ref"):
                 return f"(({code}).chars().count() as i64)", "int"
-            raise err(node, f"len needs a list or string, got {t}")
+            raise err(node, f"len needs a list, dict or string, got {disp_type(t)}")
         if name == "abs":
             if t == "int":
                 return f"__onyx_abs({code}, {node.lineno})", t
@@ -1987,9 +3484,10 @@ class Ctx:
                 return f"__onyx_parse_float(&({code}), {node.lineno})", "float"
             raise err(node, f"cannot convert {t} to float")
         if name == "str":
-            if t in SCALARS:
+            if t in SCALARS or _is_enum(t):
                 return f'format!("{{}}", {self.format_scalar(code, t)})', "str"
-            raise err(node, f"cannot convert {t} to str in v0.1")
+            raise err(node, f"cannot convert {disp_type(t)} to str; "
+                            f"use a field or match it")
         if name == "bool":
             if t == "bool":
                 return code, "bool"
@@ -2001,48 +3499,186 @@ class Ctx:
     def _gen_method_call(self, node, depth):
         method = node.func.attr
         target = node.func.value
-        if method == "append":
-            if not isinstance(target, ir.Name):
-                raise err(node, "append is only supported on a list variable")
-            entry = self.check_visible(node, target.id, depth)
-            if not entry[0].startswith("list_"):
-                raise err(node, f'"{target.id}" is not a list')
-            if target.id in self.iterating:
-                raise err(node, f'cannot append to "{target.id}" while '
-                                f'iterating over it')
-            kind = entry[3] if len(entry) > 3 else "local"
-            if kind == "param":
-                raise err(node, f'"{target.id}" is a read-only list parameter; '
-                                f'to let this function change the caller list: '
-                                f'list, declare it mut: def f(mut '
-                                f'{target.id}: {entry[0].replace("_", "[", 1)}]) '
-                                f'/ القائمة للقراءة فقط؛ اكتب mut قبلها '
-                                f'للتعديل الصريح')
-            if len(node.args) != 1:
-                raise err(node, "append takes exactly one argument")
-            code, t = self.gen_expr(node.args[0], depth)
-            code = self.coerce(node, code, t, entry[0][5:])
-            target = f"(*{entry[2]})" if kind == "param_mut" else entry[2]
-            return (f"{{ let __onyx_tmp = {code}; "
-                    f"{target}.push(__onyx_tmp); }}"), "void"
+        mutating = ("append", "insert", "pop", "remove_at", "sort",
+                    "reverse", "remove")
+        if method in mutating:
+            return self._gen_mutating_method(node, method, target, depth)
         if method == "copy":
             if node.args:
                 raise err(node, "copy() takes no arguments")
             code, t = self.gen_expr(target, depth)
-            if not t.startswith("list_"):
-                raise err(node, "copy() is only for lists in v0.1")
+            if not _is_container(t):
+                raise err(node, f"copy() is for list/dict/struct/"
+                                f"result values, not {disp_type(t)}")
             return code, t
-        if method in ("upper", "lower", "strip"):
+        if method in ("keys", "values"):
             if node.args:
-                raise err(node, f"{method}() takes no arguments in v0.1")
+                raise err(node, f"{method}() takes no arguments")
+            code, t = self.gen_expr(target, depth)
+            if not _is_dict(t):
+                raise err(node, f"{method}() needs a dict, got "
+                                f"{disp_type(t)}")
+            k, v = _dict_kv(t)
+            part = "0" if method == "keys" else "1"
+            elem = k if method == "keys" else v
+            return (f"({{ let __onyx_d = {code}; "
+                    f"__onyx_d.into_iter().map(|__p| __p.{part})"
+                    f".collect::<Vec<{rust_type(elem)}>>() }})"), \
+                "list_" + elem
+        if method in ("startswith", "endswith"):
+            method = {"startswith": "starts_with",
+                      "endswith": "ends_with"}[method]
+        if method in ("upper", "lower", "strip", "split", "join",
+                      "starts_with", "ends_with", "replace"):
             code, t = self.gen_expr(target, depth)
             if t not in ("str", "str_ref"):
-                raise err(node, f"{method}() needs a string")
-            if method == "strip":
-                return f"__onyx_strip(&({code}))", "str"
-            helper = {"upper": "__onyx_upper", "lower": "__onyx_lower"}[method]
-            return f"{helper}(&({code}))", "str"
-        raise err(node, f'method ".{method}()" is not supported in v0.1')
+                raise err(node, f"{method}() needs a string, got "
+                                f"{disp_type(t)}")
+            sref = f"&({code})" if t == "str" else code
+            if method in ("upper", "lower", "strip"):
+                if node.args:
+                    raise err(node, f"{method}() takes no arguments")
+                if method == "strip":
+                    return f"__onyx_strip({sref})", "str"
+                helper = {"upper": "__onyx_upper",
+                          "lower": "__onyx_lower"}[method]
+                return f"{helper}({sref})", "str"
+            if method == "split":
+                if len(node.args) > 1:
+                    raise err(node, "split() takes no argument "
+                                    "(whitespace) or one separator")
+                if not node.args:
+                    return f"__onyx_split_ws({sref})", "list_str"
+                acode, at = self.gen_expr(node.args[0], depth)
+                if at not in ("str", "str_ref"):
+                    raise err(node, "split(sep) needs a string separator")
+                aref = f"&({acode})" if at == "str" else acode
+                return (f"__onyx_split({sref}, {aref}, {node.lineno})",
+                        "list_str")
+            if method == "join":
+                if len(node.args) != 1:
+                    raise err(node, "join(parts) takes one list[str]")
+                acode, at = self.gen_expr(node.args[0], depth)
+                if at != "list_str":
+                    raise err(node, f"join(parts) needs list[str], "
+                                    f"got {disp_type(at)}")
+                return (f"({{ let __onyx_sep = {code}; "
+                        f"let __onyx_parts = {acode}; "
+                        f"__onyx_parts.join(&__onyx_sep) }})"), "str"
+            if method in ("starts_with", "ends_with"):
+                if len(node.args) != 1:
+                    raise err(node, f"{method}(prefix) takes one string")
+                acode, at = self.gen_expr(node.args[0], depth)
+                if at not in ("str", "str_ref"):
+                    raise err(node, f"{method}(...) needs a string")
+                return f"({code}).{method}(&*({acode}))", "bool"
+            # replace
+            if len(node.args) != 2:
+                raise err(node, "replace(old, new) takes two strings")
+            codes = []
+            for a in node.args:
+                acode, at = self.gen_expr(a, depth)
+                if at not in ("str", "str_ref"):
+                    raise err(node, "replace(old, new) needs strings")
+                codes.append(f"&*({acode})")
+            return f"({code}).replace({codes[0]}, {codes[1]})", "str"
+        raise err(node, f'method ".{method}()" is not supported; '
+                        f'supported: append/insert/pop/remove_at/'
+                        f'sort/reverse/copy on lists, keys/values/'
+                        f'remove/copy on dicts, upper/lower/strip/'
+                        f'split/join/starts_with/ends_with/replace '
+                        f'on strings')
+
+    def _gen_mutating_method(self, node, method, target, depth):
+        if not isinstance(target, (ir.Name, ir.Attribute, ir.Subscript)):
+            raise err(node, f"{method}() needs a variable, field or "
+                            f"index target so the change is visible, "
+                            f"e.g. xs.{method}(...)")
+        self._check_mutable_root(node, target, depth)
+        target_type = self._target_type(node, target, depth)
+        if method == "remove":
+            if not _is_dict(target_type):
+                raise err(node, f"remove(key) needs a dict, got "
+                                f"{disp_type(target_type)}; for a "
+                                f"list use remove_at(i)")
+            if len(node.args) != 1:
+                raise err(node, "remove(key) takes one key")
+            key_type, val_type = _dict_kv(target_type)
+            kcode, ktype = self.gen_expr(node.args[0], depth)
+            kcode = self.coerce(node, kcode, ktype, key_type)
+            temps = []
+            place = self._place_code(node, target, depth, temps)
+            body = " ".join(temps + [
+                f"let __onyx_k = {kcode};",
+                f"__onyx_dict_remove(&mut {place}, &__onyx_k)"])
+            return f"{{ {body} }}", f"result<{val_type}>"
+        if not _is_list(target_type):
+            raise err(node, f"{method}() needs a list, got "
+                            f"{disp_type(target_type)}")
+        elem = _list_elem(target_type)
+        if method == "append":
+            if len(node.args) != 1:
+                raise err(node, "append takes exactly one argument")
+            code, t = self.gen_typed_value(node.args[0], depth, elem)
+            self._check_list_value(node, node.args[0], t)
+            code = self.coerce(node, code, t, elem)
+            temps = []
+            place = self._place_code(node, target, depth, temps)
+            body = " ".join([f"let __onyx_val = {code};"] + temps +
+                            [f"{place}.push(__onyx_val);"])
+            return f"{{ {body} }}", "void"
+        if method == "insert":
+            if len(node.args) != 2:
+                raise err(node, "insert(index, value) takes two arguments")
+            icode, itype = self.gen_expr(node.args[0], depth)
+            if itype != "int":
+                raise err(node, "insert index must be int")
+            code, t = self.gen_typed_value(node.args[1], depth, elem)
+            self._check_list_value(node, node.args[1], t)
+            code = self.coerce(node, code, t, elem)
+            temps = []
+            place = self._place_code(node, target, depth, temps)
+            # Python insert clamps out-of-range indices.
+            body = " ".join(temps + [
+                f"let __onyx_val = {code};",
+                f"let __onyx_n = {place}.len() as i64;",
+                f"let mut __onyx_i = {icode};",
+                "if __onyx_i < 0 { __onyx_i += __onyx_n; }",
+                "if __onyx_i < 0 { __onyx_i = 0; }",
+                "if __onyx_i > __onyx_n { __onyx_i = __onyx_n; }",
+                f"{place}.insert(__onyx_i as usize, __onyx_val);"])
+            return f"{{ {body} }}", "void"
+        if method in ("pop", "remove_at"):
+            if method == "pop" and node.args:
+                raise err(node, "pop() takes no arguments and returns "
+                                "a result you must handle")
+            if method == "remove_at" and len(node.args) != 1:
+                raise err(node, "remove_at(index) takes one int index")
+            temps = []
+            place = self._place_code(node, target, depth, temps)
+            if method == "pop":
+                body = " ".join(temps +
+                                [f"__onyx_list_pop(&mut {place})"])
+            else:
+                icode, itype = self.gen_expr(node.args[0], depth)
+                if itype != "int":
+                    raise err(node, "remove_at index must be int")
+                body = " ".join(temps + [
+                    f"let __onyx_i = {icode};",
+                    f"__onyx_list_remove_at(&mut {place}, __onyx_i, "
+                    f"{node.lineno})"])
+            return f"{{ {body} }}", f"result<{elem}>"
+        # sort / reverse
+        if node.args:
+            raise err(node, f"{method}() takes no arguments")
+        if method == "sort" and elem not in ("int", "str", "bool"):
+            raise err(node, f"sort() is only for list[int], list[str] "
+                            f"or list[bool], not {disp_type(target_type)}; "
+                            f"sort by a field with your own loop")
+        temps = []
+        place = self._place_code(node, target, depth, temps)
+        body = " ".join(temps + [f"{place}.{method}();"])
+        return f"{{ {body} }}", "void"
 
 
 def _friendly(node):
@@ -2067,7 +3703,9 @@ def prelude(overflow_checks=True):
 // Generated by ONYX v0.1 (bootstrap: Python-like source -> safe Rust).
 // Only safe Rust is generated. Contracts and asserts are runtime checks
 // in v0.1; see SPEC.md for the proof-carrying roadmap.
-#![allow(dead_code, unused_mut, unused_variables, unused_parens)]
+#![allow(dead_code, unused_mut, unused_variables, unused_parens,
+         non_camel_case_types, non_snake_case, unreachable_code,
+         unused_assignments)]
 
 const __ONYX_OVERFLOW_CHECKS: bool = __OVERFLOW_CHECKS__;
 
@@ -2991,6 +4629,161 @@ fn __onyx_get<T: Clone>(xs: &Vec<T>, index: i64, line: i64) -> T {
         __onyx_fail_line("list index out of range", line);
     }
     xs[i as usize].clone()
+}
+
+// ---- Milestone 3 runtime helpers (safe Rust only) ----
+// Dicts are insertion-ordered Vec<(K, V)> pairs: iteration order is
+// insertion order on every platform, re-inserting a key keeps its
+// first position and replaces the value (like CPython dicts).
+fn __onyx_dict_insert<K: PartialEq, V>(d: &mut Vec<(K, V)>, k: K, v: V) {
+    for pair in d.iter_mut() {
+        if pair.0 == k {
+            pair.1 = v;
+            return;
+        }
+    }
+    d.push((k, v));
+}
+fn __onyx_dict_get<K: PartialEq, V: Clone>(
+    d: &Vec<(K, V)>, k: &K) -> Result<V, String> {
+    for pair in d.iter() {
+        if &pair.0 == k {
+            return Ok(pair.1.clone());
+        }
+    }
+    Err("key not found in dict".to_string())
+}
+fn __onyx_dict_remove<K: PartialEq, V>(
+    d: &mut Vec<(K, V)>, k: &K) -> Result<V, String> {
+    let mut found: Option<usize> = None;
+    for (i, pair) in d.iter().enumerate() {
+        if &pair.0 == k {
+            found = Some(i);
+            break;
+        }
+    }
+    match found {
+        Some(i) => Ok(d.remove(i).1),
+        None => Err("key not found in dict".to_string()),
+    }
+}
+fn __onyx_dict_contains<K: PartialEq, V>(d: &Vec<(K, V)>, k: &K) -> bool {
+    d.iter().any(|pair| &pair.0 == k)
+}
+fn __onyx_index_usize(len: usize, index: i64, line: i64) -> usize {
+    let n = len as i64;
+    let i = if index < 0 { index + n } else { index };
+    if i < 0 || i >= n {
+        __onyx_fail_line("list index out of range", line);
+    }
+    i as usize
+}
+fn __onyx_list_remove_at<T>(xs: &mut Vec<T>, index: i64,
+                            line: i64) -> Result<T, String> {
+    let n = xs.len() as i64;
+    let i = if index < 0 { index + n } else { index };
+    if i < 0 || i >= n {
+        return Err(format!("list index out of range (line {})", line));
+    }
+    Ok(xs.remove(i as usize))
+}
+fn __onyx_list_pop<T>(xs: &mut Vec<T>) -> Result<T, String> {
+    match xs.pop() {
+        Some(v) => Ok(v),
+        None => Err("pop from an empty list".to_string()),
+    }
+}
+// Files are UTF-8 text on Windows and Linux alike.  Reading
+// normalizes CRLF/CR line endings to \\n; writing writes exactly the
+// bytes given (no newline translation), so a file written on one
+// system reads back identically on the other.
+fn __onyx_read_file(path: &str) -> Result<String, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => Ok(text.replace("\\r\\n", "\\n").replace('\\r', "\\n")),
+            Err(_) => Err(format!(
+                "file is not valid UTF-8 text: {}", path)),
+        },
+        Err(e) => Err(format!("cannot read file {}: {}", path, e)),
+    }
+}
+fn __onyx_write_file(path: &str, content: &str,
+                     append: bool) -> Result<i64, String> {
+    use std::io::Write;
+    let file = if append {
+        std::fs::OpenOptions::new().create(true).append(true).open(path)
+    } else {
+        std::fs::File::create(path)
+    };
+    match file {
+        Ok(mut f) => match f.write_all(content.as_bytes()) {
+            Ok(()) => Ok(content.len() as i64),
+            Err(e) => Err(format!("cannot write file {}: {}", path, e)),
+        },
+        Err(e) => Err(format!("cannot open file {}: {}", path, e)),
+    }
+}
+fn __onyx_input(prompt: &str) -> Result<String, String> {
+    use std::io::Write;
+    if !prompt.is_empty() {
+        print!("{}", prompt);
+        let _ = std::io::stdout().flush();
+    }
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) => Err("end of input (EOF)".to_string()),
+        Ok(_) => {
+            while line.ends_with('\\n') || line.ends_with('\\r') {
+                line.pop();
+            }
+            Ok(line)
+        }
+        Err(e) => Err(format!("cannot read input: {}", e)),
+    }
+}
+fn __onyx_args() -> Vec<String> {
+    std::env::args().skip(1).collect()
+}
+fn __onyx_parse_int_result(s: &str) -> Result<i64, String> {
+    let cleaned = __onyx_normalize_digits(
+        s.trim());
+    if !__onyx_valid_underscores(&cleaned) {
+        return Err(format!("cannot parse int from {:?}", s));
+    }
+    match cleaned.replace('_', "").parse::<i64>() {
+        Ok(v) => Ok(v),
+        Err(_) => Err(format!("cannot parse int from {:?}", s)),
+    }
+}
+fn __onyx_parse_float_result(s: &str) -> Result<f64, String> {
+    let cleaned = __onyx_normalize_digits(
+        s.trim());
+    if !__onyx_valid_underscores(&cleaned) {
+        return Err(format!("cannot parse float from {:?}", s));
+    }
+    let t = cleaned.replace('_', "");
+    let lowered = t.to_lowercase();
+    let value = match lowered.as_str() {
+        "inf" | "+inf" | "infinity" | "+infinity" => {
+            Some(f64::INFINITY)
+        }
+        "-inf" | "-infinity" => Some(f64::NEG_INFINITY),
+        "nan" | "+nan" | "-nan" => Some(f64::NAN),
+        _ => t.parse::<f64>().ok(),
+    };
+    match value {
+        Some(v) => Ok(v),
+        None => Err(format!("cannot parse float from {:?}", s)),
+    }
+}
+fn __onyx_split(s: &str, sep: &str, line: i64) -> Vec<String> {
+    if sep.is_empty() {
+        __onyx_fail_line("split separator must not be empty", line);
+    }
+    s.split(sep).map(|part| part.to_string()).collect()
+}
+fn __onyx_split_ws(s: &str) -> Vec<String> {
+    s.split_whitespace().map(|part| part.to_string()).collect()
 }
 """.replace("__OVERFLOW_CHECKS__", "true" if overflow_checks else "false")
 
@@ -4672,8 +6465,10 @@ def _assert_no_unsafe(rust):
         "internal error: generated Rust contains unsafe"
 
 
-def compile_source(source, include_tests=False, overflow_checks=True):
-    compiler = Compiler(source, overflow_checks=overflow_checks)
+def compile_source(source, include_tests=False, overflow_checks=True,
+                   base_dir=None):
+    compiler = Compiler(source, overflow_checks=overflow_checks,
+                        base_dir=base_dir)
     rust = compiler.generate(include_tests=include_tests)
     _assert_no_unsafe(rust)
     return rust, compiler
@@ -4803,6 +6598,7 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
     # binary/HTML write): a "proven" report must never precede a
     # later generation rejection or a failed build.
     source = _source if _source is not None else read_source(path)
+    base_dir = os.path.dirname(os.path.abspath(path))
     if _compiler is not None:
         compiler = _compiler
         rust = compiler.generate(include_tests=False)
@@ -4810,7 +6606,7 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
     else:
         rust, compiler = compile_source(
             source, include_tests=False,
-            overflow_checks=overflow_checks)
+            overflow_checks=overflow_checks, base_dir=base_dir)
     if compiler.ui is not None:
         if not overflow_checks:
             # The generated JavaScript has no unchecked mode: its
@@ -4880,10 +6676,11 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
     return 0
 
 
-def cmd_run(path, overflow_checks=True, quiet=False):
+def cmd_run(path, overflow_checks=True, quiet=False, program_args=()):
     source = read_source(path)
     # One compiler (one verifier run) for the ui check and the build.
-    compiler = Compiler(source, overflow_checks=overflow_checks)
+    compiler = Compiler(source, overflow_checks=overflow_checks,
+                        base_dir=os.path.dirname(os.path.abspath(path)))
     if compiler.ui is not None:
         print("error: this file has a ui block; build it and open the "
               "generated HTML file:  onx build " + path, file=sys.stderr)
@@ -4895,13 +6692,15 @@ def cmd_run(path, overflow_checks=True, quiet=False):
         if rc != 0:
             return rc
         sys.stdout.flush()
-        proc = subprocess.run([exe])
+        proc = subprocess.run([exe] + list(program_args))
         return proc.returncode
 
 
 def cmd_test(path):
     source = read_source(path)
-    _rust, compiler = compile_source(source, include_tests=False)
+    _rust, compiler = compile_source(
+        source, include_tests=False,
+        base_dir=os.path.dirname(os.path.abspath(path)))
     if not compiler.test_names:
         print("error: no embedded tests in this file", file=sys.stderr)
         return 1
@@ -4912,7 +6711,9 @@ def cmd_test(path):
 
 def cmd_emit_ui(path):
     source = read_source(path)
-    _rust, compiler = compile_source(source, include_tests=False)
+    _rust, compiler = compile_source(
+        source, include_tests=False,
+        base_dir=os.path.dirname(os.path.abspath(path)))
     if compiler.ui is None:
         print("error: no ui block in this file", file=sys.stderr)
         return 1
@@ -4924,8 +6725,10 @@ def cmd_emit_ui(path):
 
 def cmd_emit_rust(path, include_tests=False, overflow_checks=True):
     source = read_source(path)
-    rust, _compiler = compile_source(source, include_tests=include_tests,
-                                     overflow_checks=overflow_checks)
+    rust, _compiler = compile_source(
+        source, include_tests=include_tests,
+        overflow_checks=overflow_checks,
+        base_dir=os.path.dirname(os.path.abspath(path)))
     sys.stdout.write(rust)
     return 0
 
@@ -4946,8 +6749,10 @@ usage:
       fails instead of wrapping. The flag is rejected for ui files:
       the generated JavaScript has no unchecked mode and always
       keeps its overflow and contract checks.
-  onx run <file.onx> [--unchecked-overflow]
+  onx run <file.onx> [--unchecked-overflow] [-- <program args...>]
       Build (with mandatory tests) into a temp dir and run.
+      Everything after -- is passed to the program (args()).
+      stdin is inherited, so input() reads from the terminal/pipe.
   onx test <file.onx>
       Run only the embedded tests.
   onx emit-rust <file.onx> [--tests] [--unchecked-overflow]
@@ -4968,6 +6773,15 @@ def main(argv):
         print(f"onx (ONYX) {VERSION}")
         return 0
     cmd, rest = argv[0], argv[1:]
+    program_args = []
+    if "--" in rest:
+        i = rest.index("--")
+        program_args = rest[i + 1:]
+        rest = rest[:i]
+        if cmd != "run":
+            print("error: -- <program args> is only valid with run",
+                  file=sys.stderr)
+            return 2
     overflow_checks = True
     if "--unchecked-overflow" in rest:
         overflow_checks = False
@@ -5027,7 +6841,8 @@ def main(argv):
         if cmd == "build":
             return cmd_build(path, output, overflow_checks, quiet=quiet)
         if cmd == "run":
-            return cmd_run(path, overflow_checks, quiet=quiet)
+            return cmd_run(path, overflow_checks, quiet=quiet,
+                           program_args=program_args)
         if cmd == "test":
             return cmd_test(path)
         if cmd == "emit-rust":

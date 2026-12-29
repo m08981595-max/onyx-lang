@@ -1,0 +1,101 @@
+# study_tasks / report.onx -- human-readable output.
+# Uses the ONYX standard library (text padding, nums percent).
+
+import tasks
+import store
+import text
+import nums
+
+def task_row(task: tasks.Task) -> str:
+    ensures len(result) > 0
+    stars = text.repeat("*", task.priority)
+    return (f"#{task.id} [{tasks.status_name(task.status)}] "
+            f"{text.pad_right(task.subject, 10)} "
+            f"{text.pad_right(stars, 5)} {task.due} "
+            f"{task.minutes}min  {task.title}")
+
+def print_tasks(items: list[tasks.Task], only_status: str) -> int:
+    shown = 0
+    for task in items:
+        if only_status == "all" or tasks.status_name(task.status) == only_status:
+            print(task_row(task))
+            shown = shown + 1
+    if shown == 0:
+        print("no tasks")
+    return shown
+
+def print_search(items: list[tasks.Task], word: str) -> int:
+    needle = word.lower()
+    shown = 0
+    for task in items:
+        haystack = (task.title + " " + task.subject).lower()
+        if needle in haystack:
+            print(task_row(task))
+            shown = shown + 1
+    if shown == 0:
+        print(f"no tasks matching: {word}")
+    return shown
+
+def print_overdue(items: list[tasks.Task], today: str) -> int:
+    shown = 0
+    for task in items:
+        if tasks.is_overdue(task, today):
+            print(task_row(task))
+            shown = shown + 1
+    if shown == 0:
+        print("nothing overdue")
+    return shown
+
+def print_stats(items: list[tasks.Task]) -> None:
+    total = len(items)
+    by_status = store.count_by_status(items)
+    done = 0
+    match by_status["done"]:
+        case ok(v):
+            done = v
+        case err(e):
+            done = 0
+    print(f"tasks: {total}")
+    for name in by_status:
+        match by_status[name]:
+            case ok(v):
+                print(f"  {text.pad_right(name, 6)} {v}")
+            case err(e):
+                print(f"  {name} ?")
+    if total > 0:
+        match nums.percent(done, total):
+            case ok(v):
+                print(f"completed: {v}%")
+            case err(e):
+                print(e)
+    print(f"open minutes: {store.open_minutes(items)}")
+    by_subject = store.count_by_subject(items)
+    subjects = by_subject.keys()
+    subjects.sort()
+    minutes = store.minutes_by_subject(items)
+    for subject in subjects:
+        count = 0
+        open_for_subject = 0
+        match by_subject[subject]:
+            case ok(v):
+                count = v
+            case err(e):
+                count = 0
+        match minutes[subject]:
+            case ok(v):
+                open_for_subject = v
+            case err(e):
+                open_for_subject = 0
+        print(f"  {text.pad_right(subject, 12)} {count} task(s), "
+              f"{open_for_subject} open minute(s)")
+
+test "a task row names the task":
+    match tasks.new_task(3, "History week 3", "History", 2, 45,
+                         "2026-12-29"):
+        case ok(task):
+            row = task_row(task)
+            assert "History week 3" in row
+            assert "#3" in row
+            assert "todo" in row
+        case err(e):
+            assert False

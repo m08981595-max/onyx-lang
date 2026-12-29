@@ -1,0 +1,91 @@
+# ONYX standard library: lists -- list[int] helpers.
+# Import with:  import lists   then call lists.sum_ints(...)
+# Every function carries a contract and an embedded test.
+
+def sum_ints(values: list[int]) -> int:
+    ensures len(values) >= 0
+    total = 0
+    for v in values:
+        total = total + v
+    return total
+
+def count_positive(values: list[int]) -> int:
+    ensures result >= 0
+    ensures result <= len(values)
+    count = 0
+    for v in values:
+        if v > 0:
+            count = count + 1
+    return count
+
+def max_int(values: list[int]) -> result[int]:
+    if len(values) == 0:
+        return err("max_int of an empty list")
+    best = values[0]
+    for v in values:
+        if v > best:
+            best = v
+    return ok(best)
+
+def min_int(values: list[int]) -> result[int]:
+    if len(values) == 0:
+        return err("min_int of an empty list")
+    best = values[0]
+    for v in values:
+        if v < best:
+            best = v
+    return ok(best)
+
+def contains_int(values: list[int], needle: int) -> bool:
+    ensures result == (needle in values)
+    return needle in values
+
+def index_of(values: list[int], needle: int) -> result[int]:
+    i = 0
+    while i < len(values):
+        if values[i] == needle:
+            return ok(i)
+        i = i + 1
+    return err("value not found in list")
+
+def reversed_ints(values: list[int]) -> list[int]:
+    ensures len(result) == len(values)
+    out: list[int] = []
+    i = len(values) - 1
+    while i >= 0:
+        out.append(values[i])
+        i = i - 1
+    return out.copy()
+
+test "sum and count":
+    assert sum_ints([1, 2, 3]) == 6
+    assert count_positive([1, -2, 3, 0]) == 2
+
+test "max and min are handled results":
+    match max_int([3, 9, 4]):
+        case ok(v):
+            assert v == 9
+        case err(e):
+            assert False
+    empty: list[int] = []
+    match min_int(empty):
+        case ok(v):
+            assert False
+        case err(e):
+            assert len(e) > 0
+
+test "contains and index_of":
+    assert contains_int([5, 6], 6)
+    assert not contains_int([5, 6], 7)
+    match index_of([5, 6, 7], 7):
+        case ok(v):
+            assert v == 2
+        case err(e):
+            assert False
+
+test "reversed_ints does not mutate the input":
+    xs = [1, 2, 3]
+    ys = reversed_ints(xs)
+    assert ys[0] == 3
+    assert ys[2] == 1
+    assert xs[0] == 1

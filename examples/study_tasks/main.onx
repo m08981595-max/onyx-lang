@@ -1,0 +1,249 @@
+# study_tasks -- a study task manager written in ONYX.
+#
+# Build and run:
+#   ./onx build examples/study_tasks/main.onx -o /tmp/study_tasks
+#   /tmp/study_tasks add Arabic 5 90 2026-12-30 Arabic mission 3
+#   /tmp/study_tasks list
+#   /tmp/study_tasks done 1
+#   /tmp/study_tasks stats
+#
+# Data lives in study_tasks.txt in the current directory unless
+# --file PATH comes first.  Every error is a value that is handled
+# here with a message and a non-zero exit code; nothing fails
+# silently and a corrupt data file is reported with its line.
+
+import tasks
+import store
+import report
+
+def print_help() -> None:
+    print("study_tasks -- study task manager (written in ONYX)")
+    print("usage: study_tasks [--file PATH] <command> [arguments]")
+    print("  add <subject> <priority 1-5> <minutes> <due YYYY-MM-DD> <title...>")
+    print("  list [all|todo|doing|done]")
+    print("  start <id>          mark a task as doing")
+    print("  done <id>           mark a task as done")
+    print("  remove <id>         delete a task")
+    print("  search <word>       search titles and subjects")
+    print("  overdue <today>     open tasks due before YYYY-MM-DD")
+    print("  stats               counts, completion and open minutes")
+    print("  interactive         add one task by answering prompts")
+    print("  help                this text")
+
+def fail(message: str) -> int:
+    print(f"error: {message}")
+    return 1
+
+def join_from(parts: list[str], start: int) -> str:
+    words: list[str] = []
+    i = start
+    while i < len(parts):
+        words.append(parts[i])
+        i = i + 1
+    return " ".join(words)
+
+def save_or_fail(path: str, items: list[tasks.Task]) -> int:
+    match store.save_tasks(path, items):
+        case ok(n):
+            return 0
+        case err(e):
+            return fail(e)
+
+def command_add(path: str, mut items: list[tasks.Task],
+                argv: list[str], at: int) -> int:
+    if len(argv) < at + 5:
+        return fail("add needs: add <subject> <priority> <minutes> "
+                    "<due> <title...>")
+    subject = argv[at]
+    priority = 0
+    minutes = 0
+    match parse_int(argv[at + 1]):
+        case ok(v):
+            priority = v
+        case err(e):
+            return fail(f"priority must be a number: {argv[at + 1]}")
+    match parse_int(argv[at + 2]):
+        case ok(v):
+            minutes = v
+        case err(e):
+            return fail(f"minutes must be a number: {argv[at + 2]}")
+    due = argv[at + 3]
+    title = join_from(argv, at + 4)
+    match store.add_task(items, title, subject, priority, minutes, due):
+        case ok(id):
+            code = save_or_fail(path, items)
+            if code == 0:
+                print(f"added #{id}: {title}")
+            return code
+        case err(e):
+            return fail(e)
+
+def command_set_status(path: str, mut items: list[tasks.Task],
+                       argv: list[str], at: int,
+                       status: tasks.Status) -> int:
+    if len(argv) < at + 1:
+        return fail("this command needs a task id")
+    id = 0
+    match parse_int(argv[at]):
+        case ok(v):
+            id = v
+        case err(e):
+            return fail(f"id must be a number: {argv[at]}")
+    match store.set_status(items, id, status):
+        case ok(v):
+            code = save_or_fail(path, items)
+            if code == 0:
+                print(f"#{id} is now {tasks.status_name(status)}")
+            return code
+        case err(e):
+            return fail(e)
+
+def command_remove(path: str, mut items: list[tasks.Task],
+                   argv: list[str], at: int) -> int:
+    if len(argv) < at + 1:
+        return fail("remove needs a task id")
+    id = 0
+    match parse_int(argv[at]):
+        case ok(v):
+            id = v
+        case err(e):
+            return fail(f"id must be a number: {argv[at]}")
+    match store.remove_task(items, id):
+        case ok(task):
+            code = save_or_fail(path, items)
+            if code == 0:
+                print(f"removed #{id}: {task.title}")
+            return code
+        case err(e):
+            return fail(e)
+
+def ask(prompt: str) -> result[str]:
+    match input(prompt):
+        case ok(line):
+            return ok(line.strip())
+        case err(e):
+            return err(e)
+
+def command_interactive(path: str,
+                        mut items: list[tasks.Task]) -> int:
+    subject = ""
+    title = ""
+    due = ""
+    priority_text = ""
+    minutes_text = ""
+    match ask("subject: "):
+        case ok(v):
+            subject = v
+        case err(e):
+            return fail(e)
+    match ask("title: "):
+        case ok(v):
+            title = v
+        case err(e):
+            return fail(e)
+    match ask("priority 1-5: "):
+        case ok(v):
+            priority_text = v
+        case err(e):
+            return fail(e)
+    match ask("minutes: "):
+        case ok(v):
+            minutes_text = v
+        case err(e):
+            return fail(e)
+    match ask("due YYYY-MM-DD: "):
+        case ok(v):
+            due = v
+        case err(e):
+            return fail(e)
+    priority = 0
+    minutes = 0
+    match parse_int(priority_text):
+        case ok(v):
+            priority = v
+        case err(e):
+            return fail(f"priority must be a number: {priority_text}")
+    match parse_int(minutes_text):
+        case ok(v):
+            minutes = v
+        case err(e):
+            return fail(f"minutes must be a number: {minutes_text}")
+    match store.add_task(items, title, subject, priority, minutes, due):
+        case ok(id):
+            code = save_or_fail(path, items)
+            if code == 0:
+                print(f"added #{id}: {title}")
+            return code
+        case err(e):
+            return fail(e)
+
+def run(argv: list[str]) -> int:
+    path = "study_tasks.txt"
+    at = 0
+    if len(argv) >= 2 and argv[0] == "--file":
+        path = argv[1]
+        at = 2
+    if len(argv) <= at:
+        print_help()
+        return 1
+    command = argv[at]
+    at = at + 1
+    if command == "help":
+        print_help()
+        return 0
+    items: list[tasks.Task] = []
+    match store.load_tasks(path):
+        case ok(loaded):
+            items = loaded.copy()
+        case err(e):
+            return fail(e)
+    store.sort_for_display(items)
+    match command:
+        case "add":
+            return command_add(path, items, argv, at)
+        case "list":
+            only = "all"
+            if len(argv) > at:
+                only = argv[at]
+            if only != "all" and only != "todo" and only != "doing" and only != "done":
+                return fail("list filter must be all, todo, doing or done")
+            shown = report.print_tasks(items, only)
+            return 0
+        case "start":
+            return command_set_status(path, items, argv, at,
+                                      tasks.Status.doing)
+        case "done":
+            return command_set_status(path, items, argv, at,
+                                      tasks.Status.done)
+        case "remove":
+            return command_remove(path, items, argv, at)
+        case "search":
+            if len(argv) <= at:
+                return fail("search needs a word")
+            shown = report.print_search(items, join_from(argv, at))
+            return 0
+        case "overdue":
+            if len(argv) <= at:
+                return fail("overdue needs today's date YYYY-MM-DD")
+            if not tasks.valid_due(argv[at]):
+                return fail("today must look like YYYY-MM-DD")
+            shown = report.print_overdue(items, argv[at])
+            return 0
+        case "stats":
+            report.print_stats(items)
+            return 0
+        case "interactive":
+            return command_interactive(path, items)
+        case _:
+            print_help()
+            return fail(f"unknown command: {command}")
+
+def main() -> None:
+    code = run(args())
+    if code != 0:
+        exit(code)
+
+test "join_from joins the title words":
+    parts = ["add", "Arabic", "mission", "3"]
+    assert join_from(parts, 1) == "Arabic mission 3"
+    assert join_from(parts, 4) == ""

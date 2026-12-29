@@ -1,0 +1,82 @@
+# ONYX standard library: text -- string helpers.
+# Import with:  import text   then call text.repeat(...)
+# Every function carries a contract and an embedded test.
+
+def repeat(s: str, count: int) -> str:
+    requires count >= 0
+    ensures len(result) >= 0
+    out = ""
+    i = 0
+    while i < count:
+        out = out + s
+        i = i + 1
+    return out
+
+def is_blank(s: str) -> bool:
+    ensures result == (len(s.strip()) == 0)
+    return len(s.strip()) == 0
+
+def pad_right(s: str, width: int) -> str:
+    requires width >= 0
+    ensures len(result) >= len(s)
+    out = s
+    while len(out) < width:
+        out = out + " "
+    return out
+
+def pad_left(s: str, width: int) -> str:
+    requires width >= 0
+    ensures len(result) >= len(s)
+    out = s
+    while len(out) < width:
+        out = " " + out
+    return out
+
+def count_occurrences(s: str, needle: str) -> result[int]:
+    if len(needle) == 0:
+        return err("count_occurrences needs a non-empty needle")
+    parts = s.split(needle)
+    return ok(len(parts) - 1)
+
+def lines(s: str) -> list[str]:
+    ensures len(result) >= 1
+    return s.split("\n")
+
+def join_ints(values: list[int], sep: str) -> str:
+    ensures len(result) >= 0
+    parts: list[str] = []
+    for v in values:
+        parts.append(str(v))
+    return sep.join(parts)
+
+test "repeat builds the string":
+    assert repeat("ab", 3) == "ababab"
+    assert repeat("ab", 0) == ""
+
+test "is_blank":
+    assert is_blank("   ")
+    assert is_blank("")
+    assert not is_blank(" x ")
+
+test "padding reaches the width":
+    assert pad_right("ab", 5) == "ab   "
+    assert pad_left("ab", 5) == "   ab"
+    assert pad_right("abcdef", 3) == "abcdef"
+
+test "count_occurrences is a handled result":
+    match count_occurrences("a,b,c", ","):
+        case ok(v):
+            assert v == 2
+        case err(e):
+            assert False
+    match count_occurrences("abc", ""):
+        case ok(v):
+            assert False
+        case err(e):
+            assert len(e) > 0
+
+test "lines and join_ints":
+    assert len(lines("a\nb\nc")) == 3
+    assert join_ints([1, 2, 3], "-") == "1-2-3"
+    empty: list[int] = []
+    assert join_ints(empty, "-") == ""

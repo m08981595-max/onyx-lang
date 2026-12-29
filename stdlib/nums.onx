@@ -1,0 +1,100 @@
+# ONYX standard library: nums -- integer helpers.
+# Import with:  import nums   then call nums.clamp(...)
+# Every function carries a contract and an embedded test; importing
+# this module runs its tests mandatorily before your build.
+
+def clamp(value: int, low: int, high: int) -> int:
+    requires low <= high
+    ensures result >= low
+    ensures result <= high
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
+
+def sign(value: int) -> int:
+    ensures result >= -1
+    ensures result <= 1
+    if value > 0:
+        return 1
+    if value < 0:
+        return -1
+    return 0
+
+def is_even(value: int) -> bool:
+    ensures result == (value % 2 == 0)
+    return value % 2 == 0
+
+def abs_diff(a: int, b: int) -> int:
+    ensures result >= 0
+    if a >= b:
+        return a - b
+    return b - a
+
+def min3(a: int, b: int, c: int) -> int:
+    ensures result <= a
+    ensures result <= b
+    ensures result <= c
+    return min(a, min(b, c))
+
+def max3(a: int, b: int, c: int) -> int:
+    ensures result >= a
+    ensures result >= b
+    ensures result >= c
+    return max(a, max(b, c))
+
+def gcd(a: int, b: int) -> int:
+    requires a >= 0
+    requires b >= 0
+    ensures result >= 0
+    x = a
+    y = b
+    while y != 0:
+        rest = x % y
+        x = y
+        y = rest
+    return x
+
+def percent(part: int, total: int) -> result[int]:
+    requires part >= 0
+    if total <= 0:
+        return err("percent needs a positive total")
+    return ok(part * 100 // total)
+
+test "clamp keeps the value inside the range":
+    assert clamp(5, 0, 10) == 5
+    assert clamp(-3, 0, 10) == 0
+    assert clamp(99, 0, 10) == 10
+
+test "sign reports direction":
+    assert sign(7) == 1
+    assert sign(0) == 0
+    assert sign(-7) == -1
+
+test "is_even and abs_diff":
+    assert is_even(4)
+    assert not is_even(5)
+    assert abs_diff(3, 10) == 7
+    assert abs_diff(10, 3) == 7
+
+test "min3 and max3":
+    assert min3(3, 1, 2) == 1
+    assert max3(3, 1, 2) == 3
+
+test "gcd":
+    assert gcd(12, 18) == 6
+    assert gcd(7, 0) == 7
+    assert gcd(0, 0) == 0
+
+test "percent is a handled result":
+    match percent(1, 4):
+        case ok(v):
+            assert v == 25
+        case err(e):
+            assert False
+    match percent(1, 0):
+        case ok(v):
+            assert False
+        case err(e):
+            assert len(e) > 0
