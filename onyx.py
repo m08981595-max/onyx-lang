@@ -395,6 +395,19 @@ class Compiler:
                 raise err(stmt, "async functions are not supported in v0.1")
             else:
                 self.top_stmts.append(stmt)
+        defined_at = {}
+        for idx, stmt in enumerate(self.tree.body):
+            if isinstance(stmt, ast.FunctionDef):
+                defined_at.setdefault(stmt.name, idx)
+        for idx, stmt in enumerate(self.tree.body):
+            if isinstance(stmt, ast.FunctionDef):
+                continue
+            for sub in ast.walk(stmt):
+                if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+                        and sub.func.id in defined_at
+                        and defined_at[sub.func.id] > idx):
+                    raise err(sub, f'function "{sub.func.id}" is called before '
+                                   f'it is defined; move the def above this line')
         if "main" in self.functions and self.top_stmts:
             raise err(self.top_stmts[0],
                       "use either top-level code or def main(), not both")
@@ -1009,6 +1022,10 @@ class Ctx:
         name = stmt.targets[0].id
         self._declare_check(stmt, name)
         existing = self.env.get(name)
+        if existing is not None and len(existing) > 3 and existing[3] == "param_mut":
+            raise err(stmt, f'parameter "{name}" is mut and cannot be '
+                            f'reassigned; append to it or use a new variable '
+                            f'with {name}.copy()')
         expected = existing[0] if existing is not None and existing[1] <= depth else None
         code, t = self.gen_typed_value(stmt.value, depth, expected)
         self._check_list_value(stmt, stmt.value, t)
@@ -1034,6 +1051,9 @@ class Ctx:
         declared = self.c._annotation(stmt.annotation, stmt)
         pad = "    " * (depth + 1)
         existing = self.env.get(name)
+        if existing is not None and len(existing) > 3 and existing[3] == "param_mut":
+            raise err(stmt, f'parameter "{name}" is mut and cannot be '
+                            f'reassigned; append to it or use a new variable')
         if existing is not None and existing[1] <= depth:
             if existing[0] != declared:
                 raise err(stmt, f'"{name}" is already {existing[0]}, cannot redeclare as {declared}')
@@ -1057,6 +1077,9 @@ class Ctx:
             raise err(stmt, "only +=, -=, ... on a plain variable is supported in v0.1")
         name = stmt.target.id
         entry = self.check_visible(stmt, name, depth)
+        if len(entry) > 3 and entry[3] == "param_mut":
+            raise err(stmt, f'parameter "{name}" is mut and cannot be '
+                            f'reassigned; append to it or use a new variable')
         pad = "    " * (depth + 1)
         if entry[0] == "str" and isinstance(stmt.op, ast.Add):
             code, t = self.gen_expr(stmt.value, depth)
@@ -1517,7 +1540,7 @@ class Ctx:
                     self.coerce(node, ac, at, "float")  # raises fix-it error
                     self.coerce(node, bc, bt, "float")
                 if at == "float":
-                    return f"({ac}).{name}({bc})", "float"
+                    return f"__onyx_f{name}({ac}, {bc})", "float"
                 return f"std::cmp::{name}({ac}, {bc})", "int"
             raise err(node, f"{name} needs numbers in v0.1")
         if name in self.c.functions:
@@ -1525,6 +1548,24 @@ class Ctx:
             if len(node.args) != len(sig.params):
                 raise err(node, f'"{name}" takes {len(sig.params)} argument(s), '
                                 f'got {len(node.args)}')
+            # No aliasing a mut variable anywhere else in this call
+            # expression, in any argument order or nested call: the read
+            # would silently see a snapshot instead of the mutation.
+            mut_bound = {}
+            for sub in ast.walk(node):
+                if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+                        and sub.func.id in self.c.functions):
+                    sub_sig = self.c.functions[sub.func.id]
+                    for (_pn, _pt, _pm), _arg in zip(sub_sig.params, sub.args):
+                        if _pm and isinstance(_arg, ast.Name):
+                            mut_bound[_arg.id] = mut_bound.get(_arg.id, 0) + 1
+            for var, bound_count in mut_bound.items():
+                total = sum(1 for sub in ast.walk(node)
+                            if isinstance(sub, ast.Name) and sub.id == var)
+                if total > bound_count:
+                    raise err(node, f'"{var}" is mutated by this call and also '
+                                    f'read by it; split the call so the order '
+                                    f'is explicit')
             codes = []
             mut_vars = []
             for (pname, ptype, is_mut), arg in zip(sig.params, node.args):
@@ -1934,6 +1975,9 @@ fn __onyx_pow(base: i64, exp: i64, line: i64) -> i64 {
 }
 
 fn __onyx_fpow(a: f64, b: f64, line: i64) -> f64 {
+    if a < 0.0 && b.fract() != 0.0 {
+        __onyx_fail_line("negative base with a fractional exponent gives a complex result, which ONYX does not support", line);
+    }
     if a == 0.0 && b < 0.0 {
         __onyx_fail_line("zero cannot be raised to a negative power", line);
     }
@@ -1955,12 +1999,18 @@ fn __onyx_ffloordiv(a: f64, b: f64, line: i64) -> f64 {
     if b == 0.0 {
         __onyx_fail_line("division by zero", line);
     }
+    if a.is_infinite() {
+        return f64::NAN;
+    }
     (a / b).floor()
 }
 
 fn __onyx_fmod(a: f64, b: f64, line: i64) -> f64 {
     if b == 0.0 {
         __onyx_fail_line("modulo by zero", line);
+    }
+    if a.is_infinite() {
+        return f64::NAN;
     }
     // Python float % takes the divisor's sign; rem_euclid is always
     // non-negative, which differs for a negative divisor.
@@ -1972,8 +2022,20 @@ fn __onyx_fmod(a: f64, b: f64, line: i64) -> f64 {
     }
 }
 
+fn __onyx_fmin(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+fn __onyx_fmax(a: f64, b: f64) -> f64 {
+    if b > a { b } else { a }
+}
 fn __onyx_parse_int(s: &str, line: i64) -> i64 {
-    let cleaned: String = s.trim().chars().filter(|c| *c != '_').collect();
+    let cleaned: String = s.trim().chars().filter(|c| *c != '_')
+        .map(|c| match c {
+            '\\u{660}'..='\\u{669}' => char::from_digit(c as u32 - 0x660, 10).unwrap(),
+            '\\u{6f0}'..='\\u{6f9}' => char::from_digit(c as u32 - 0x6f0, 10).unwrap(),
+            '\\u{ff10}'..='\\u{ff19}' => char::from_digit(c as u32 - 0xff10, 10).unwrap(),
+            _ => c,
+        }).collect();
     match cleaned.parse::<i64>() {
         Ok(v) => v,
         Err(_) => __onyx_fail_line("invalid integer literal in int(...) conversion", line),
@@ -2324,9 +2386,17 @@ function __onyxCheckInt(v, line) {
   return v;
 }
 function __onyxDiv(a, b, line) { if (b === 0) __onyxFail("division by zero (line " + line + ")"); return a / b; }
-function __onyxFloorDiv(a, b, line) { if (b === 0) __onyxFail("division by zero (line " + line + ")"); return Math.floor(a / b); }
+function __onyxFloorDiv(a, b, line) { if (b === 0) __onyxFail("division by zero (line " + line + ")"); if (!Number.isFinite(a) && Number.isFinite(b)) return NaN; return Math.floor(a / b); }
+function __onyxPow(a, b, line) {
+  if (a < 0 && !Number.isInteger(b)) __onyxFail("negative base with a fractional exponent gives a complex result, which ONYX does not support (line " + line + ")");
+  if (a === 0 && b < 0) __onyxFail("zero cannot be raised to a negative power (line " + line + ")");
+  return a ** b;
+}
+function __onyxFMin(a, b) { return b < a ? b : a; }
+function __onyxFMax(a, b) { return b > a ? b : a; }
 function __onyxMod(a, b, line) {
   if (b === 0) __onyxFail("division by zero (line " + line + ")");
+  if (!Number.isFinite(a) && Number.isFinite(b)) return NaN;
   const r = a % b; return r !== 0 && ((r < 0) !== (b < 0)) ? r + b : r;
 }
 function __onyxParseInt(s, line) {
@@ -2625,9 +2695,10 @@ class JsGen:
                 code = f"__onyxFloorDiv({lc}, {rc}, {line})"
             elif isinstance(node.op, ast.Mod):
                 code = f"__onyxMod({lc}, {rc}, {line})"
+            elif isinstance(node.op, ast.Pow):
+                code = f"__onyxPow({lc}, {rc}, {line})"
             else:
-                sym = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*",
-                       ast.Pow: "**"}.get(type(node.op))
+                sym = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*"}.get(type(node.op))
                 if sym is None:
                     raise self._err(node, offset, "unsupported operator in ui code")
                 code = f"({lc} {sym} {rc})"
@@ -2746,6 +2817,8 @@ class JsGen:
             if name in ("min", "max") and len(args) == 2:
                 if args[0][1] != args[1][1] or args[0][1] not in ("int", "float"):
                     raise self._err(node, offset, f"{name} needs two numbers of the same type")
+                if args[0][1] == "float":
+                    return f"__onyxF{name.capitalize()}({args[0][0]}, {args[1][0]})", "float"
                 return f"Math.{name}({args[0][0]}, {args[1][0]})", args[0][1]
             raise self._err(node, offset, f'unknown function "{name}" in ui code')
         raise self._err(node, offset,
@@ -2934,7 +3007,7 @@ def rustc_build(rust_source, output_path, overflow_checks=True):
                             "inspect with emit-rust):\n" + proc.stderr.strip())
 
 
-def run_embedded_tests(compiler, source):
+def run_embedded_tests(compiler, source, quiet=False):
     """Mandatory: returns True on pass. Prints test output either way."""
     if not compiler.test_names:
         print("warning: no embedded tests in this file "
@@ -2945,8 +3018,9 @@ def run_embedded_tests(compiler, source):
         exe = os.path.join(tmp, "onyx-tests.exe" if sys.platform == "win32" else "onyx-tests")
         rustc_build(rust, exe, overflow_checks=True)  # tests always run safe
         proc = subprocess.run([exe], capture_output=True, text=True, encoding="utf-8", errors="replace")
-        sys.stdout.write(proc.stdout)
-        sys.stdout.flush()
+        if not quiet or proc.returncode != 0:
+            sys.stdout.write(proc.stdout)
+            sys.stdout.flush()
         sys.stderr.write(proc.stderr)
         if proc.returncode != 0:
             print("error: embedded tests FAILED — build aborted, "
@@ -2955,12 +3029,12 @@ def run_embedded_tests(compiler, source):
     return True
 
 
-def cmd_build(path, output, overflow_checks=True):
+def cmd_build(path, output, overflow_checks=True, quiet=False):
     with open(path, encoding="utf-8") as f:
         source = f.read()
     rust, compiler = compile_source(source, include_tests=False,
                                     overflow_checks=overflow_checks)
-    if not run_embedded_tests(compiler, source):
+    if not run_embedded_tests(compiler, source, quiet=quiet):
         return 1
     if compiler.ui is not None:
         if output is None:
@@ -2976,9 +3050,10 @@ def cmd_build(path, output, overflow_checks=True):
             if os.path.exists(tmp_out):
                 os.remove(tmp_out)
             raise
-        print(f"built {output} ({os.path.getsize(output)} bytes, single-file UI; "
-              f"HTML/CSS/JS generated mechanically — transitional stage, "
-              f"native UI engine is the goal; see SPEC.md)")
+        if not quiet:
+            print(f"built {output} ({os.path.getsize(output)} bytes, single-file UI; "
+                f"HTML/CSS/JS generated mechanically — transitional stage, "
+                f"native UI engine is the goal; see SPEC.md)")
         return 0
     if output is None:
         output = os.path.splitext(os.path.basename(path))[0]
@@ -2997,11 +3072,12 @@ def cmd_build(path, output, overflow_checks=True):
     size = os.path.getsize(output)
     mode = "safe (overflow-checks on)" if overflow_checks else \
         "unchecked-overflow (overflow-checks OFF)"
-    print(f"built {output} ({size} bytes, {mode})")
+    if not quiet:
+        print(f"built {output} ({size} bytes, {mode})")
     return 0
 
 
-def cmd_run(path, overflow_checks=True):
+def cmd_run(path, overflow_checks=True, quiet=False):
     with open(path, encoding="utf-8") as f:
         if Compiler(f.read()).ui is not None:
             print("error: this file has a ui block; build it and open the "
@@ -3009,7 +3085,7 @@ def cmd_run(path, overflow_checks=True):
             return 1
     with tempfile.TemporaryDirectory(prefix="onyx-run-") as tmp:
         exe = os.path.join(tmp, "program.exe" if sys.platform == "win32" else "program")
-        rc = cmd_build(path, exe, overflow_checks=overflow_checks)
+        rc = cmd_build(path, exe, overflow_checks=overflow_checks, quiet=quiet)
         if rc != 0:
             return rc
         sys.stdout.flush()
@@ -3082,6 +3158,10 @@ def main(argv):
     if "--unchecked-overflow" in rest:
         overflow_checks = False
         rest.remove("--unchecked-overflow")
+    quiet = False
+    if "--quiet" in rest:
+        quiet = True
+        rest.remove("--quiet")
     include_tests = False
     if "--tests" in rest:
         include_tests = True
@@ -3100,9 +3180,9 @@ def main(argv):
     path = rest[0]
     try:
         if cmd == "build":
-            return cmd_build(path, output, overflow_checks)
+            return cmd_build(path, output, overflow_checks, quiet=quiet)
         if cmd == "run":
-            return cmd_run(path, overflow_checks)
+            return cmd_run(path, overflow_checks, quiet=quiet)
         if cmd == "test":
             return cmd_test(path)
         if cmd == "emit-rust":

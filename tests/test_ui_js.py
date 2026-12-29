@@ -144,6 +144,28 @@ class TestUiJsSemantics(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "55\n0\n")
 
+    def test_float_special_values_match_python(self):
+        source = (
+            "ui App:\n"
+            "    window title=\"فحص\"\n"
+            "    state value = 0.0\n"
+            "    column:\n"
+            "        text f\"{value}\"\n"
+            "        button \"احسب\" on_click=go\n"
+            "    action go:\n"
+            "        value = float('inf') // 2.0\n"
+        )
+        rc, out, err = run_js(
+            source,
+            "el('onyx-button-1')._click();\n"
+            "console.log(el('onyx-text-1').textContent);")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "nan\n")
+        source = source.replace("float('inf') // 2.0", "(-1.0) ** 0.5")
+        rc, _out, err = run_js(source, "el('onyx-button-1')._click();")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("complex result", err)
+
     def test_silent_int_float_in_ui_rejected_at_build(self):
         source = (
             "ui App:\n"

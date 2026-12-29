@@ -212,6 +212,14 @@ CASES += [
     ("reject_ensures_param_change", "def f(n: int) -> int:\n    ensures result == n + 1\n    n = n + 1\n    return n\nprint(f(1))\n"),
     ("reject_mut_with_ensures", "def add(mut xs: list[int], v: int) -> int:\n    ensures result == len(xs) + 1\n    xs.append(v)\n    return len(xs)\nxs = [1]\nprint(add(xs, 2))\n"),
     ("error_recursion_too_deep", "def f(n: int) -> int:\n    if n == 0:\n        return 0\n    return f(n - 1) + 1\nprint(f(100000))\n"),
+    ("reject_mut_alias_read_first", "def f(a: list[int], mut b: list[int]) -> int:\n    b.append(1)\n    return len(a)\nxs = [1, 2]\nprint(f(xs, xs))\n"),
+    ("reject_mut_param_reassign", "def f(mut xs: list[int]) -> int:\n    xs = [9, 9, 9]\n    return len(xs)\nys = [1]\nprint(f(ys))\n"),
+    ("error_float_pow_complex", "print((-1.0) ** 0.5)\n"),
+    ("float_inf_floordiv_nan", "print(float('inf') // 2)\nprint(float('-inf') // 2)\n"),
+    ("float_min_max_nan", "print(min(float('nan'), 1.0))\nprint(max(float('nan'), 1.0))\nprint(min(1.0, float('nan')))\n"),
+    ("print_builtin_words", "print(\"test hello\")\nprint(\"built ok\")\nprint(\"all done\")\n"),
+    ("reject_call_before_def", "print(f(1))\ndef f(n: int) -> int:\n    return n + 1\n"),
+    ("parse_arabic_digits", "print(int(\"١٢٣\"))\n"),
     ("reject_return_list_alias", "def f(xs: list[int]) -> list[int]:\n    return xs\nxs = [1]\nys = f(xs)\nys.append(2)\nprint(len(xs))\n"),
 ]
 
@@ -257,9 +265,9 @@ def to_cpython(source):
 
 
 def _clean_onyx_stdout(text):
-    lines = [l for l in text.splitlines()
-             if not l.startswith(("built ", "all ", "test "))]
-    return "\n".join(lines) + ("\n" if lines else "")
+    # The tool runs ONYX with --quiet, so stdout is exactly the program's
+    # output; nothing is stripped (user output may start with any word).
+    return text
 
 
 def classify(py_rc, py_out, onx_rc, onx_out, onx_err):
@@ -286,7 +294,7 @@ def run_case(name, source):
         path = os.path.join(tmp, "case.onx")
         with open(path, "w", encoding="utf-8") as f:
             f.write(source)
-        onx = subprocess.run([sys.executable, ONYX_PY, "run", path],
+        onx = subprocess.run([sys.executable, ONYX_PY, "run", "--quiet", path],
                              capture_output=True, text=True, timeout=60)
     onx_out = _clean_onyx_stdout(onx.stdout)
     kind = classify(py.returncode, py.stdout, onx.returncode, onx_out,
