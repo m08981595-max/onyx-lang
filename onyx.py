@@ -3349,7 +3349,9 @@ class JsGen:
             elif isinstance(value, int):
                 if abs(value) > 2**53 - 1:
                     raise OnyxError("ui state int is beyond the exact JS "
-                                    "integer range", self.ui["line"])
+                                    "integer range",
+                                    self.ui.get("state_lines", {}).get(
+                                        name, self.ui["line"]))
                 t = "int"
             elif isinstance(value, float):
                 t = "float"
@@ -4095,6 +4097,10 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
     if compiler.ui is not None:
         if output is None:
             output = os.path.splitext(os.path.basename(path))[0] + ".html"
+        if os.path.abspath(output) == os.path.abspath(path):
+            print("error: output path is the source file itself; use -o",
+                  file=sys.stderr)
+            return 1
         html = generate_ui_html(compiler)
         out_dir = os.path.dirname(os.path.abspath(output))
         fd, tmp_out = tempfile.mkstemp(prefix=".onx-ui-", dir=out_dir)
@@ -4115,6 +4121,10 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
         output = os.path.splitext(os.path.basename(path))[0]
         if sys.platform == "win32":
             output += ".exe"
+    if os.path.abspath(output) == os.path.abspath(path):
+        print("error: output path is the source file itself; use -o",
+              file=sys.stderr)
+        return 1
     out_dir = os.path.dirname(os.path.abspath(output))
     fd, tmp_out = tempfile.mkstemp(prefix=".onx-out-", dir=out_dir)
     os.close(fd)
@@ -4208,7 +4218,7 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(USAGE)
         return 0
-    if argv[0] == "--version":
+    if argv[0] == "--version" and len(argv) == 1:
         print(f"onx (ONYX) {VERSION}")
         return 0
     cmd, rest = argv[0], argv[1:]
