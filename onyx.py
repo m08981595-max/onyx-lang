@@ -1583,6 +1583,12 @@ class Ctx:
             helper = "__onyx_floordiv" if isinstance(op, ast.FloorDiv) else "__onyx_mod"
             return f"{helper}({lc}, {rc}, {node.lineno})", "int"
         if isinstance(op, ast.Pow):
+            if not (isinstance(node.right, ast.Constant)
+                    and isinstance(node.right.value, int)
+                    and node.right.value >= 0):
+                raise err(node, "int ** int needs a non-negative constant "
+                                "exponent in v0.1 (a negative exponent gives "
+                                "a float in Python); use float(base) ** exp")
             return f"__onyx_pow({lc}, {rc}, {node.lineno})", "int"
         helper = {ast.Add: "__onyx_add", ast.Sub: "__onyx_sub",
                   ast.Mult: "__onyx_mul"}.get(type(op))
@@ -2088,10 +2094,24 @@ fn __onyx_upper(s: &str) -> String {
     }).collect()
 }
 fn __onyx_lower(s: &str) -> String {
-    if s.chars().any(|c| matches!(c, '\\u{3a3}')) {
-        return s.to_lowercase();
-    }
-    s.chars().map(|c| match c {
+    let chars: Vec<char> = s.chars().collect();
+    chars.iter().enumerate().map(|(i, &c)| {
+        if c == '\\u{3a3}' {
+            let prev_cased = chars[..i].iter().rev()
+                .find(|x| x.is_alphabetic())
+                .map(|x| x.is_lowercase() || x.is_uppercase())
+                .unwrap_or(false);
+            let next_cased = chars[i + 1..].iter()
+                .find(|x| x.is_alphabetic())
+                .map(|x| x.is_lowercase() || x.is_uppercase())
+                .unwrap_or(false);
+            return if prev_cased && !next_cased {
+                "\\u{3c2}".to_string()
+            } else {
+                "\\u{3c3}".to_string()
+            };
+        }
+        match c {
         '\\u{1c89}' => "\\u{1c89}".to_string(),
         '\\u{a7cb}' => "\\u{a7cb}".to_string(),
         '\\u{a7cc}' => "\\u{a7cc}".to_string(),
@@ -2168,6 +2188,7 @@ fn __onyx_lower(s: &str) -> String {
         '\\u{1df7c}' => "\\u{1df7c}".to_string(),
         '\\u{1df7e}' => "\\u{1df7e}".to_string(),
         _ => c.to_lowercase().collect::<String>(),
+        }
     }).collect()
 }
 fn __onyx_fmt_float(v: f64) -> String {
@@ -2434,7 +2455,7 @@ fn __onyx_pow(base: i64, exp: i64, line: i64) -> i64 {
 }
 
 fn __onyx_fpow(a: f64, b: f64, line: i64) -> f64 {
-    if a < 0.0 && b.is_finite() && b.fract() != 0.0 {
+    if a < 0.0 && a.is_finite() && b.is_finite() && b.fract() != 0.0 {
         __onyx_fail_line("negative base with a fractional exponent gives a complex result, which ONYX does not support", line);
     }
     if a == 0.0 && b < 0.0 {
@@ -2643,7 +2664,7 @@ fn __onyx_normalize_digits(s: &str) -> String {
                      0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0,
                      0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce,
                      0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140,
-                     0x1e2f0] {
+                     0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0] {
             if (base..base + 10).contains(&cp) {
                 return char::from_digit(cp - base, 10).unwrap();
             }
@@ -3052,7 +3073,8 @@ function __onyxFDivMod(a, b, line) {
 }
 function __onyxFloorDiv(a, b, line) { return __onyxFDivMod(a, b, line)[0]; }
 function __onyxPow(a, b, line) {
-  if (a < 0 && Number.isFinite(b) && !Number.isInteger(b)) __onyxFail("negative base with a fractional exponent gives a complex result, which ONYX does not support (line " + line + ")");
+  if (Number.isNaN(b)) return a === 1 ? 1 : NaN;
+  if (a < 0 && Number.isFinite(a) && Number.isFinite(b) && !Number.isInteger(b)) __onyxFail("negative base with a fractional exponent gives a complex result, which ONYX does not support (line " + line + ")");
   if (a === 0 && b < 0) {
     if (!Number.isFinite(b)) return Infinity;
     __onyxFail("zero cannot be raised to a negative power (line " + line + ")");
@@ -3109,7 +3131,7 @@ function __onyxValidUnderscores(s) {
 }
 function __onyxParseInt(s, line) {
   if (String(s).includes("\ufeff")) __onyxFail("invalid literal (line " + line + ")");
-  const raw = __onyxNormDigits(String(s).trim());
+  const raw = __onyxNormDigits(String(s).replace(/^[\s\u0085]+|[\s\u0085]+$/g, ""));
   if (!__onyxValidUnderscores(raw)) __onyxFail("invalid int literal (line " + line + ")");
   const t = raw.replace(/_/g, "");
   if (!/^[+-]?\d+$/.test(t)) __onyxFail("invalid int literal (line " + line + ")");
@@ -3117,7 +3139,7 @@ function __onyxParseInt(s, line) {
 }
 function __onyxParseFloat(s, line) {
   if (String(s).includes("\ufeff")) __onyxFail("invalid literal (line " + line + ")");
-  const raw = __onyxNormDigits(String(s).trim());
+  const raw = __onyxNormDigits(String(s).replace(/^[\s\u0085]+|[\s\u0085]+$/g, ""));
   if (!__onyxValidUnderscores(raw)) __onyxFail("invalid float literal (line " + line + ")");
   const t = raw.replace(/_/g, "");
   const low = t.toLowerCase();
@@ -3147,6 +3169,11 @@ class JsGen:
                 for v in obj:
                     _scan(v)
         _scan(compiler.ui)
+        for action in compiler.ui.get("actions", {}).values():
+            for node in ast.walk(ast.Module(body=action["stmts"],
+                                            type_ignores=[])):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    _scan(node.value)
         self.states = set(self.ui["states"])
         self.state_types = {}
         for name, value in self.ui["states"].items():
@@ -3329,6 +3356,11 @@ class JsGen:
                                     f'{self.state_types[name]}, cannot '
                                     f'redeclare as {declared}')
             if stmt.value is None:
+                if name in self.states and name not in locals_:
+                    if getattr(self, "in_function", False):
+                        raise self._err(stmt, offset, f'local "{name}" shadows '
+                                        f'a ui state; use a different name')
+                    return []
                 if name in locals_:
                     raise self._err(stmt, offset, f'variable "{name}" is '
                                     f'already declared')
@@ -3452,8 +3484,12 @@ class JsGen:
             cond, t = self._gen_expr_t(stmt.test, locals_, offset)
             if t != "bool":
                 raise self._err(stmt, offset, "assert needs a bool condition")
+            extra = ""
+            if stmt.msg is not None:
+                mc, mt = self._gen_expr_t(stmt.msg, locals_, offset)
+                extra = f' + ": " + {self._format(mc, mt)}'
             msg = f"assertion failed (line {stmt.lineno + offset})"
-            return [f"if (!({cond})) {{ throw new Error({json.dumps(msg)}); }}"]
+            return [f"if (!({cond})) {{ throw new Error({json.dumps(msg)}{extra}); }}"]
         if isinstance(stmt, (ast.Break, ast.Continue)):
             if self.loop_depth == 0:
                 kw = "break" if isinstance(stmt, ast.Break) else "continue"
@@ -3955,6 +3991,8 @@ def cmd_emit_ui(path):
     _rust, compiler = compile_source(source, include_tests=False)
     if compiler.ui is None:
         print("error: no ui block in this file", file=sys.stderr)
+        return 1
+    if compiler.test_names and not run_embedded_tests(compiler, source):
         return 1
     sys.stdout.write(generate_ui_html(compiler))
     return 0

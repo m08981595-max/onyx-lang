@@ -254,6 +254,8 @@ CASES += [
     ("pow_zero_neg_inf", "print(0.0 ** float('-inf'))\n"),
     ("shift_zero_big", "print(0 << 100)\n"),
     ("int_division_exact2", "print(4865782901354085936 / -7048155917072976836)\n"),
+    ("lower_sigma_exception", "print((\"\\u1c89\\u03a3\").lower())\n"),
+    ("reject_int_pow_negative", "print(2 ** -1)\n"),
     ("pow_neg_zero_neg_inf", "print((-0.0) ** float(\"-inf\"))\n"),
     ("reject_append_while_iterating_str", "xs = [\"a\"]\nfor s in xs:\n    if len(xs) < 3:\n        xs.append(\"b\")\n    print(s)\n"),
     ("float_format_shortest_ceil", "print(1 / 16777216)\nprint(211.19517244615758)\n"),
