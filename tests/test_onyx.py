@@ -323,6 +323,30 @@ class TestNoSilentIntFloat(OnyxTestCase):
         self.assertTrue(proc.stdout.endswith("1.5\n3.5\nTrue\n"), proc.stdout)
 
 
+class TestListDecisionsAndTypes(OnyxTestCase):
+    def test_mut_copy_and_rejects(self):
+        proc = self.run_source(
+            "def add(mut xs: list[int], v: int) -> int:\n"
+            "    xs.append(v)\n    return len(xs)\n"
+            "xs = [1, 2]\nprint(add(xs, 3))\nprint(len(xs))\n"
+            "ys = xs.copy()\nys.append(4)\n"
+            "print(len(xs))\nprint(len(ys))\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.endswith("3\n3\n3\n4\n"), proc.stdout)
+        for src, needle in (
+            ("def add(xs: list[int], v: int) -> int:\n    xs.append(v)\n"
+             "    return len(xs)\nxs = [1]\nprint(add(xs, 2))\n", "mut"),
+            ("xs = [1]\nys = xs\nprint(len(ys))\n", "copy()"),
+            ("def f(x) -> int:\n    return x + 1\nprint(f(1))\n",
+             "needs a type"),
+            ("def f(n: int) -> int:\n    ensures result == n + 1\n"
+             "    n = n + 1\n    return n\nprint(f(1))\n", "ensures"),
+        ):
+            proc = self.run_source(src)
+            self.assertNotEqual(proc.returncode, 0, src)
+            self.assertIn(needle, proc.stderr)
+
+
 class TestIdentity(OnyxTestCase):
     def test_examples_use_onx_extension(self):
         names = os.listdir(os.path.join(ROOT, "examples"))

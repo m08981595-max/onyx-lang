@@ -19,6 +19,10 @@ def average(scores: list[int]) -> float:
         total += s
     return total / len(scores)
 
+def add_score(mut scores: list[int], score: int) -> int:
+    scores.append(score)
+    return len(scores)
+
 test "grade boundaries":
     assert grade(90) == "excellent"
     assert grade(75) == "very good"
@@ -29,9 +33,10 @@ test "average of a list":
 
 names = ["Abdullah", "Onyx", "Rawi"]
 scores: list[int] = []
-scores.append(95)
-scores.append(82)
-scores.append(67)
+add_score(scores, 95)
+add_score(scores, 82)
+add_score(scores, 67)
+backup = scores.copy()
 
 for name in names:
     print(f"student: {name}")

@@ -204,6 +204,14 @@ CASES += [
     ("reject_list_concat", "xs = [1] + [2]\nprint(len(xs))\n"),
     ("reject_constant_overflow", "print(9223372036854775807 + 1)\n"),
     ("reject_big_literal", "print(9223372036854775808)\n"),
+    # --- decisions 1-4: mut / copy / mandatory types / ensures ---
+    ("list_mut_param", "def add(mut xs: list[int], v: int) -> int:\n    xs.append(v)\n    return len(xs)\nxs = [1, 2]\nprint(add(xs, 3))\nprint(len(xs))\n"),
+    ("list_copy_explicit", "xs = [1, 2]\nys = xs.copy()\nys.append(3)\nprint(len(xs))\nprint(len(ys))\n"),
+    ("reject_append_readonly_param", "def add(xs: list[int], v: int) -> int:\n    xs.append(v)\n    return len(xs)\nxs = [1]\nprint(add(xs, 2))\n"),
+    ("reject_untyped_param", "def f(x) -> int:\n    return x + 1\nprint(f(41))\n"),
+    ("reject_ensures_param_change", "def f(n: int) -> int:\n    ensures result == n + 1\n    n = n + 1\n    return n\nprint(f(1))\n"),
+    ("reject_mut_with_ensures", "def add(mut xs: list[int], v: int) -> int:\n    ensures result == len(xs) + 1\n    xs.append(v)\n    return len(xs)\nxs = [1]\nprint(add(xs, 2))\n"),
+    ("reject_return_list_alias", "def f(xs: list[int]) -> list[int]:\n    return xs\nxs = [1]\nys = f(xs)\nys.append(2)\nprint(len(xs))\n"),
 ]
 
 
@@ -225,7 +233,7 @@ def to_cpython(source):
         if stripped.startswith("def ") and len(indent) == 0:
             ensures = []
             fn_indent = indent
-            out.append(line)
+            out.append(re.sub(r"([(,]\s*)mut\s+", r"\1", line))
             continue
         m = re.match(r"^requires\s+(.+)$", stripped)
         if m:

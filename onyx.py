@@ -109,6 +109,9 @@ def preprocess(source):
             continue
         if re.match(r"^test\s+\S+\s*:\s*$", stripped):
             raise OnyxError('test syntax is:  test "name":   (name in double quotes)', idx)
+        if re.match(r"^def\s+[A-Za-z_]\w*\s*\(", stripped):
+            raw = re.sub(r"([(,]\s*)mut\s+([A-Za-z_]\w*)\s*:",
+                         r"\1__onyx_mut_\2:", raw)
         cm = CONTRACT_LINE.match(_strip_comment(raw))
         if cm and not cm.group(3).startswith("("):
             indent, kind, cond = cm.group(1), cm.group(2), cm.group(3)
@@ -370,9 +373,20 @@ class Compiler:
                 if args.defaults:
                     raise err(stmt, "default argument values are not supported in v0.1")
                 for a in args.args:
-                    if a.arg in RESERVED_NAMES:
-                        raise err(stmt, f'"{a.arg}" is a reserved name in ONYX')
-                    sig.params.append([a.arg, self._annotation(a.annotation, stmt)])
+                    is_mut = a.arg.startswith("__onyx_mut_")
+                    pname = a.arg[len("__onyx_mut_"):] if is_mut else a.arg
+                    if pname in RESERVED_NAMES or pname.startswith("__onyx_"):
+                        raise err(stmt, f'"{pname}" is a reserved name in ONYX')
+                    ptype = self._annotation(a.annotation, stmt)
+                    if ptype is None:
+                        raise err(stmt, f'parameter "{pname}" needs a type: write '
+                                        f'def {stmt.name}({pname}: int) (or float, '
+                                        f'bool, str, list[int]) / نوع الوسيط '
+                                        f'"{pname}" إجباري؛ اكتب {pname}: int')
+                    if is_mut and not ptype.startswith("list_"):
+                        raise err(stmt, f'mut is only for list parameters; '
+                                        f'"{pname}" is {ptype}')
+                    sig.params.append([pname, ptype, is_mut])
                 if stmt.returns is not None:
                     sig.ret = self._annotation(stmt.returns, stmt, allow_void=True)
                     sig.ret_annotated = True
@@ -471,28 +485,14 @@ class Compiler:
         return "unknown"
 
     def _infer_signatures(self):
-        # 1) parameter types from literal call-site arguments
-        for node in ast.walk(self.tree):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id in self.functions):
-                sig = self.functions[node.func.id]
-                for (pname, ptype), arg in zip(sig.params, node.args):
-                    if ptype is None:
-                        t = self.infer(arg, {})
-                        if t not in ("unknown", "void"):
-                            sig.params[sig.params.index([pname, ptype])][1] = \
-                                "str" if t == "str_ref" else t
-        for sig in self.functions.values():
-            for p in sig.params:
-                if p[1] is None:
-                    p[1] = "int"  # documented v0.1 default; annotate otherwise
-        # 2) return types, fixpoint so recursion resolves from its base case
+        # Parameter types are mandatory (decision 3); only return types
+        # are inferred, by fixpoint so recursion resolves from its base case.
         for _ in range(6):
             changed = False
             for sig in self.functions.values():
                 if sig.ret_annotated:
                     continue
-                env = {name: t for name, t in sig.params}
+                env = {name: t for name, t, _m in sig.params}
                 found = set()
                 has_value_return = False
                 for stmt in sig.node.body:
@@ -504,8 +504,6 @@ class Compiler:
                                 found.add("str" if t == "str_ref" else t)
                 if not has_value_return:
                     new = "void"
-                elif found == {"int", "float"}:
-                    new = "float"
                 elif len(found) == 1:
                     new = next(iter(found))
                 elif len(found) > 1:
@@ -784,15 +782,46 @@ class Compiler:
         for kind, stmt in contracts:
             if kind == "requires":
                 cond, _text = self._contract_parts(stmt)
-                for pname, _ptype in sig.params:
+                for pname, _ptype, _m in sig.params:
                     s = _contract_sign(cond, pname)
                     if s is not None:
                         initial_signs[pname] = (
                             initial_signs.get(pname, SIGN_UNKNOWN) & s)
         ctx = Ctx(self, sig.name, sig.ret, [],
                   var_signs=self.var_signs(body, initial_signs))
-        for pname, ptype in sig.params:
-            ctx.env[pname] = [ptype, 0, pname]
+        for pname, ptype, is_mut in sig.params:
+            ctx.env[pname] = [ptype, 0, pname,
+                              "param_mut" if is_mut else "param"]
+        if any(kind == "ensures" for kind, _ in contracts):
+            # Decision 4: ensures speaks about the values that entered;
+            # parameters must not change inside such a function.
+            param_names = {name for name, _t, _m in sig.params}
+            for name, _t, is_mut in sig.params:
+                if is_mut:
+                    raise err(sig.node, f'parameter "{name}" is mut but the '
+                                        f'function has ensures; ensures speaks '
+                                        f'about the entered value, so a mut '
+                                        f'parameter cannot change here — drop '
+                                        f'ensures or drop mut')
+            for stmt in body:
+                for sub in ast.walk(stmt):
+                    target = None
+                    if isinstance(sub, ast.Assign) and sub.targets and \
+                            isinstance(sub.targets[0], ast.Name):
+                        target = sub.targets[0].id
+                    elif isinstance(sub, (ast.AnnAssign, ast.AugAssign, ast.For)) \
+                            and isinstance(sub.target, ast.Name):
+                        target = sub.target.id
+                    elif isinstance(sub, ast.Call) and \
+                            isinstance(sub.func, ast.Attribute) and \
+                            sub.func.attr == "append" and \
+                            isinstance(sub.func.value, ast.Name):
+                        target = sub.func.value.id
+                    if target in param_names:
+                        raise err(sub, f'parameter "{target}" cannot change '
+                                       f'inside a function with ensures; '
+                                       f'ensures speaks about the entered '
+                                       f'value — use a new variable')
         lines = []
         for kind, stmt in contracts:
             cond, text = self._contract_parts(stmt)
@@ -819,7 +848,10 @@ class Compiler:
                       f'function "{sig.name}" must return a {sig.ret} on every path')
         for stmt in body:
             lines.extend(ctx.gen_stmt(stmt, 0))
-        params = ", ".join(f"mut {name}: {RUST_TYPES[t]}" for name, t in sig.params)
+        params = ", ".join(
+            f"{name}: &mut {RUST_TYPES[t]}" if is_mut else
+            f"mut {name}: {RUST_TYPES[t]}"
+            for name, t, is_mut in sig.params)
         ret = "" if sig.ret == "void" else f" -> {RUST_TYPES[sig.ret]}"
         return f"fn {sig.rust_name}({params}){ret} {{\n" + "\n".join(lines) + "\n}"
 
@@ -860,7 +892,8 @@ class Ctx:
         self.ensures = ensures
         self.in_test = in_test
         self.var_signs = var_signs or {}
-        self.env = {}  # name -> [type, block_depth, rust_name]
+        self.env = {}  # name -> [type, block_depth, rust_name, kind?]
+        self.iterating = []  # list variables being iterated (snapshot)
 
     # -- helpers --------------------------------------------------------------
     def lookup(self, node, name):
@@ -961,6 +994,13 @@ class Ctx:
         if name in self.c.functions:
             raise err(node, f'"{name}" is already a function name')
 
+    def _check_list_value(self, stmt, value_node, t):
+        """A list value must be fresh (literal/call/copy), never an alias."""
+        if t.startswith("list_") and not isinstance(value_node, (ast.List, ast.Call)):
+            raise err(stmt, "assigning a list variable would alias or silently "
+                            "copy it; write xs.copy() for an explicit copy / "
+                            "إسناد قائمة مرفوض؛ اكتب xs.copy() للنسخ الصريح")
+
     def _gen_assign(self, stmt, depth):
         if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
             raise err(stmt, "only simple assignment to one variable is supported in v0.1")
@@ -969,6 +1009,7 @@ class Ctx:
         existing = self.env.get(name)
         expected = existing[0] if existing is not None and existing[1] <= depth else None
         code, t = self.gen_typed_value(stmt.value, depth, expected)
+        self._check_list_value(stmt, stmt.value, t)
         if t == "void":
             raise err(stmt, "cannot assign the result of a function that returns nothing")
         if t == "unknown":
@@ -997,11 +1038,13 @@ class Ctx:
             if stmt.value is None:
                 return []
             code, t = self.gen_typed_value(stmt.value, depth, declared)
+            self._check_list_value(stmt, stmt.value, t)
             return [f"{pad}{name} = {self.coerce(stmt, code, t, declared)};"]
         self.env[name] = [declared, depth, name]
         if stmt.value is None:
             return [f"{pad}let mut {name}: {RUST_TYPES[declared]};"]
         code, t = self.gen_typed_value(stmt.value, depth, declared)
+        self._check_list_value(stmt, stmt.value, t)
         if t == "void":
             raise err(stmt, "cannot assign the result of a function that returns nothing")
         return [f"{pad}let mut {name}: {RUST_TYPES[declared]} = "
@@ -1041,6 +1084,7 @@ class Ctx:
         if stmt.value is None:
             raise err(stmt, f'function "{self.fn_name}" must return a {self.ret_type}')
         code, t = self.gen_typed_value(stmt.value, depth, self.ret_type)
+        self._check_list_value(stmt, stmt.value, t)
         code = self.coerce(stmt, code, t, self.ret_type)
         if not self.ensures:
             return [f"{pad}return {code};"]
@@ -1108,8 +1152,12 @@ class Ctx:
             var_type = elem
             lines = [f"{pad}{header}", f"{pad}    let {var}: {RUST_TYPES[elem]} = *{var};"]
             self.env[var] = [var_type, depth + 1, var]
+            if isinstance(stmt.iter, ast.Name):
+                self.iterating.append(stmt.iter.id)
             for s in stmt.body:
                 lines.extend(self.gen_stmt(s, depth + 1))
+            if isinstance(stmt.iter, ast.Name):
+                self.iterating.pop()
             lines.append(f"{pad}}}")
             self._restore_loop_var(var, previous, var_type, depth)
             return lines
@@ -1162,7 +1210,9 @@ class Ctx:
         if isinstance(node, ast.Name):
             entry = self.check_visible(node, node.id, depth)
             code = entry[2]
-            if entry[0] in ("str",) or entry[0].startswith("list_"):
+            if len(entry) > 3 and entry[3] == "param_mut":
+                code = f"(*{code}).clone()"
+            elif entry[0] in ("str",) or entry[0].startswith("list_"):
                 code = f"{code}.clone()"  # v0.1 value semantics; see SPEC.md
             return code, entry[0]
         if isinstance(node, ast.BinOp):
@@ -1474,9 +1524,38 @@ class Ctx:
                 raise err(node, f'"{name}" takes {len(sig.params)} argument(s), '
                                 f'got {len(node.args)}')
             codes = []
-            for (pname, ptype), arg in zip(sig.params, node.args):
-                code, t = self.gen_typed_value(arg, depth, ptype)
-                codes.append(self.coerce(arg, code, t, ptype))
+            mut_vars = []
+            for (pname, ptype, is_mut), arg in zip(sig.params, node.args):
+                if is_mut:
+                    if not isinstance(arg, ast.Name):
+                        raise err(arg, f'parameter "{pname}" is mut, so pass a '
+                                       f'list variable (its changes must be '
+                                       f'visible to you), not an expression')
+                    entry = self.check_visible(arg, arg.id, depth)
+                    if entry[0] != ptype:
+                        raise err(arg, f'type mismatch: expected {ptype}, '
+                                       f'got {entry[0]}')
+                    if arg.id in mut_vars:
+                        raise err(arg, f'"{arg.id}" cannot be passed to two '
+                                       f'mut parameters in one call')
+                    if arg.id in self.iterating:
+                        raise err(arg, f'cannot mutate "{arg.id}" while '
+                                       f'iterating over it')
+                    mut_vars.append(arg.id)
+                    if len(entry) > 3 and entry[3] == "param_mut":
+                        codes.append(f"&mut *{entry[2]}")
+                    elif len(entry) > 3 and entry[3] == "param":
+                        raise err(arg, f'"{arg.id}" is a read-only parameter '
+                                       f'here; declare it mut in this '
+                                       f'function to pass it on for mutation')
+                    else:
+                        codes.append(f"&mut {entry[2]}")
+                else:
+                    if isinstance(arg, ast.Name) and arg.id in mut_vars:
+                        raise err(arg, f'"{arg.id}" is mutated by this call '
+                                       f'and also read by it; split the call')
+                    code, t = self.gen_typed_value(arg, depth, ptype)
+                    codes.append(self.coerce(arg, code, t, ptype))
             return f"{sig.rust_name}({', '.join(codes)})", sig.ret
         if name in self.env:
             raise err(node, f'"{name}" is a variable, not a function')
@@ -1537,11 +1616,31 @@ class Ctx:
             entry = self.check_visible(node, target.id, depth)
             if not entry[0].startswith("list_"):
                 raise err(node, f'"{target.id}" is not a list')
+            if target.id in self.iterating:
+                raise err(node, f'cannot append to "{target.id}" while '
+                                f'iterating over it')
+            kind = entry[3] if len(entry) > 3 else "local"
+            if kind == "param":
+                raise err(node, f'"{target.id}" is a read-only list parameter; '
+                                f'to let this function change the caller list: '
+                                f'list, declare it mut: def f(mut '
+                                f'{target.id}: {entry[0].replace("_", "[", 1)}]) '
+                                f'/ القائمة للقراءة فقط؛ اكتب mut قبلها '
+                                f'للتعديل الصريح')
             if len(node.args) != 1:
                 raise err(node, "append takes exactly one argument")
             code, t = self.gen_expr(node.args[0], depth)
             code = self.coerce(node, code, t, entry[0][5:])
+            if kind == "param_mut":
+                return f"(*{entry[2]}).push({code})", "void"
             return f"{entry[2]}.push({code})", "void"
+        if method == "copy":
+            if node.args:
+                raise err(node, "copy() takes no arguments")
+            code, t = self.gen_expr(target, depth)
+            if not t.startswith("list_"):
+                raise err(node, "copy() is only for lists in v0.1")
+            return code, t
         if method in ("upper", "lower", "strip"):
             if node.args:
                 raise err(node, f"{method}() takes no arguments in v0.1")
@@ -2204,7 +2303,7 @@ class JsGen:
 
     def _gen_function(self, sig):
         contracts, body = self.c._split_contracts(sig.node.body, sig.name)
-        locals_ = {name for name, _t in sig.params}
+        locals_ = {name for name, _t, _m in sig.params}
         lines = []
         ensures = []
         for kind, stmt in contracts:
@@ -2223,7 +2322,7 @@ class JsGen:
                    f'in function "{sig.name}" (line {stmt.lineno})')
             ensures_js.append((code, msg))
         lines.extend(self._gen_stmts(body, locals_, ensures_js, 0))
-        params = ", ".join(name for name, _t in sig.params)
+        params = ", ".join(name for name, _t, _m in sig.params)
         body_js = "\n".join("  " + ln for ln in lines)
         return f"function {sig.name}({params}) {{\n{body_js}\n}}"
 
