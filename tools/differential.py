@@ -112,9 +112,14 @@ print(grade(10))
      'd = {"a": 1}\nd["b"] = 2\nd["a"] = 10\n'
      'print(len(d))\nprint("a" in d)\n'
      'for k in d:\n    print(k)\n'),
+    # keys()/values() are iteration views only (review 3):
+    # len(d.keys()) is an explicit reject, so count in the loop.
     ("dict_keys_values",
-     'd = {"a": 1, "b": 2}\nprint(len(d.keys()))\n'
-     'print(len(d.values()))\n'),
+     'd = {"a": 1, "b": 2}\nn = 0\n'
+     'for k in d.keys():\n    n = n + 1\n'
+     'print(n)\ntotal = 0\n'
+     'for v in d.values():\n    total = total + v\n'
+     'print(total)\n'),
     ("list_index_assign",
      "xs = [1, 2, 3]\nxs[0] = 9\nxs[-1] += 10\n"
      "print(xs[0])\nprint(xs[2])\n"),

@@ -2778,7 +2778,12 @@ class Ctx:
         self.in_test = in_test
         self.var_signs = var_signs or {}
         self.env = {}  # name -> [type, block_depth, rust_name, kind?]
-        self.iterating = []  # list variables being iterated (snapshot)
+        self.iterating = []  # root variables being iterated (borrowed)
+        # id() of the one keys()/values() call allowed as a value:
+        # the direct for-head expression being generated right now.
+        # Everywhere else keys()/values() are rejected (they are
+        # iteration views, not lists -- see _gen_method_call).
+        self._dict_view_node = None
         self.loop_depth = 0
         # Decision 5, path analysis (not a single "used" flag):
         # result_pending maps a name to the node that produced its
@@ -3231,6 +3236,29 @@ class Ctx:
                             f"بـmatch الأول وخزّن قيمة ok أو رسالة "
                             f"err")
 
+    def _check_not_iterating(self, node, name, verb_en, verb_ar):
+        """Reject mutating or reassigning a variable whose value
+        (or a place inside it: rows[0], b.items, b.d) a for loop
+        is currently iterating.  The loop borrows the root in the
+        generated Rust, so any write to the root -- place assign,
+        mutating method, mut argument, plain/annotated/augmented
+        reassignment, from a nested loop too -- would reach rustc
+        as E0506/E0502 instead of an ONYX error with a line and a
+        fix.  One guard for every write form."""
+        if name in self.iterating:
+            raise err(
+                node,
+                f'cannot {verb_en} "{name}" while iterating '
+                f'over it / لا يمكن {verb_ar} "{name}" أثناء '
+                f'التكرار عليه',
+                fix_en="move the change after the loop, or "
+                       "iterate over an explicit copy of the "
+                       "iterated value if the loop must keep "
+                       "seeing the old value",
+                fix_ar="انقل التغيير لبعد الحلقة، أو كرّر على "
+                       "نسخة صريحة من القيمة المكرَّر عليها لو "
+                       "الحلقة لازم تفضل شايفة القيمة القديمة")
+
     def _gen_assign(self, stmt, depth):
         if len(stmt.targets) != 1:
             raise err(stmt, "only assignment to one target is supported")
@@ -3252,6 +3280,8 @@ class Ctx:
             raise err(stmt, f'parameter "{name}" is mut and cannot be '
                             f'reassigned; append to it or use a new variable '
                             f'with {name}.copy()')
+        self._check_not_iterating(stmt, name, "reassign",
+                                  "إعادة إسناد")
         expected = existing[0] if existing is not None and existing[1] <= depth else None
         code, t = self.gen_typed_value(stmt.value, depth, expected)
         self._check_list_value(stmt, stmt.value, t)
@@ -3285,6 +3315,9 @@ class Ctx:
         if existing is not None and len(existing) > 3 and existing[3] in ("param_mut", "loop", "match"):
             raise err(stmt, f'"{name}" cannot be reassigned here; '
                             f'use a new variable')
+        if stmt.value is not None:
+            self._check_not_iterating(stmt, name, "reassign",
+                                      "إعادة إسناد")
         if existing is not None and existing[1] <= depth:
             if existing[0] != declared:
                 raise err(stmt, f'"{name}" is already {disp_type(existing[0])}, cannot redeclare as {disp_type(declared)}')
@@ -3322,6 +3355,7 @@ class Ctx:
         if len(entry) > 4 and not entry[4]:
             raise err(stmt, f'variable "{name}" may be used before it is '
                             f'assigned; assign it on every path first')
+        self._check_not_iterating(stmt, name, "mutate", "تعديل")
         pad = "    " * (depth + 1)
         if entry[0] == "str" and isinstance(stmt.op, ir.Add):
             code, t = self.gen_expr(stmt.value, depth)
@@ -3432,9 +3466,7 @@ class Ctx:
                             f'to a variable first: x = {root}.copy()')
         # A match binding owns its copy: mutating the binding is
         # explicit and coherent (the matched subject is unchanged).
-        if root in self.iterating:
-            raise err(stmt, f'cannot mutate "{root}" while iterating '
-                            f'over it')
+        self._check_not_iterating(stmt, root, "mutate", "تعديل")
         if len(entry) > 4 and not entry[4]:
             raise err(stmt, f'variable "{root}" may be used before it '
                             f'is assigned; assign it on every path first')
@@ -4099,7 +4131,24 @@ class Ctx:
                 and stmt.iter.func.id == "range"):
             header, var_type = self._range_header(stmt, var, depth)
         else:
-            code, t, is_ref = self.gen_borrow(stmt.iter, depth)
+            # keys()/values() are iteration views, not list
+            # values: only the direct for-head expression may
+            # produce one.  Mark exactly that node while it is
+            # generated; a keys()/values() nested inside it
+            # (d.keys().copy(), rows[len(d.keys())]) or anywhere
+            # else is rejected in _gen_method_call, because a
+            # stored view would silently snapshot where CPython
+            # keeps a live view (vs = d.values(); d["b"] = ...
+            # then iterating vs, or len(ks) after inserting).
+            previous_view = self._dict_view_node
+            if (isinstance(stmt.iter, ir.Call)
+                    and isinstance(stmt.iter.func, ir.Attribute)
+                    and stmt.iter.func.attr in ("keys", "values")):
+                self._dict_view_node = id(stmt.iter)
+            try:
+                code, t, is_ref = self.gen_borrow(stmt.iter, depth)
+            finally:
+                self._dict_view_node = previous_view
             if _is_dict(t):
                 # Keys in insertion order; borrowed iteration
                 # clones each key only when the key type needs it.
@@ -5092,9 +5141,8 @@ class Ctx:
                     if arg.id in mut_vars:
                         raise err(arg, f'"{arg.id}" cannot be passed to two '
                                        f'mut parameters in one call')
-                    if arg.id in self.iterating:
-                        raise err(arg, f'cannot mutate "{arg.id}" while '
-                                       f'iterating over it')
+                    self._check_not_iterating(arg, arg.id,
+                                              "mutate", "تعديل")
                     mut_vars.append(arg.id)
                     if len(entry) > 3 and entry[3] == "param_mut":
                         codes.append(f"&mut *{entry[2]}")
@@ -5423,9 +5471,9 @@ class Ctx:
             # once (implicit/field/element/dict-value read): that
             # single clone IS the explicit copy, so its site is
             # relabelled, not duplicated.  A fresh value (make(),
-            # [1, 2], xs.copy(), d.keys()) is already owned, so
+            # [1, 2], xs.copy()) is already owned, so
             # .copy() generates no clone and adds no site -- the
-            # inner sites (the first copy, the keys read) stand.
+            # inner sites (the first copy) stand.
             start = len(self.c.copy_sites)
             code, t = self.gen_expr(target, depth)
             if not _is_container(t):
@@ -5451,6 +5499,31 @@ class Ctx:
                         disp_type(t))
             return code, t
         if method in ("keys", "values"):
+            if id(node) != self._dict_view_node:
+                # Decision (review 3): keys()/values() are an
+                # iteration view only, never a stored list.
+                # CPython's view is live -- vs = d.values() then
+                # d["b"] = ... raises on iteration there and
+                # len(ks) grows after an insert -- while a
+                # collected Vec would silently snapshot both.
+                # Reject every value use (assignment, argument,
+                # return, len, .copy() of the view, ...) with
+                # the explicit alternatives instead.
+                raise err(
+                    node,
+                    f'"{method}()" is an iteration view only '
+                    f'and cannot be used as a value here / '
+                    f'"{method}()" عرض تكرار فقط ولا يُستعمل '
+                    f'كقيمة هنا',
+                    fix_en=f"iterate it directly in a for head "
+                           f"(for x in d.{method}():), collect "
+                           f"it into a list with a loop if you "
+                           f"need a list, or use len(d) for the "
+                           f"count",
+                    fix_ar=f"كرّر عليه مباشرة في رأس for "
+                           f"(for x in d.{method}():)، أو اجمعه "
+                           f"في قائمة بحلقة لو محتاج قائمة، أو "
+                           f"استعمل len(d) للعدد")
             if node.args:
                 raise err(node, f"{method}() takes no arguments")
             code, t, is_ref = self.gen_borrow(target, depth)

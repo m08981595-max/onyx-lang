@@ -70,7 +70,10 @@ def print_stats(items: list[tasks.Task]) -> None:
                 print(e)
     print(f"open minutes: {store.open_minutes(items)}")
     by_subject = store.count_by_subject(items)
-    subjects = by_subject.keys()
+    # keys() is an iteration view only; collect explicitly.
+    subjects: list[str] = []
+    for subject_name in by_subject.keys():
+        subjects.append(subject_name)
     subjects.sort()
     minutes = store.minutes_by_subject(items)
     for subject in subjects:

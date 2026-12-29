@@ -451,16 +451,20 @@ class CopyReportReviewTest(unittest.TestCase):
         self.assertIn("explicit .copy() of Pt", text)
         self.assertNotIn("list element read", text)
 
-    def test_keys_copy_is_one_site(self):
+    def test_keys_explicit_snapshot_is_one_site(self):
+        # Review 3: keys() is an iteration view only, so the
+        # old ks = d.keys().copy() is rejected; the explicit
+        # snapshot is d.copy().keys() in the for head, and its
+        # one clone is the one listed site.
         lines, _rust = report_for(
             "def main():\n"
             "    d = {\"a\": 1}\n"
-            "    ks = d.keys().copy()\n"
-            "    print(len(ks))\n")
+            "    for k in d.copy().keys():\n"
+            "        print(k)\n")
         text = "\n".join(lines)
         self.assertIn("copies: 1 site(s)", text)
-        self.assertIn("dict keys read of str", text)
-        self.assertNotIn("explicit .copy()", text)
+        self.assertIn("explicit .copy() of dict[str, int]", text)
+        self.assertNotIn("dict keys read", text)
 
     def test_imported_copy_names_its_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -606,6 +610,230 @@ class DictKeysValuesIterationGuardTest(unittest.TestCase):
         self.assertEqual(out, "x\ny\n")
 
 
+class ReassignWhileIteratingTest(unittest.TestCase):
+    """Review 3 break 1: reassigning the iterated root reached
+    rustc as E0506 (the loop borrows the root) instead of an
+    ONYX error.  The mutation guard now covers every write
+    form -- plain, annotated and augmented assignment of the
+    root itself, whatever place the loop iterates (xs, rows[0],
+    b.items, d, d.values()), from nested loops too."""
+
+    def check_rejected(self, source, root, line, verb="reassign"):
+        with self.assertRaises(onyx.OnyxError) as ctx:
+            onyx.compile_source(source, include_tests=False)
+        text = str(ctx.exception)
+        self.assertIn(f'cannot {verb} "{root}" while iterating',
+                      text)
+        self.assertIn(f"line {line}:", text)
+        self.assertIn("أثناء التكرار", text)
+        self.assertIn("fix:", text)
+        self.assertIn("إصلاح:", text)
+
+    def test_plain_list_reassign_rejected(self):
+        self.check_rejected(
+            "xs = [1, 2]\n"
+            "for v in xs:\n"
+            "    xs = [9, 9]\n"
+            "    print(v)\n", "xs", 3)
+
+    def test_copy_reassign_rejected(self):
+        self.check_rejected(
+            "xs = [1, 2]\n"
+            "for v in xs:\n"
+            "    xs = xs.copy()\n", "xs", 3)
+
+    def test_index_place_root_reassign_rejected(self):
+        self.check_rejected(
+            "rows = [[1, 2]]\n"
+            "for v in rows[0]:\n"
+            "    rows = [[9]]\n", "rows", 3)
+
+    def test_struct_field_root_reassign_rejected(self):
+        self.check_rejected(
+            "struct B:\n"
+            "    items: list[int]\n"
+            "\n"
+            "b = B(items=[1])\n"
+            "for v in b.items:\n"
+            "    b = B(items=[9])\n", "b", 6)
+
+    def test_dict_reassign_rejected(self):
+        self.check_rejected(
+            'd = {"a": 1}\n'
+            "for k in d:\n"
+            '    d = {"b": 2}\n', "d", 3)
+
+    def test_values_view_root_reassign_rejected(self):
+        self.check_rejected(
+            'd = {"a": 1}\n'
+            "for v in d.values():\n"
+            '    d = {"b": 2}\n', "d", 3)
+
+    def test_nested_loop_reassign_rejected(self):
+        self.check_rejected(
+            "xs = [1, 2]\n"
+            "ys = [3]\n"
+            "for v in xs:\n"
+            "    for w in ys:\n"
+            "        xs = [9]\n", "xs", 5)
+
+    def test_annotated_reassign_rejected(self):
+        self.check_rejected(
+            "xs = [1, 2]\n"
+            "for v in xs:\n"
+            "    xs: list[int] = [9]\n", "xs", 3)
+
+    def test_augmented_assign_rejected(self):
+        self.check_rejected(
+            "xs = [1, 2]\n"
+            "for v in xs:\n"
+            "    xs += [9]\n", "xs", 3, verb="mutate")
+
+    def test_match_arm_reassign_rejected(self):
+        self.check_rejected(
+            "xs = [1, 2]\n"
+            "for v in xs:\n"
+            "    match v:\n"
+            "        case 1:\n"
+            "            xs = [9]\n"
+            "        case _:\n"
+            "            print(v)\n", "xs", 5)
+
+    def test_reassign_after_loop_and_other_var_allowed(self):
+        out, _compiler = run_program(
+            "xs = [1, 2]\n"
+            "ys = [0]\n"
+            "for v in xs:\n"
+            "    ys = [v]\n"
+            "    print(v)\n"
+            "xs = [9]\n"
+            "print(xs[0])\n"
+            "print(ys[0])\n")
+        self.assertEqual(out, "1\n2\n9\n2\n")
+
+    def test_iterating_explicit_copy_allows_reassign(self):
+        # The fix the error names: iterate xs.copy() and the
+        # root may be reassigned inside, seeing old values.
+        out, _compiler = run_program(
+            "xs = [1, 2]\n"
+            "for v in xs.copy():\n"
+            "    xs = [9, 9]\n"
+            "    print(v)\n"
+            "print(xs[0])\n")
+        self.assertEqual(out, "1\n2\n9\n")
+
+
+class DictKeysValuesViewOnlyTest(unittest.TestCase):
+    """Review 3 break 2: a stored keys()/values() silently
+    snapshot where CPython keeps a live view (vs = d.values()
+    then d["b"] = ... iterated stale values; len(ks) did not
+    grow after an insert).  Decision: keys()/values() are an
+    iteration view only -- every value use outside the direct
+    for head is rejected explicitly with the alternatives."""
+
+    def check_rejected(self, source, method, line):
+        with self.assertRaises(onyx.OnyxError) as ctx:
+            onyx.compile_source(source, include_tests=False)
+        text = str(ctx.exception)
+        self.assertIn(f'"{method}()" is an iteration view only',
+                      text)
+        self.assertIn(f"line {line}:", text)
+        self.assertIn("عرض تكرار فقط", text)
+        self.assertIn("fix:", text)
+        self.assertIn("إصلاح:", text)
+
+    def test_values_assignment_then_mutate_rejected(self):
+        self.check_rejected(
+            'd = {"a": 1, "b": 2}\n'
+            "vs = d.values()\n"
+            "for v in vs:\n"
+            '    d["b"] = 99\n'
+            "    print(v)\n", "values", 2)
+
+    def test_keys_assignment_then_len_rejected(self):
+        self.check_rejected(
+            'd = {"a": 1, "b": 2}\n'
+            "ks = d.keys()\n"
+            'd["c"] = 3\n'
+            "print(len(ks))\n", "keys", 2)
+
+    def test_annotated_assignment_rejected(self):
+        self.check_rejected(
+            'd = {"a": 1}\n'
+            "ks: list[str] = d.keys()\n"
+            "print(len(ks))\n", "keys", 2)
+
+    def test_len_of_view_rejected(self):
+        self.check_rejected(
+            'd = {"a": 1}\n'
+            "print(len(d.keys()))\n", "keys", 2)
+        self.check_rejected(
+            'd = {"a": 1}\n'
+            "print(len(d.values()))\n", "values", 2)
+
+    def test_argument_rejected(self):
+        self.check_rejected(
+            "def show(xs: list[str]) -> int:\n"
+            "    return len(xs)\n"
+            "\n"
+            'd = {"a": 1}\n'
+            "print(show(d.keys()))\n", "keys", 5)
+
+    def test_return_rejected(self):
+        self.check_rejected(
+            "def f() -> list[int]:\n"
+            '    d = {"a": 1}\n'
+            "    return d.values()\n"
+            "\n"
+            "print(len(f()))\n", "values", 3)
+
+    def test_copy_of_view_rejected(self):
+        self.check_rejected(
+            'd = {"a": 1}\n'
+            "ks = d.keys().copy()\n"
+            "print(len(ks))\n", "keys", 2)
+
+    def test_nested_in_for_head_rejected(self):
+        # Only the direct for-head expression is the view;
+        # d.keys().copy() there is a value use of the view.
+        self.check_rejected(
+            'd = {"a": 1}\n'
+            "for k in d.keys().copy():\n"
+            "    print(k)\n", "keys", 2)
+
+    def test_for_head_views_still_allowed(self):
+        out, _compiler = run_program(
+            'd = {"a": 1, "b": 2}\n'
+            "for k in d.keys():\n"
+            "    print(k)\n"
+            "for v in d.values():\n"
+            "    print(v)\n")
+        self.assertEqual(out, "a\nb\n1\n2\n")
+
+    def test_fresh_dict_view_in_for_head_allowed(self):
+        out, _compiler = run_program(
+            "def make() -> dict[str, int]:\n"
+            '    return {"a": 7}\n'
+            "\n"
+            "for v in make().values():\n"
+            "    print(v)\n")
+        self.assertEqual(out, "7\n")
+
+    def test_explicit_collect_then_mutate_allowed(self):
+        # The named alternative: collect with a loop (an
+        # explicit snapshot), then mutating d is coherent and
+        # len(d) is the live count.
+        out, _compiler = run_program(
+            'd = {"a": 1, "b": 2}\n'
+            "ks: list[str] = []\n"
+            "for k in d.keys():\n"
+            "    ks.append(k)\n"
+            'd["c"] = 3\n'
+            "print(len(ks))\n"
+            "print(len(d))\n")
+        self.assertEqual(out, "2\n3\n")
+
+
 class CopyReportDictScalarKeysValuesTest(unittest.TestCase):
     """Review 2 break 2: keys()/values() collect a Vec even for
     scalar elements; that container copy was missing from the
@@ -620,24 +848,26 @@ class CopyReportDictScalarKeysValuesTest(unittest.TestCase):
         self.assertIn("line 3: dict values read of int",
                       "\n".join(lines))
 
-    def test_keys_int_assignment_listed(self):
+    def test_keys_int_iteration_listed(self):
+        # Review 3: ks = d.keys() is rejected (view only); the
+        # collected-Vec copy is listed for for-head iteration.
         lines, _rust = report_for(
             "def main():\n"
             "    d = {1: \"a\"}\n"
-            "    ks = d.keys()\n"
-            "    print(len(ks))\n")
+            "    for k in d.keys():\n"
+            "        print(k)\n")
         self.assertIn("line 3: dict keys read of int",
                       "\n".join(lines))
 
-    def test_keys_int_copy_is_one_site(self):
+    def test_keys_int_explicit_snapshot_is_one_site(self):
         lines, _rust = report_for(
             "def main():\n"
             "    d = {1: \"a\"}\n"
-            "    ks = d.keys().copy()\n"
-            "    print(len(ks))\n")
+            "    for k in d.copy().keys():\n"
+            "        print(k)\n")
         text = "\n".join(lines)
         self.assertIn("copies: 1 site(s)", text)
-        self.assertIn("dict keys read of int", text)
+        self.assertIn("explicit .copy() of dict[int, str]", text)
 
 
 class StrIntConcatFusionTest(unittest.TestCase):
