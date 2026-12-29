@@ -501,6 +501,132 @@ class Milestone1SecondReviewBreaksTest(unittest.TestCase):
         onyx.Compiler('x = "a\\x00b"\nprint(x)\n').generate()
 
 
+class Milestone1ThirdReviewBreaksTest(unittest.TestCase):
+    """Permanent cases for the third milestone-1 review breaks."""
+
+    def assert_rejected(self, src, line, col):
+        with self.assertRaises(onyx.OnyxError) as ctx:
+            compiler = onyx.Compiler(src)
+            compiler.generate()
+            if compiler.ui is not None:
+                onyx.generate_ui_html(compiler)
+        message = str(ctx.exception)
+        self.assertIn(f"line {line}:", message)
+        self.assertIn(f"(column {col})", message)
+        self.assertIn("fix:", message)
+        self.assertIn("إصلاح:", message)
+        return message
+
+    def test_double_bom_rejected_once_in_total(self):
+        bom = "\ufeff"
+        # One BOM is stripped; a second one is an explicit error at
+        # line 1, column 1 (like CPython reading a UTF-8 file), in
+        # plain code, a ui block, a test block and a contract alike.
+        # It used to be stripped once by extract_ui and again by the
+        # parser, so doubled BOMs were silently accepted.
+        for src in (
+                bom * 2 + "x = 1\nprint(x)\n",
+                bom * 3 + "x = 1\nprint(x)\n",
+                bom * 2 + 'ui App:\n    column:\n        text "hi"\n',
+                bom * 2 + 'test "t":\n    assert True\nprint(1)\n',
+                bom * 2 + "def f(x: int) -> int:\n"
+                "    requires x > 100\n"
+                "    ensures result > 100\n"
+                "    return x + 1\nprint(f(101))\n"):
+            with self.subTest(src=repr(src[:12])):
+                message = self.assert_rejected(src, 1, 1)
+                self.assertIn("duplicate byte-order mark (BOM)", message)
+        # The frontend entry points reject it too, not only Compiler.
+        with self.assertRaises(fe.FrontendSyntaxError) as ctx:
+            fe.parse_module(bom * 2 + "x = 1\n")
+        self.assertEqual((ctx.exception.line, ctx.exception.col), (1, 1))
+        # A single BOM still works everywhere (see also the second
+        # review's BOM test), and BOMs inside a string or a comment
+        # are content, not a file mark.
+        onyx.Compiler(bom + "print(1)\n").generate()
+        onyx.Compiler("# " + bom * 2 + '\nx = "' + bom * 2 + '"\n'
+                      "print(len(x))\n").generate()
+
+    def test_stray_bom_in_sub_source_rejected_with_position(self):
+        bom = "\ufeff"
+        # Sub-sources are not files: a BOM at the start of a ui
+        # action body, an f-string field or a state literal is a
+        # stray mid-file character, never a second stripped BOM.
+        self.assert_rejected(
+            "ui App:\n    state count = 0\n    column:\n"
+            "        text count\n"
+            '        button "Go" on_click=go\n'
+            "    action go:\n        " + bom + "count = count + 1\n",
+            7, 9)
+        self.assert_rejected(
+            'x = 1\nprint(f"{' + bom + 'x}")\n', 2, 10)
+        self.assert_rejected(
+            "ui App:\n    state count = " + bom + "0\n"
+            "    column:\n        text count\n", 2, 19)
+
+    def test_combining_mark_ui_names_accepted_like_normal_code(self):
+        # Names with combining marks (fatha/shadda) are XID and
+        # normal code accepts them; the ui header, state, text,
+        # on_click and action must capture them as one name too.
+        app = "ت\u064eطبيق"        # ui name with a fatha
+        count = "ع\u064eدد"         # state name with a fatha
+        bump = "ز\u064eو\u0651د"   # action name, fatha + shadda
+        compiler = onyx.Compiler(
+            f"ui {app}:\n"
+            f"    state {count} = 0\n"
+            "    column:\n"
+            f"        text {count}\n"
+            f'        text f"{{{count}}}"\n'
+            f'        button "Go" on_click={bump}\n'
+            f"    action {bump}:\n"
+            f"        {count} = {count} + 1\n")
+        self.assertEqual(compiler.ui["name"], app)
+        self.assertEqual(list(compiler.ui["states"]), [count])
+        self.assertEqual(list(compiler.ui["actions"]), [bump])
+        html = onyx.generate_ui_html(compiler)
+        self.assertIn(f"state.{count}", html)
+        self.assertIn(f"function __action_{bump}()", html)
+        # NFKC still unifies spellings: a state declared with a
+        # combining acute is the same name as the precomposed
+        # reference in text/action, exactly as in normal code.
+        compiler = onyx.Compiler(
+            "ui App:\n"
+            "    state e\u0301tat = 0\n"
+            "    column:\n"
+            "        text \u00e9tat\n"
+            '        button "Go" on_click=go\n'
+            "    action go:\n"
+            "        \u00e9tat = \u00e9tat + 1\n")
+        self.assertEqual(list(compiler.ui["states"]), ["\u00e9tat"])
+        self.assertIn("state.\u00e9tat",
+                      onyx.generate_ui_html(compiler))
+
+    def test_combining_mark_plus_non_xid_ui_name_rejected_at_char(self):
+        # A combining-mark name followed by a non-XID character is
+        # still rejected explicitly, at that character's column, in
+        # every ui position -- never truncated to the valid prefix.
+        count_bad = "ع\u064eدد\u00b2"
+        bump_bad = "ز\u064eو\u0651د\u00b2"
+        self.assert_rejected(
+            "ui ت\u064eطبيق\u00b2:\n    column:\n"
+            '        text "hi"\n', 1, 10)
+        self.assert_rejected(
+            f"ui App:\n    state {count_bad} = 0\n"
+            '    column:\n        text "hi"\n', 2, 15)
+        self.assert_rejected(
+            "ui App:\n    column:\n"
+            '        text "hi"\n'
+            f"    action {bump_bad}:\n        pass\n", 4, 17)
+        self.assert_rejected(
+            "ui App:\n    state count = 0\n    column:\n"
+            "        text count\n"
+            f'        button "Go" on_click={bump_bad}\n'
+            "    action go:\n        count = count + 1\n", 5, 35)
+        self.assert_rejected(
+            "ui App:\n    state count = 0\n    column:\n"
+            f"        text {count_bad}\n", 4, 18)
+
+
 class NoPythonAstTest(unittest.TestCase):
     def test_compiler_does_not_import_ast(self):
         code = ("import sys; sys.path.insert(0, %r); import onyx; "

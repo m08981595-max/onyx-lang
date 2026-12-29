@@ -29,11 +29,12 @@ import differential  # noqa: E402
 # (Unicode digits, non-XID names, NFKC lookalikes, empty f-strings,
 # triple-quoted test names, unquoted window titles, bad underscores,
 # surrogate escapes, triple-quoted strings in actions, BOM, raw NUL,
-# Arabic ui names, a comment after the ui header, tab/space mixing):
+# Arabic ui names, a comment after the ui header, tab/space mixing,
+# doubled BOM, combining-mark ui names):
 # mutated inputs containing them must be accepted or explicitly
 # rejected, never crash.
 _CHARS = (list("abcxyz01_ \t\n()[]{}:;,.=+-*/%<>!&|^~'\"#@$\\")
-          + list("²①١٢٣·℘ｘﬁµª") + ["\ufeff", "\x00"])
+          + list("²①١٢٣·℘ｘﬁµª") + ["\ufeff", "\x00", "\u064e", "\u0651"])
 _TOKENS = ["def ", "if ", "else:", "return ", "requires ", "ensures ",
            "test \"t\":", "mut ", "ui App:", "column:", "print(", "for ",
            "while ", "lambda ", "import ", "class ", "try:", "f\"{x}\"",
@@ -43,7 +44,10 @@ _TOKENS = ["def ", "if ", "else:", "return ", "requires ", "ensures ",
            "window title=Hello", 'window title="A"', "0x__1", "0_1",
            "x²", "ｘ", "١٢٣", 'msg = """\nhello\n"""',
            "\ufeffui App:", "ui تطبيق:", "ui App: # تعليق",
-           "state عدد = 0", "on_click=زود", "\t        ", "        \t"]
+           "state عدد = 0", "on_click=زود", "\t        ", "        \t",
+           "\ufeff\ufeffprint(1)", "\ufeff\ufeffui App:",
+           "ui ت\u064eطبيق:", "state ع\u064eدد = 0",
+           "on_click=ز\u064eو\u0651د", "action ز\u064eو\u0651د:"]
 
 
 def _seeds():

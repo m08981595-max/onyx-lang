@@ -184,6 +184,29 @@ class TestUiJsSemantics(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "1099511627776\n")
 
+    def test_combining_mark_ui_names_run_in_js(self):
+        # State/action names with combining marks (fatha/shadda)
+        # are accepted like normal code and the generated JS --
+        # state.<name>, __action_<name> -- actually runs and clicks.
+        count = "ع\u064eدد"
+        bump = "ز\u064eو\u0651د"
+        source = (
+            "ui ت\u064eطبيق:\n"
+            f"    state {count} = 0\n"
+            "    column:\n"
+            f"        text {count}\n"
+            f'        button "Go" on_click={bump}\n'
+            f"    action {bump}:\n"
+            f"        {count} = {count} + 1\n"
+        )
+        rc, out, err = run_js(
+            source,
+            "console.log(el('onyx-text-1').textContent);\n"
+            "el('onyx-button-1')._click();\n"
+            "console.log(el('onyx-text-1').textContent);")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "0\n1\n")
+
     def test_silent_int_float_in_ui_rejected_at_build(self):
         source = (
             "ui App:\n"

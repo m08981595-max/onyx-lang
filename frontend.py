@@ -420,14 +420,49 @@ def _decode_escapes(raw, line, col, bytes_mode=False):
 
 
 def strip_bom(source):
-    """Remove one leading UTF-8 BOM.
+    """Remove the one leading UTF-8 BOM a file may carry.
 
-    Every component that reads source (lexer, parser, extract_ui)
-    strips it exactly once at entry, so token offsets, columns and
-    source slices (test names, contract condition text) all refer to
-    the same stripped text. Columns therefore count from the first
-    real character, never from the BOM."""
+    Exactly one BOM is stripped in total, like CPython reading a
+    UTF-8 file: a second BOM (U+FEFF U+FEFF ...) is an explicit
+    error at line 1, column 1 with a fix, never silently stripped
+    by the next component in the pipeline. Every component that
+    reads a whole file (lexer, parser, extract_ui) calls this at
+    entry on the same original text, so token offsets, columns and
+    source slices (test names, contract condition text) all refer
+    to the same stripped text, and a doubled BOM is caught by
+    whichever component sees the file first. Columns therefore
+    count from the first real character, never from the BOM.
+    Sub-sources (an f-string field, a ui action body, a ui
+    literal) are not files: Parser rejects a BOM there instead of
+    stripping a second one mid-file."""
+    if source.startswith("\ufeff\ufeff"):
+        raise _syntax(
+            "duplicate byte-order mark (BOM): only one BOM "
+            "(U+FEFF) at the very start of the file is allowed",
+            1, 1,
+            "remove the extra BOM character(s) at the start of "
+            "the file, keeping at most one",
+            "شيل حروف الـBOM الزيادة من أول الملف، وسيب واحد بس "
+            "بالكتير")
     return source[1:] if source.startswith("\ufeff") else source
+
+
+def scan_name(text, start=0):
+    """End index of the candidate name at text[start], or start.
+
+    This is the lexer's own name scan, shared with the ui block
+    parser so a ui/state/action/on_click name is captured exactly
+    like a name in normal code -- combining marks included
+    (an Arabic name with a fatha is one name, as in CPython).
+    The candidate is deliberately a little wider than XID;
+    normalize_name then validates it and rejects non-XID spellings
+    (x², x·y) explicitly at the offending character."""
+    if start >= len(text) or not _is_name_start(text[start]):
+        return start
+    end = start + 1
+    while end < len(text) and _is_name_char(text[end]):
+        end += 1
+    return end
 
 
 def check_no_nul(source):
@@ -640,9 +675,7 @@ class Lexer:
         ch = self.src[self.i]
         start = self.i
         if _is_name_start(ch):
-            j = self.i + 1
-            while j < self.n and _is_name_char(self.src[j]):
-                j += 1
+            j = scan_name(self.src, self.i)
             word = self.src[self.i:j]
             nxt = self.src[j:j + 1]
             if word.lower() in _STRING_PREFIXES and nxt in ("'", '"'):
@@ -1081,13 +1114,31 @@ def _set_store(node, ctx=None):
 
 class Parser:
     def __init__(self, source, onyx_syntax=True, line_offset=0,
-                 col_offset=0):
+                 col_offset=0, allow_bom=True):
         # Strip the BOM here too, not only in the lexer: token
         # start/end offsets index into the stripped text, and the
         # parser slices self.source with them (test names, contract
         # condition text). One stripped text for both, or every
-        # slice after a BOM shifts by one character.
-        source = strip_bom(source)
+        # slice after a BOM shifts by one character. A doubled BOM
+        # raises in strip_bom. Sub-sources (allow_bom=False: an
+        # f-string field, a ui action body or literal) reject a BOM
+        # outright: the file's one BOM was already stripped at the
+        # top level, so one here is a stray mid-file character,
+        # reported at its mapped line/column, never stripped again.
+        if allow_bom:
+            try:
+                source = strip_bom(source)
+            except FrontendSyntaxError as e:
+                raise _syntax(e.message, e.line + line_offset,
+                              e.col + (col_offset if e.line == 1 else 0),
+                              e.fix_en, e.fix_ar)
+        elif source.startswith("\ufeff"):
+            raise _syntax(
+                "unexpected byte-order mark (BOM, U+FEFF): a BOM is "
+                "only allowed once, at the very start of the file",
+                line_offset + 1, col_offset + 1,
+                "remove this BOM character",
+                "شيل حرف الـBOM ده")
         self.source = source
         self.onyx_syntax = onyx_syntax
         self.line_offset = line_offset
@@ -2347,8 +2398,10 @@ def parse_module(source, onyx_syntax=True):
 
 
 def parse_expression(source, line_offset=0, col_offset=0):
+    # A sub-source (f-string field, ui text/literal), never a whole
+    # file: a BOM here is stray, not the file's one allowed BOM.
     parser = Parser(source, onyx_syntax=False, line_offset=line_offset,
-                    col_offset=col_offset)
+                    col_offset=col_offset, allow_bom=False)
     expr = parser.parse_expression()
     if parser.peek().kind not in ("NEWLINE", "END"):
         parser.error(f"unexpected {parser._describe(parser.peek())} "
@@ -2357,7 +2410,10 @@ def parse_expression(source, line_offset=0, col_offset=0):
 
 
 def parse_statements(source, line_offset=0):
-    parser = Parser(source, onyx_syntax=False, line_offset=line_offset)
+    # A ui action body, never a whole file: same BOM rule as
+    # parse_expression.
+    parser = Parser(source, onyx_syntax=False, line_offset=line_offset,
+                    allow_bom=False)
     return parser.parse_module().body
 
 

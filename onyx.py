@@ -2993,11 +2993,30 @@ fn __onyx_get<T: Clone>(xs: &Vec<T>, index: i64, line: i64) -> T {
 # --------------------------------------------------------------------------
 # A ui name is an ONYX name: Arabic (and any XID) names are accepted
 # and NFKC-normalized exactly like names in normal code, so a state
-# declared here and referenced in an action always agree. The regex
-# only captures a candidate; ir.normalize_name validates it.
-_UI_NAME = r"(?:[^\W\d_]|_)\w*"
-UI_HEADER = re.compile(
-    r"^ui\s+(" + _UI_NAME + r")\s*:\s*(?:#.*)?$")
+# declared here and referenced in an action always agree. Candidates
+# are captured with the lexer's own scan (ir.scan_name), combining
+# marks included -- a regex word class stops at a combining mark and used
+# to reject a name like the Arabic word for "count" written with a
+# fatha, which normal code accepts. ir.normalize_name then
+# validates the candidate as XID.
+def _scan_ui_name(text, start):
+    """(raw_name, end_index) for the candidate name at text[start]."""
+    end = ir.scan_name(text, start)
+    return text[start:end], end
+
+
+def _match_ui_header(line):
+    """(raw_name, name_start_index) if line is a ui header, else None.
+
+    ui <name>: with an optional trailing comment, the name captured
+    by the lexer scan so combining-mark names work here too."""
+    m = re.match(r"^ui\s+", line)
+    if not m:
+        return None
+    name, end = _scan_ui_name(line, m.end())
+    if not name or not re.match(r"\s*:\s*(?:#.*)?$", line[end:]):
+        return None
+    return name, m.end()
 UI_PROPS = {
     "window": {"title"},
     "column": {"padding", "gap", "align"},
@@ -3063,8 +3082,10 @@ def extract_ui(source):
     line/column below counts from the same stripped text. A raw NUL
     anywhere in the file is rejected here too, so ui text cannot
     smuggle one past the lexer's check."""
-    source = ir.strip_bom(source)
     try:
+        # A doubled BOM raises here, before the parser could strip
+        # the second one: one BOM in total, like CPython.
+        source = ir.strip_bom(source)
         ir.check_no_nul(source)
     except ir.FrontendSyntaxError as e:
         raise OnyxError(e.message, e.line, col=e.col,
@@ -3077,10 +3098,10 @@ def extract_ui(source):
         return not inside and depth == 0
 
     starts = [i for i, ln in enumerate(lines)
-              if UI_HEADER.match(ln) and structural(i)]
+              if _match_ui_header(ln) and structural(i)]
     for i, ln in enumerate(lines):
         if structural(i) and re.match(r"^ui\b", ln) \
-                and not UI_HEADER.match(ln):
+                and not _match_ui_header(ln):
             raise _ui_error(
                 'ui syntax is:  ui App:   (a name, then a colon)', i + 1, 1,
                 "write ui App: with a plain name and a colon",
@@ -3093,8 +3114,8 @@ def extract_ui(source):
                         "remove the second ui block",
                         "شيل بلوك الواجهة التاني")
     start = starts[0]
-    header = UI_HEADER.match(lines[start])
-    name = _ui_name(header.group(1), start + 1, header.start(1) + 1)
+    raw_name, name_start = _match_ui_header(lines[start])
+    name = _ui_name(raw_name, start + 1, name_start + 1)
     end = start + 1
     while end < len(lines):
         ln = lines[end]
@@ -3310,16 +3331,20 @@ def _parse_ui_block(name, block, first_line, contexts=None):
             spec["title_col"] = value_col
             i += 1
         elif keyword == "state":
-            m = re.match(r"^state\s+(" + _UI_NAME + r")\s*=\s*(.+)$", text)
+            head = re.match(r"^state\s+", text)
+            raw_var, var_end = _scan_ui_name(
+                text, head.end()) if head else ("", 0)
+            m = re.match(r"\s*=\s*(.+)$", text[var_end:]) if raw_var \
+                else None
             if not m:
                 raise _ui_error("state syntax is:  state count = 0",
                                 line, entry.col,
                                 "write state count = 0",
                                 "اكتب state count = 0")
-            raw_value = m.group(2)
-            var_col = entry.col + m.start(1)
-            var = _ui_name(m.group(1), line, var_col)
-            value_col = entry.col + m.start(2)
+            raw_value = m.group(1)
+            var_col = entry.col + head.end()
+            var = _ui_name(raw_var, line, var_col)
+            value_col = entry.col + var_end + m.start(1)
             if _is_reserved(var):
                 raise _ui_error(f'"{var}" is a reserved name', line,
                                 var_col)
@@ -3342,15 +3367,18 @@ def _parse_ui_block(name, block, first_line, contexts=None):
             spec.setdefault("state_cols", {})[var] = value_col
             i += 1
         elif keyword == "action":
-            m = re.match(r"^action\s+(" + _UI_NAME + r")\s*:\s*$", text)
-            if not m:
+            head = re.match(r"^action\s+", text)
+            raw_action, action_end = _scan_ui_name(
+                text, head.end()) if head else ("", 0)
+            if not raw_action or not re.match(
+                    r"\s*:\s*$", text[action_end:]):
                 raise _ui_error("action syntax is:  action increment:",
                                 line, entry.col,
                                 "write action increment: with a plain "
                                 "name and a colon",
                                 "اكتب action increment: باسم ونقطتين")
-            name_col = entry.col + m.start(1)
-            action_name = _ui_name(m.group(1), line, name_col)
+            name_col = entry.col + head.end()
+            action_name = _ui_name(raw_action, line, name_col)
             if _is_reserved(action_name):
                 raise _ui_error(f'"{action_name}" is a reserved name',
                                 line, name_col)
@@ -3561,17 +3589,27 @@ def _parse_ui_element(entries, i, indent, depth=0):
             expr_src, props_src = m.group(1), m.group(2)
             props_col = rest_col + m.start(2)
         elif keyword == "text":
-            m = re.match(r"^(" + _UI_NAME +
-                         r"|-?[0-9]+(?:\.[0-9]+)?)\s*(.*)$",
-                         rest, re.DOTALL)
-            if not m:
+            # A state name captured by the lexer scan (combining
+            # marks included), or a plain number.
+            raw_name, name_end = _scan_ui_name(rest, 0)
+            m = None if raw_name else re.match(
+                r"^-?[0-9]+(?:\.[0-9]+)?", rest)
+            if raw_name:
+                expr_end = name_end
+            elif m:
+                expr_end = m.end()
+            else:
                 raise _ui_error(
                     "text needs a string, a state name or an f-string, "
                     'e.g. text "hello" size=20', line, rest_col,
                     'write text "hello" or text f"count: {count}"',
                     'اكتب text "hello" أو text f"count: {count}"')
-            expr_src, props_src = m.group(1), m.group(2)
-            props_col = rest_col + m.start(2)
+            expr_src = rest[:expr_end]
+            props_start = expr_end
+            while props_start < len(rest) and rest[props_start] in " \t":
+                props_start += 1
+            props_src = rest[props_start:]
+            props_col = rest_col + props_start
         else:
             raise _ui_error(
                 'button needs a label string, e.g. '
