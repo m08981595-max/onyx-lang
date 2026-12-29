@@ -20,9 +20,11 @@ or most stable language. See SPEC.md for scope, trade-offs and limits.
 """
 import frontend as ir
 import verifier
+import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -761,9 +763,17 @@ class Compiler:
         self.enums = {}           # internal name -> {variants, node}
         self.imported_names = set()
         self.reserved_local_names = set()
+        # Imported module files as read at compile time (path ->
+        # sha256 of the normalized source).  run_embedded_tests
+        # re-checks them after the tests run: a test that rewrites
+        # a module it was built from must fail the build explicitly
+        # instead of leaving an artifact that no longer matches
+        # the source on disk.
+        self._module_files = {}
         self._load_modules()
         self._collect()
         self._check_ui_scope()
+        self._check_exit_in_tests()
         self._check_param_function_names()
         self._check_transitive_calls()
         self._infer_signatures()
@@ -895,6 +905,8 @@ class Compiler:
                 is_main = True
             else:
                 source = read_source(path)
+                self._module_files[path] = hashlib.sha256(
+                    source.encode("utf-8")).hexdigest()
                 _src, ui = extract_ui(source)
                 if ui is not None:
                     raise err(importer_node,
@@ -1379,6 +1391,120 @@ class Compiler:
                     raise err(stmt, f'"{name}" is called before it is defined; '
                                     f'move its def above this line')
                 stack.extend(calls_of.get(name, ()))
+
+    def _check_exit_in_tests(self):
+        """exit() must never end the embedded-test runner early.
+
+        Layer 1 of the exit-in-test fix (layer 2 is the counting
+        runner in run_embedded_tests): an exit() written directly
+        in a test block, or in a function reachable only from
+        tests, is a compile error -- exit(0) in the first test
+        used to kill the runner with success, so a failing test
+        after it never ran and the program still built.  A
+        function also reachable from the program itself (main,
+        top-level code) may contain exit(): it is program code,
+        and if a test actually takes that exit the counting
+        runner fails the build because the test never completes.
+        Dead functions (reachable from neither) are untouched.
+        UI files reject exit() anywhere already (_check_ui_scope).
+        A bare return inside a test is rejected for the same
+        reason: it would silently skip the asserts after it in
+        that test.  A test ends by falling off its end.
+        """
+        if not self.test_nodes:
+            return
+
+        def is_exit_call(node):
+            return (isinstance(node, ir.Call)
+                    and isinstance(node.func, ir.Name)
+                    and node.func.id == "exit")
+
+        def calls_in(node):
+            return {n.func.id for n in ir.walk(node)
+                    if isinstance(n, ir.Call)
+                    and isinstance(n.func, ir.Name)
+                    and n.func.id in self.functions}
+
+        calls_of = {name: calls_in(sig.node)
+                    for name, sig in self.functions.items()}
+
+        def closure(roots):
+            seen, stack = set(), list(roots)
+            while stack:
+                name = stack.pop()
+                if name in seen or name not in self.functions:
+                    continue
+                seen.add(name)
+                stack.extend(calls_of.get(name, ()))
+            return seen
+
+        program_roots = set()
+        for stmt in self.top_stmts:
+            program_roots |= calls_in(stmt)
+        if "main" in self.functions:
+            program_roots.add("main")
+        program_reachable = closure(program_roots)
+        test_roots = set()
+        for node in self.test_nodes.values():
+            test_roots |= calls_in(node)
+        test_only = closure(test_roots) - program_reachable
+
+        fix_en = ("remove the exit() from the test; assert the "
+                  "condition instead, or move the exit() into "
+                  "program code that main/top-level also calls")
+        fix_ar = ("شيل exit() من الاختبار؛ استعمل assert على "
+                  "الشرط بدلها، أو انقل exit() لكود برنامج "
+                  "بيستدعيه main أو الكود الأعلى كمان")
+        for i, (tname, _line) in enumerate(self.test_names):
+            node = self.test_nodes[f"__onyx_test_{i}"]
+            for sub in ir.walk(node):
+                if isinstance(sub, ir.Return):
+                    raise err(
+                        sub,
+                        f'return is not allowed inside embedded '
+                        f'test "{tname}": returning early would '
+                        f'silently skip the asserts after it; a '
+                        f'test ends by falling off its end / '
+                        f'return ممنوعة جوّه الاختبار المدمج '
+                        f'"{tname}": الرجوع المبكر هيتخطى '
+                        f'الـasserts اللي بعده بصمت؛ الاختبار '
+                        f'بينتهي بوصوله لآخره',
+                        fix_en="remove the return; guard the "
+                               "remaining asserts with if instead",
+                        fix_ar="شيل return؛ واحرس باقي الـasserts "
+                               "بـif بدلها")
+                if is_exit_call(sub):
+                    raise err(
+                        sub,
+                        f'exit() is not allowed inside embedded '
+                        f'test "{tname}": exiting the test runner '
+                        f'early would skip the remaining '
+                        f'mandatory tests silently, so no test '
+                        f'may end the process / exit() ممنوعة '
+                        f'جوّه الاختبار المدمج "{tname}": الخروج '
+                        f'المبكر من مشغّل الاختبارات هيتخطى باقي '
+                        f'الاختبارات الإجبارية بصمت، فمفيش اختبار '
+                        f'ينهي العملية',
+                        fix_en=fix_en, fix_ar=fix_ar)
+        for name, sig in self.functions.items():
+            if name not in test_only:
+                continue
+            for sub in ir.walk(sig.node):
+                if is_exit_call(sub):
+                    display = name.replace("__", ".")
+                    raise err(
+                        sub,
+                        f'exit() in function "{display}" is not '
+                        f'allowed here: "{display}" is only '
+                        f'called from embedded tests, so this '
+                        f'exit() would end the test runner early '
+                        f'and skip the remaining mandatory tests '
+                        f'silently / exit() في الدالة '
+                        f'"{display}" ممنوعة هنا: الدالة دي '
+                        f'بتتستدعى من الاختبارات المدمجة بس، '
+                        f'فالخروج ده هينهي مشغّل الاختبارات بدري '
+                        f'ويتخطى باقي الاختبارات الإجبارية بصمت',
+                        fix_en=fix_en, fix_ar=fix_ar)
 
     def _check_param_function_names(self):
         for sig in self.functions.values():
@@ -2072,7 +2198,7 @@ class Compiler:
         return signs
 
     # -- code generation ------------------------------------------------------
-    def generate(self, include_tests=False):
+    def generate(self, include_tests=False, test_token=None):
         self._result_genuine = set()
         self._result_pass_edges = {}
         self._result_param_nodes = {}
@@ -2091,12 +2217,30 @@ class Compiler:
         if include_tests:
             for i, (name, _line) in enumerate(self.test_names):
                 parts.append(self._gen_test(i, name))
+            # Completion markers (layer 2 of the exit-in-test
+            # fix): after each test returns, the runner prints a
+            # marker carrying a per-run random token that only
+            # run_embedded_tests knows.  The parent counts the
+            # markers and fails the build unless every declared
+            # test completed, whatever ended the runner early
+            # (exit() with any code through shared program code,
+            # a crash, a signal).  Test code cannot forge a
+            # marker: the token exists only in this generated
+            # main, never in test code or the environment.
+            token = test_token or secrets.token_hex(16)
             body = []
             for i, (name, _line) in enumerate(self.test_names):
                 body.append(f'    println!("test {{}} ...", {rust_str_literal(name)});')
                 body.append(f"    __onyx_test_{i}();")
-            body.append(f'    println!("all {{}} embedded test(s) passed", '
-                        f'{len(self.test_names)});')
+                body.append(
+                    f'    println!("__ONYX_TEST_DONE__ {token} {i}");')
+                body.append(
+                    "    { use std::io::Write; "
+                    "let _ = std::io::stdout().flush(); }")
+            # No "all passed" line here: that verdict belongs to
+            # the parent after it has counted every marker and
+            # checked the source is unchanged, never to the
+            # runner (test code could print the same words).
             parts.append("fn main() {\n" + "\n".join(body) + "\n}")
         elif "main" in self.functions:
             sig = self.functions["main"]
@@ -7692,12 +7836,38 @@ def rustc_build(rust_source, output_path, overflow_checks=True):
                             "inspect with emit-rust):\n" + proc.stderr.strip())
 
 
-def run_embedded_tests(compiler, source, quiet=False):
-    """Mandatory: returns True on pass. Prints test output either way."""
+# Total wall-clock budget for one embedded-test run.  A hanging
+# test (infinite loop, waiting on input) must fail the build
+# explicitly instead of hanging it forever; stdin is /dev/null
+# for the same reason.  Generous for unit tests on a slow CI
+# machine; the limit is declared in SPEC.md.
+TEST_RUNNER_TIMEOUT_SECONDS = 120
+
+
+def run_embedded_tests(compiler, source, quiet=False, source_path=None,
+                       timeout=None):
+    """Mandatory: returns True on pass. Prints test output either way.
+
+    The runner prints a completion marker (per-run random token)
+    after each test returns; this parent counts them and passes
+    only when every declared test completed AND the runner
+    exited 0.  Any early end -- exit() with any code reached
+    through shared program code, a crash, a signal, a hang --
+    leaves markers missing and fails the build explicitly: no
+    successful build with tests that did not all run.  Tests run
+    in an empty temporary working directory (relative file
+    writes land there and are discarded), and the source file
+    plus every imported module are re-checked afterwards, so a
+    test that rewrites its own source fails the build instead
+    of leaving an artifact that no longer matches the disk.
+    """
     if not compiler.test_names:
         print("warning: no embedded tests in this file "
               '(add  test "name":  blocks; see SPEC.md)', file=sys.stderr)
         return True
+    declared = len(compiler.test_names)
+    token = secrets.token_hex(16)
+    marker_prefix = f"__ONYX_TEST_DONE__ {token} "
     # Reuse this build's compiler: re-compiling the source would
     # re-run contract verification (and its total time budget)
     # a second time for the same build.  Tests always run safe,
@@ -7705,22 +7875,110 @@ def run_embedded_tests(compiler, source, quiet=False):
     saved = compiler.overflow_checks
     compiler.overflow_checks = True
     try:
-        rust = compiler.generate(include_tests=True)
+        rust = compiler.generate(include_tests=True, test_token=token)
     finally:
         compiler.overflow_checks = saved
     _assert_no_unsafe(rust)
-    with tempfile.TemporaryDirectory(prefix="onyx-tests-") as tmp:
+    limit = TEST_RUNNER_TIMEOUT_SECONDS if timeout is None else timeout
+    timed_out = False
+    returncode = None
+    with tempfile.TemporaryDirectory(prefix="onyx-tests-") as tmp, \
+            tempfile.TemporaryDirectory(prefix="onyx-test-work-") as work:
         exe = os.path.join(tmp, "onyx-tests.exe" if sys.platform == "win32" else "onyx-tests")
         rustc_build(rust, exe, overflow_checks=True)  # tests always run safe
-        proc = subprocess.run([exe], capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if not quiet or proc.returncode != 0:
-            sys.stdout.write(proc.stdout)
-            sys.stdout.flush()
-        sys.stderr.write(proc.stderr)
-        if proc.returncode != 0:
-            print("error: embedded tests FAILED — build aborted, "
-                  "no binary produced", file=sys.stderr)
-            return False
+        try:
+            proc = subprocess.run(
+                [exe], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", cwd=work,
+                stdin=subprocess.DEVNULL, timeout=limit)
+            stdout, stderr, returncode = proc.stdout, proc.stderr, \
+                proc.returncode
+        except subprocess.TimeoutExpired as e:
+            timed_out = True
+            stdout = e.stdout or ""
+            stderr = e.stderr or ""
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode("utf-8", errors="replace")
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+    completed = []
+    visible = []
+    for line in stdout.splitlines(keepends=True):
+        # Substring, not whole-line: a test that printed a
+        # partial line (no newline) must not merge with and
+        # hide the marker.  The token is the secret, not the
+        # line shape.
+        idx = line.find(marker_prefix)
+        rest = line[idx + len(marker_prefix):].strip() \
+            if idx >= 0 else ""
+        if idx >= 0 and rest.isdigit():
+            completed.append(int(rest))
+            if line[:idx].strip():
+                visible.append(line[:idx])
+        else:
+            visible.append(line)
+    passed = (not timed_out and returncode == 0
+              and completed == list(range(declared)))
+    if not quiet or not passed:
+        sys.stdout.write("".join(visible))
+        sys.stdout.flush()
+    sys.stderr.write(stderr)
+    if not passed:
+        done = len([i for i in completed if 0 <= i < declared])
+        missing = [compiler.test_names[i][0]
+                   for i in range(declared) if i not in completed]
+        if timed_out:
+            reason = (f"the test runner timed out after {limit} "
+                      f"seconds (a test is hanging)")
+        elif returncode is not None and returncode < 0:
+            reason = (f"the test runner was killed by signal "
+                      f"{-returncode}")
+        elif returncode != 0:
+            reason = f"the test runner exited with code {returncode}"
+        else:
+            reason = ("the test runner exited 0 before every test "
+                      "completed (an exit() through shared program "
+                      "code ends the runner early)")
+        detail = (f"only {done} of {declared} declared test(s) "
+                  f"completed")
+        if missing:
+            detail += (f'; first test that did not complete: '
+                       f'"{missing[0]}"')
+        print(f"error: embedded tests FAILED — {reason}; {detail}. "
+              f"Build aborted, no binary produced; every declared "
+              f"test must run and pass", file=sys.stderr)
+        return False
+    # Source integrity: the artifact is written after the tests
+    # from the already-generated code, so a test overwriting the
+    # output path cannot corrupt it -- but a test (or an editor)
+    # rewriting the source or an imported module during the run
+    # would leave an artifact that no longer matches the source
+    # on disk.  Fail explicitly instead.
+    changed = []
+    if source_path is not None:
+        try:
+            if read_source(source_path) != source:
+                changed.append(source_path)
+        except OSError:
+            changed.append(source_path)
+    for path, digest in compiler._module_files.items():
+        try:
+            current = hashlib.sha256(
+                read_source(path).encode("utf-8")).hexdigest()
+        except OSError:
+            current = None
+        if current != digest:
+            changed.append(path)
+    if changed:
+        print("error: embedded tests FAILED — the source changed "
+              "while the tests were running ("
+              + ", ".join(changed)
+              + "); build aborted, no binary produced. Tests must "
+              "not rewrite their own source; build again from the "
+              "source now on disk", file=sys.stderr)
+        return False
+    if not quiet:
+        print(f"all {declared} embedded test(s) passed")
     return True
 
 
@@ -7814,7 +8072,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         # Generate the UI before the report (and before writing):
         # a JS-generation rejection is a failed build, no report.
         html = generate_ui_html(compiler)
-        if not run_embedded_tests(compiler, source, quiet=quiet):
+        if not run_embedded_tests(compiler, source, quiet=quiet,
+                                   source_path=path):
             return 1
         out_dir = os.path.dirname(os.path.abspath(output))
         fd, tmp_out = tempfile.mkstemp(prefix=".onx-ui-", dir=out_dir)
@@ -7840,7 +8099,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         print("error: output path is the source file itself; use -o",
               file=sys.stderr)
         return 1
-    if not run_embedded_tests(compiler, source, quiet=quiet):
+    if not run_embedded_tests(compiler, source, quiet=quiet,
+                                   source_path=path):
         return 1
     out_dir = os.path.dirname(os.path.abspath(output))
     fd, tmp_out = tempfile.mkstemp(prefix=".onx-out-", dir=out_dir)
@@ -7889,7 +8149,8 @@ def cmd_test(path):
     if not compiler.test_names:
         print("error: no embedded tests in this file", file=sys.stderr)
         return 1
-    if not run_embedded_tests(compiler, source):
+    if not run_embedded_tests(compiler, source,
+                              source_path=path):
         return 1
     _print_contract_report(compiler)
     return 0
@@ -7902,7 +8163,8 @@ def cmd_emit_ui(path):
     if compiler.ui is None:
         print("error: no ui block in this file", file=sys.stderr)
         return 1
-    if compiler.test_names and not run_embedded_tests(compiler, source):
+    if compiler.test_names and not run_embedded_tests(
+            compiler, source, source_path=path):
         return 1
     sys.stdout.write(generate_ui_html(compiler))
     return 0

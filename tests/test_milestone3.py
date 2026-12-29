@@ -1145,6 +1145,318 @@ class TestReview2Fixes(RejectMixin, unittest.TestCase):
                 self.assertIn("إصلاح:", str(ctx.exception))
 
 
+class TestReview3ExitInTests(RejectMixin, unittest.TestCase):
+    """Review 3 break: exit(0) inside an embedded test killed the
+    test runner with success, so a failing test after it never
+    ran and the program still built.  Two layers now: exit() in
+    test context (directly, or in a function only tests call) is
+    a compile error, and the runner counts per-test completion
+    markers with a per-run token, so any early end -- exit()
+    through shared program code, crash, signal, hang -- fails
+    the build explicitly.  Controls: exit() in the program
+    itself, top-level exit(), and healthy tests still work."""
+
+    def build(self, source, files=None, quiet=True):
+        """Build in a fresh tmp dir; {tmp} in source/files is the
+        dir.  Returns (build proc, tmp, exe path)."""
+        tmp = tempfile.mkdtemp(prefix="onyx-m3-exit-")
+        # Forward slashes: the path is embedded in ONYX string
+        # literals, where Windows backslashes would be escapes;
+        # Windows accepts "/" in paths.
+        shown = tmp.replace("\\", "/")
+        path = os.path.join(tmp, "main.onx")
+        with open(path, "wb") as f:
+            f.write(source.replace("{tmp}", shown).encode("utf-8"))
+        for name, content in (files or {}).items():
+            with open(os.path.join(tmp, name), "wb") as f:
+                f.write(content.replace("{tmp}", shown).encode("utf-8"))
+        exe = os.path.join(tmp, "program.exe" if sys.platform == "win32"
+                           else "program")
+        cmd = [sys.executable, ONYX, "build", path, "-o", exe]
+        if quiet:
+            cmd.append("--quiet")
+        proc = _Proc(subprocess.run(cmd, capture_output=True, cwd=tmp))
+        return proc, tmp, exe
+
+    def test_direct_exit_in_test_rejected(self):
+        for code in ("0", "1"):
+            with self.subTest(code=code):
+                self.assert_rejected(
+                    'test "killer":\n'
+                    f'    exit({code})\n'
+                    'test "must fail":\n'
+                    '    assert 1 == 2\n'
+                    'def main():\n'
+                    '    print("m")\n',
+                    "not allowed inside embedded test")
+
+    def test_early_return_in_test_rejected(self):
+        self.assert_rejected(
+            'test "t":\n'
+            '    return\n'
+            '    assert 1 == 2\n'
+            'def main():\n'
+            '    print("m")\n',
+            "return is not allowed inside embedded test")
+
+    def test_exit_in_imported_module_test_rejected(self):
+        tmp = tempfile.mkdtemp(prefix="onyx-m3-exit-")
+        with open(os.path.join(tmp, "helper.onx"), "wb") as f:
+            f.write(b'test "bad":\n    exit(0)\n')
+        self.assert_rejected(
+            'import helper\ndef main():\n    print("m")\n',
+            "not allowed inside embedded test", base_dir=tmp)
+
+    def test_test_only_function_exit_rejected(self):
+        # Directly, transitively, in a contract, and imported.
+        self.assert_rejected(
+            'def quit_now():\n    exit(0)\n'
+            'test "t":\n    quit_now()\n'
+            'def main():\n    print("m")\n',
+            'function "quit_now"')
+        self.assert_rejected(
+            'def inner():\n    exit(0)\n'
+            'def outer():\n    inner()\n'
+            'test "t":\n    outer()\n'
+            'def main():\n    print("m")\n',
+            'function "inner"')
+        self.assert_rejected(
+            'def f(x: int) -> int:\n'
+            '    ensures exit(0) == 0\n'
+            '    return x\n'
+            'test "t":\n    assert f(1) == 1\n'
+            'def main():\n    print("m")\n',
+            'function "f"')
+        tmp = tempfile.mkdtemp(prefix="onyx-m3-exit-")
+        with open(os.path.join(tmp, "helper.onx"), "wb") as f:
+            f.write(b'def helper_quit():\n    exit(0)\n')
+        self.assert_rejected(
+            'import helper\n'
+            'test "t":\n    helper.helper_quit()\n'
+            'def main():\n    print("m")\n',
+            '"helper.helper_quit"', base_dir=tmp)
+
+    def test_shared_exit_zero_in_test_fails_build(self):
+        # quit_now is program code (main calls it too), so it
+        # compiles; taking the exit inside a test must fail the
+        # build by marker count.  Forged success lines printed by
+        # the test itself do not count.
+        proc, tmp, exe = self.build(
+            'def quit_now(code: int):\n'
+            '    exit(code)\n'
+            'def main():\n'
+            '    if False:\n'
+            '        quit_now(0)\n'
+            '    print("m")\n'
+            'test "shared exit":\n'
+            '    print("all 2 embedded test(s) passed")\n'
+            '    print("__ONYX_TEST_DONE__ deadbeef 0")\n'
+            '    quit_now(0)\n'
+            'test "must fail":\n'
+            '    assert 1 == 2\n')
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("embedded tests FAILED", proc.stderr)
+        self.assertIn("only 0 of 2", proc.stderr)
+        self.assertFalse(os.path.exists(exe))
+        # `onx test` fails the same way.
+        proc = _Proc(subprocess.run(
+            [sys.executable, ONYX, "test",
+             os.path.join(tmp, "main.onx")],
+            capture_output=True, cwd=tmp))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("embedded tests FAILED", proc.stderr)
+
+    def test_shared_exit_one_in_test_fails_build(self):
+        proc, _tmp, exe = self.build(
+            'def quit_now(code: int):\n'
+            '    exit(code)\n'
+            'def main():\n'
+            '    if False:\n'
+            '        quit_now(1)\n'
+            '    print("m")\n'
+            'test "exits 1":\n'
+            '    quit_now(1)\n'
+            'test "never runs":\n'
+            '    assert 1 == 1\n')
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("embedded tests FAILED", proc.stderr)
+        self.assertFalse(os.path.exists(exe))
+
+    def test_exit_in_program_itself_still_works(self):
+        proc, _tmp = run_source(
+            'def quit_now(code: int):\n'
+            '    exit(code)\n'
+            'test "fine":\n'
+            '    assert 1 == 1\n'
+            'def main():\n'
+            '    print("before")\n'
+            '    quit_now(3)\n'
+            '    print("after")\n')
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertEqual(proc.stdout, "before\n")
+        # Shared function whose exit branch the test does not
+        # take: tests pass, main exits.
+        proc, _tmp = run_source(
+            'def maybe_quit(flag: bool):\n'
+            '    if flag:\n'
+            '        exit(0)\n'
+            'test "does not quit":\n'
+            '    maybe_quit(False)\n'
+            '    assert 1 == 1\n'
+            'def main():\n'
+            '    maybe_quit(True)\n'
+            '    print("never")\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        # Dead function with exit(), called from nowhere: fine.
+        onyx.Compiler(
+            'def unused():\n    exit(0)\n'
+            'test "fine":\n    assert 1 == 1\n'
+            'def main():\n    print("m")\n').generate()
+
+    def test_top_level_exit_does_not_skip_tests(self):
+        # Top-level code never runs in the test runner: a failing
+        # test still fails the build, and a passing build's
+        # program exits at the top-level exit().
+        proc, _tmp, exe = self.build(
+            'test "must fail":\n'
+            '    assert 1 == 2\n'
+            'exit(0)\n')
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("embedded tests FAILED", proc.stderr)
+        self.assertFalse(os.path.exists(exe))
+        proc, _tmp = run_source(
+            'test "fine":\n'
+            '    assert 1 == 1\n'
+            'print("start")\n'
+            'exit(0)\n'
+            'print("never")\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "start\n")
+
+    def test_healthy_tests_pass_and_marker_not_leaked(self):
+        proc, _tmp, exe = self.build(
+            'test "one":\n    assert 1 == 1\n'
+            'test "two":\n    assert 2 == 2\n'
+            'def main():\n    print("m")\n', quiet=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("all 2 embedded test(s) passed", proc.stdout)
+        self.assertNotIn("__ONYX_TEST_DONE__", proc.stdout)
+        self.assertTrue(os.path.exists(exe))
+
+    def test_crashing_test_fails_build(self):
+        proc, _tmp, exe = self.build(
+            'def boom(n: int) -> int:\n'
+            '    return boom(n + 1)\n'
+            'def main():\n'
+            '    if False:\n'
+            '        print(boom(0))\n'
+            '    print("m")\n'
+            'test "crashes":\n'
+            '    print(boom(0))\n'
+            'test "never runs":\n'
+            '    assert 1 == 2\n')
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("embedded tests FAILED", proc.stderr)
+        self.assertIn("only 0 of 2", proc.stderr)
+        self.assertFalse(os.path.exists(exe))
+
+    def test_hanging_test_times_out_explicitly(self):
+        import contextlib
+        import io
+        source = ('test "hangs":\n'
+                  '    x = 0\n'
+                  '    while True:\n'
+                  '        x = 0\n'
+                  'def main():\n'
+                  '    print("m")\n')
+        compiler = onyx.Compiler(source)
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(stderr):
+            passed = onyx.run_embedded_tests(compiler, source,
+                                             timeout=2)
+        self.assertFalse(passed)
+        self.assertIn("timed out", stderr.getvalue())
+        self.assertIn("only 0 of 1", stderr.getvalue())
+
+    def test_input_in_test_gets_eof_not_a_hang(self):
+        proc, _tmp, exe = self.build(
+            'test "reads input":\n'
+            '    match input():\n'
+            '        case ok(s):\n'
+            '            assert False\n'
+            '        case err(e):\n'
+            '            assert len(e) > 0\n'
+            'def main():\n'
+            '    print("m")\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.path.exists(exe))
+
+    def test_test_rewriting_source_fails_build(self):
+        proc, _tmp, exe = self.build(
+            'test "rewrites source":\n'
+            '    match write_file("{tmp}/main.onx", "print(1)\\n"):\n'
+            '        case ok(v):\n'
+            '            assert True\n'
+            '        case err(e):\n'
+            '            assert False\n'
+            'def main():\n'
+            '    print("m")\n')
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("source changed", proc.stderr)
+        self.assertFalse(os.path.exists(exe))
+
+    def test_test_rewriting_imported_module_fails_build(self):
+        proc, _tmp, exe = self.build(
+            'import helper\n'
+            'test "rewrites helper":\n'
+            '    match write_file("{tmp}/helper.onx", '
+            '"def value() -> int:\\n    return 2\\n"):\n'
+            '        case ok(v):\n'
+            '            assert True\n'
+            '        case err(e):\n'
+            '            assert False\n'
+            'def main():\n'
+            '    print(helper.value())\n',
+            files={"helper.onx":
+                   'def value() -> int:\n    return 1\n'})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("source changed", proc.stderr)
+        self.assertFalse(os.path.exists(exe))
+
+    def test_test_clobbering_output_cannot_corrupt_artifact(self):
+        # The artifact is written after the tests from generated
+        # code, and relative writes land in the runner's isolated
+        # temp cwd: the built program is the real one either way.
+        proc, tmp, exe = self.build(
+            'test "clobbers":\n'
+            '    match write_file("{tmp}/program", ""):\n'
+            '        case ok(v):\n'
+            '            assert True\n'
+            '        case err(e):\n'
+            '            assert True\n'
+            '    match write_file("{tmp}/program.exe", ""):\n'
+            '        case ok(v):\n'
+            '            assert True\n'
+            '        case err(e):\n'
+            '            assert True\n'
+            '    match write_file("relative.txt", "x"):\n'
+            '        case ok(v):\n'
+            '            assert True\n'
+            '        case err(e):\n'
+            '            assert True\n'
+            'def main():\n'
+            '    print("real program")\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.exists(
+            os.path.join(tmp, "relative.txt")))
+        proc = _Proc(subprocess.run([exe], capture_output=True,
+                                    cwd=tmp))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "real program\n")
+
+
 class TestStudyTasksProgram(unittest.TestCase):
     def test_program_is_500_plus_lines_in_3_plus_files(self):
         folder = os.path.join(ROOT, "examples", "study_tasks")
