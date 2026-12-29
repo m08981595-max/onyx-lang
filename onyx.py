@@ -44,7 +44,8 @@ RESERVED_NAMES = BUILTINS | {"result", "requires", "ensures", "test",
     "Symbol", "Promise", "JSON", "Reflect", "Proxy", "alert",
     "Some", "Ok", "Err", "None", "Option", "Result", "Vec", "String_",
     "location", "top", "self", "parent", "frames", "opener", "closed",
-    "history", "navigator", "screen", "innerWidth", "innerHeight"}
+    "history", "navigator", "screen", "innerWidth", "innerHeight",
+    "length"}
 
 
 def _is_reserved(name):
@@ -632,6 +633,14 @@ class Compiler:
         if isinstance(node, ast.Subscript):
             t = self.infer(node.value, env)
             return t[5:] if t.startswith("list_") else "unknown"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in ("upper", "lower", "strip"):
+                return "str"
+            if node.func.attr == "copy":
+                return self.infer(node.func.value, env)
+            if node.func.attr == "append":
+                return "void"
+            return "unknown"
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             name = node.func.id
             if name in self.functions:
