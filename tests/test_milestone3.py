@@ -22,25 +22,48 @@ import onyx  # noqa: E402
 ONYX = os.path.join(ROOT, "onyx.py")
 
 
+class _Proc:
+    """Completed process with stdout/stderr decoded exactly.
+
+    Text-mode capture would translate newlines on Windows and
+    hide real line-ending differences; bytes are decoded as
+    UTF-8 with no translation, on every platform alike.
+    """
+
+    def __init__(self, proc):
+        self.returncode = proc.returncode
+        self.stdout = proc.stdout.decode("utf-8")
+        self.stderr = proc.stderr.decode("utf-8")
+
+
 def run_source(source, args=(), stdin="", files=None):
-    """Build+run a one-file program in a temp dir; return proc."""
+    """Build+run a one-file program in a temp dir; return proc.
+
+    Source and fixture files are written as exact UTF-8 bytes,
+    never text mode: on Windows, text mode translates "\n" to
+    "\r\n" while writing, so a fixture written as "a\r\nb\r\n"
+    landed on disk as "a\r\r\nb\r\r\n" and the CRLF test saw
+    '5\n6\n' instead of '3\n4\n' (Windows CI run 52525032723).
+    The language semantics were right; the harness was not.
+    Exact bytes make the fixture identical on Windows/Linux.
+    """
     tmp = tempfile.mkdtemp(prefix="onyx-m3-")
     path = os.path.join(tmp, "main.onx")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(source)
+    with open(path, "wb") as f:
+        f.write(source.encode("utf-8"))
     for name, content in (files or {}).items():
-        with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
-            f.write(content)
+        with open(os.path.join(tmp, name), "wb") as f:
+            f.write(content.encode("utf-8"))
     exe = os.path.join(tmp, "program.exe" if sys.platform == "win32"
                        else "program")
-    build = subprocess.run(
+    build = _Proc(subprocess.run(
         [sys.executable, ONYX, "build", path, "-o", exe, "--quiet"],
-        capture_output=True, text=True, encoding="utf-8", cwd=tmp)
+        capture_output=True, cwd=tmp))
     if build.returncode != 0:
         return build, tmp
-    proc = subprocess.run([exe] + list(args), input=stdin,
-                          capture_output=True, text=True,
-                          encoding="utf-8", cwd=tmp)
+    proc = _Proc(subprocess.run(
+        [exe] + list(args), input=stdin.encode("utf-8"),
+        capture_output=True, cwd=tmp))
     return proc, tmp
 
 
@@ -318,6 +341,12 @@ class TestFilesInputArgs(unittest.TestCase):
         self.assertEqual(proc.stdout, "eof handled\n", proc.stderr)
 
     def test_crlf_read_normalized_write_exact(self):
+        # One semantics on Windows and Linux: read_file normalizes
+        # CRLF and CR to \n; write_file writes exactly the bytes
+        # given.  Fixtures are exact bytes (see run_source): the
+        # Windows CI failure '5\n6\n' != '3\n4\n' (run
+        # 52525032723) was the harness writing "a\r\nb\r\n" in
+        # text mode, which became "a\r\r\nb\r\r\n" on disk.
         proc, tmp = run_source(
             'match read_file("crlf.txt"):\n'
             '    case ok(text):\n'
@@ -325,11 +354,495 @@ class TestFilesInputArgs(unittest.TestCase):
             '        match write_file("copy.txt", text):\n'
             '            case ok(n):\n                print(n)\n'
             '            case err(e):\n                print(e)\n'
+            '    case err(e):\n        print(e)\n'
+            'match read_file("cr.txt"):\n'
+            '    case ok(text):\n'
+            '        print(len(text.split("\\n")))\n'
             '    case err(e):\n        print(e)\n',
-            files={"crlf.txt": "a\r\nb\r\n"})
-        self.assertEqual(proc.stdout, "3\n4\n", proc.stderr)
+            files={"crlf.txt": "a\r\nb\r\n",
+                   "cr.txt": "a\rb\r"})
+        self.assertEqual(proc.stdout, "3\n4\n3\n", proc.stderr)
+        with open(os.path.join(tmp, "crlf.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"a\r\nb\r\n")
         with open(os.path.join(tmp, "copy.txt"), "rb") as f:
             self.assertEqual(f.read(), b"a\nb\n")
+
+
+class TestResultPathAnalysis(RejectMixin, unittest.TestCase):
+    """Decision 5 path analysis: handling in one branch only is
+    ignoring on the other paths (independent review, milestone 3).
+    """
+
+    H = 'def f() -> result[int]:\n    return ok(1)\n'
+    M = ('match r:\n    case ok(v):\n        print(v)\n'
+         '    case err(e):\n        print(e)\n')
+
+    def indent(self, text, pad="    "):
+        return "".join(pad + line + "\n"
+                       for line in text.rstrip("\n").split("\n"))
+
+    def test_handling_in_one_branch_only_rejected(self):
+        m = self.indent(self.M)
+        cases = [
+            # if False / if without else / elif only
+            self.H + 'r = f()\nif False:\n' + m + 'print(1)\n',
+            self.H + 'r = f()\nif True:\n    print(1)\nelif True:\n'
+            + m,
+            # while False / for (may run zero times)
+            self.H + 'r = f()\nwhile False:\n' + m + 'print(1)\n',
+            self.H + 'r = f()\nn = 2\nfor i in range(n):\n' + m,
+            # one match case handles, the other does not
+            self.H + 'r = f()\ns = 1\nmatch s:\n    case 1:\n'
+            + self.indent(self.M, "        ")
+            + '    case _:\n        print(0)\n',
+            # early return / exit / break / continue ignore it
+            self.H + 'def g() -> int:\n    r = f()\n'
+            '    if True:\n        return 0\n'
+            + self.indent(self.M)
+            + '    return 1\nprint(g())\n',
+            self.H + 'r = f()\nexit(0)\n',
+            self.H + 'for i in range(2):\n    r = f()\n'
+            '    if i == 0:\n        break\n'
+            + self.indent(self.M),
+            self.H + 'for i in range(2):\n    r = f()\n'
+            '    continue\n',
+            # overwritten after a mere read/copy (sub-read)
+            self.H + 'r = f()\ns = r.copy()\n'
+            'match s:\n    case ok(v):\n        print(v)\n'
+            '    case err(e):\n        print(e)\n'
+            'r = f()\n' + self.M,
+            # handled only in a conditional-expression branch or
+            # after a short-circuit
+            self.H + 'def h(r: result[int]) -> int:\n'
+            '    match r:\n        case ok(v):\n'
+            '            return v\n        case err(e):\n'
+            '            return 0\n'
+            'r = f()\nc = True\nx = h(r) if c else 0\nprint(x)\n',
+            self.H + 'def h(r: result[int]) -> bool:\n'
+            '    match r:\n        case ok(v):\n'
+            '            return True\n        case err(e):\n'
+            '            return False\n'
+            'r = f()\nif False and h(r):\n    print(1)\n',
+            # assigned every iteration, handled only after the loop:
+            # intermediate results are overwritten unhandled
+            self.H + 'r = ok(0)\n' + self.M
+            + 'for i in range(3):\n    r = f()\n' + self.M,
+            # dead handling after return does not discharge
+            self.H + 'def g() -> int:\n    r = f()\n'
+            '    return 0\n'
+            + self.indent(self.M)
+            + '    return 1\nprint(g())\n',
+            # case _ / ok+wildcard swallow the error
+            self.H + 'r = f()\nmatch r:\n    case _:\n'
+            '        print(1)\n',
+            self.H + 'r = f()\nmatch r:\n    case ok(v):\n'
+            '        print(v)\n    case _:\n        print(1)\n',
+            # nested result binding left unhandled in the ok case
+            'def f() -> result[result[int]]:\n'
+            '    return ok(ok(1))\n'
+            'match f():\n    case ok(v):\n        print(1)\n'
+            '    case err(e):\n        print(e)\n',
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                with self.assertRaises(onyx.OnyxError):
+                    onyx.Compiler(src).generate()
+
+    def test_handling_on_every_path_accepted(self):
+        m = self.indent(self.M)
+        cases = [
+            # handled before branching
+            self.H + 'r = f()\n' + self.M
+            + 'if True:\n    print(1)\n',
+            # handled in every branch (if/else, elif/else)
+            self.H + 'r = f()\nif True:\n' + m + 'else:\n' + m,
+            self.H + 'r = f()\nx = 1\nif x == 1:\n' + m
+            + 'elif x == 2:\n' + m + 'else:\n' + m,
+            # handled in every match case
+            self.H + 'r = f()\ns = 1\nmatch s:\n    case 1:\n'
+            + self.indent(self.M, "        ")
+            + '    case _:\n'
+            + self.indent(self.M, "        "),
+            # assigned and handled inside the loop, every iteration
+            self.H + 'for i in range(3):\n    r = f()\n' + m,
+            # break path handled after the loop
+            self.H + 'r = f()\nfor i in range(2):\n'
+            '    if i == 0:\n        break\n' + self.M,
+            # nested result binding handled in the ok case
+            'def f() -> result[result[int]]:\n'
+            '    return ok(ok(1))\n'
+            'match f():\n    case ok(v):\n'
+            '        match v:\n'
+            '            case ok(x):\n                print(x)\n'
+            '            case err(e):\n                print(e)\n'
+            '    case err(e):\n        print(e)\n',
+            # constant paths that provably run the handling
+            self.H + 'r = f()\nif True:\n' + m,
+            self.H + 'r = f()\nwhile True:\n' + m
+            + '    break\n',
+            self.H + 'r = f()\nfor i in range(3):\n' + m,
+            # conditional assignment, then handled
+            self.H + 'r = f() if True else f()\n' + self.M,
+            # dict lookup assigned, then handled
+            'd = {"a": 1}\nr = d["a"]\n' + self.M,
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                onyx.Compiler(src).generate()  # must not raise
+
+    def test_handling_in_all_branches_runs(self):
+        proc, _ = run_source(
+            self.H + 'r = f()\nif False:\n'
+            + self.indent(self.M) + 'else:\n'
+            + self.indent(self.M))
+        self.assertEqual(proc.stdout, "1\n", proc.stderr)
+
+
+class TestResultParameter(RejectMixin, unittest.TestCase):
+    """A result parameter is the callee's responsibility."""
+
+    def test_ignoring_callee_rejected(self):
+        cases = [
+            # unused parameter, never called
+            'def ignore(r: result[int]) -> None:\n    print(1)\n'
+            'print(1)\n',
+            # passed a result, callee ignores it
+            'def f() -> result[int]:\n    return ok(1)\n'
+            'def ignore(r: result[int]) -> None:\n    print(1)\n'
+            'r = f()\nignore(r)\n',
+            # handled in one branch only
+            'def h(r: result[int], c: bool) -> None:\n'
+            '    if c:\n        match r:\n'
+            '            case ok(v):\n                print(v)\n'
+            '            case err(e):\n                print(e)\n'
+            'print(1)\n',
+            # merely copied, then dropped
+            'def h(r: result[int]) -> None:\n'
+            '    s = r.copy()\n    print(1)\nprint(1)\n',
+            # pass-only cycles: nobody ever matches
+            'def g(r: result[int]) -> None:\n    g(r)\nprint(1)\n',
+            'def g(r: result[int]) -> None:\n    h(r)\n'
+            'def h(r: result[int]) -> None:\n    g(r)\nprint(1)\n',
+            # genuine handling only in dead code does not break
+            # a pass-only cycle
+            'def g(r: result[int]) -> None:\n'
+            '    if False:\n        match r:\n'
+            '            case ok(v):\n                print(v)\n'
+            '            case err(e):\n                print(e)\n'
+            '    else:\n        h(r)\n'
+            'def h(r: result[int]) -> None:\n    g(r)\nprint(1)\n',
+            # main returning a result: nobody handles it
+            'def main() -> result[int]:\n    return err("boom")\n',
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                with self.assertRaises(onyx.OnyxError):
+                    onyx.Compiler(src).generate()
+
+    def test_handling_callee_accepted(self):
+        cases = [
+            # match it
+            'def h(r: result[int]) -> None:\n'
+            '    match r:\n        case ok(v):\n'
+            '            print(v)\n        case err(e):\n'
+            '            print(e)\nprint(1)\n',
+            # return it (transfer to caller, no .copy() needed)
+            'def ident(r: result[int]) -> result[int]:\n'
+            '    return r\nprint(1)\n',
+            # pass it to a handler
+            'def h(r: result[int]) -> None:\n'
+            '    match r:\n        case ok(v):\n'
+            '            print(v)\n        case err(e):\n'
+            '            print(e)\n'
+            'def g(r: result[int]) -> None:\n    h(r)\nprint(1)\n',
+            # recursive handler with a genuine base case
+            'def g(r: result[int], n: int) -> None:\n'
+            '    if n == 0:\n        match r:\n'
+            '            case ok(v):\n                print(v)\n'
+            '            case err(e):\n                print(e)\n'
+            '    else:\n        g(r, n - 1)\nprint(1)\n',
+            # handled in every branch
+            'def h(r: result[int], c: bool) -> int:\n'
+            '    if c:\n        match r:\n'
+            '            case ok(v):\n                return v\n'
+            '            case err(e):\n                return 0\n'
+            '    else:\n        return 0\nprint(1)\n',
+        ]
+        # The last case returns 0 on the else path without
+        # handling r: it must be rejected, so check it separately.
+        for src in cases[:-1]:
+            with self.subTest(src=src):
+                onyx.Compiler(src).generate()
+        with self.assertRaises(onyx.OnyxError):
+            onyx.Compiler(cases[-1]).generate()
+
+    def test_pass_to_handler_runs(self):
+        proc, _ = run_source(
+            'def f() -> result[int]:\n    return err("boom")\n'
+            'def h(r: result[int]) -> None:\n'
+            '    match r:\n        case ok(v):\n'
+            '            print(v)\n        case err(e):\n'
+            '            print("handled", e)\n'
+            'r = f()\nh(r)\n')
+        self.assertEqual(proc.stdout, "handled boom\n", proc.stderr)
+
+
+class TestResultContainers(RejectMixin, unittest.TestCase):
+    """No result inside a container in this stage (explicit
+    rejection with the alternative, never a dropped obligation).
+    """
+
+    H = 'def f() -> result[int]:\n    return ok(1)\n'
+
+    def test_result_in_container_rejected(self):
+        cases = [
+            self.H + 'r = f()\nxs = [r]\nprint(len(xs))\n',
+            self.H + 'xs = [f()]\nprint(len(xs))\n',
+            self.H + 'r = f()\nxs = [r.copy()]\nprint(len(xs))\n',
+            'xs: list[result[int]] = []\nprint(len(xs))\n',
+            'def g(xs: list[list[result[int]]]) -> int:\n'
+            '    return len(xs)\nprint(1)\n',
+            'def g() -> list[result[int]]:\n'
+            '    return [ok(1)]\nprint(1)\n',
+            self.H + 'r = f()\nd = {"a": r}\nprint(len(d))\n',
+            self.H + 'd = {"a": f()}\nprint(len(d))\n',
+            'd: dict[str, result[int]] = {}\nprint(len(d))\n',
+            'struct Box:\n    r: result[int]\nprint(1)\n',
+            'struct Box:\n    rs: list[result[int]]\nprint(1)\n',
+            # append / insert / index / dict-key / field stores
+            self.H + 'xs = [1]\nxs.append(f())\nprint(len(xs))\n',
+            self.H + 'xs = [1]\nxs.insert(0, f())\n'
+            'print(len(xs))\n',
+            self.H + 'xs = [1]\nxs[0] = f()\nprint(xs[0])\n',
+            self.H + 'd = {"a": 1}\nd["b"] = f()\nprint(len(d))\n',
+            'struct Box:\n    n: int\n'
+            + self.H + 'b = Box(n=f())\nprint(b.n)\n',
+            'struct Box:\n    n: int\n'
+            + self.H + 'b = Box(n=1)\nb.n = f()\nprint(b.n)\n',
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                with self.assertRaises(onyx.OnyxError) as ctx:
+                    onyx.Compiler(src).generate()
+                self.assertIn("match", str(ctx.exception))
+
+    def test_match_first_then_store_runs(self):
+        proc, _ = run_source(
+            self.H + 'xs: list[int] = []\nmatch f():\n'
+            '    case ok(v):\n        xs.append(v)\n'
+            '    case err(e):\n        print(e)\n'
+            'print(xs[0])\n')
+        self.assertEqual(proc.stdout, "1\n", proc.stderr)
+
+
+class TestMatchExhaustiveness(RejectMixin, unittest.TestCase):
+    SRC = ('enum Status:\n    todo\n    doing\n    done\n')
+
+    def test_unqualified_and_dead_cases_rejected(self):
+        cases = [
+            # case todo: binds every variant, disguised as a case
+            (self.SRC + 's = Status.done\nmatch s:\n'
+             '    case todo:\n        print("todo")\n',
+             "Status.todo"),
+            (self.SRC + 's = Status.done\nmatch s:\n'
+             '    case x:\n        print(x)\n',
+             "would catch every variant"),
+            # dead case after case _
+            (self.SRC + 's = Status.done\nmatch s:\n'
+             '    case _:\n        print(1)\n'
+             '    case Status.todo:\n        print(2)\n',
+             "dead case"),
+            # dead wildcard after every variant
+            (self.SRC + 's = Status.done\nmatch s:\n'
+             '    case Status.todo:\n        print(1)\n'
+             '    case Status.doing:\n        print(2)\n'
+             '    case Status.done:\n        print(3)\n'
+             '    case _:\n        print(4)\n',
+             "dead case"),
+            # dead case after a scalar binding / wildcard
+            ('x = 3\nmatch x:\n    case y:\n        print(y)\n'
+             '    case 3:\n        print(3)\n',
+             "dead case"),
+            ('x = 3\nmatch x:\n    case _:\n        print(1)\n'
+             '    case 3:\n        print(3)\n',
+             "dead case"),
+            # wildcard inside an or-pattern
+            (self.SRC + 's = Status.done\nmatch s:\n'
+             '    case Status.todo | _:\n        print(1)\n',
+             "or-pattern"),
+            # dead wildcard after True/False
+            ('x = True\nmatch x:\n    case True:\n        print(1)\n'
+             '    case False:\n        print(0)\n'
+             '    case _:\n        print(2)\n',
+             "dead case"),
+        ]
+        for src, needle in cases:
+            with self.subTest(src=src):
+                self.assert_rejected(src, needle)
+
+    def test_explicit_cases_accepted(self):
+        cases = [
+            self.SRC + 's = Status.done\nmatch s:\n'
+            '    case Status.todo:\n        print(1)\n'
+            '    case _:\n        print(2)\n',
+            self.SRC + 's = Status.done\nmatch s:\n'
+            '    case Status.todo | Status.doing:\n'
+            '        print(1)\n    case Status.done:\n'
+            '        print(2)\n',
+            'x = 3\nmatch x:\n    case 1:\n        print(1)\n'
+            '    case y:\n        print(y)\n',
+            'x = "a"\nmatch x:\n    case "a":\n        print(1)\n'
+            '    case _:\n        print(2)\n',
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                onyx.Compiler(src).generate()
+
+
+class TestStdlibContracts(unittest.TestCase):
+    """Permanent audit: 22/22 stdlib functions carry a contract
+    and an embedded test that calls them."""
+
+    def test_every_stdlib_function_has_contract_and_test(self):
+        import re
+        total = 0
+        for module in ("nums", "text", "lists"):
+            path = os.path.join(ROOT, "stdlib", module + ".onx")
+            with open(path, encoding="utf-8") as f:
+                source = f.read()
+            test_text = source[source.index("\ntest "):]
+            defs = list(re.finditer(r"^def (\w+)\(", source,
+                                    re.MULTILINE))
+            self.assertTrue(defs, module)
+            for i, match in enumerate(defs):
+                name = match.group(1)
+                end = (defs[i + 1].start() if i + 1 < len(defs)
+                       else source.index("\ntest "))
+                body = source[match.start():end]
+                total += 1
+                with self.subTest(module=module, function=name):
+                    self.assertRegex(
+                        body, r"(?m)^\s+(requires|ensures)\b",
+                        f"{module}.{name} has no contract")
+                    self.assertIn(
+                        name + "(", test_text,
+                        f"{module}.{name} is not called by any "
+                        f"embedded test")
+        self.assertEqual(total, 22)
+
+    def test_result_contracts_are_real(self):
+        # The four functions that had no contract (plus percent)
+        # now state when they are ok, in ensures.
+        expected = {
+            "lists.onx": [
+                "ensures is_ok(result) == (len(values) > 0)",
+                "ensures is_ok(result) == (needle in values)",
+            ],
+            "text.onx": [
+                "ensures is_ok(result) == (len(needle) > 0)",
+            ],
+            "nums.onx": [
+                "ensures is_ok(result) == (total > 0)",
+            ],
+        }
+        for filename, needles in expected.items():
+            with open(os.path.join(ROOT, "stdlib", filename),
+                      encoding="utf-8") as f:
+                source = f.read()
+            for needle in needles:
+                self.assertIn(needle, source)
+
+    def test_result_predicates_are_contract_only(self):
+        with self.assertRaises(onyx.OnyxError) as ctx:
+            onyx.Compiler(
+                'def f() -> result[int]:\n    return ok(1)\n'
+                'r = f()\nprint(is_ok(r))\n').generate()
+        self.assertIn("only for contracts", str(ctx.exception))
+        # In a contract they are accepted (runtime-checked).
+        onyx.Compiler(
+            'def f(xs: list[int]) -> result[int]:\n'
+            '    ensures is_ok(result) == (len(xs) > 0)\n'
+            '    ensures ok_or(result, -1) >= -1\n'
+            '    if len(xs) == 0:\n'
+            '        return err("empty")\n'
+            '    return ok(xs[0])\nprint(1)\n').generate()
+
+
+class TestMilestone3Minors(RejectMixin, unittest.TestCase):
+    UI = ('ui App:\n    window title="x"\n    state count = 0\n'
+          '    column:\n        text "hi"\n'
+          '        button "Go" on_click=go\n'
+          '    action go:\n        count = 1\n')
+
+    def test_ui_dict_result_signature_rejected_even_unused(self):
+        for src in (
+                'def h(r: result[int]) -> int:\n    return 1\n',
+                'def h(d: dict[str, int]) -> int:\n    return 1\n',
+                'def h() -> result[int]:\n    return ok(1)\n',
+                'def h() -> dict[str, int]:\n'
+                '    return {"a": 1}\n'):
+            with self.subTest(src=src):
+                self.assert_rejected(src + self.UI,
+                                     "not supported in a file "
+                                     "with a ui block")
+
+    def test_ambiguous_helper_module_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for filename, value in (("helper.onx", 1),
+                                    ("helper.onyx", 2)):
+                with open(os.path.join(tmp, filename), "wb") as f:
+                    f.write(f"def f() -> int:\n    return {value}\n"
+                            .encode("utf-8"))
+            self.assert_rejected(
+                "import helper\nprint(helper.f())\n",
+                "ambiguous import", base_dir=tmp)
+            # One spelling alone still imports fine.
+            os.remove(os.path.join(tmp, "helper.onyx"))
+            onyx.Compiler("import helper\nprint(helper.f())\n",
+                          base_dir=tmp).generate()
+
+    def test_milestone3_errors_carry_bilingual_fix(self):
+        cases = [
+            'def f() -> result[int]:\n    return ok(1)\n'
+            'r = f()\nprint(1)\n',
+            'enum Status:\n    todo\n    done\n'
+            's = Status.done\nmatch s:\n    case todo:\n'
+            '        print(1)\n',
+            'd = {"a": 1, "a": 2}\nprint(len(d))\n',
+            'import nope_module\nprint(1)\n',
+            'struct Box:\n    r: result[int]\nprint(1)\n',
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                with self.assertRaises(onyx.OnyxError) as ctx:
+                    onyx.Compiler(src).generate()
+                self.assertIn("fix:", str(ctx.exception))
+                self.assertIn("إصلاح:", str(ctx.exception))
+
+    def test_struct_return_transfer(self):
+        # Returning a struct/result variable transfers it (no
+        # .copy() needed); assigning one still needs .copy().
+        proc, _ = run_source(
+            'struct Task:\n    title: str\n    done: bool\n'
+            'def finish(t: Task) -> Task:\n'
+            '    u = t.copy()\n    u.done = True\n    return u\n'
+            't = Task(title="x", done=False)\n'
+            'print(finish(t).done, t.done)\n')
+        self.assertEqual(proc.stdout, "True False\n", proc.stderr)
+        self.assert_rejected(
+            'struct Task:\n    title: str\n'
+            't = Task(title="x")\nu = t\nprint(u.title)\n',
+            ".copy() for an explicit copy")
+        # Returning a list/dict variable would alias in Python, so
+        # it still needs an explicit .copy() (differential gate).
+        self.assert_rejected(
+            'def f(xs: list[int]) -> list[int]:\n'
+            '    return xs\nprint(1)\n',
+            ".copy() for an explicit copy")
+        self.assert_rejected(
+            'def f(d: dict[str, int]) -> dict[str, int]:\n'
+            '    return d\nprint(1)\n',
+            ".copy() for an explicit copy")
 
 
 class TestStudyTasksProgram(unittest.TestCase):
@@ -349,16 +862,18 @@ class TestStudyTasksProgram(unittest.TestCase):
             exe = os.path.join(tmp, "study_tasks.exe"
                                if sys.platform == "win32"
                                else "study_tasks")
-            build = subprocess.run(
+            build = _Proc(subprocess.run(
                 [sys.executable, ONYX, "build",
                  os.path.join(folder, "main.onx"), "-o", exe, "--quiet"],
-                capture_output=True, text=True, encoding="utf-8")
+                capture_output=True))
             self.assertEqual(build.returncode, 0, build.stderr)
 
             def run(*argv, stdin=""):
-                return subprocess.run([exe] + list(argv), input=stdin,
-                                      capture_output=True, text=True,
-                                      encoding="utf-8", cwd=tmp)
+                # Exact bytes in/out (no Windows newline translation).
+                return _Proc(subprocess.run(
+                    [exe] + list(argv),
+                    input=stdin.encode("utf-8"),
+                    capture_output=True, cwd=tmp))
 
             proc = run("add", "Arabic", "5", "90", "2026-12-30",
                        "Arabic", "mission", "3")
@@ -396,8 +911,9 @@ class TestStudyTasksProgram(unittest.TestCase):
             self.assertIn("priority must be between 1 and 5",
                           proc.stdout)
             with open(os.path.join(tmp, "study_tasks.txt"),
-                      encoding="utf-8") as f:
-                saved = f.read()
+                      "rb") as f:
+                saved = f.read().decode("utf-8")
+            self.assertNotIn("\r", saved)
             self.assertIn("1\tArabic mission 3\tArabic\t5\tdone\t90",
                           saved)
 

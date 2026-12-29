@@ -58,6 +58,7 @@ def gcd(a: int, b: int) -> int:
 
 def percent(part: int, total: int) -> result[int]:
     requires part >= 0
+    ensures is_ok(result) == (total > 0)
     if total <= 0:
         return err("percent needs a positive total")
     return ok(part * 100 // total)

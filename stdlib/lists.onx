@@ -19,6 +19,8 @@ def count_positive(values: list[int]) -> int:
     return count
 
 def max_int(values: list[int]) -> result[int]:
+    ensures is_ok(result) == (len(values) > 0)
+    ensures len(values) == 0 or ok_or(result, 0) in values
     if len(values) == 0:
         return err("max_int of an empty list")
     best = values[0]
@@ -28,6 +30,8 @@ def max_int(values: list[int]) -> result[int]:
     return ok(best)
 
 def min_int(values: list[int]) -> result[int]:
+    ensures is_ok(result) == (len(values) > 0)
+    ensures len(values) == 0 or ok_or(result, 0) in values
     if len(values) == 0:
         return err("min_int of an empty list")
     best = values[0]
@@ -41,6 +45,9 @@ def contains_int(values: list[int], needle: int) -> bool:
     return needle in values
 
 def index_of(values: list[int], needle: int) -> result[int]:
+    ensures is_ok(result) == (needle in values)
+    ensures ok_or(result, -1) >= -1
+    ensures ok_or(result, -1) < len(values)
     i = 0
     while i < len(values):
         if values[i] == needle:

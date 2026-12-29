@@ -4,7 +4,7 @@
 
 def repeat(s: str, count: int) -> str:
     requires count >= 0
-    ensures len(result) >= 0
+    ensures len(result) == len(s) * count
     out = ""
     i = 0
     while i < count:
@@ -33,6 +33,9 @@ def pad_left(s: str, width: int) -> str:
     return out
 
 def count_occurrences(s: str, needle: str) -> result[int]:
+    ensures is_ok(result) == (len(needle) > 0)
+    ensures ok_or(result, 0) >= 0
+    ensures ok_or(result, 0) <= len(s)
     if len(needle) == 0:
         return err("count_occurrences needs a non-empty needle")
     parts = s.split(needle)

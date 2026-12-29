@@ -34,7 +34,11 @@ BUILTINS = {"print", "len", "abs", "min", "max", "int", "float", "str",
             # Milestone 3: error values, files, input, program args.
             "ok", "err", "input", "args", "read_file", "write_file",
             "append_file", "file_exists", "parse_int", "parse_float",
-            "exit"}
+            "exit",
+            # Contract-only result predicates (requires/ensures):
+            # is_ok(r) / is_err(r) / ok_or(r, fallback).  Outside a
+            # contract they are rejected -- match the result instead.
+            "is_ok", "is_err", "ok_or"}
 RESERVED_NAMES = BUILTINS | {"result", "requires", "ensures", "test",
     # Rust keywords / generated-code names: rejected explicitly instead of
     # letting rustc reject generated code.
@@ -131,6 +135,29 @@ def _type_name(t):
 def _is_container(t):
     """Types with value-copy semantics: aliasing assignment is refused."""
     return _is_list(t) or _is_dict(t) or _is_struct(t) or _is_result(t)
+
+
+def _result_in_container(t):
+    """True if a result sits inside a list/dict anywhere in type t.
+
+    Decision 5 in this stage: a result must be handled where it is
+    produced (match / return / pass to a handler).  Storing it in a
+    list, dict or struct field would drop that obligation silently
+    when the container is later read -- or never read -- so such
+    types are rejected explicitly instead of tracked.  A result
+    directly (variable, parameter, return, result[result[T]]) is
+    fine; result[list[result[T]]] is not, because the inner results
+    would sit in a list.
+    """
+    if _is_list(t):
+        elem = _list_elem(t)
+        return _is_result(elem) or _result_in_container(elem)
+    if _is_dict(t):
+        _k, v = _dict_kv(t)
+        return _is_result(v) or _result_in_container(v)
+    if _is_result(t):
+        return _result_in_container(_result_inner(t))
+    return False
 
 
 def _needs_clone(t):
@@ -236,16 +263,120 @@ def _ui_error(message, line, col=1, fix_en=None, fix_ar=None):
                      fix_ar=fix_ar)
 
 
-def err(node, message):
+def _fix_for_m3_message(message):
+    """A concrete English/Arabic fix for a milestone-3 semantic
+    error, by message family.  Every milestone-3 rejection (result
+    handling, struct/enum/match, dict, import, files/input) must
+    tell the programmer how to fix it in both languages."""
+    m = message.lower()
+    families = [
+        (("never handled", "is discarded", "before it was handled",
+          "must handle both", "cannot be compared",
+          "cannot print a result", "needs a declared result",
+          "pass-only", "only passed on", "main() cannot return a result"),
+         ("handle the result on every path: match it with "
+          "case ok(v) / case err(e), return it, or pass it to a "
+          "function whose result parameter is handled there",
+          "عالِج الـresult على كل مسار: match بـcase ok(v) / "
+          "case err(e)، أو ارجعه، أو مرّره لدالة تعالج وسيطها")),
+        (("inside a container", "in a list", "in a dict",
+          "struct field", "cannot be stored"),
+         ("match the result first and store the ok value (or the "
+          "err message), not the result itself",
+          "عالِج الـresult بـmatch الأول وخزّن قيمة ok (أو رسالة "
+          "err)، مش الـresult نفسه")),
+        (("dead case", "after case _", "unreachable case",
+          "duplicate case", "duplicate wildcard"),
+         ("remove the dead/duplicate case, or move case _: last",
+          "شيل الحالة الميتة/المكررة، أو حط case _: آخر حالة")),
+        (("binding", "unqualified", "would catch every",
+          "pattern must name", "enum.variant pattern",
+          "has no variant", "not exhaustive", "missing case",
+          "needs a wildcard", "or-pattern", "case pattern",
+          "pattern needs", "literal pattern"),
+         ("name each case explicitly, e.g. case Status.todo: for "
+          "an enum, case ok(v) / case err(e) for a result, and "
+          "case _: last for scalars",
+          "سمِّ كل حالة صراحة: case Status.todo: للـenum، و"
+          "case ok(v) / case err(e) للـresult، وcase _: آخر "
+          "حالة للقيم البسيطة")),
+        (("import", "module"),
+         ("import one local module by name (import tasks, then "
+          "tasks.name), keep one of helper.onx/helper.onyx, and "
+          "break any import cycle",
+          "استورد وحدة محلية واحدة بالاسم (import tasks وبعدين "
+          "tasks.name)، وسيب واحد بس من helper.onx/helper.onyx، "
+          "واكسر أي دورة استيراد")),
+        (("dict", "duplicate dict key"),
+         ("declare the type, e.g. d: dict[str, int] = {}, keep "
+          "keys int/str/bool and one value type, and match d[key] "
+          "because a missing key is an err value",
+          "اعلن النوع زي d: dict[str, int] = {}، وخلي المفاتيح "
+          "int/str/bool ونوع قيمة واحد، وعالِج d[key] بـmatch "
+          "لأن المفتاح الغائب قيمة err")),
+        (("struct", "field", "contains itself"),
+         ("give every field a type and a value, copy explicitly "
+          "with .copy(), and declare a parameter mut if the "
+          "function must change the caller's struct",
+          "ادّي كل حقل نوع وقيمة، وانسخ صراحة بـ.copy()، واعلن "
+          "الوسيط mut لو الدالة لازم تغيّر struct المستدعي")),
+        (("enum", "variant"),
+         ("write one variant per line and use Enum.variant",
+          "اكتب variant واحد في كل سطر واستعمل Enum.variant")),
+        (("read-only parameter", "loop copy", "mutate",
+          "would alias or silently copy"),
+         ("copy explicitly with .copy(), or declare the parameter "
+          "mut so the change is visible to the caller",
+          "انسخ صراحة بـ.copy()، أو اعلن الوسيط mut عشان "
+          "التغيير يبان للمستدعي")),
+        (("del is not supported", "remove_at", "remove(key)",
+          "pop()", "append", "insert"),
+         ("use xs.remove_at(i) / d.remove(key) and match the "
+          "result they return",
+          "استعمل xs.remove_at(i) / d.remove(key) وعالِج "
+          "الـresult اللي بيرجع بـmatch")),
+        (("read_file", "write_file", "append_file", "file_exists",
+          "input(", "args()", "parse_int", "parse_float",
+          "exit(code)", "is_ok", "is_err", "ok_or"),
+         ("check the argument count/types; file/input/parse "
+          "results are result values to match, and "
+          "is_ok/is_err/ok_or belong in requires/ensures only",
+          "راجع عدد/أنواع الوسائط؛ نتائج الملفات/input/parse "
+          "قيم result تُعالج بـmatch، وis_ok/is_err/ok_or في "
+          "requires/ensures بس")),
+        (("ui block", "milestone 3"),
+         ("move this logic to a non-ui program, or keep the ui "
+          "function to int/float/bool/str/list signatures",
+          "انقل المنطق ده لبرنامج من غير ui، أو خلي توقيع دالة "
+          "الواجهة int/float/bool/str/list بس")),
+        (("match",),
+         ("match an enum, a result or a scalar, covering every "
+          "case explicitly",
+          "طابِق enum أو result أو قيمة بسيطة وغطِّ كل الحالات "
+          "صراحة")),
+    ]
+    for needles, fix in families:
+        if any(n in m for n in needles):
+            return fix
+    return None
+
+
+def err(node, message, fix_en=None, fix_ar=None):
     col = getattr(node, "col_offset", None)
     if "ui block" in message or "ui code" in message:
         return _ui_error(message, getattr(node, "lineno", None),
-                         col + 1 if col is not None else 1)
+                         col + 1 if col is not None else 1,
+                         fix_en=fix_en, fix_ar=fix_ar)
     # Depth and surrogate errors always carry a column and a fix,
     # in normal code as well as in the ui block.
-    fix_en = fix_ar = None
-    if "nested too deeply" in message or "surrogate" in message:
+    if fix_en is None and ("nested too deeply" in message
+                           or "surrogate" in message):
         fix_en, fix_ar = _fix_for_ui_message(message)
+    if fix_en is None:
+        # Milestone-3 semantic errors carry an English/Arabic fix.
+        fix = _fix_for_m3_message(message)
+        if fix is not None:
+            fix_en, fix_ar = fix
     return OnyxError(message, getattr(node, "lineno", None),
                      col=col + 1 if col is not None else None,
                      fix_en=fix_en, fix_ar=fix_ar)
@@ -615,6 +746,14 @@ class Compiler:
                 if any(0xD800 <= ord(c) <= 0xDFFF for c in node.value):
                     raise err(node, "lone surrogate in string literal is "
                                     "not supported")
+        # Decision-5 pass graph, filled during generate(): which
+        # (function, result-parameter) nodes genuinely handle their
+        # parameter (match/return) and which only pass it on, so a
+        # pass-only cycle (f passes to g, g passes to f, nobody
+        # matches) is rejected instead of accepted as "handled".
+        self._result_genuine = set()   # (fn_name, param_name)
+        self._result_pass_edges = {}   # (fn, param) -> {(fn, param)}
+        self._result_param_nodes = {}  # (fn, param) -> def node
         self.functions = {}       # name -> FnSig (user functions, incl. main)
         self.test_nodes = {}      # mangled name -> node
         self.top_stmts = []
@@ -663,8 +802,22 @@ class Compiler:
         """Local .onx next to the importer first, then the stdlib."""
         candidates = []
         if importer_dir:
-            candidates.append(os.path.join(importer_dir, modname + ".onx"))
-            candidates.append(os.path.join(importer_dir, modname + ".onyx"))
+            onx_path = os.path.join(importer_dir, modname + ".onx")
+            onyx_path = os.path.join(importer_dir, modname + ".onyx")
+            if os.path.isfile(onx_path) and os.path.isfile(onyx_path):
+                # Both spellings side by side: silently picking one
+                # would run a different module than the programmer
+                # may be editing.  Reject explicitly.
+                raise err(node, f'ambiguous import "{modname}": both '
+                                f'{modname}.onx and {modname}.onyx '
+                                f'exist next to this file; remove or '
+                                f'rename one so the imported module '
+                                f'is unambiguous / استيراد غامض '
+                                f'"{modname}": الملفان {modname}.onx '
+                                f'و{modname}.onyx موجودان معًا؛ شيل '
+                                f'أو غيّر اسم واحد منهم')
+            candidates.append(onx_path)
+            candidates.append(onyx_path)
         stdlib = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "stdlib", modname + ".onx")
         candidates.append(stdlib)
@@ -969,8 +1122,10 @@ class Compiler:
             return
         new_builtins = {"ok", "err", "input", "args", "read_file",
                         "write_file", "append_file", "file_exists",
-                        "parse_int", "parse_float", "exit"}
+                        "parse_int", "parse_float", "exit",
+                        "is_ok", "is_err", "ok_or"}
         problem = None
+        problem_node = self.tree.body[0] if self.tree.body else self.tree
         if self.has_imports:
             problem = "import"
         elif self.structs or self.enums:
@@ -979,18 +1134,46 @@ class Compiler:
             for node in ir.walk(self.tree):
                 if isinstance(node, (ir.Match, ir.Dict)):
                     problem = type(node).__name__.lower()
+                    problem_node = node
                     break
                 if isinstance(node, ir.Call) and \
                         isinstance(node.func, ir.Name) and \
                         node.func.id in new_builtins:
                     problem = node.func.id
+                    problem_node = node
+                    break
+                # A dict/result type in any signature or annotation
+                # is milestone 3 even when the function is never
+                # called: the generated JavaScript has no such
+                # type, so an unused dict/result signature must be
+                # rejected explicitly, not silently dropped.
+                annotations = []
+                if isinstance(node, ir.FunctionDef):
+                    annotations = [a.annotation for a in node.args.args]
+                    annotations.append(node.returns)
+                elif isinstance(node, ir.AnnAssign):
+                    annotations = [node.annotation]
+                for annotation in annotations:
+                    if annotation is None:
+                        continue
+                    for sub in ir.walk(annotation):
+                        if isinstance(sub, ir.Name) and \
+                                sub.id in ("dict", "result"):
+                            problem = sub.id
+                            problem_node = node
+                            break
+                    if problem:
+                        break
+                if problem:
                     break
         if problem:
-            raise err(self.tree.body[0] if self.tree.body else self.tree,
+            raise err(problem_node,
                       f'"{problem}" is not supported in a file with a '
                       f'ui block yet (the generated JavaScript does '
                       f'not implement milestone 3); put this logic in '
-                      f'a non-ui program')
+                      f'a non-ui program / "{problem}" مش مدعوم في '
+                      f'ملف فيه ui لسه؛ انقل المنطق ده لبرنامج من '
+                      f'غير واجهة')
 
     # -- collection ---------------------------------------------------------
     def _check_transitive_calls(self):
@@ -1069,6 +1252,22 @@ class Compiler:
                 ftype = self._annotation(fstmt.annotation, fstmt)
                 if ftype is None or ftype == "void":
                     raise err(fstmt, f'field "{fname}" needs a real type')
+                if _is_result(ftype):
+                    # A result in a struct field would drop the
+                    # must-handle obligation (decision 5): nobody
+                    # is forced to match a field.  Reject in this
+                    # stage with the alternative.
+                    raise err(fstmt, f'field "{fname}" cannot be a '
+                                     f'{disp_type(ftype)}: a result '
+                                     f'cannot be stored in a struct '
+                                     f'field in this stage, because '
+                                     f'the must-handle obligation '
+                                     f'would be dropped; match it '
+                                     f'first and store the ok value '
+                                     f'or the err message / حقل '
+                                     f'"{fname}" لا يكون result؛ '
+                                     f'عالِجه بـmatch الأول وخزّن '
+                                     f'قيمة ok أو رسالة err')
                 fields.append((fname, ftype))
             if not fields:
                 raise err(stmt, f'struct "{disp_type("struct:" + name)}" '
@@ -1239,25 +1438,42 @@ class Compiler:
             return "void"
         if isinstance(node, ir.Subscript) and isinstance(node.value, ir.Name):
             head = node.value.id
-            if head == "list":
-                elem = self._annotation(node.slice, ctx, _depth=_depth + 1)
-                return "list_" + elem
-            if head == "result":
-                inner = self._annotation(node.slice, ctx, _depth=_depth + 1)
-                return f"result<{inner}>"
-            if head == "dict":
-                if not (isinstance(node.slice, ir.Tuple)
-                        and len(node.slice.elts) == 2):
-                    raise err(ctx, "dict needs two types: dict[str, int] "
-                                   "/ اكتب dict[str, int]")
-                key = self._annotation(node.slice.elts[0], ctx,
-                                       _depth=_depth + 1)
-                val = self._annotation(node.slice.elts[1], ctx,
-                                       _depth=_depth + 1)
-                if key not in ("int", "str", "bool"):
-                    raise err(ctx, f"a dict key must be int, str or "
-                                   f"bool, not {disp_type(key)}")
-                return f"dict<{key},{val}>"
+            if head in ("list", "result", "dict"):
+                if head == "list":
+                    elem = self._annotation(node.slice, ctx,
+                                            _depth=_depth + 1)
+                    t = "list_" + elem
+                elif head == "result":
+                    inner = self._annotation(node.slice, ctx,
+                                             _depth=_depth + 1)
+                    t = f"result<{inner}>"
+                else:
+                    if not (isinstance(node.slice, ir.Tuple)
+                            and len(node.slice.elts) == 2):
+                        raise err(ctx, "dict needs two types: "
+                                       "dict[str, int] "
+                                       "/ اكتب dict[str, int]")
+                    key = self._annotation(node.slice.elts[0], ctx,
+                                           _depth=_depth + 1)
+                    val = self._annotation(node.slice.elts[1], ctx,
+                                           _depth=_depth + 1)
+                    if key not in ("int", "str", "bool"):
+                        raise err(ctx, f"a dict key must be int, str "
+                                       f"or bool, not {disp_type(key)}")
+                    t = f"dict<{key},{val}>"
+                if _result_in_container(t):
+                    raise err(ctx, f'{disp_type(t)} puts a result '
+                                   f'inside a container: a result '
+                                   f'cannot be stored in a list or '
+                                   f'dict in this stage, because the '
+                                   f'must-handle obligation would be '
+                                   f'dropped; match each result '
+                                   f'first and store the ok value '
+                                   f'or the err message / '
+                                   f'{disp_type(t)} بيحط result جوه '
+                                   f'حاوية؛ عالِج كل result بـmatch '
+                                   f'الأول وخزّن قيمة ok أو رسالة err')
+                return t
         if isinstance(node, ir.Attribute):
             raise err(ctx, "a qualified type like module.Task needs "
                            "the module imported first: import module "
@@ -1395,6 +1611,11 @@ class Compiler:
                 return "result<int>"
             if name == "parse_float":
                 return "result<float>"
+            if name in ("is_ok", "is_err"):
+                return "bool"
+            if name == "ok_or" and node.args:
+                t = self.infer(node.args[0], env)
+                return _result_inner(t) if _is_result(t) else "unknown"
             if name == "file_exists":
                 return "bool"
             if name == "args":
@@ -1442,6 +1663,17 @@ class Compiler:
                 raise err(sig.node,
                           f'cannot infer the return type of "{sig.name}"; '
                           f'annotate it, e.g. def {sig.name}(...) -> int:')
+        main_sig = self.functions.get("main")
+        if main_sig is not None and _is_result(main_sig.ret):
+            # Nobody matches main's return value, so a result there
+            # would be discarded silently -- exactly decision 5's
+            # forbidden ignore.  Handle it inside main instead.
+            raise err(main_sig.node,
+                      'main() cannot return a result: nobody would '
+                      'handle it, so the error would be silently '
+                      'ignored; match it inside main and return '
+                      'None (or exit with a code) / main لا ترجع '
+                      'result؛ عالِجها جوّه main بـmatch')
 
     # -- sign analysis ---------------------------------------------------------
     def return_sign(self, name):
@@ -1625,6 +1857,9 @@ class Compiler:
 
     # -- code generation ------------------------------------------------------
     def generate(self, include_tests=False):
+        self._result_genuine = set()
+        self._result_pass_edges = {}
+        self._result_param_nodes = {}
         parts = [prelude(self.overflow_checks)]
         for name, info in self.structs.items():
             fields = ", ".join(f"{fname}: {rust_type(ftype)}"
@@ -1656,12 +1891,77 @@ class Compiler:
         else:
             ctx = Ctx(self, "<main>", "void", [],
                       var_signs=self.var_signs(self.top_stmts, {}))
-            lines = []
-            for stmt in self.top_stmts:
-                lines.extend(ctx.gen_stmt(stmt, 0))
+            lines = ctx.gen_block(self.top_stmts, 0)
             ctx.finish()
             parts.append("fn main() {\n" + "\n".join(lines) + "\n}")
+        self._check_result_pass_cycles()
         return "\n\n".join(parts) + "\n"
+
+    def _check_result_pass_cycles(self):
+        """Reject result parameters that are only ever passed on.
+
+        Passing a result to a function whose result parameter is
+        handled there discharges the caller -- but only if the
+        chain reaches a genuine handler (match or return).  A
+        strongly-connected set of parameters that pass to each
+        other with no genuine handling anywhere in the set would
+        circulate the error forever without handling it.  A
+        recursive handler with a genuine base case (match on one
+        path, pass to itself on another) is accepted: termination
+        is the programmer's, as with all recursion here.
+        """
+        nodes = set(self._result_param_nodes)
+        # Tarjan SCC over the pass graph (small: one node per
+        # result parameter in the program).
+        index_of, low, on_stack, stack, counter = {}, {}, set(), [], [0]
+        sccs = []
+
+        def visit(v):
+            index_of[v] = low[v] = counter[0]
+            counter[0] += 1
+            stack.append(v)
+            on_stack.add(v)
+            for w in self._result_pass_edges.get(v, ()):
+                if w not in nodes:
+                    continue
+                if w not in index_of:
+                    visit(w)
+                    low[v] = min(low[v], low[w])
+                elif w in on_stack:
+                    low[v] = min(low[v], index_of[w])
+            if low[v] == index_of[v]:
+                scc = []
+                while True:
+                    w = stack.pop()
+                    on_stack.discard(w)
+                    scc.append(w)
+                    if w == v:
+                        break
+                sccs.append(scc)
+
+        for v in sorted(nodes):
+            if v not in index_of:
+                visit(v)
+        for scc in sccs:
+            cyclic = len(scc) > 1 or any(
+                v in self._result_pass_edges.get(v, ()) for v in scc)
+            if not cyclic:
+                continue
+            if any(v in self._result_genuine for v in scc):
+                continue
+            fn_name, param_name = sorted(scc)[0]
+            cycle = ", ".join(
+                f'"{fn}" parameter "{param}"'
+                for fn, param in sorted(scc))
+            raise err(self._result_param_nodes[(fn_name, param_name)],
+                      f'the result parameter "{param_name}" of '
+                      f'"{fn_name}" is only passed on in a cycle '
+                      f'({cycle}) and never genuinely handled; '
+                      f'match it with case ok(v) / case err(e) or '
+                      f'return it somewhere in the cycle / وسيط '
+                      f'result "{param_name}" بيتمرر في دورة بس '
+                      f'ومش بيُعالج أبدًا؛ عالِجه بـmatch ok/err '
+                      f'أو ارجعه في مكان من الدورة')
 
     def _split_contracts(self, body, fn_name):
         """Leading requires/ensures statements -> (contracts, rest)."""
@@ -1721,6 +2021,15 @@ class Compiler:
         for pname, ptype, is_mut in sig.params:
             ctx.env[pname] = [ptype, 0, pname,
                               "param_mut" if is_mut else "param"]
+            if _is_result(ptype):
+                # Decision 5: a result parameter is this function's
+                # responsibility.  It starts pending and must be
+                # handled on every path (match / return / pass to a
+                # handler) -- an unused or one-branch-handled result
+                # parameter is rejected like any ignored result.
+                ctx.result_pending[pname] = sig.node
+                ctx.result_params.add(pname)
+                self._result_param_nodes[(sig.name, pname)] = sig.node
         if any(kind == "ensures" for kind, _ in contracts):
             # Decision 4: ensures speaks about the values that entered;
             # parameters must not change inside such a function.
@@ -1779,7 +2088,11 @@ class Compiler:
                 # fails loudly instead of wrapping.
                 continue
             if kind == "requires":
-                code, t = ctx.gen_expr(cond, 0)
+                ctx.in_contract = True
+                try:
+                    code, t = ctx.gen_expr(cond, 0)
+                finally:
+                    ctx.in_contract = False
                 if t != "bool":
                     raise err(stmt, "a requires condition must be bool (a comparison)")
                 msg = (f'contract violated: requires {text} '
@@ -1789,8 +2102,12 @@ class Compiler:
                 if sig.ret == "void":
                     raise err(stmt, "ensures needs a return value; this function returns nothing")
                 ctx.env["result"] = [sig.ret, 0, "__onyx_result"]
-                code, t = ctx.gen_expr(cond, 0)
-                del ctx.env["result"]
+                ctx.in_contract = True
+                try:
+                    code, t = ctx.gen_expr(cond, 0)
+                finally:
+                    ctx.in_contract = False
+                    del ctx.env["result"]
                 if t != "bool":
                     raise err(stmt, "an ensures condition must be bool (a comparison)")
                 msg = (f'contract violated: ensures {text} '
@@ -1799,8 +2116,7 @@ class Compiler:
         if sig.ret != "void" and not _ends_with_return(body):
             raise err(sig.node,
                       f'function "{sig.name}" must return a {sig.ret} on every path')
-        for stmt in body:
-            lines.extend(ctx.gen_stmt(stmt, 0))
+        lines.extend(ctx.gen_block(body, 0))
         ctx.finish()
         if sig.ret != "void":
             lines.append('    __onyx_fail("missing return");')
@@ -1817,11 +2133,8 @@ class Compiler:
         node = self.test_nodes[f"__onyx_test_{index}"]
         ctx = Ctx(self, f'test "{name}"', "void", [], in_test=True,
                   var_signs=self.var_signs(node.body, {}))
-        lines = []
-        for stmt in node.body:
-            if self._is_docstring(stmt):
-                continue
-            lines.extend(ctx.gen_stmt(stmt, 0))
+        lines = ctx.gen_block(
+            [s for s in node.body if not self._is_docstring(s)], 0)
         ctx.finish()
         return f"fn __onyx_test_{index}() {{\n" + "\n".join(lines) + "\n}"
 
@@ -1856,59 +2169,229 @@ class Ctx:
         self.env = {}  # name -> [type, block_depth, rust_name, kind?]
         self.iterating = []  # list variables being iterated (snapshot)
         self.loop_depth = 0
-        # Decision 5: a result[T] assigned at the top level of a body
-        # must be read (matched/passed/returned) before the body ends
-        # or before it is overwritten.  name -> [assign_node, used]
-        self.result_pending = {}
+        # Decision 5, path analysis (not a single "used" flag):
+        # result_pending maps a name to the node that produced its
+        # result when the obligation is still unhandled on SOME
+        # path reaching the current point.  Branch joins take the
+        # union of branch-end states, a loop may run zero times so
+        # its entry state flows past it, and return/break/continue/
+        # exit states are recorded.  Handling in one branch only
+        # (if False / while False / one elif / one match case)
+        # therefore leaves the obligation pending on the other
+        # paths and is rejected; handling in every branch, or
+        # before branching, discharges it.  Only a genuine handling
+        # discharges: match with ok+err, return, or passing to a
+        # function whose result parameter is handled there.  A mere
+        # read (copy, is_ok in a contract, storing) does not.
+        self.result_pending = {}   # name -> producing node
+        self.result_params = set()  # result parameters of this fn
+        self._exit_states = []     # pending dicts at return/exit
+        self._loop_exits = []      # [{break: [...], continue: [...]}]
+        self._dead = 0             # >0 in unreachable code
+        self.in_contract = False
         self._temp_counter = 0
         self._reads = set()
 
+    def _unhandled_error(self, name, node):
+        if name in self.result_params:
+            return err(node, f'the result parameter "{name}" is '
+                             f'never handled on every path; match '
+                             f'it with case ok(v) / case err(e), '
+                             f'return it, or pass it to a function '
+                             f'that handles it, so the error cannot '
+                             f'be silently ignored / وسيط result '
+                             f'"{name}" لم يُعالج على كل مسار؛ '
+                             f'عالِجه بـmatch ok/err أو ارجعه أو '
+                             f'مرّره لمن يعالجه')
+        return err(node, f'the result assigned to "{name}" is '
+                         f'never handled on every path; match it '
+                         f'with case ok(v) / case err(e) so the '
+                         f'error cannot be silently ignored / '
+                         f'النتيجة في "{name}" لم تُعالج على كل '
+                         f'مسار؛ استعمل match بـok/err')
+
     def finish(self):
-        for name, (node, used) in self.result_pending.items():
-            if not used:
-                raise err(node, f'the result assigned to "{name}" is '
-                                f'never handled; match it with '
-                                f'case ok(v) / case err(e) so the '
-                                f'error cannot be silently ignored / '
-                                f'النتيجة في "{name}" لم تُعالج؛ '
-                                f'استعمل match بـok/err')
+        # Every recorded exit path (return / exit()) and the
+        # fall-through end must have no pending obligation.
+        for state in self._exit_states + [self.result_pending]:
+            for name, node in state.items():
+                raise self._unhandled_error(name, node)
 
     def _pending_snapshot(self):
-        return {name: [node, used] for name, (node, used)
-                in self.result_pending.items()}
+        return dict(self.result_pending)
 
-    def _pending_block_exit(self, snapshot):
-        # A result declared inside a block must be handled inside
-        # that block; an outer result read inside stays handled.
-        for name, (node, used) in self.result_pending.items():
-            previous = snapshot.get(name)
-            if not used and (previous is None
-                             or previous[0] is not node):
-                raise err(node, f'the result assigned to "{name}" is '
-                                f'never handled; match it with '
-                                f'case ok(v) / case err(e) so the '
-                                f'error cannot be silently ignored / '
-                                f'النتيجة في "{name}" لم تُعالج؛ '
-                                f'استعمل match بـok/err')
+    @staticmethod
+    def _pending_union(*states):
         merged = {}
-        for name, (node, used) in snapshot.items():
-            current = self.result_pending.get(name)
-            if current is not None and current[0] is node:
-                merged[name] = [node, used or current[1]]
-            else:
-                merged[name] = [node, used]
-        self.result_pending = merged
+        for state in states:
+            for name, node in state.items():
+                merged.setdefault(name, node)
+        return merged
+
+    def _discharge_result(self, name, how, target=None):
+        """A genuine handling of the result in `name`.
+
+        how: "match" / "return" (genuine) or "pass" with target
+        (callee_fn, callee_param).  Dead code and contract
+        expressions never discharge a live obligation.
+        """
+        if self._dead or self.in_contract or name is None:
+            return
+        self.result_pending.pop(name, None)
+        if name in self.result_params:
+            node_key = (self.fn_name, name)
+            if how in ("match", "return"):
+                self.c._result_genuine.add(node_key)
+            elif how == "pass" and target is not None:
+                self.c._result_pass_edges.setdefault(
+                    node_key, set()).add(target)
+
+    @staticmethod
+    def _transfer_name(node):
+        """Name whose result a value expression transfers, if it is
+        exactly `name` or `name.copy()`; else None."""
+        if isinstance(node, ir.Name):
+            return node.id
+        if (isinstance(node, ir.Call)
+                and isinstance(node.func, ir.Attribute)
+                and node.func.attr == "copy" and not node.args
+                and isinstance(node.func.value, ir.Name)):
+            return node.func.value.id
+        return None
 
     def _note_result_assign(self, stmt, name, t, depth):
-        if not _is_result(t):
+        if not _is_result(t) or self._dead or self.in_contract:
             return
-        previous = self.result_pending.get(name)
-        if previous is not None and not previous[1]:
+        if name in self.result_pending:
+            if self.result_pending[name] is stmt:
+                # Same assignment again on the next loop iteration:
+                # the previous iteration's result was never handled.
+                raise self._unhandled_error(name, stmt)
+            # Pending on some path reaching here: this assignment
+            # overwrites an unhandled result on that path, even if
+            # it was merely read/copied before.
             raise err(stmt, f'this overwrites the result in "{name}" '
-                            f'before it was handled; match the '
-                            f'previous result first (case ok(v) / '
-                            f'case err(e))')
-        self.result_pending[name] = [stmt, False]
+                            f'before it was handled on every path; '
+                            f'match the previous result first '
+                            f'(case ok(v) / case err(e)) / الكتابة '
+                            f'فوق result في "{name}" قبل معالجته '
+                            f'على كل مسار مرفوضة؛ عالِج السابق '
+                            f'بـmatch ok/err الأول')
+        self.result_pending[name] = stmt
+
+    # -- blocks and dead code -------------------------------------------------
+    def gen_block(self, stmts, depth):
+        """Generate a statement block, tracking unreachable code.
+
+        Statements after a return/break/continue/exit() (or after
+        an if/match whose every branch exits) are dead: they are
+        still type-checked, but handling a result there does not
+        discharge the live obligation on the paths that exited.
+        """
+        lines = []
+        outer_dead = self._dead
+        for stmt in stmts:
+            lines.extend(self.gen_stmt(stmt, depth))
+            if not self._dead and self._always_exits(stmt):
+                self._dead += 1
+        self._dead = outer_dead
+        return lines
+
+    def _always_exits(self, stmt):
+        if isinstance(stmt, (ir.Return, ir.Break, ir.Continue)):
+            return True
+        if (isinstance(stmt, ir.Expr) and isinstance(stmt.value, ir.Call)
+                and isinstance(stmt.value.func, ir.Name)
+                and stmt.value.func.id == "exit"):
+            return True
+        if isinstance(stmt, ir.If) and stmt.orelse:
+            return (self._block_exits(stmt.body)
+                    and self._block_exits(stmt.orelse))
+        if isinstance(stmt, ir.Match) and stmt.body:
+            return all(self._block_exits(case.body)
+                       for case in stmt.body)
+        return False
+
+    def _block_exits(self, stmts):
+        return any(self._always_exits(s) for s in stmts)
+
+    def _gen_loop_body(self, body, depth, loop_var=None,
+                       loop_var_type=None, loop_node=None,
+                       guaranteed_once=False, never_runs=False):
+        """Generate a loop body with result-obligation fixpoint.
+
+        The body may run zero times, so the entry state flows past
+        the loop; it may also run again, so obligations pending at
+        the body end or at a continue flow back to the body entry
+        (where an assignment would overwrite them).  Re-generate
+        the body until the entry state stabilizes; only the last
+        pass's lines are kept.  Break states flow past the loop,
+        where handling after the loop can still discharge them.
+        """
+        before_assigned = self._assigned_snapshot()
+        scope_before = self._scope_snapshot()
+        pending_before = self._pending_snapshot()
+        if never_runs:
+            # while False: type-check the body as dead code; it
+            # neither discharges nor creates live obligations.
+            self._dead += 1
+            try:
+                lines = self.gen_block(body, depth + 1)
+            finally:
+                self._dead -= 1
+            self._scope_restore(scope_before)
+            self._assigned_restore(before_assigned)
+            self.result_pending = dict(pending_before)
+            return lines
+        entry = dict(pending_before)
+        lines = []
+        while True:
+            self._scope_restore(scope_before)
+            self._assigned_restore(before_assigned)
+            self.result_pending = dict(entry)
+            if loop_var is not None and _is_result(loop_var_type):
+                # Fresh binding each iteration (result elements are
+                # rejected in containers, so this is defence only).
+                self.result_pending[loop_var] = loop_node
+            collector = {"break": [], "continue": []}
+            self._loop_exits.append(collector)
+            self.loop_depth += 1
+            try:
+                lines = self.gen_block(body, depth + 1)
+            finally:
+                self.loop_depth -= 1
+                self._loop_exits.pop()
+            body_end = self._pending_snapshot()
+            if loop_var is not None:
+                for state in [body_end] + collector["continue"]:
+                    if loop_var in state:
+                        raise self._unhandled_error(
+                            loop_var, state[loop_var])
+            next_entry = self._pending_union(
+                pending_before, body_end, *collector["continue"])
+            if loop_var is not None:
+                next_entry.pop(loop_var, None)
+            if set(next_entry) == set(entry):
+                entry = next_entry
+                break
+            entry = next_entry
+        self._scope_restore(scope_before)
+        self._assigned_restore(before_assigned)
+        # Past the loop: every break state and the state at the
+        # loop head after iterations; plus the zero-iteration
+        # entry state unless the loop is guaranteed to run at
+        # least once (while True, range(3), a non-empty literal).
+        head_state = self._pending_union(
+            body_end, *collector["continue"])
+        if loop_var is not None:
+            head_state.pop(loop_var, None)
+        if guaranteed_once:
+            self.result_pending = self._pending_union(
+                head_state, *collector["break"])
+        else:
+            self.result_pending = self._pending_union(
+                entry, *collector["break"])
+        return lines
 
     # -- helpers --------------------------------------------------------------
     def lookup(self, node, name):
@@ -2023,20 +2506,16 @@ class Ctx:
             cond, t = self.gen_expr(stmt.test, depth)
             if t != "bool":
                 raise err(stmt, "a while condition must be bool (write an explicit comparison)")
-            lines = [f"{pad}while {cond} {{"]
-            before = self._assigned_snapshot()
-            scope_before = self._scope_snapshot()
-            pending_before = self._pending_snapshot()
-            self.loop_depth += 1
-            for s in stmt.body:
-                lines.extend(self.gen_stmt(s, depth + 1))
-            self.loop_depth -= 1
-            self._pending_block_exit(pending_before)
-            self._scope_restore(scope_before)
-            self._assigned_restore(before)
-            lines.append(f"{pad}}}")
             if stmt.orelse:
                 raise err(stmt, "while/else is not supported in v0.1")
+            lines = [f"{pad}while {cond} {{"]
+            const = stmt.test.value if isinstance(
+                stmt.test, ir.Constant) and isinstance(
+                stmt.test.value, bool) else None
+            lines.extend(self._gen_loop_body(
+                stmt.body, depth, guaranteed_once=const is True,
+                never_runs=const is False))
+            lines.append(f"{pad}}}")
             return lines
         if isinstance(stmt, ir.For):
             return self._gen_for(stmt, depth)
@@ -2071,6 +2550,11 @@ class Ctx:
             if self.loop_depth == 0:
                 kw = "break" if isinstance(stmt, ir.Break) else "continue"
                 raise err(stmt, f'"{kw}" outside a loop')
+            if not self._dead and self._loop_exits:
+                kind = "break" if isinstance(stmt, ir.Break) \
+                    else "continue"
+                self._loop_exits[-1][kind].append(
+                    self._pending_snapshot())
             return [pad + ("break;" if isinstance(stmt, ir.Break) else "continue;")]
         if isinstance(stmt, ir.Pass):
             return []
@@ -2085,18 +2569,51 @@ class Ctx:
         if name in self.c.structs or name in self.c.enums:
             raise err(node, f'"{name}" is already a struct/enum name')
 
+    def _is_fresh_value(self, value_node, t):
+        """A freshly produced container value (literal, call, copy,
+        dict lookup result, or a conditional of fresh values), as
+        opposed to a variable/field/index that would alias or
+        silently copy."""
+        if isinstance(value_node, (ir.List, ir.Dict, ir.Call)):
+            return True
+        if isinstance(value_node, ir.IfExp):
+            return (self._is_fresh_value(value_node.body, t)
+                    and self._is_fresh_value(value_node.orelse, t))
+        if isinstance(value_node, ir.Subscript) and _is_result(t):
+            return True  # d[key] produces a fresh result value
+        return False
+
     def _check_list_value(self, stmt, value_node, t):
         """A container value must be fresh (literal/call/copy), never
         an alias: list/dict/struct/result assignment from a variable,
         field or index would alias in Python or silently copy here,
-        so the copy must be written: xs.copy()."""
-        if _is_container(t) and not isinstance(
-                value_node, (ir.List, ir.Dict, ir.Call)):
+        so the copy must be written: xs.copy().  Returning a
+        variable is the one transfer that needs no .copy() (see
+        _gen_return); assignment keeps the explicit copy."""
+        if _is_container(t) and not self._is_fresh_value(value_node, t):
             raise err(stmt, f"assigning a {disp_type(t)} value here "
                             f"would alias or silently copy it; write "
                             f".copy() for an explicit copy / إسناد "
                             f"{disp_type(t)} مرفوض؛ اكتب .copy() "
                             f"للنسخ الصريح")
+
+    def _check_container_store(self, stmt, t, where):
+        """Decision 5: no result inside a list/dict/struct field.
+
+        Storing a result would drop the must-handle obligation, so
+        it is rejected explicitly in this stage with the
+        alternative (match first, store ok/err), never silently
+        accepted and later ignored on extraction -- or never
+        extracted at all."""
+        if _is_result(t) or _result_in_container(t):
+            raise err(stmt, f"a {disp_type(t)} cannot be stored "
+                            f"{where}: a result inside a container "
+                            f"would drop the must-handle obligation "
+                            f"in this stage; match it first and "
+                            f"store the ok value or the err message "
+                            f"/ لا يُحفظ result داخل حاوية؛ عالِجه "
+                            f"بـmatch الأول وخزّن قيمة ok أو رسالة "
+                            f"err")
 
     def _gen_assign(self, stmt, depth):
         if len(stmt.targets) != 1:
@@ -2299,6 +2816,8 @@ class Ctx:
         target_type = self._target_type(stmt, target, depth)
         # RHS first, like Python: d[k] = d[k] reads before inserting.
         code, t = self.gen_typed_value(value_node, depth, target_type)
+        self._check_container_store(
+            stmt, t, "in a list index, dict key or struct field")
         self._check_list_value(stmt, value_node, t)
         code = self.coerce(stmt, code, t, target_type)
         if isinstance(target, ir.Subscript):
@@ -2376,37 +2895,99 @@ class Ctx:
             raise err(stmt, f"match on a {disp_type(t)} is not "
                             f"supported; match an enum, a result, or "
                             f"a scalar, and use if for fields")
+        # Matching a result variable genuinely handles it -- but
+        # only a match that names ok and err (validated below);
+        # case _ / a binding name on a result is rejected, so the
+        # discharge here cannot swallow an error.
+        if _is_result(t):
+            self._discharge_result(self._transfer_name(stmt.subject),
+                                   "match")
         covered = set()       # enum variants / ok / err / literals
-        has_wildcard = False
+        has_catchall = False
+        # A constant subject (Status.done, 3, "a", True) makes the
+        # non-matching cases dead: handling a result only there
+        # does not discharge it, and those cases do not contribute
+        # to the after-match obligation state.
+        const_key = None
+        if isinstance(stmt.subject, ir.Attribute) and _is_enum(t):
+            const_key = f"{disp_type(t)}.{stmt.subject.attr}"
+        elif isinstance(stmt.subject, ir.Constant) and isinstance(
+                stmt.subject.value, (bool, int, str)):
+            v = stmt.subject.value
+            const_key = f"lit:{v!r}" if isinstance(v, str) \
+                else f"lit:{v}"
         pre_match_env = dict(self.env)
         binding_names = set()
         arms = []
         before = self._assigned_snapshot()
+        pending_before = self._pending_snapshot()
         after_sets = []
+        case_end_states = []
+        const_matched = False
         for case in stmt.body:
+            if has_catchall:
+                raise err(case, "dead case after a catch-all case "
+                                "(case _ or a binding name): it "
+                                "already catches every value, so "
+                                "this case can never run; remove "
+                                "it or move the catch-all last / "
+                                "حالة ميتة بعد حالة شاملة: شيلها "
+                                "أو حط الشاملة آخر حالة")
             patterns = case.pattern.elts if isinstance(
                 case.pattern, ir.Tuple) else [case.pattern]
             rust_patterns = []
             binding = None    # (name, type)
+            case_keys = []
             for pattern in patterns:
                 rust_pat, key, bind = self._match_pattern(
                     stmt, pattern, t, len(patterns) > 1)
-                if key is not None:
+                if key == "wildcard":
+                    if len(patterns) > 1:
+                        raise err(case, "case _ cannot be inside an "
+                                        "or-pattern; give the "
+                                        "wildcard its own last case")
+                    if _is_result(t):
+                        raise err(case, "case _ on a result would "
+                                        "silently ignore the error; "
+                                        "name both cases: case "
+                                        "ok(v) and case err(e) / "
+                                        "case _ على result بيبتلع "
+                                        "الخطأ بصمت؛ سمِّ ok وerr "
+                                        "صراحة")
+                    if self._match_already_exhaustive(t, covered):
+                        raise err(case, "dead case _: every value "
+                                        "is already covered by the "
+                                        "cases above, so this "
+                                        "wildcard can never run; "
+                                        "remove it / حالة _ ميتة: "
+                                        "كل القيم متغطية فوق؛ شيلها")
+                    has_catchall = True
+                elif key is not None:
                     if key in covered:
                         raise err(case, f"duplicate case for {key}; "
                                         f"each case must cover "
                                         f"something new")
                     covered.add(key)
-                else:
-                    if has_wildcard:
-                        raise err(case, "duplicate wildcard case _")
-                    has_wildcard = True
                 if bind is not None:
                     if binding is not None:
                         raise err(case, "a case binds at most one name")
                     binding = bind
+                case_keys.append(key)
                 rust_patterns.append(rust_pat)
+            case_matches_const = const_key is not None and any(
+                k in (const_key, "wildcard", None)
+                for k in case_keys)
+            case_dead = const_key is not None and (
+                const_matched or not case_matches_const)
+            if case_matches_const:
+                const_matched = True
+            if binding is not None and not (
+                    isinstance(patterns[0], ir.Call)):
+                # A plain binding name on a scalar catches every
+                # remaining value, like case _.
+                has_catchall = True
             self._assigned_restore(before)
+            self.result_pending = dict(pending_before)
             saved = None
             if binding is not None:
                 binding_names.add(binding[0])
@@ -2418,21 +2999,23 @@ class Ctx:
                                     f'use a new name')
                 saved = self.env.get(bname)
                 self.env[bname] = [btype, depth + 1, bname, "match"]
-            if binding is not None:
-                self._reads.discard(binding[0])
+                if _is_result(btype):
+                    # ok(v) where v is itself a result: v starts
+                    # pending in this case and must be handled on
+                    # every path through the case.
+                    self.result_pending[bname] = case
             case_scope = self._scope_snapshot()
-            case_pending = self._pending_snapshot()
-            lines = []
-            for s in case.body:
-                lines.extend(self.gen_stmt(s, depth + 2))
-            self._pending_block_exit(case_pending)
-            self._scope_restore(case_scope)
-            if binding is not None and _is_result(binding[1]) and \
-                    binding[0] not in self._reads:
-                raise err(case, f'the result bound to "{binding[0]}" '
-                                f'is never handled; match it with '
-                                f'case ok(v) / case err(e)')
+            if case_dead:
+                self._dead += 1
+                try:
+                    lines = self.gen_block(case.body, depth + 2)
+                finally:
+                    self._dead -= 1
+            else:
+                lines = self.gen_block(case.body, depth + 2)
+                case_end_states.append(self._pending_snapshot())
             after_sets.append(self._assigned_snapshot())
+            self._scope_restore(case_scope)
             if binding is not None:
                 if saved is not None:
                     self.env[binding[0]] = saved
@@ -2443,6 +3026,11 @@ class Ctx:
             arms.append(f"{arm_pad}{' | '.join(rust_patterns)} => {{")
             arms.extend(lines)
             arms.append(f"{arm_pad}}}")
+        # After the match, an obligation is pending if it is
+        # pending at the end of ANY case (exactly one case runs).
+        if case_end_states:
+            self.result_pending = self._pending_union(
+                *case_end_states)
         # Bindings end with the match: restore any shadowed entry,
         # otherwise mark the name invisible at every later depth.
         for bname in binding_names:
@@ -2453,7 +3041,7 @@ class Ctx:
                 entry[1] = 9999
                 self.env[bname] = entry
         # Exhaustiveness: the compiler refuses a missing case.
-        if _is_enum(t) and not has_wildcard:
+        if _is_enum(t) and not has_catchall:
             variants = self.c.enums[_type_name(t)]["variants"]
             missing = [v for v in variants
                        if f"{disp_type(t)}.{v}" not in covered]
@@ -2464,14 +3052,14 @@ class Ctx:
                                             for v in missing)
                                 + " / الـmatch ناقص حالات؛ ضيف "
                                   "الحالات الناقصة أو case _:")
-        if _is_result(t) and not has_wildcard:
+        if _is_result(t):
             missing = [k for k in ("ok", "err") if k not in covered]
             if missing:
                 raise err(stmt, f"match on {disp_type(t)} must handle "
                                 f"both ok and err; missing: "
                                 + ", ".join(missing)
                                 + " / لازم تعالج ok وerr معًا")
-        if not _is_enum(t) and not _is_result(t) and not has_wildcard:
+        if not _is_enum(t) and not _is_result(t) and not has_catchall:
             raise err(stmt, f"match on a {disp_type(t)} needs a "
                             f"wildcard case _: as the last case, "
                             f"because literals cannot cover every "
@@ -2485,10 +3073,21 @@ class Ctx:
             self._assigned_restore(merged)
         return [f"{pad}match {code} {{"] + arms + [f"{pad}}}"]
 
+    def _match_already_exhaustive(self, t, covered):
+        if _is_enum(t):
+            variants = self.c.enums[_type_name(t)]["variants"]
+            return all(f"{disp_type(t)}.{v}" in covered
+                       for v in variants)
+        if _is_result(t):
+            return {"ok", "err"} <= covered
+        if t == "bool":
+            return {"lit:True", "lit:False"} <= covered
+        return False
+
     def _match_pattern(self, stmt, pattern, subject_type, in_or):
         """-> (rust_pattern, coverage_key_or_None, binding_or_None)"""
         if isinstance(pattern, ir.Name) and pattern.id == "_":
-            return "_", None, None
+            return "_", "wildcard", None
         if isinstance(pattern, ir.Call):
             if in_or:
                 raise err(pattern, "ok(v)/err(e) cannot be inside an "
@@ -2563,6 +3162,40 @@ class Ctx:
             if in_or:
                 raise err(pattern, "a binding name cannot be inside "
                                    "an or-pattern")
+            if _is_enum(subject_type):
+                # An unqualified name here is a binding that
+                # catches EVERY variant, disguised as one case --
+                # `case todo:` does not mean Status.todo.  Reject
+                # explicitly and point at the qualified form.
+                variants = self.c.enums[_type_name(subject_type)][
+                    "variants"]
+                hint = (f"write case {disp_type(subject_type)}."
+                        f"{pattern.id}: for that variant"
+                        if pattern.id in variants else
+                        f"write case {disp_type(subject_type)}."
+                        f"{variants[0]}: (qualified) for a variant")
+                raise err(pattern, f'unqualified binding pattern '
+                                   f'"{pattern.id}" on a '
+                                   f'{disp_type(subject_type)} '
+                                   f'would catch every variant, '
+                                   f'not just one case; {hint}, or '
+                                   f'case _: to catch the rest '
+                                   f'explicitly / نمط "{pattern.id}" '
+                                   f'غير المؤهل يبتلع كل حالات '
+                                   f'{disp_type(subject_type)}؛ '
+                                   f'اكتب '
+                                   f'{disp_type(subject_type)}.'
+                                   f'{pattern.id if pattern.id in variants else variants[0]} '
+                                   f'أو case _: صراحة')
+            if _is_result(subject_type):
+                raise err(pattern, f'binding pattern "{pattern.id}" '
+                                   f'on a {disp_type(subject_type)} '
+                                   f'would catch ok and err '
+                                   f'together and silently ignore '
+                                   f'the error; write case ok(v) '
+                                   f'and case err(e) / نمط ربط على '
+                                   f'result يبتلع ok وerr معًا؛ '
+                                   f'اكتب case ok(v) وcase err(e)')
             bind_type = "str_ref" if subject_type in ("str", "str_ref") \
                 else subject_type
             return f"mut {pattern.id}", None, (pattern.id, bind_type)
@@ -2573,6 +3206,8 @@ class Ctx:
         if self.in_test:
             if stmt.value is not None:
                 raise err(stmt, "a test cannot return a value; use assert")
+            if not self._dead:
+                self._exit_states.append(self._pending_snapshot())
             return [f"{pad}return;"]
         if self.fn_name == "<main>":
             raise err(stmt, "return is not allowed in top-level code")
@@ -2580,12 +3215,32 @@ class Ctx:
             if stmt.value is not None:
                 raise err(stmt, f'function "{self.fn_name}" returns nothing, '
                                 f'but this return has a value')
+            if not self._dead:
+                self._exit_states.append(self._pending_snapshot())
             return [f"{pad}return;"]
         if stmt.value is None:
             raise err(stmt, f'function "{self.fn_name}" must return a {self.ret_type}')
         code, t = self.gen_typed_value(stmt.value, depth, self.ret_type)
-        self._check_list_value(stmt, stmt.value, t)
+        # Returning a result/struct variable transfers it to the
+        # caller (value semantics; generated Rust clones), so no
+        # .copy() is needed here: return r / return t.  Returning
+        # a list/dict variable stays rejected -- in Python that
+        # aliases the caller's list, so the copy must be written
+        # (return xs.copy()), exactly as in assignment.
+        if not (isinstance(stmt.value, ir.Name)
+                and (_is_result(t) or _is_struct(t))):
+            self._check_list_value(stmt, stmt.value, t)
         code = self.coerce(stmt, code, t, self.ret_type)
+        if _is_result(t):
+            # Returning the result transfers the obligation to the
+            # caller, who must handle the returned value.
+            self._discharge_result(self._transfer_name(stmt.value),
+                                   "return")
+        if not self._dead:
+            # Any other result still pending on a path reaching
+            # this return is ignored by that path (checked in
+            # finish()).
+            self._exit_states.append(self._pending_snapshot())
         if not self.ensures:
             return [f"{pad}return {code};"]
         lines = [f"{pad}{{",
@@ -2605,30 +3260,84 @@ class Ctx:
         before = self._assigned_snapshot()
         scope_before = self._scope_snapshot()
         pending_before = self._pending_snapshot()
+        const = stmt.test.value if isinstance(
+            stmt.test, ir.Constant) and isinstance(
+            stmt.test.value, bool) else None
         lines = [f"{pad}if {cond} {{"]
-        for s in stmt.body:
-            lines.extend(self.gen_stmt(s, depth + 1))
+        if const is False:
+            self._dead += 1
+            try:
+                lines.extend(self.gen_block(stmt.body, depth + 1))
+            finally:
+                self._dead -= 1
+        else:
+            lines.extend(self.gen_block(stmt.body, depth + 1))
         after_body = self._assigned_snapshot()
-        self._pending_block_exit(pending_before)
+        pending_body = self._pending_snapshot()
         self._scope_restore(scope_before)
         self._assigned_restore(before)
+        self.result_pending = dict(pending_before)
         if stmt.orelse:
             if len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ir.If):
-                inner = self._gen_if(stmt.orelse[0], depth)
+                if const is True:
+                    self._dead += 1
+                    try:
+                        inner = self._gen_if(stmt.orelse[0], depth)
+                    finally:
+                        self._dead -= 1
+                else:
+                    inner = self._gen_if(stmt.orelse[0], depth)
                 inner[0] = f"{pad}}} else " + inner[0].strip()
                 lines.extend(inner)
                 after_else = self._assigned_snapshot()
+                pending_else = self._pending_snapshot()
+                # Assigned-ness stays conservative (rustc definite
+                # assignment does not prune constant branches);
+                # only the obligation state uses the constant.
                 self._assigned_restore(after_body & after_else)
+                if const is True:
+                    self.result_pending = pending_body
+                elif const is False:
+                    self.result_pending = pending_else
+                else:
+                    # Pending if pending at the end of either
+                    # branch: handling in one branch only leaves
+                    # the other path ignoring the error.
+                    self.result_pending = self._pending_union(
+                        pending_body, pending_else)
                 return lines
             lines.append(f"{pad}}} else {{")
-            for s in stmt.orelse:
-                lines.extend(self.gen_stmt(s, depth + 1))
+            if const is True:
+                self._dead += 1
+                try:
+                    lines.extend(self.gen_block(stmt.orelse, depth + 1))
+                finally:
+                    self._dead -= 1
+            else:
+                lines.extend(self.gen_block(stmt.orelse, depth + 1))
             after_else = self._assigned_snapshot()
-            self._pending_block_exit(pending_before)
+            pending_else = self._pending_snapshot()
             self._scope_restore(scope_before)
             self._assigned_restore(after_body & after_else)
+            if const is True:
+                self.result_pending = pending_body
+            elif const is False:
+                self.result_pending = pending_else
+            else:
+                self.result_pending = self._pending_union(
+                    pending_body, pending_else)
         else:
-            self._assigned_restore(before)
+            if const is True:
+                self._assigned_restore(before)
+                self.result_pending = pending_body
+            elif const is False:
+                self._assigned_restore(before)
+                self.result_pending = dict(pending_before)
+            else:
+                self._assigned_restore(before)
+                # No else: the skip path keeps entry obligations.
+                self.result_pending = self._pending_union(
+                    pending_body, pending_before)
         lines.append(f"{pad}}}")
         return lines
 
@@ -2682,38 +3391,34 @@ class Ctx:
             root = self._root_name(stmt.iter)
             if root is not None:
                 self.iterating.append(root)
-            before = self._assigned_snapshot()
-            scope_before = self._scope_snapshot()
-            pending_before = self._pending_snapshot()
-            self._reads.discard(var)
-            self.loop_depth += 1
-            for s_ in stmt.body:
-                lines.extend(self.gen_stmt(s_, depth + 1))
-            self.loop_depth -= 1
-            self._scope_restore(scope_before)
-            if _is_result(var_type) and var not in self._reads:
-                raise err(stmt, f'the result in loop variable "{var}" '
-                                f'is never handled; match it with '
-                                f'case ok(v) / case err(e)')
-            self._pending_block_exit(pending_before)
-            self._assigned_restore(before)
-            if root is not None:
-                self.iterating.pop()
+            guaranteed = (
+                (isinstance(stmt.iter, ir.List) and bool(stmt.iter.elts))
+                or (isinstance(stmt.iter, ir.Dict)
+                    and bool(stmt.iter.keys)))
+            try:
+                lines.extend(self._gen_loop_body(
+                    stmt.body, depth, loop_var=var,
+                    loop_var_type=var_type, loop_node=stmt,
+                    guaranteed_once=guaranteed))
+            finally:
+                if root is not None:
+                    self.iterating.pop()
             lines.append(f"{pad}}}")
             self._restore_loop_var(var, previous, var_type, depth)
             return lines
         lines = [f"{pad}{header}"]
         self.env[var] = [var_type, depth + 1, var, "loop"]
-        before = self._assigned_snapshot()
-        scope_before = self._scope_snapshot()
-        pending_before = self._pending_snapshot()
-        self.loop_depth += 1
-        for s in stmt.body:
-            lines.extend(self.gen_stmt(s, depth + 1))
-        self.loop_depth -= 1
-        self._pending_block_exit(pending_before)
-        self._scope_restore(scope_before)
-        self._assigned_restore(before)
+        range_args = [_int_literal(a) for a in stmt.iter.args]
+        guaranteed = False
+        if all(a is not None for a in range_args):
+            if len(range_args) == 1:
+                guaranteed = range_args[0] > 0
+            elif len(range_args) >= 2:
+                guaranteed = range_args[1] > range_args[0]
+        lines.extend(self._gen_loop_body(
+            stmt.body, depth, loop_var=var,
+            loop_var_type=var_type, loop_node=stmt,
+            guaranteed_once=guaranteed))
         lines.append(f"{pad}}}")
         self._restore_loop_var(var, previous, var_type, depth)
         return lines
@@ -2763,8 +3468,10 @@ class Ctx:
                 raise err(node, f'variable "{node.id}" may be used before it '
                                 f'is assigned; assign it on every path first')
             self._reads.add(node.id)
-            if node.id in self.result_pending:
-                self.result_pending[node.id][1] = True
+            # A mere read does NOT handle a result (decision 5):
+            # copying it, comparing it or storing it leaves the
+            # obligation pending.  Only match / return / passing
+            # to a handler discharges it (see _discharge_result).
             code = entry[2]
             if len(entry) > 3 and entry[3] == "param_mut":
                 code = f"(*{code}).clone()"
@@ -2777,12 +3484,36 @@ class Ctx:
             return self._gen_unary(node, depth)
         if isinstance(node, ir.BoolOp):
             parts = []
-            for v in node.values:
-                code, t = self.gen_expr(v, depth)
+            after_first = None
+            dead_rest = False
+            for i, v in enumerate(node.values):
+                if dead_rest:
+                    self._dead += 1
+                    try:
+                        code, t = self.gen_expr(v, depth)
+                    finally:
+                        self._dead -= 1
+                else:
+                    code, t = self.gen_expr(v, depth)
                 if t != "bool":
                     raise err(node, "and/or need bool operands in v0.1 "
                                     "(no Python-style truthiness)")
                 parts.append(f"({code})")
+                if i == 0:
+                    after_first = self._pending_snapshot()
+                if (isinstance(v, ir.Constant)
+                        and isinstance(v.value, bool)
+                        and ((isinstance(node.op, ir.And)
+                              and v.value is False)
+                             or (isinstance(node.op, ir.Or)
+                                 and v.value is True))):
+                    dead_rest = True
+            if after_first is not None and len(node.values) > 1:
+                # Short-circuit: later operands may not run, so a
+                # result handled only there is still pending on
+                # the path that skips them.
+                self.result_pending = self._pending_union(
+                    after_first, self.result_pending)
             joiner = " && " if isinstance(node.op, ir.And) else " || "
             return "(" + joiner.join(parts) + ")", "bool"
         if isinstance(node, ir.Compare):
@@ -2791,8 +3522,38 @@ class Ctx:
             cond, t = self.gen_expr(node.test, depth)
             if t != "bool":
                 raise err(node, "a conditional expression needs a bool condition")
-            a_code, a_t = self.gen_typed_value(node.body, depth, expected)
-            b_code, b_t = self.gen_typed_value(node.orelse, depth, expected)
+            pending_before = self._pending_snapshot()
+            const = node.test.value if isinstance(
+                node.test, ir.Constant) and isinstance(
+                node.test.value, bool) else None
+            if const is False:
+                self._dead += 1
+                try:
+                    a_code, a_t = self.gen_typed_value(
+                        node.body, depth, expected)
+                finally:
+                    self._dead -= 1
+            else:
+                a_code, a_t = self.gen_typed_value(
+                    node.body, depth, expected)
+            pending_body = self._pending_snapshot()
+            self.result_pending = dict(pending_before)
+            if const is True:
+                self._dead += 1
+                try:
+                    b_code, b_t = self.gen_typed_value(
+                        node.orelse, depth, expected)
+                finally:
+                    self._dead -= 1
+            else:
+                b_code, b_t = self.gen_typed_value(
+                    node.orelse, depth, expected)
+            if const is True:
+                self.result_pending = pending_body
+            elif const is not False:
+                # Exactly one branch runs: pending if in either.
+                self.result_pending = self._pending_union(
+                    pending_body, self.result_pending)
             if a_t == b_t:
                 return f"(if {cond} {{ {a_code} }} else {{ {b_code} }})", a_t
             if {a_t, b_t} == {"int", "float"}:
@@ -2881,6 +3642,7 @@ class Ctx:
                 vtype = "str"
             if vtype in ("void", "unknown"):
                 raise err(val_node, "a dict value needs a real type")
+            self._check_container_store(node, vtype, "in a dict")
             self._check_list_value(node, val_node, vtype)
             if key_type is None:
                 key_type, val_type = ktype, vtype
@@ -3156,6 +3918,7 @@ class Ctx:
                 t = "str"
             if t in ("void", "unknown"):
                 raise err(elt, "a list element needs a real type")
+            self._check_container_store(node, t, "in a list")
             self._check_list_value(node, elt, t)
             if elem_type is None:
                 elem_type = t
@@ -3225,6 +3988,8 @@ class Ctx:
             raise err(node, "range(...) is only allowed in a for loop")
         if name in ("ok", "err"):
             return self._gen_result_construct(node, name, depth, expected)
+        if name in ("is_ok", "is_err", "ok_or"):
+            return self._gen_result_predicate(node, name, depth)
         if name in ("read_file", "write_file", "append_file",
                     "file_exists", "input", "args", "parse_int",
                     "parse_float", "exit"):
@@ -3316,6 +4081,18 @@ class Ctx:
                                        f'and also read by it; split the call')
                     code, t = self.gen_typed_value(arg, depth, ptype)
                     codes.append(self.coerce(arg, code, t, ptype))
+                    if _is_result(ptype):
+                        # Passing a result to a result parameter
+                        # transfers the obligation: that parameter
+                        # must be handled inside the callee on
+                        # every path (checked there), and a
+                        # pass-only cycle is rejected after
+                        # generation.  Passing it anywhere else
+                        # (a non-result parameter) is a type error
+                        # above, never a silent ignore.
+                        self._discharge_result(
+                            self._transfer_name(arg), "pass",
+                            target=(name, pname))
             return f"{sig.rust_name}({', '.join(codes)})", sig.ret
         if name in self.c.enums:
             raise err(node, f'"{name.replace("__", ".")}" is an enum; '
@@ -3326,6 +4103,35 @@ class Ctx:
             raise err(node, f'"{name}" is a variable, not a function')
         raise err(node, f'unknown function "{name}"')
 
+
+    def _gen_result_predicate(self, node, name, depth):
+        """is_ok(r) / is_err(r) / ok_or(r, fallback): contract-only
+        vocabulary so ensures/requires can state real contracts
+        about a result (e.g. ensures is_ok(result) == (len(xs) > 0)).
+        Outside a contract they are rejected: checking is_ok and
+        then ignoring the error would be exactly the silent ignore
+        decision 5 forbids -- match the result instead."""
+        if not self.in_contract:
+            raise err(node, f"{name}(...) is only for contracts "
+                            f"(requires/ensures); in code, match "
+                            f"the result with case ok(v) / case "
+                            f"err(e) / {name} للعقود بس "
+                            f"(requires/ensures)؛ في الكود عالِج "
+                            f"الـresult بـmatch ok/err")
+        want = 2 if name == "ok_or" else 1
+        if len(node.args) != want:
+            raise err(node, f"{name}(...) takes {want} "
+                            f"argument(s) in a contract")
+        code, t = self.gen_expr(node.args[0], depth)
+        if not _is_result(t):
+            raise err(node, f"{name}(...) needs a result value, "
+                            f"got {disp_type(t)}")
+        if name in ("is_ok", "is_err"):
+            return f"({code}).{name}()", "bool"
+        inner = _result_inner(t)
+        fcode, ft = self.gen_typed_value(node.args[1], depth, inner)
+        fcode = self.coerce(node, fcode, ft, inner)
+        return f"({code}).unwrap_or({fcode})", inner
 
     def _gen_result_construct(self, node, name, depth, expected):
         if len(node.args) != 1:
@@ -3397,6 +4203,8 @@ class Ctx:
         parts = []
         for fname, ftype in fields:
             code, t = self.gen_typed_value(values[fname], depth, ftype)
+            self._check_container_store(
+                node, t, f'in struct field "{fname}"')
             self._check_list_value(node, values[fname], t)
             parts.append(f"{fname}: {self.coerce(node, code, t, ftype)}")
         return f"{name} {{ {', '.join(parts)} }}", "struct:" + name
@@ -3426,6 +4234,10 @@ class Ctx:
             code, t = self.gen_expr(node.args[0], depth)
             if t != "int":
                 raise err(node, "exit(code) needs an int code")
+            if not self._dead and not self.in_contract:
+                # Exiting with a result still pending on this path
+                # ignores its error (checked in finish()).
+                self._exit_states.append(self._pending_snapshot())
             return (f"{{ std::process::exit({code} as i32); }}", "void")
         if name in ("read_file", "file_exists", "parse_int",
                     "parse_float"):
@@ -3620,6 +4432,7 @@ class Ctx:
             if len(node.args) != 1:
                 raise err(node, "append takes exactly one argument")
             code, t = self.gen_typed_value(node.args[0], depth, elem)
+            self._check_container_store(node, t, "in a list (append)")
             self._check_list_value(node, node.args[0], t)
             code = self.coerce(node, code, t, elem)
             temps = []
@@ -3634,6 +4447,7 @@ class Ctx:
             if itype != "int":
                 raise err(node, "insert index must be int")
             code, t = self.gen_typed_value(node.args[1], depth, elem)
+            self._check_container_store(node, t, "in a list (insert)")
             self._check_list_value(node, node.args[1], t)
             code = self.coerce(node, code, t, elem)
             temps = []
