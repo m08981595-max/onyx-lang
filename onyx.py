@@ -425,13 +425,21 @@ class Compiler:
         source, self.ui = extract_ui(source)
         py_source, self.test_names = preprocess(source)
         try:
-            self.tree = ast.parse(py_source)
+            try:
+                self.tree = ast.parse(py_source)
+            except RecursionError:
+                raise OnyxError("expression is nested too deeply; split it "
+                                "into smaller steps", 1)
         except SyntaxError as e:
             raise OnyxError(f"syntax error: {e.msg}", e.lineno)
         # Reject absurd expression depth with an ONYX error, not RecursionError.
         stack = [(self.tree, 0)]
         while stack:
             node, depth = stack.pop()
+            if isinstance(node, ast.BoolOp) and len(node.values) > 500:
+                raise OnyxError("expression is nested too deeply; split it "
+                                "into smaller steps",
+                                getattr(node, "lineno", None))
             if depth > 200:
                 raise OnyxError("expression is nested too deeply; split it "
                                 "into smaller steps",
@@ -3206,7 +3214,7 @@ function __onyxFmtFloat(v) {
 }
 function __onyxCheckInt(v, line) {
   if (!Number.isSafeInteger(v)) __onyxFail("integer overflow beyond exact JS range (line " + line + ")");
-  return v;
+  return v === 0 ? 0 : v;
 }
 function __onyxDiv(a, b, line) { if (b === 0) __onyxFail("division by zero (line " + line + ")"); return a / b; }
 function __onyxFDivMod(a, b, line) {
@@ -4097,7 +4105,7 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
     if compiler.ui is not None:
         if output is None:
             output = os.path.splitext(os.path.basename(path))[0] + ".html"
-        if os.path.abspath(output) == os.path.abspath(path):
+        if os.path.normcase(os.path.abspath(output)) == os.path.normcase(os.path.abspath(path)):
             print("error: output path is the source file itself; use -o",
                   file=sys.stderr)
             return 1
@@ -4121,7 +4129,7 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
         output = os.path.splitext(os.path.basename(path))[0]
         if sys.platform == "win32":
             output += ".exe"
-    if os.path.abspath(output) == os.path.abspath(path):
+    if os.path.normcase(os.path.abspath(output)) == os.path.normcase(os.path.abspath(path)):
         print("error: output path is the source file itself; use -o",
               file=sys.stderr)
         return 1
@@ -4267,7 +4275,7 @@ def main(argv):
             print(f"error: output path is not a regular file: {output}",
                   file=sys.stderr)
             return 1
-        if os.path.abspath(output) == os.path.abspath(rest[0]):
+        if os.path.normcase(os.path.abspath(output)) == os.path.normcase(os.path.abspath(rest[0])):
             print("error: output path is the source file itself",
                   file=sys.stderr)
             return 1
