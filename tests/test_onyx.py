@@ -64,6 +64,8 @@ class TestExamples(OnyxTestCase):
 
 class TestContracts(OnyxTestCase):
     def test_requires_violation_fails_clearly(self):
+        # Milestone 2: a requires that is provably violated at a call
+        # site breaks the build with a counterexample, before running.
         proc = self.run_source(
             "def withdraw(balance: int, amount: int) -> int:\n"
             "    requires amount <= balance\n"
@@ -71,17 +73,21 @@ class TestContracts(OnyxTestCase):
             "    return balance - amount\n"
             "print(withdraw(50, 999))\n")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("contract violated: requires amount <= balance", proc.stderr)
+        self.assertIn("contract broken: requires amount <= balance", proc.stderr)
+        self.assertIn("counterexample: balance=50, amount=999", proc.stderr)
         self.assertIn('"withdraw"', proc.stderr)
 
     def test_ensures_violation_fails_clearly(self):
+        # Milestone 2: a provably false ensures breaks the build with
+        # a verified counterexample instead of failing at runtime.
         proc = self.run_source(
             "def broken(n: int) -> int:\n"
             "    ensures result > 100\n"
             "    return n\n"
             "print(broken(5))\n")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("contract violated: ensures result > 100", proc.stderr)
+        self.assertIn("contract broken: ensures result > 100", proc.stderr)
+        self.assertIn("counterexample: n=0", proc.stderr)
 
     def test_contract_not_in_function_start_rejected(self):
         proc = self.run_source(

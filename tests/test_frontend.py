@@ -411,12 +411,20 @@ class Milestone1SecondReviewBreaksTest(unittest.TestCase):
         compiler.generate()
         # Contract condition text is complete after a BOM: the slice
         # used to lose its last character ("x > 10" for "x > 100").
+        # The loop body and loop call site keep both contracts
+        # unproven (milestone 2), so their runtime checks and texts
+        # stay in the generated Rust.
         rust = onyx.Compiler(
             bom + "def f(x: int) -> int:\n"
             "    requires x > 100\n"
             "    ensures result > 100\n"
+            "    y = x\n"
+            "    while y > 1000:\n"
+            "        y = y - 1\n"
             "    return x\n"
-            "print(f(1))\n").generate()
+            "xs = [101]\n"
+            "for v in xs:\n"
+            "    print(f(v))\n").generate()
         self.assertIn("requires x > 100 in function", rust)
         self.assertIn("ensures result > 100 in function", rust)
         # Plain code and its error columns agree with the no-BOM file.

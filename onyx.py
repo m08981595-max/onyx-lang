@@ -8,14 +8,18 @@ lightning bolt); source files use the `.onx` extension and the command is
 Its own frontend (frontend.py) lexes/parses ONYX into an IR;
 the type checker then transpiles a documented, Python-like subset to
 safe Rust (no `unsafe`),
-then invokes rustc. Contracts (`requires` / `ensures`) are runtime checks
-in v0.1; embedded `test "name":` blocks run mandatorily before every
+then invokes rustc. Contracts (`requires` / `ensures`) are verified at
+compile time where the prover's declared scope allows (verifier.py):
+proven contracts lose their runtime check, unproven contracts keep it
+and are reported, and a contract proven broken fails the build with a
+verified counterexample. Embedded `test "name":` blocks run mandatorily before every
 build and are excluded from the final binary.
 
 This is a proof-of-concept bootstrap, not a claim of being the fastest
 or most stable language. See SPEC.md for scope, trade-offs and limits.
 """
 import frontend as ir
+import verifier
 import json
 import os
 import re
@@ -520,6 +524,19 @@ class Compiler:
         self._check_param_function_names()
         self._check_transitive_calls()
         self._infer_signatures()
+        # Milestone 2: verify contracts. A contract proven broken
+        # fails here, before any output is produced, with a concrete
+        # counterexample at the contract's line.
+        try:
+            self.contract_report, self.contract_verifier = \
+                verifier.verify_contracts(self)
+        except verifier.BrokenContract as e:
+            raise OnyxError(
+                e.message, e.line, col=e.col,
+                fix_en="change the function/call so the contract holds, "
+                       "or correct the contract",
+                fix_ar="غيّر الدالة أو الاستدعاء عشان العقد يتحقق، أو "
+                       "صلّح العقد نفسه")
 
     # -- collection ---------------------------------------------------------
     def _check_transitive_calls(self):
@@ -1052,8 +1069,15 @@ class Compiler:
                                        f'ensures speaks about the entered '
                                        f'value — use a new variable')
         lines = []
-        for kind, stmt in contracts:
+        for contract_index, (kind, stmt) in enumerate(contracts):
             cond, text = self._contract_parts(stmt)
+            if self.overflow_checks and self.contract_verifier.is_proven(
+                    sig.name, contract_index):
+                # Proven at compile time under i64 semantics: the
+                # runtime check is removed. In --unchecked-overflow
+                # mode it stays, because the proof assumes overflow
+                # fails loudly instead of wrapping.
+                continue
             if kind == "requires":
                 code, t = ctx.gen_expr(cond, 0)
                 if t != "bool":
@@ -4036,8 +4060,11 @@ class JsGen:
                                 f'use a different name', sig.node.lineno)
         locals_ = {name: [t, True] for name, t, _m in sig.params}
         lines, ensures = [], []
-        for kind, stmt in contracts:
+        for contract_index, (kind, stmt) in enumerate(contracts):
             cond, text = self.c._contract_parts(stmt)
+            if self.c.contract_verifier.is_proven(sig.name, contract_index):
+                # Proven at compile time: no runtime check in JS either.
+                continue
             if kind == "requires":
                 code, t = self._gen_expr_t(cond, locals_, 0)
                 if t != "bool":
@@ -4745,6 +4772,9 @@ def cmd_build(path, output, overflow_checks=True, quiet=False):
     source = read_source(path)
     rust, compiler = compile_source(source, include_tests=False,
                                     overflow_checks=overflow_checks)
+    if not quiet:
+        for line in compiler.contract_report:
+            print(line)
     if not run_embedded_tests(compiler, source, quiet=quiet):
         return 1
     if compiler.ui is not None:
@@ -4814,6 +4844,8 @@ def cmd_run(path, overflow_checks=True, quiet=False):
 def cmd_test(path):
     source = read_source(path)
     _rust, compiler = compile_source(source, include_tests=False)
+    for line in compiler.contract_report:
+        print(line)
     if not compiler.test_names:
         print("error: no embedded tests in this file", file=sys.stderr)
         return 1
@@ -4848,7 +4880,12 @@ usage:
       Run embedded tests first (mandatory, no skip flag), then build.
       Default mode is safe: integer overflow checks are ON.
       --unchecked-overflow turns overflow checks off (faster, wraps silently).
-      Contracts and asserts stay as runtime checks in both modes.
+      Proven contracts lose their runtime check in safe mode (the
+      build prints a contract report); unproven contracts keep it,
+      a broken contract fails the build with a counterexample, and
+      asserts always stay. In --unchecked-overflow mode proven
+      contracts keep their check, because the proof assumes overflow
+      fails instead of wrapping.
   onx run <file.onx> [--unchecked-overflow]
       Build (with mandatory tests) into a temp dir and run.
   onx test <file.onx>

@@ -13,8 +13,9 @@
 تمريره، لا ادعاء منع كل خطأ منطقي. المستودع:
 https://github.com/m08981595-max/onyx-lang
 
-الحالة الحالية: **إنجاز 0 «مفيش فرق صامت» قيد التنفيذ** في
-[`PLAN.md`](PLAN.md)؛ لم يقفل بعد. الترخيص: [MIT](LICENSE)
+الحالة الحالية: إنجازا 0 و1 مقفلان `VERIFIED_SUCCESS`، و**إنجاز 2
+«أول عقد مثبت» منفّذ** (`COMPLETED_UNVERIFIED` حتى مراجعة مستقلة
+وCI أخضر) في [`PLAN.md`](PLAN.md). الترخيص: [MIT](LICENSE)
 بحقوق Abdullah Mohamed 2026.
 
 **v0.1 أول نتيجة مثبتة بالتشغيل والقياس، مش لغة كاملة ولا ادعاء
@@ -69,8 +70,11 @@ print(f"balance = {balance}")
 ```
 
 - نحو Pythonي (مسافات، بلا فاصلة منقوطة)، أنواع تُستنتج أو تُكتب.
-- `requires/ensures`: عقود تُفحص runtime في v0.1 برسالة واضحة،
-  والهدف إثباتها وقت الترجمة وحذف الفحص لما الإثبات ينجح.
+- `requires/ensures`: عقود تُثبت وقت الترجمة في نطاق معلن
+  (`int`/`bool` بلا حلقات، حساب خطي، وoverflow الـi64 محسوب):
+  المثبت يتشال فحصه من الكود المولّد، وغير المثبت يفضل فحصه
+  runtime ويتبلّغ في تقرير كل بناء، والمكسور يفشل البناء بمثال
+  مضاد فعلي. جرّب `./onx run examples/contracts.onx` وشوف التقرير.
 - `test "name":`: اختبارات مدمجة تشتغل إجباريًا قبل كل بناء،
   وفشلها يفشل البناء، ولا تدخل الملف النهائي.
 - `ui App:` واجهة إعلانية بحالة وأفعال بلغة ONYX نفسها
@@ -90,6 +94,7 @@ python3 tests/test_onyx.py        # اختبارات آلية للمترجم ن�
 python3 tests/test_differential.py # مقارنة مع CPython (إنجاز 0)
 python3 tests/test_ui_js.py       # تنفيذ JavaScript الواجهة في Node
 python3 tests/test_frontend.py    # frontend خاص: مكافأة شجرة + fuzz مصغر
+python3 tests/test_verifier.py    # إثبات العقود: مثبت/غير مثبت/مكسور
 python3 tools/fuzz_frontend.py    # بوابة fuzz: 100 ألف مدخل مشوّه
 python3 benchmarks/bench.py       # بنشمارك عادل -> BENCHMARK.md
 ```
@@ -104,6 +109,7 @@ overflow) وRust يدوي وC++ ‏`-O3`، تسع تشغيلات وmedian وأر
 - `LICENSE` — رخصة MIT
 - `onyx.py` — المترجم الداخلي (bootstrap) اللي `onx` بيندهه
 - `frontend.py` — lexer/parser/IR خاص بلا Python `ast` (إنجاز 1)
+- `verifier.py` — مُثبت العقود وقت الترجمة (إنجاز 2)
 - `GRAMMAR.md` — مرجع نحو اللغة
 - `examples/` — hello، fib، contracts، lists، counter (واجهة)
 - `tests/` — اختبارات المترجم والمقارنة وJavaScript الواجهة

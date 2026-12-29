@@ -1,9 +1,12 @@
 # Contracts: the language checks itself.
-# requires = what the caller must guarantee (checked on entry)
-# ensures  = what the function guarantees about `result` (checked on return)
-# In v0.1 these are runtime checks. The roadmap goal is proving them at
-# compile time (proof-carrying, like Rattle) so the check costs nothing
-# in the final binary. See SPEC.md.
+# requires = what the caller must guarantee
+# ensures  = what the function guarantees about `result`
+# Milestone 2: contracts are verified at compile time. Every contract
+# in this file is PROVEN (watch the contract report when you build),
+# so its runtime check is removed from the generated code. A contract
+# the prover cannot prove keeps its runtime check and is reported as
+# unproven; a contract proven broken fails the build with a concrete
+# counterexample. Proof accounts for i64 overflow. See SPEC.md.
 
 def withdraw(balance: int, amount: int) -> int:
     requires amount > 0
