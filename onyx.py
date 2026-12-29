@@ -930,7 +930,7 @@ class Compiler:
 
     def _gen_function(self, sig):
         contracts, body = self._split_contracts(sig.node.body, sig.name)
-        initial_signs = {}
+        initial_signs = {name: SIGN_UNKNOWN for name, _t, _m in sig.params}
         for kind, stmt in contracts:
             if kind == "requires":
                 cond, _text = self._contract_parts(stmt)
@@ -2013,6 +2013,13 @@ fn __onyx_fmt_bool(v: bool) -> &'static str {
 
 
 fn __onyx_cased(c: char) -> bool {
+    if matches!(c, '\\u{1c5}' | '\\u{1c8}' | '\\u{1cb}' | '\\u{1f2}'
+        | '\\u{1f88}'..='\\u{1ffc}') {
+        return true;
+    }
+    if ('\\u{2b0}'..='\\u{2ff}').contains(&c) {
+        return false;
+    }
     match c {
         '\\u{10d50}' => false,
         '\\u{10d51}' => false,
@@ -2259,7 +2266,9 @@ fn __onyx_lower(s: &str) -> String {
                 | '\\u{300}'..='\\u{36f}' | '\\u{483}'..='\\u{489}'
                 | '\\u{591}'..='\\u{5bd}' | '\\u{610}'..='\\u{61a}'
                 | '\\u{64b}'..='\\u{65f}' | '\\u{20d0}'..='\\u{20f0}'
-                | '\\u{fe20}'..='\\u{fe2f}');
+                | '\\u{fe20}'..='\\u{fe2f}' | '\\u{ad}'
+                | '\\u{2b0}'..='\\u{2ff}' | '\\u{1fbd}'
+                | '\\u{200c}'..='\\u{200d}' | '\\u{2060}' | '\\u{feff}');
             let prev_cased = chars[..i].iter().rev()
                 .find(|x| !ignorable(x))
                 .map(|x| __onyx_cased(*x))
@@ -3321,10 +3330,10 @@ class JsGen:
     def __init__(self, compiler):
         self.c = compiler
         self.ui = compiler.ui
-        def _scan(obj):
+        def _scan(obj, line=None):
             if isinstance(obj, str) and any(0xD800 <= ord(c) <= 0xDFFF for c in obj):
                 raise OnyxError("lone surrogate in ui text is not supported",
-                                compiler.ui.get("line", 1))
+                                line or compiler.ui.get("line", 1))
             if isinstance(obj, dict):
                 for v in obj.values():
                     _scan(v)
@@ -3334,17 +3343,19 @@ class JsGen:
         _scan(compiler.ui)
         def _scan_elements(elements):
             for el in elements:
+                _scan(el.get("props", {}), el.get("line"))
                 if "expr" in el:
                     for node in ast.walk(el["expr"]):
                         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                            _scan(node.value)
+                            _scan(node.value, el.get("line"))
                 _scan_elements(el.get("children", []))
         _scan_elements(compiler.ui.get("elements", []))
         for action in compiler.ui.get("actions", {}).values():
             for node in ast.walk(ast.Module(body=action["stmts"],
                                             type_ignores=[])):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    _scan(node.value)
+                    _scan(node.value, action.get("line_offset", 0)
+                          + getattr(node, "lineno", 1))
         self.states = set(self.ui["states"])
         self.state_types = {}
         for name, value in self.ui["states"].items():
@@ -4257,8 +4268,9 @@ def main(argv):
     except FileNotFoundError:
         print(f"error: file not found: {path}", file=sys.stderr)
         return 1
-    except (UnicodeDecodeError, IsADirectoryError, PermissionError) as e:
-        print(f"error: cannot read {path}: {e}", file=sys.stderr)
+    except (UnicodeDecodeError, IsADirectoryError, PermissionError,
+            NotADirectoryError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
         return 1
     return 2
 
