@@ -297,9 +297,8 @@ def _const_int_expr(node):
             if isinstance(op, ast.Sub):
                 return a - b
             if isinstance(op, ast.Mult):
-                # avoid gigantic constant folding work
-                if abs(a) > 2**63 and abs(b) > 1:
-                    return a * b
+                if a and b and a.bit_length() + b.bit_length() > 128:
+                    return 2**65 if (a > 0) == (b > 0) else -(2**65)
                 return a * b
             if isinstance(op, ast.FloorDiv):
                 return None if b == 0 else a // b
@@ -308,7 +307,7 @@ def _const_int_expr(node):
             if isinstance(op, ast.Pow):
                 if b < 0 or b > 10000:
                     return None
-                if abs(a) > 1 and b > 64:
+                if abs(a) > 1 and b * max(1, a.bit_length()) > 128:
                     return 2**65  # certainly outside i64
                 return a ** b
             if isinstance(op, ast.LShift):
@@ -3290,7 +3289,7 @@ function __onyxBit(op, a, b, line) {
   if (op === "&") v = x & y;
   else if (op === "|") v = x | y;
   else if (op === "^") v = x ^ y;
-  else if (op === "<<") { if (b < 0) __onyxFail("negative shift count (line " + line + ")"); if (b > 10000) __onyxFail("integer overflow beyond exact JS range (line " + line + ")"); v = x << y; }
+  else if (op === "<<") { if (b < 0) __onyxFail("negative shift count (line " + line + ")"); if (a === 0) v = 0n; else if (b > 10000) __onyxFail("integer overflow beyond exact JS range (line " + line + ")"); else v = x << y; }
   else { if (b < 0) __onyxFail("negative shift count (line " + line + ")"); v = b > 10000 ? (x < 0n ? -1n : 0n) : x >> y; }
   return __onyxCheckInt(Number(v), line);
 }
