@@ -1629,10 +1629,12 @@ class Ctx:
                 args.append(self.format_scalar(code, t))
             else:
                 raise err(node, "unsupported f-string part")
-        fmt = rust_str_literal("".join(fmt_parts))
         if args:
+            fmt = rust_str_literal("".join(fmt_parts))
             return f"format!({fmt}, {', '.join(args)})", "str"
-        return f"{fmt}.to_string()", "str"
+        plain = "".join(part.value for part in node.values
+                        if isinstance(part, ast.Constant))
+        return f"{rust_str_literal(plain)}.to_string()", "str"
 
     def _gen_list(self, node, depth):
         if not node.elts:
@@ -1962,6 +1964,14 @@ fn __onyx_fmt_float(v: f64) -> String {
         let cand = format!("{:.*e}", prec, v.abs());
         if cand.parse::<f64>() == Ok(v.abs()) {
             sci = cand;
+            // Only on an exact tie (next digits are 5000...) choose even.
+            let hi = format!("{:.*e}", prec + 4, v.abs());
+            let hi_digits: String = hi.split('e').next().unwrap()
+                .chars().filter(|c| *c != '.').collect();
+            let rest = &hi_digits[(prec + 1).min(hi_digits.len())..];
+            let is_tie = rest.starts_with('5')
+                && rest[1..].chars().all(|c| c == '0');
+            if is_tie {
             // try last-digit-down alternative at same precision
             let (m, e) = sci.split_once('e').unwrap();
             let mut digs: Vec<u8> = m.bytes().filter(|b| *b != b'.').collect();
@@ -1981,6 +1991,7 @@ fn __onyx_fmt_float(v: f64) -> String {
                         }
                     }
                 }
+            }
             }
             break;
         }
@@ -2931,6 +2942,14 @@ class JsGen:
                 visit_elements(el.get("children", []))
         visit_elements(self.ui["elements"])
         for name in self.reachable:
+            if (name in RESERVED_NAMES or name.startswith("__onyx_") or name in (
+                    "Math", "String", "Number", "BigInt", "Error", "Object",
+                    "parseInt", "parseFloat", "NaN", "Infinity", "undefined",
+                    "Array", "Boolean", "Symbol", "Promise", "JSON", "Reflect",
+                    "Proxy", "globalThis", "window", "alert", "console",
+                    "document", "state", "render")):
+                raise OnyxError(f'"{name}" is a reserved name in ONYX',
+                                compiler.functions[name].node.lineno)
             sig = compiler.functions[name]
             for pname, ptype, is_mut in sig.params:
                 if is_mut or ptype.startswith("list_"):
