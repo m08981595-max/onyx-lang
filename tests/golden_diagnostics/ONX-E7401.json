@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "pkg",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E7401",
+      "severity": "error",
+      "category": "package",
+      "message": {
+        "en": "no onx.lock next to onx.toml: run onx pkg lock first (builds read the lock only and never resolve silently)",
+        "ar": "مفيش onx.lock جنب onx.toml: شغّل onx pkg lock الأول (البناء بيقرأ القفل بس ومش بيحلّ بصمت)"
+      },
+      "span": null,
+      "data": {
+        "detail": "no onx.lock next to onx.toml: run onx pkg lock first (builds read the lock only and never resolve silently)",
+        "file": "app/onx.lock"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "run onx pkg lock",
+          "ar": "شغّل onx pkg lock"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E7401"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

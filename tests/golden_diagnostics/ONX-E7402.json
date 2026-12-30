@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "pkg",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E7402",
+      "severity": "error",
+      "category": "package",
+      "message": {
+        "en": "installed package \"greeter\" does not match onx.lock (changed: greeter.onx); content was tampered with after install and nothing is repaired silently -- run onx pkg install deliberately",
+        "ar": "الحزمة المثبتة \"greeter\" مش مطابقة لـonx.lock (اتغيّر: greeter.onx)؛ محتوى اتعبث فيه بعد التثبيت ومفيش إصلاح صامت — شغّل onx pkg install بقصد"
+      },
+      "span": null,
+      "data": {
+        "detail": "installed package \"greeter\" does not match onx.lock (changed: greeter.onx); content was tampered with after install and nothing is repaired silently -- run onx pkg install deliberately",
+        "package": "greeter"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "run onx pkg install deliberately",
+          "ar": "شغّل onx pkg install بقصد"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E7402"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

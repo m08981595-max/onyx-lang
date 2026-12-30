@@ -302,7 +302,7 @@ class LspTestCase(unittest.TestCase):
 
     def write(self, name, text):
         path = os.path.join(self.tmp.name, name)
-        with open(path, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8", newline="") as f:
             f.write(text)
         return path, pathlib.Path(path).as_uri()
 
@@ -1820,6 +1820,10 @@ class ThirdReviewBreaksTest(LspTestCase):
             client.diagnostics(uri)
         self.finish()
 
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "Windows refuses to delete a running process's cwd, "
+        "so the deleted-cwd state cannot be set up there")
     def test_deleted_server_cwd_keeps_diagnostics(self):
         # The server's working directory deleted under it:
         # os.getcwd() used to raise inside analysis, losing an
@@ -1936,7 +1940,7 @@ class FourthReviewBreaksTest(LspTestCase):
         directory = os.path.join(self.tmp.name, subdir)
         os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, name)
-        with open(path, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8", newline="") as f:
             f.write(text)
         return path, pathlib.Path(path).as_uri()
 
@@ -2151,7 +2155,7 @@ class FifthReviewBreaksTest(LspTestCase):
         directory = os.path.join(self.tmp.name, subdir)
         os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, name)
-        with open(path, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8", newline="") as f:
             f.write(text)
         return path, pathlib.Path(path).as_uri()
 

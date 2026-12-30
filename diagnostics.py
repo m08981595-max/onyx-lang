@@ -126,6 +126,8 @@ _RULES = [
                   r"may only contain def/struct/enum|has a ui block; imported|"
                   r"cannot be a module name|is not a regular file.*import|"
                   r"cannot be used as a value; use .* for its definitions|"
+                  r"undeclared package import|shadows the stdlib|"
+                  r"cannot define main|is a main module inside package|"
                   r"is not an enum, so"),
     ("ONX-E3003", r"requires/ensures|a contract takes|contract-only|"
                   r"only for contracts|mut but the function has ensures|"
@@ -847,8 +849,17 @@ def quote_literal(text):
             out.append("\\r")
         elif ch == "\t":
             out.append("\\t")
-        elif ord(ch) < 0x20 or ord(ch) == 0x7f:
+        elif ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f:
+            # C0, DEL and C1 controls (ESC/OSC included): a
+            # name or path slot must never inject terminal
+            # sequences into the message that quotes it.
             out.append("\\x%02x" % ord(ch))
+        elif ord(ch) in (0x200e, 0x200f, 0x202a, 0x202b,
+                         0x202c, 0x202d, 0x202e, 0x2066,
+                         0x2067, 0x2068, 0x2069, 0xfeff):
+            # Bidi controls and BOM: spelled out, so the
+            # quoted slot cannot reorder the message around it.
+            out.append("\\u%04x" % ord(ch))
         else:
             out.append(ch)
     return '"' + "".join(out) + '"'
@@ -871,6 +882,10 @@ def _unquote_literal_content(content):
                     c in "0123456789abcdef" for c in content[i + 2:i + 4]):
                 out.append(chr(int(content[i + 2:i + 4], 16)))
                 i += 4
+            elif nxt == "u" and i + 5 < n and all(
+                    c in "0123456789abcdef" for c in content[i + 2:i + 6]):
+                out.append(chr(int(content[i + 2:i + 6], 16)))
+                i += 6
             else:
                 # \" and \\ (and anything else quote_literal
                 # never emits) stand for the character itself.

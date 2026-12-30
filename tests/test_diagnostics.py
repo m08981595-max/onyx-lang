@@ -34,16 +34,16 @@ def run_golden(code, tmp):
     argv = [sys.executable, os.path.join(ROOT, "onyx.py")]
     if code == "ONX-E5002":
         with open(os.path.join(tmp, "main.onx"), "w",
-                  encoding="utf-8") as f:
+                  encoding="utf-8", newline="") as f:
             f.write(source)
         with open(os.path.join(tmp, "helper.onx"), "w",
-                  encoding="utf-8") as f:
+                  encoding="utf-8", newline="") as f:
             f.write("import main\n\ndef value() -> int:\n"
                     "    return 1\n")
         argv += ["emit-rust", "--format", "json", "main.onx"]
     elif code in ("ONX-E9001", "ONX-E7002"):
         with open(os.path.join(tmp, src_name), "w",
-                  encoding="utf-8") as f:
+                  encoding="utf-8", newline="") as f:
             f.write(source)
         home = os.path.join(tmp, "home")
         os.makedirs(home)
@@ -52,20 +52,66 @@ def run_golden(code, tmp):
             bindir = os.path.join(home, ".cargo", "bin")
             os.makedirs(bindir)
             fake = os.path.join(bindir, "rustc")
-            with open(fake, "w", encoding="utf-8") as f:
+            with open(fake, "w", encoding="utf-8", newline="") as f:
                 f.write("#!/bin/sh\necho 'fake rustc failure' >&2\n"
                         "exit 1\n")
             os.chmod(fake, 0o755)
         else:
             env["PATH"] = os.path.join(tmp, "no-such-bin")
         argv += ["build", "--format", "json", src_name, "-o", "prog"]
+    elif code in ("ONX-E7401", "ONX-E7402", "ONX-E7403",
+                  "ONX-E7404"):
+        # Package diagnostics (5.4 preparation) need a project:
+        # app depends on a local greeter whose entry module is
+        # the golden source.  E7401: verify with no lock.
+        # E7402: lock+install, then tamper one installed byte.
+        # E7403: pin a version the package is not.  E7404: a
+        # network source, refused and never fetched.
+        def write(path, text):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        write(os.path.join(tmp, "greeter", "onx.toml"),
+              '[package]\nname = "greeter"\n'
+              'version = "1.0.0"\nedition = 1\n')
+        write(os.path.join(tmp, "greeter", "greeter.onx"), source)
+        dep = ('greeter = { version = "1.0.0", '
+               'path = "../greeter" }')
+        if code == "ONX-E7403":
+            dep = ('greeter = { version = "9.9.9", '
+                   'path = "../greeter" }')
+        elif code == "ONX-E7404":
+            dep = ('greeter = { version = "1.0.0", '
+                   'url = "https://example.invalid/greeter" }')
+        write(os.path.join(tmp, "app", "onx.toml"),
+              '[package]\nname = "app"\nversion = "0.1.0"\n'
+              'edition = 1\n[dependencies]\n' + dep + "\n")
+        write(os.path.join(tmp, "app", "main.onx"),
+              "import greeter\n\n"
+              "def main() -> None:\n"
+              "    print(greeter.greet())\n")
+        if code == "ONX-E7402":
+            for sub in ("lock", "install"):
+                setup = subprocess.run(
+                    argv + ["pkg", sub, "app"], cwd=tmp, env=env,
+                    capture_output=True, text=True, timeout=120)
+                assert setup.returncode == 0, setup.stderr
+            with open(os.path.join(
+                    tmp, "app", ".onx", "packages", "greeter",
+                    "greeter.onx"), "ab") as f:
+                f.write(b" ")
+            argv += ["pkg", "verify", "--format", "json", "app"]
+        elif code == "ONX-E7401":
+            argv += ["pkg", "verify", "--format", "json", "app"]
+        else:
+            argv += ["pkg", "lock", "--format", "json", "app"]
     elif code == "ONX-E7001":
         argv += ["emit-rust", "--format", "json", "missing.onx"]
     elif code == "ONX-E7101":
         argv += ["build", "--format", "json"]
     else:
         with open(os.path.join(tmp, src_name), "w",
-                  encoding="utf-8") as f:
+                  encoding="utf-8", newline="") as f:
             f.write(source)
         if code == "ONX-W8003":
             # Truncation only exists in `onx check` multi-error
@@ -334,6 +380,16 @@ class GoldenTest(unittest.TestCase):
         for code in sorted(c for c, e in
                            diagnostics.REGISTRY.items()
                            if e["status"] == "active"):
+            if code == "ONX-E9001" and sys.platform == "win32":
+                # The fake rustc is a POSIX sh script named
+                # rustc (no .exe): Windows cannot execute it,
+                # so this subtest cannot set up its failure
+                # there.  Every other golden still runs.
+                with self.subTest(code=code):
+                    self.skipTest(
+                        "fake rustc is a POSIX sh script; "
+                        "Windows cannot execute it as rustc")
+                continue
             with self.subTest(code=code), \
                     tempfile.TemporaryDirectory() as tmp:
                 rc, envelope, _stderr = run_golden(code, tmp)
@@ -597,12 +653,17 @@ class _DiagnoseMixin:
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         if source is not None:
-            mode = "wb" if isinstance(source, bytes) else "w"
-            with open(os.path.join(tmp, "main.onx"), mode) as f:
-                f.write(source)
+            if isinstance(source, bytes):
+                with open(os.path.join(tmp, "main.onx"),
+                          "wb") as f:
+                    f.write(source)
+            else:
+                with open(os.path.join(tmp, "main.onx"), "w",
+                          newline="") as f:
+                    f.write(source)
         for name, text in (files or {}).items():
             with open(os.path.join(tmp, name), "w",
-                      encoding="utf-8") as f:
+                      encoding="utf-8", newline="") as f:
                 f.write(text)
         proc = self.run_cli(
             argv or ["emit-rust", "--format", "json", "main.onx"],

@@ -161,6 +161,7 @@ if __name__ == "__main__" and _argv_is_check(sys.argv[1:]):
 
 import diagnostics
 import formatter
+import packages as _packages
 import frontend as ir
 import verifier
 import functools
@@ -1715,7 +1716,7 @@ class Compiler:
     def __init__(self, source, overflow_checks=True, base_dir=None,
                  source_overrides=None, contract_budget=None,
                  skip_contracts=False, collect_errors=False,
-                 check_mode=False):
+                 check_mode=False, package_modules=None):
         self.source = source
         self.base_dir = base_dir or os.getcwd()
         self.overflow_checks = overflow_checks
@@ -1732,6 +1733,32 @@ class Compiler:
         self.skip_contracts = skip_contracts
         self.collect_errors = collect_errors
         self.check_mode = check_mode
+        # Milestone 5.4 preparation: locked, hash-verified
+        # packages (see packages.py).  The context carries the
+        # entry module per package plus, per importing tree
+        # (root project and each package), the exact set of
+        # packages that tree's manifest declares -- an import
+        # of a locked package outside that set is a ghost
+        # dependency and is refused in _resolve_module.  Empty
+        # for a project without onx.toml, whose import
+        # resolution is exactly as before.  A plain
+        # {name: entry} dict is still accepted (entries only,
+        # no importer restriction) for direct API callers.
+        if isinstance(package_modules, dict) and \
+                "entries" in package_modules:
+            self.package_modules = \
+                dict(package_modules.get("entries") or {})
+            self.package_importers = list(
+                package_modules.get("importers") or [])
+            self.package_entry_allowed = \
+                package_modules.get("entry_allowed")
+            self.package_entry_name = \
+                package_modules.get("entry_name")
+        else:
+            self.package_modules = package_modules or {}
+            self.package_importers = []
+            self.package_entry_allowed = None
+            self.package_entry_name = None
         self.collected_errors = []
         self._collected_keys = set()
         self._collect_bound_reached = False
@@ -2066,8 +2093,46 @@ class Compiler:
                     raise err(node, "lone surrogate in string literal is "
                                     "not supported", hint="surrogate")
 
-    def _resolve_module(self, modname, importer_dir, node):
-        """Local .onx next to the importer first, then the stdlib."""
+    def _package_importer(self, importer_path, importer_dir):
+        """The declared tree an importing file belongs to.
+
+        Longest root prefix wins, so a file inside an installed
+        package is judged by that package's manifest, not by
+        the root project that contains the install tree.  The
+        synthetic entry used to check a package file as an
+        imported module carries its own one-name allowance.
+        None means the importer is in no declared tree (a
+        stdlib file, or a file outside the project).
+        """
+        if importer_path is None and \
+                self.package_entry_allowed is not None:
+            return {"name": self.package_entry_name or "package",
+                    "root": importer_dir,
+                    "allowed": set(self.package_entry_allowed),
+                    "is_package": True}
+        if not self.package_importers:
+            return None
+        target = os.path.realpath(importer_path or importer_dir
+                                  or "")
+        best = None
+        for importer in self.package_importers:
+            root = importer["root"]
+            if target == root or target.startswith(
+                    root + os.sep):
+                if best is None or len(root) > len(best["root"]):
+                    best = importer
+        return best
+
+    def _resolve_module(self, modname, importer_dir, node,
+                        importer_path=None):
+        """Local .onx next to the importer first, then the stdlib.
+
+        With a package context, two refusals come first: a
+        package file shadowing a stdlib module, and a ghost
+        import -- a locked package the importer's own manifest
+        does not declare (transitive and sibling packages
+        included), however it was locked for someone else.
+        """
         candidates = []
         if importer_dir:
             onx_path = os.path.join(importer_dir, modname + ".onx")
@@ -2089,6 +2154,104 @@ class Compiler:
         stdlib = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "stdlib", modname + ".onx")
         candidates.append(stdlib)
+        package_entry = self.package_modules.get(modname)
+        if self.package_importers or \
+                self.package_entry_allowed is not None:
+            importer = self._package_importer(importer_path,
+                                              importer_dir)
+            local_regular = [p for p in candidates[:-1]
+                             if _is_regular_file(p)]
+            if importer is not None and \
+                    importer.get("is_package") and \
+                    _is_regular_file(stdlib) and local_regular:
+                # Inside a package, a sibling file named after
+                # a stdlib module would silently replace it
+                # for every import in that directory.
+                raise err(
+                    node,
+                    f'import "{modname}" inside package '
+                    f'"{importer["name"]}" shadows the stdlib '
+                    f'module "{modname}": a package file named '
+                    f"{modname}.onx would silently mean the "
+                    f"package file instead of the stdlib; "
+                    f"rename the package file / استيراد "
+                    f'"{modname}" جوه الحزمة '
+                    f'"{importer["name"]}" بيظلّل وحدة المكتبة '
+                    f'القياسية "{modname}"؛ ملف حزمة اسمه '
+                    f"{modname}.onx كان هيعني ملف الحزمة بصمت "
+                    f"بدل المكتبة القياسية؛ غيّر اسم ملف الحزمة",
+                    fix_en=f"rename the package's {modname}.onx "
+                           f"so import {modname} means the "
+                           f"stdlib module",
+                    fix_ar=f"غيّر اسم {modname}.onx في الحزمة "
+                           f"عشان import {modname} يعني وحدة "
+                           f"المكتبة القياسية")
+            if package_entry is not None:
+                allowed = importer is not None and \
+                    modname in importer["allowed"]
+                # A package importing its own entry module by
+                # name from an internal file is internal, not
+                # a ghost (cycles still apply).
+                internal_self = importer is not None and \
+                    importer.get("is_package") and \
+                    importer["name"] == modname and \
+                    any(os.path.realpath(p) ==
+                        os.path.realpath(package_entry)
+                        for p in local_regular)
+                ambiguous_local = bool(local_regular) and \
+                    os.path.realpath(package_entry) not in [
+                        os.path.realpath(p)
+                        for p in local_regular]
+                if not allowed and not internal_self and \
+                        not ambiguous_local:
+                    who = f'"{importer["name"]}"' \
+                        if importer is not None else "this file"
+                    raise err(
+                        node,
+                        f'undeclared package import '
+                        f'"{modname}": {who} does not declare '
+                        f'"{modname}" in its onx.toml '
+                        f"dependencies, so importing it would "
+                        f"be a ghost dependency on a package "
+                        f"locked for someone else; declare it "
+                        f"explicitly or remove the import / "
+                        f'استيراد حزمة غير معلنة "{modname}": '
+                        f"{who} مش معلن \"{modname}\" في "
+                        f"اعتماديات onx.toml بتاعه، فاستيراده "
+                        f"كان هيبقى اعتمادًا شبحيًا على حزمة "
+                        f"مقفولة لحد تاني؛ اعلنه صراحة أو شيل "
+                        f"الاستيراد",
+                        fix_en=f'declare "{modname}" in the '
+                               f"importer's onx.toml "
+                               f"[dependencies] with an exact "
+                               f"version and local path, then "
+                               f"run onx pkg lock and onx pkg "
+                               f"install",
+                        fix_ar=f'اعلن "{modname}" في '
+                               f"[dependencies] في onx.toml "
+                               f"بتاع المستورد بإصدار دقيق ومسار "
+                               f"محلي، وبعدين شغّل onx pkg lock "
+                               f"وonx pkg install")
+        if package_entry is not None:
+            local_exists = any(
+                _is_regular_file(p) for p in candidates[:-1])
+            if local_exists and os.path.realpath(
+                    package_entry) not in [
+                    os.path.realpath(p) for p in candidates[:-1]
+                    if _is_regular_file(p)]:
+                # A local module and a locked package with one
+                # name: silently picking either would run code
+                # the programmer may not mean.
+                raise err(node, f'ambiguous import "{modname}": '
+                                f'both a local {modname}.onx and '
+                                f'the locked package "{modname}" '
+                                f'exist; rename one so the '
+                                f'imported module is unambiguous '
+                                f'/ استيراد غامض "{modname}": فيه '
+                                f'ملف محلي {modname}.onx وحزمة '
+                                f'مقفولة "{modname}" معًا؛ غيّر اسم '
+                                f'واحد منهم')
+            candidates.insert(len(candidates) - 1, package_entry)
         # A candidate that exists but is not a regular file
         # (FIFO, directory, device, broken symlink) is an
         # explicit rejection, never a silent fall-through to
@@ -2132,9 +2295,12 @@ class Compiler:
                 return real
             if os.path.lexists(path):
                 raise not_regular(path)
+        package_hint = (
+            f' and no locked package named "{modname}" in '
+            f'onx.toml' if self.package_modules else '')
         raise err(node, f'cannot find module "{modname}": no {modname}.onx '
                         f'next to this file and no stdlib module with '
-                        f'that name / مش لاقي وحدة "{modname}"؛ اعمل ملف '
+                        f'that name{package_hint} / مش لاقي وحدة "{modname}"؛ اعمل ملف '
                         f'{modname}.onx جنب الملف ده أو صلّح الاسم')
 
     def _cycle_error(self, nodes, importer_node):
@@ -2414,6 +2580,52 @@ class Compiler:
                                         f'import at the top level; '
                                         f'importing must not run code '
                                         f'-- move this into a function')
+                # A package is a library of imported modules:
+                # a def main (or a main.onx) inside it is an
+                # entry point that importing would silently
+                # ignore or silently adopt, so it is refused
+                # wherever the module is reached from -- at
+                # lock/install through the imported-module
+                # check, and again at build.
+                owner = self._package_importer(path, mod_dir)
+                if owner is not None and owner.get("is_package"):
+                    if os.path.basename(path) == "main.onx":
+                        raise err(
+                            importer_node,
+                            f'module "{modname}" is a main '
+                            f'module inside package '
+                            f'"{owner["name"]}"; '
+                            f"a package has no main entry of "
+                            f"its own -- rename the module / "
+                            f'الوحدة "{modname}" هي main.onx جوه '
+                            f'الحزمة "{owner["name"]}"؛ الحزمة '
+                            f"ملهاش مدخل main خاص بيها — غيّر "
+                            f"اسم الوحدة",
+                            fix_en="rename main.onx to the "
+                                   "module's real name",
+                            fix_ar="غيّر main.onx لاسم الوحدة "
+                                   "الحقيقي")
+                    for stmt in tree.body:
+                        if isinstance(stmt, ir.FunctionDef) and \
+                                stmt.name == "main":
+                            raise err(
+                                stmt,
+                                f'package module "{modname}" '
+                                f"cannot define main: a package "
+                                f"is imported, never run as an "
+                                f"entry, so its main would be "
+                                f"silently ignored or silently "
+                                f"adopted as the program's / "
+                                f'وحدة الحزمة "{modname}" ما '
+                                f"تقدرش تعرّف main: الحزمة "
+                                f"بتستورد ومش بتشتغل كمدخل أبدًا، "
+                                f"فـmain بتاعها كان هيتجاهل بصمت "
+                                f"أو يبقى main البرنامج بصمت",
+                                fix_en="rename the function; "
+                                       "the importing program "
+                                       "owns main",
+                                fix_ar="غيّر اسم الدالة؛ البرنامج "
+                                       "المستورد هو صاحب main")
             own, own_nodes = own_names(tree, modname, is_main)
             record = {"key": key, "modname": modname, "tree": tree,
                       "test_names": test_names, "dir": mod_dir,
@@ -2435,7 +2647,9 @@ class Compiler:
                                             f'name in ONYX and cannot '
                                             f'be a module name')
                         target_path = self._resolve_module(
-                            a.name, mod_dir, stmt)
+                            a.name, mod_dir, stmt,
+                            importer_path=None if key == "<main>"
+                            else key)
                         self._import_edges.setdefault(
                             (key, target_path), stmt)
                         target = load(a.name, target_path, stmt,
@@ -2455,7 +2669,9 @@ class Compiler:
                                         f'name in ONYX and cannot be '
                                         f'a module name')
                     target_path = self._resolve_module(
-                        stmt.module, mod_dir, stmt)
+                        stmt.module, mod_dir, stmt,
+                        importer_path=None if key == "<main>"
+                        else key)
                     self._import_edges.setdefault(
                         (key, target_path), stmt)
                     target = load(stmt.module, target_path, stmt,
@@ -11883,9 +12099,10 @@ def _assert_no_unsafe(rust):
 
 
 def compile_source(source, include_tests=False, overflow_checks=True,
-                   base_dir=None):
+                   base_dir=None, package_modules=None):
     compiler = Compiler(source, overflow_checks=overflow_checks,
-                        base_dir=base_dir)
+                        base_dir=base_dir,
+                        package_modules=package_modules)
     rust = compiler.generate(include_tests=include_tests)
     _assert_no_unsafe(rust)
     return rust, compiler
@@ -13131,6 +13348,194 @@ def _print_contract_report(compiler, quiet=False, ui_product=False):
                 print(line, file=_out)
 
 
+def _package_error_to_onyx(error):
+    # The diagnostic is built with both message halves given
+    # explicitly (packages.py constructs them bilingually), so
+    # no text split guesses at the boundary.
+    diag = diagnostics.make_diagnostic(
+        error.message_en, code=error.code,
+        fix_en=error.fix_en, fix_ar=error.fix_ar,
+        file=error.file, data=error.data,
+        message_en=error.message_en,
+        message_ar=error.message_ar)
+    return OnyxError(
+        error.message_en + " / " + error.message_ar,
+        fix_en=error.fix_en, fix_ar=error.fix_ar,
+        diagnostic=diag)
+
+
+def _installed_tree_project(entry_dir):
+    """Project root if entry_dir is in its actual install tree.
+
+    The shape is exactly ``<project>/.onx/packages/<pkg>/...``
+    with an ``onx.toml`` at ``<project>`` -- judged on the
+    real path, so a symlink into an install tree counts and a
+    symlinked spelling out of one does not.  Any other
+    ``.onx`` path component (a project that merely lives
+    under a directory named ``.onx``, a ``.onx`` folder of
+    some other tool) is not an install tree and must not
+    bypass the verification gate.  The outermost match wins:
+    a fake install tree nested inside a real one is judged by
+    verifying the real project, which names the extra tree.
+    """
+    parts = os.path.realpath(entry_dir).split(os.sep)
+    for i in range(len(parts) - 2):
+        if parts[i] == ".onx" and parts[i + 1] == "packages" \
+                and parts[i + 2]:
+            project = os.sep.join(parts[:i]) or os.sep
+            if os.path.lexists(os.path.join(project,
+                                            "onx.toml")):
+                return project
+    return None
+
+
+def _package_context(path):
+    """Verified package context for the project beside path.
+
+    No onx.toml beside the entry file means no packages and
+    import resolution exactly as before.  With one, the lock
+    and the installed tree are hash-verified here, before any
+    compilation, so tampering fails with a package diagnostic
+    instead of building against changed code.  A file inside
+    an actual installed tree is judged by verifying that
+    tree's project (and importing by its package's declared
+    dependencies) -- never by skipping the gate; a file that
+    merely sits under some ``.onx`` directory component gets
+    the full gate for the project beside it.
+    """
+    entry_dir = os.path.dirname(os.path.abspath(path))
+    project = _installed_tree_project(entry_dir)
+    if project is not None:
+        try:
+            _manifest, context, _pkgs = \
+                _packages.verify_installed(project, project)
+        except _packages.PackageError as e:
+            raise _package_error_to_onyx(e)
+        return context
+    if not os.path.lexists(os.path.join(entry_dir, "onx.toml")):
+        return {}
+    display_root = os.path.dirname(path) or "."
+    try:
+        _manifest, context, _pkgs = \
+            _packages.verify_installed(entry_dir, display_root)
+    except _packages.PackageError as e:
+        raise _package_error_to_onyx(e)
+    return context
+
+
+def _pkg_check_fn(path, context, package_name):
+    """Check one package file as an imported module.
+
+    A synthetic importer imports the file by its module name,
+    so the file is judged exactly as importing it judges it:
+    top-level code (a print included), a ui block, a def main
+    and a main.onx are refused, and its imports must be its
+    own package's declared dependencies, its internal
+    siblings, or the stdlib -- never a ghost package and
+    never a stdlib shadow.  Checking the file as an entry
+    instead would bless all of those.  Embedded tests are
+    type-checked, not run: nothing in a package executes at
+    lock/install, and a failing test is caught mandatorily at
+    the first build/run/test importing the package (declared
+    in --help).
+    """
+    stem = os.path.basename(path)[:-len(".onx")]
+    checked = dict(context)
+    checked["entry_allowed"] = {stem}
+    checked["entry_name"] = package_name
+    source = (f"import {stem}\n\n"
+              "def main() -> None:\n"
+              "    print(1)\n")
+    compiler = Compiler(
+        source, base_dir=os.path.dirname(os.path.abspath(path)),
+        contract_budget=CHECK_CONTRACT_BUDGET_SECONDS,
+        collect_errors=True, check_mode=True,
+        package_modules=checked)
+    try:
+        compiler.validate()
+    except OnyxError as e:
+        compiler._collect_error(e)
+    if compiler.collected_errors:
+        raise compiler.collected_errors[0]
+    counts = {"proven": 0, "unproven": 0, "broken": 0}
+    for _key, status, _diag in \
+            _check_contract_entries(compiler, path):
+        if status in counts:
+            counts[status] += 1
+    return counts
+
+
+def cmd_pkg(subcommand, root):
+    """onx pkg lock|install|verify [dir] (5.4 preparation).
+
+    Local path packages only, exact version pins, SHA-256
+    lock; no network code runs and no package script is ever
+    executed (see packages.py and --help).
+    """
+    replaced = []
+    try:
+        if subcommand == "lock":
+            _manifest, pkgs, totals, replaced = \
+                _packages.cmd_lock(root, root,
+                                   check_fn=_pkg_check_fn)
+            print(f"locked {len(pkgs)} package(s) in "
+                  f"{_packages.escape_controls(os.path.join(root, 'onx.lock'))}")
+        elif subcommand == "install":
+            _manifest, pkgs, totals, replaced = \
+                _packages.cmd_install(root, root,
+                                      check_fn=_pkg_check_fn)
+            print(f"installed {len(pkgs)} package(s) into "
+                  f"{_packages.escape_controls(os.path.join(root, '.onx', 'packages'))}")
+            if replaced:
+                print("replaced previous installed package(s): "
+                      + ", ".join(replaced))
+        else:
+            _manifest, pkgs, totals, replaced = \
+                _packages.cmd_verify(root, root)
+            print(f"packages ok: {len(pkgs)} locked and "
+                  f"installed, hashes match onx.lock")
+    except _packages.PackageError as e:
+        error = _package_error_to_onyx(e)
+        print(f"error: {error}", file=sys.stderr)
+        _record_diagnostic(error.diagnostic)
+        return 1
+    except OnyxError as e:
+        print(f"error: package check failed: {e}",
+              file=sys.stderr)
+        _record_diagnostic(e.diagnostic)
+        return 1
+    except (ValueError, RecursionError) as e:
+        # Belt behind the explicit validations: a malformed
+        # manifest/lock/path is a package diagnostic, never a
+        # traceback.  The detail is the exception type only,
+        # so a hostile value cannot inject terminal controls
+        # or flood the message through str(e).
+        _report_error(
+            "error: package operation failed: malformed "
+            f"package input ({type(e).__name__}); fix "
+            "onx.toml/onx.lock or run onx pkg lock "
+            "deliberately / عملية الحزم فشلت: مدخل حزم مشوّه؛ "
+            "صلّح onx.toml/onx.lock أو شغّل onx pkg lock بقصد",
+            code="ONX-E7401", file=root,
+            data={"file": root}, scrub_paths=[root])
+        return 1
+    except OSError as e:
+        _report_error(
+            f"error: package operation failed: "
+            f"{_packages.escape_controls(e.strerror or str(e))}: "
+            f"{_path_slot(e.filename or root)}",
+            code="ONX-E7401", file=e.filename or root,
+            data={"file": e.filename or root},
+            scrub_paths=[e.filename or root])
+        return 1
+    for pkg in pkgs:
+        print(f"  {pkg['name']} {pkg['version']} "
+              f"sha256:{pkg['digest'][:12]}")
+    if totals is not None and _diag_sink is not None:
+        _diag_sink["contracts"] = totals
+    return 0
+
+
 def cmd_build(path, output, overflow_checks=True, quiet=False,
               _source=None, _compiler=None):
     # The contract report is printed only after the build has
@@ -13146,7 +13551,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
     else:
         rust, compiler = compile_source(
             source, include_tests=False,
-            overflow_checks=overflow_checks, base_dir=base_dir)
+            overflow_checks=overflow_checks, base_dir=base_dir,
+            package_modules=_package_context(path))
     if compiler.ui is not None and not overflow_checks:
         # The generated JavaScript has no unchecked mode: its
         # integer arithmetic and contract checks always stay.
@@ -13294,7 +13700,8 @@ def cmd_run(path, overflow_checks=True, quiet=False, program_args=()):
     source = read_source(path)
     # One compiler (one verifier run) for the ui check and the build.
     compiler = Compiler(source, overflow_checks=overflow_checks,
-                        base_dir=os.path.dirname(os.path.abspath(path)))
+                        base_dir=os.path.dirname(os.path.abspath(path)),
+                        package_modules=_package_context(path))
     if compiler.ui is not None:
         _report_error(
             "error: this file has a ui block; build it and open the "
@@ -13321,7 +13728,8 @@ def cmd_test(path):
     source = read_source(path)
     _rust, compiler = compile_source(
         source, include_tests=False,
-        base_dir=os.path.dirname(os.path.abspath(path)))
+        base_dir=os.path.dirname(os.path.abspath(path)),
+        package_modules=_package_context(path))
     if not compiler.test_names:
         _report_error("error: no embedded tests in this file",
                       code="ONX-E7201", file=path,
@@ -13337,7 +13745,8 @@ def cmd_emit_ui(path):
     source = read_source(path)
     _rust, compiler = compile_source(
         source, include_tests=False,
-        base_dir=os.path.dirname(os.path.abspath(path)))
+        base_dir=os.path.dirname(os.path.abspath(path)),
+        package_modules=_package_context(path))
     if compiler.ui is None:
         _report_error("error: no ui block in this file",
                       code="ONX-E6002", file=path)
@@ -13354,7 +13763,8 @@ def cmd_emit_rust(path, include_tests=False, overflow_checks=True):
     rust, _compiler = compile_source(
         source, include_tests=include_tests,
         overflow_checks=overflow_checks,
-        base_dir=os.path.dirname(os.path.abspath(path)))
+        base_dir=os.path.dirname(os.path.abspath(path)),
+        package_modules=_package_context(path))
     sys.stdout.write(rust)
     return 0
 
@@ -13725,7 +14135,7 @@ def _check_contract_entries(compiler, entry_path):
     return entries
 
 
-def _check_one_entry(path, fast):
+def _check_one_entry(path, fast, package_modules=None):
     """Check one entry file; return a result dict.
 
     Never writes a file, never invokes rustc, never runs
@@ -13748,13 +14158,15 @@ def _check_one_entry(path, fast):
                 code="ONX-E7001", file=path,
                 data={"file": path}, scrub_paths=[path]))
             return result
+        if package_modules is None:
+            package_modules = _package_context(path)
         compiler = Compiler(
             source,
             base_dir=os.path.dirname(os.path.abspath(path)),
             contract_budget=None if fast
             else CHECK_CONTRACT_BUDGET_SECONDS,
             skip_contracts=fast, collect_errors=True,
-            check_mode=True)
+            check_mode=True, package_modules=package_modules)
         result["reached"].update(
             _file_identity(p) for p in
             list(compiler._module_files)
@@ -13846,7 +14258,7 @@ def _check_walk_error(path, detail_en, detail_ar, fix_en, fix_ar):
         file=path, data={"file": path}, scrub_paths=[path])
 
 
-def _check_dir_files(path):
+def _check_dir_files(path, exclude_installed=False):
     """(files, errors) for a directory check, per the policy
     above.  Errors are OnyxError diagnostics; walking
     continues past them so one unreadable corner does not
@@ -13879,6 +14291,14 @@ def _check_dir_files(path):
                 is_dir = False
             if is_dir:
                 if name in CHECK_EXCLUDED_DIRS:
+                    continue
+                if exclude_installed and name == ".onx" and \
+                        os.path.normpath(current) == \
+                        os.path.normpath(path):
+                    # The locked install tree of this project:
+                    # verified against onx.lock, not walked as
+                    # project source (its files are checked at
+                    # lock/install and through imports).
                     continue
                 identity = _file_identity(entry.path)
                 if identity in visited:
@@ -14081,7 +14501,27 @@ def cmd_check(path, fast=False, deny_warnings=False):
         path = _check_dir_path(path)
         if _diag_sink is not None:
             _diag_sink["path"] = path
-        files, walk_errors = _check_dir_files(path)
+        package_modules = None
+        package_failed = False
+        if os.path.lexists(os.path.join(path, "onx.toml")):
+            try:
+                package_modules = _package_context(
+                    os.path.join(path, "main.onx"))
+            except OnyxError as e:
+                # Tampered/stale packages fail check here, with
+                # the package diagnostic alone: checking the
+                # files against unverified packages (or without
+                # them) would cascade a misleading second cause.
+                errors.append((e, path))
+                verifier_missing = not fast
+                package_modules = {}
+                package_failed = True
+        if package_failed:
+            files, walk_errors = [], []
+        else:
+            files, walk_errors = _check_dir_files(
+                path,
+                exclude_installed=package_modules is not None)
         for walk_error in walk_errors:
             errors.append((walk_error, path))
         if walk_errors:
@@ -14092,7 +14532,7 @@ def cmd_check(path, fast=False, deny_warnings=False):
             # entries that completed), instead of claiming
             # only embedded tests were skipped.
             verifier_missing = not fast
-        if not files and not walk_errors:
+        if not files and not walk_errors and not package_failed:
             error = OnyxError(
                 f"no .onx files found in directory "
                 f"{_path_slot(path)}; point onx check at a "
@@ -14123,15 +14563,21 @@ def cmd_check(path, fast=False, deny_warnings=False):
                     os.path.basename(item), 2), item))
             main_entry = root_mains[0] if root_mains else None
             if main_entry is not None:
-                result = _check_one_entry(main_entry, fast)
+                result = _check_one_entry(
+                    main_entry, fast,
+                    package_modules=package_modules)
                 absorb(result)
                 for item in files:
                     if _file_identity(item) not in \
                             result["reached"]:
-                        absorb(_check_one_entry(item, fast))
+                        absorb(_check_one_entry(
+                            item, fast,
+                            package_modules=package_modules))
             else:
                 for item in files:
-                    absorb(_check_one_entry(item, fast))
+                    absorb(_check_one_entry(
+                        item, fast,
+                        package_modules=package_modules))
     else:
         absorb(_check_one_entry(path, fast))
 
@@ -14451,6 +14897,75 @@ usage:
       advertised.  --format is rejected for lsp: stdout is the
       protocol channel.  shutdown then exit ends the process
       with exit code 0; exit without shutdown is 1.
+  onx pkg lock|install|verify [dir]
+  onx pkg --help | onx pkg --version
+      Local locked packages (milestone 5.4 preparation; the
+      official slice is not started and owner decisions on
+      registry/signing/names are still open).  A project
+      declares itself in onx.toml beside its entry file:
+        [package]
+        name = "app"
+        version = "1.0.0"
+        edition = 1
+        [dependencies]
+        greeter = { version = "1.0.0", path = "../greeter" }
+      Dependencies are local directories only, pinned to an
+      exact X.Y.Z version (no ranges, no registry, no network
+      code at all: a url/git source is refused, never
+      fetched).  Transitive local dependencies resolve the
+      same way; two pins for one package are an explicit
+      conflict naming both requesters, never a silent choice.
+      onx pkg lock checks every package file as an imported
+      module (never as an entry: a top-level print, a ui
+      block, a def main or a main.onx inside a package is
+      refused) and writes onx.lock (one resolved version,
+      local source, SHA-256 of every file and a package
+      digest).  Embedded tests are type-checked but not run
+      at lock/install -- nothing in a package is ever executed
+      there; a failing embedded test is caught mandatorily at
+      the first build/run/test importing the package, before
+      any artifact.  onx pkg install verifies the lock
+      against the sources, stages the copy under
+      .onx/packages, hash-verifies and checks the staged
+      copy, then swaps it in; a failed check leaves the
+      previous tree untouched, unknown earlier content in
+      .onx refuses the install by name and is left exactly as
+      found (install never silently deletes it), and
+      replacing a previous installed tree is reported by
+      package name.  A package is onx.toml plus .onx files
+      only (entry module <name>.onx at its root; every .onx
+      stem an importable module name, never a stdlib name, so
+      a package cannot shadow the stdlib): install/build
+      scripts and any other file, hidden or symlinked
+      directories, symlinked files, empty directories,
+      backslash or case-only-differing names are refused by
+      name.  Declared limits, enforced from file sizes before
+      the bytes are read: 256 packages, 1000 files and 16 MiB
+      per package, 4 MiB per file, a 256 KiB manifest and a
+      32 MiB lock; .git/__pycache__/.venv/.onx at a package
+      root are not part of the package.  Dependency paths are
+      portable relative paths with forward slashes (no
+      absolute, drive-relative C:foo, backslash or network
+      sources).  build/run/test/check/emit-* beside an
+      onx.toml read the lock only: a stale lock, a missing
+      install, or one tampered byte in a source, the lock
+      (formatting-only edits included; the lock must be the
+      canonical bytes pkg lock writes) or the installed copy
+      fails with a package diagnostic (ONX-E74xx) before any
+      compilation, with no silent re-resolve, re-fetch or
+      repair; verify also names extras even with zero locked
+      packages, empty directories included.  import <name>
+      then resolves to the verified
+      .onx/packages/<name>/<name>.onx only when the importing
+      tree's own onx.toml declares <name>: importing a
+      transitive or sibling package the importer never
+      declared is an explicit ghost-dependency error, and a
+      local module with the same name is an explicit
+      ambiguity.  onx pkg verify re-checks manifest, lock,
+      sources and installed hashes and writes nothing.  LSP
+      does not resolve packages yet: a package import there
+      reports the missing module explicitly until that slice
+      wires it.
   onx emit-rust <file.onx> [--tests] [--unchecked-overflow]
       Print the generated Rust (final program, or test runner with --tests).
   onx emit-ui <file.onx>
@@ -14880,7 +15395,8 @@ def _emit_json_envelope(command, rc, output=None):
     # format value, leaving the filename first) is not a command
     # and must not be reported -- or leak a path -- as one.
     if command not in ("build", "run", "test", "check", "fmt",
-                       "lsp", "emit-rust", "emit-ui", "--version",
+                       "lsp", "pkg", "emit-rust", "emit-ui",
+                       "--version",
                        "--help", "-h", "help", ""):
         command = ""
     sources = {}
@@ -15006,10 +15522,14 @@ def main(argv):
     # raised UnicodeEncodeError instead of the diagnostic.
     # surrogateescape keeps an undecodable filename's original
     # bytes on stderr; the JSON envelope sanitizes them itself.
+    # newline="\n" keeps output LF-only on Windows too, where
+    # text mode would otherwise translate to CRLF and change
+    # the JSON/text bytes callers compare.
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8",
-                               errors="surrogateescape")
+                               errors="surrogateescape",
+                               newline="\n")
         except (AttributeError, ValueError, OSError):
             pass
     # --format may appear anywhere before `--` (program args after
@@ -15281,6 +15801,40 @@ def _main_inner(argv, json_mode):
                     "other arguments",
                     code="ONX-E7101")
                 return 2, None
+    if cmd == "pkg":
+        if rest in (["--help"], ["-h"], ["help"]):
+            if json_mode:
+                return 0, USAGE
+            print(USAGE)
+            return 0, None
+        if rest == ["--version"]:
+            if json_mode:
+                return 0, f"onx (ONYX) {VERSION}\n"
+            print(f"onx (ONYX) {VERSION}")
+            return 0, None
+        if len(rest) not in (1, 2) or rest[0] not in (
+                "lock", "install", "verify") or \
+                (len(rest) == 2 and rest[1].startswith("-")):
+            _report_error(
+                "error: usage: onx pkg lock|install|verify [dir]",
+                code="ONX-E7101")
+            return 2, None
+        root = rest[1] if len(rest) == 2 else "."
+        if _diag_sink is not None:
+            _diag_sink["path"] = root
+        if json_mode:
+            # Human summary goes in the envelope's output field,
+            # never mixed into stdout beside the envelope.
+            import io
+            captured = io.StringIO()
+            old_stdout, sys.stdout = sys.stdout, captured
+            try:
+                rc = cmd_pkg(rest[0], root)
+            finally:
+                sys.stdout = old_stdout
+            text = captured.getvalue()
+            return rc, text if rc == 0 else None
+        return cmd_pkg(rest[0], root), None
     overflow_checks = True
     if "--unchecked-overflow" in rest:
         overflow_checks = False

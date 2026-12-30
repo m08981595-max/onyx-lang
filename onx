@@ -10,6 +10,7 @@ compiler in onyx.py next to it:
     onx check <file.onx|dir> [--fast] [--deny-warnings]
     onx fmt <file.onx> [--write | --check | --diff]
     onx lsp
+    onx pkg lock|install|verify [dir]
     onx test <file.onx>
     onx emit-rust <file.onx> [--tests] [--unchecked-overflow]
     onx emit-ui <file.onx>

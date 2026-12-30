@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "pkg",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E7403",
+      "severity": "error",
+      "category": "package",
+      "message": {
+        "en": "locked version of \"greeter\" is 9.9.9 (pinned by \"app\") but the package at \"../greeter\" is version 1.0.0; no other version is substituted -- update the pin deliberately and run onx pkg lock",
+        "ar": "الإصدار المقفول من \"greeter\" هو 9.9.9 (مثبّته \"app\") لكن الحزمة في \"../greeter\" إصدارها 1.0.0؛ مفيش إصدار بديل بيتحط — حدّث التثبيت بقصد وشغّل onx pkg lock"
+      },
+      "span": null,
+      "data": {
+        "detail": "locked version of \"greeter\" is 9.9.9 (pinned by \"app\") but the package at \"../greeter\" is version 1.0.0; no other version is substituted -- update the pin deliberately and run onx pkg lock",
+        "package": "greeter"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "align the pin with the package version, then run onx pkg lock",
+          "ar": "وحّد التثبيت مع إصدار الحزمة وبعدين شغّل onx pkg lock"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E7403"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

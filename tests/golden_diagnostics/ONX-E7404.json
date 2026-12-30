@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "pkg",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E7404",
+      "severity": "error",
+      "category": "package",
+      "message": {
+        "en": "dependency \"greeter\" names a network source (\"url\"); packages are local-only and nothing is ever fetched -- use a local path",
+        "ar": "الاعتماد \"greeter\" بيسمّي مصدر شبكة (\"url\")؛ الحزم محلية فقط ومفيش حاجة بتتجاب أبدًا — استعمل مسارًا محليًا"
+      },
+      "span": null,
+      "data": {
+        "detail": "dependency \"greeter\" names a network source (\"url\"); packages are local-only and nothing is ever fetched -- use a local path",
+        "package": "greeter",
+        "file": "app/onx.toml"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "replace the network source with a local path",
+          "ar": "استبدل مصدر الشبكة بمسار محلي"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E7404"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

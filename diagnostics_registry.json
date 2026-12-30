@@ -828,6 +828,86 @@
       "docs_anchor": "errors/ONX-E7301"
     },
     {
+      "code": "ONX-E7401",
+      "category": "package",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "package manifest or lock error",
+        "ar": "خطأ في بيان أو قفل الحزم"
+      },
+      "fix": {
+        "en": "fix onx.toml, then run onx pkg lock and onx pkg install",
+        "ar": "صلّح onx.toml وبعدين شغّل onx pkg lock وonx pkg install"
+      },
+      "data_keys": [
+        "detail",
+        "file",
+        "package"
+      ],
+      "docs_anchor": "errors/ONX-E7401"
+    },
+    {
+      "code": "ONX-E7402",
+      "category": "package",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "package hash mismatch (tampered source, lock or installed copy)",
+        "ar": "بصمة حزمة مش مطابقة (عبث في مصدر أو قفل أو نسخة مثبتة)"
+      },
+      "fix": {
+        "en": "restore the original bytes, or run onx pkg lock / onx pkg install deliberately",
+        "ar": "رجّع البايتات الأصلية أو شغّل onx pkg lock / onx pkg install بقصد"
+      },
+      "data_keys": [
+        "detail",
+        "file",
+        "package"
+      ],
+      "docs_anchor": "errors/ONX-E7402"
+    },
+    {
+      "code": "ONX-E7403",
+      "category": "package",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "package version conflict or locked version not found",
+        "ar": "تعارض إصدارات حزمة أو إصدار مقفول مش موجود"
+      },
+      "fix": {
+        "en": "align the exact version pins in the manifests, then run onx pkg lock",
+        "ar": "وحّد تثبيتات الإصدار الدقيقة في البيانات وبعدين شغّل onx pkg lock"
+      },
+      "data_keys": [
+        "detail",
+        "file",
+        "package"
+      ],
+      "docs_anchor": "errors/ONX-E7403"
+    },
+    {
+      "code": "ONX-E7404",
+      "category": "package",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "forbidden package source or content (network, script or symlink)",
+        "ar": "مصدر أو محتوى حزمة ممنوع (شبكة أو سكربت أو رابط رمزي)"
+      },
+      "fix": {
+        "en": "use a local path package of onx.toml plus .onx files only",
+        "ar": "استعمل حزمة مسار محلي من onx.toml وملفات .onx بس"
+      },
+      "data_keys": [
+        "detail",
+        "file",
+        "package"
+      ],
+      "docs_anchor": "errors/ONX-E7404"
+    },
+    {
       "code": "ONX-E7501",
       "category": "format",
       "severity": "error",
