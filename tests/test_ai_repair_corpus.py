@@ -43,6 +43,25 @@ def load_manifest():
 
 
 class CorpusShapeTest(unittest.TestCase):
+    def test_checkout_line_endings_pinned_lf(self):
+        # Permanent guard for Windows CI run 66 (commit 0432e3b):
+        # the stored diagnostic.json files carry byte offsets into
+        # the corpus .onx sources, so a checkout that rewrites LF
+        # to CRLF (Git for Windows' core.autocrlf=true default,
+        # no .gitattributes) shifts every offset after line 1 and
+        # this corpus -- plus the other golden/offset slice
+        # suites -- fails on Windows while passing on Linux.
+        # Reproduced locally by converting the tree to CRLF:
+        # 35 corpus subtests failed on offset drift alone
+        # (e.g. offset 48 where the stored envelope says 45).
+        # The repo-level pin is the fix; removing it reopens the
+        # failure, so its presence is asserted here.
+        with open(os.path.join(ROOT, ".gitattributes"),
+                  encoding="utf-8") as f:
+            rules = [line.strip() for line in f
+                     if line.strip() and not line.startswith("#")]
+        self.assertIn("* text=auto eol=lf", rules)
+
     def test_fifty_cases_ten_per_category(self):
         manifest = load_manifest()
         self.assertEqual(manifest["case_count"], 50)

@@ -1,0 +1,13 @@
+# Line endings are part of the test data in this repo: the
+# diagnostics goldens and the AI-repair corpus store byte offsets
+# into .onx sources, so a Windows checkout that rewrites LF to
+# CRLF (Git for Windows' core.autocrlf=true default) shifts every
+# offset after the first line and turns the 5.x slice tests red
+# for a reason that has nothing to do with the code (Windows CI
+# run 66, commit 0432e3b: five slice suites failed, the
+# behavioural one passed).  Pin LF in the working tree on every
+# platform; the one Windows batch launcher keeps CRLF.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.png binary

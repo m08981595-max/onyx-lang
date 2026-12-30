@@ -43,7 +43,10 @@ explicit bridge, not a hidden side effect:
     are readable through the public annotations API.  Exactly
     one aggregated ::notice/::error annotation per stage (slice
     tests, check timing, benchmark), its message carrying every
-    slice result, every raw p50/p95/max line copied exactly, or
+    slice result plus a tail excerpt of each failing slice's
+    output (run 66: five slices failed and PASS/FAIL alone left
+    the causes locked in the admin-only log), every raw
+    p50/p95/max line copied exactly, or
     every workload median -- aggregated because GitHub keeps at
     most 10 annotations per type per step and silently drops the
     rest, and one annotation per line would exceed that before
@@ -429,6 +432,30 @@ def _slice_path(name):
     return path
 
 
+FAILURE_EXCERPT_CHARS = 1500
+
+
+def _failure_excerpt(stdout, stderr):
+    """Last FAILURE_EXCERPT_CHARS of a failed child's output,
+    for the aggregated annotation.  unittest writes failures to
+    stderr, so stderr wins when non-empty; stdout is the
+    fallback.  Decoded as UTF-8 with replacement -- the child
+    ran with PYTHONUTF8=1, and a mangled byte must never crash
+    the reporter.  Run 66 (commit 0432e3b) is why this exists:
+    five slices failed, the annotation carried only
+    "FAIL rc=1 in Ns" per slice, and the step log that held
+    the causes needs admin permission, so the red run was
+    unreadable from outside.  The tail holds the last
+    failures plus the FAILED summary -- enough to name the
+    cause; the full output still goes to the log."""
+    text = stderr.decode("utf-8", "replace").strip()
+    if not text:
+        text = stdout.decode("utf-8", "replace").strip()
+    if len(text) > FAILURE_EXCERPT_CHARS:
+        text = "...[truncated]...\n" + text[-FAILURE_EXCERPT_CHARS:]
+    return text
+
+
 def run_slice_tests():
     """Run every milestone 5.x slice test in allowlist order;
     return 0 only if all present required slices passed.
@@ -436,11 +463,12 @@ def run_slice_tests():
     All slices run even when one fails, so a single Windows CI
     run shows every slice result.  The results are also one
     aggregated ::notice/::error annotation (PASS/FAIL + seconds
-    per slice, readable without admin access to the step log;
-    aggregated because GitHub keeps at most 10 annotations per
-    type per step).  A missing required slice is a failure; a
-    missing optional slice (test_lsp.py) is an explicit printed
-    + annotated skip."""
+    per slice, plus a tail excerpt of each failing slice's
+    output -- see _failure_excerpt -- readable without admin
+    access to the step log; aggregated because GitHub keeps at
+    most 10 annotations per type per step).  A missing
+    required slice is a failure; a missing optional slice
+    (test_lsp.py) is an explicit printed + annotated skip."""
     failures = []
     results = []
     for name in SLICE_TESTS:
@@ -469,7 +497,8 @@ def run_slice_tests():
         print(f"[windows-benchmark] slice: {' '.join(cmd)}",
               flush=True)
         start = time.monotonic()
-        rc = _run_child(cmd, name, timeout=SLICE_TIMEOUT_S)
+        rc, child_out, child_err = _run_child_captured(
+            cmd, name, timeout=SLICE_TIMEOUT_S)
         elapsed = time.monotonic() - start
         if rc == 0:
             results.append(f"{name}: PASS in {elapsed:.0f}s")
@@ -478,6 +507,10 @@ def run_slice_tests():
                   f"{rc} after {elapsed:.0f}s.", flush=True)
             results.append(
                 f"{name}: FAIL rc={rc} in {elapsed:.0f}s")
+            excerpt = _failure_excerpt(child_out, child_err)
+            if excerpt:
+                results.append(
+                    f"--- {name} output tail ---\n{excerpt}")
             failures.append(name)
     kind = "::error" if failures else "::notice"
     print(f"{kind} title=ONYX Windows 5.x tests::"
@@ -861,14 +894,16 @@ class SliceTestsStageTest(unittest.TestCase):
     one aggregated annotation, missing required = failure,
     missing test_lsp.py = explicit skip."""
 
-    def _run(self, codes=None, missing=()):
+    def _run(self, codes=None, missing=(), outputs=None):
         codes = codes or {}
+        outputs = outputs or {}
         ran = []
 
         def fake_child(cmd, label, out=None, timeout=None):
             ran.append(label)
             self.assertEqual(timeout, SLICE_TIMEOUT_S)
-            return codes.get(label, 0)
+            child_out, child_err = outputs.get(label, (b"", b""))
+            return codes.get(label, 0), child_out, child_err
 
         real_isfile = os.path.isfile
 
@@ -878,8 +913,8 @@ class SliceTestsStageTest(unittest.TestCase):
             return real_isfile(path)
 
         stdout = io.StringIO()
-        with mock.patch.object(sys.modules[__name__], "_run_child",
-                               fake_child), \
+        with mock.patch.object(sys.modules[__name__],
+                               "_run_child_captured", fake_child), \
                 mock.patch("os.path.isfile", fake_isfile), \
                 contextlib.redirect_stdout(stdout):
             rc = run_slice_tests()
@@ -901,6 +936,32 @@ class SliceTestsStageTest(unittest.TestCase):
         self.assertEqual(text.count("::error"), 1)
         self.assertIn("test_check.py: FAIL rc=2", text)
         self.assertIn("test_lsp.py: PASS", text)
+
+    def test_failure_annotation_carries_output_tail(self):
+        # Permanent guard for run 66: the annotation must name
+        # the cause, not only "FAIL rc=1", because the step log
+        # needs admin permission.  The excerpt rides inside the
+        # one aggregated ::error line, escaped, and truncated.
+        err = (b"noise\n" * 400
+               + b"AssertionError: offset 48 != 45\n"
+               + b"FAILED (failures=35)\n")
+        rc, ran, text = self._run(
+            {"test_ai_repair_corpus.py": 1},
+            outputs={"test_ai_repair_corpus.py": (b"", err)})
+        self.assertEqual(rc, 1)
+        error_lines = [line for line in text.splitlines()
+                       if line.startswith("::error")]
+        self.assertEqual(len(error_lines), 1)
+        self.assertIn("test_ai_repair_corpus.py: FAIL rc=1",
+                      error_lines[0])
+        self.assertIn("AssertionError: offset 48 != 45",
+                      error_lines[0])
+        self.assertIn("FAILED (failures=35)", error_lines[0])
+        self.assertIn("...[truncated]...", error_lines[0])
+        # Escaped: no raw newline can break the one-line format,
+        # and the excerpt is bounded.
+        self.assertLess(len(error_lines[0]),
+                        FAILURE_EXCERPT_CHARS + 1000)
 
     def test_missing_required_slice_fails(self):
         rc, ran, text = self._run(missing={"test_fmt.py"})
