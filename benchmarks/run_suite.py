@@ -2,7 +2,7 @@
 """ONYX benchmark suite: fair, rerunnable, raw numbers only.
 
 For every workload in benchmarks/workloads/ there are three variants
-running the same algorithm and printing byte-identical output:
+running the same algorithm and printing identical output:
 
   <name>.onx  ONYX (safe mode: overflow checks ON, contracts runtime,
               mandatory embedded tests run as part of the build)
@@ -13,7 +13,11 @@ running the same algorithm and printing byte-identical output:
   <name>.py   Python (optional reference, --skip-python to omit)
 
 The runner builds everything into a temp directory, verifies that all
-variants print identical output (exact bytes) before timing anything,
+variants print identical output (exact bytes after CRLF line endings
+are normalized to LF -- Python's text-mode stdout on Windows
+translates "\\n" to "\\r\\n" while Rust/ONYX write "\\n" only, so a
+raw byte comparison fails every workload on Windows for a line
+ending, not a result; see normalize_output) before timing anything,
 then times whole-process wall clock over repeated runs, interleaving
 the variants round-robin (rotating the order each round) so machine
 drift does not systematically favour one variant. It reports medians
@@ -78,6 +82,20 @@ def run_capture(cmd):
     return subprocess.run(cmd, capture_output=True)
 
 
+def normalize_output(data):
+    """Output bytes with CRLF line endings folded to LF.
+
+    The Python variant's print() goes through text-mode stdout,
+    which on Windows translates "\\n" to "\\r\\n"; the Rust and
+    ONYX variants write "\\n" only (println! does no CRT
+    translation).  Comparing raw bytes therefore reported
+    OUTPUT MISMATCH on the first workload in Windows CI
+    (run 52655087920) even though every variant printed the
+    same result.  Only the CRLF pair is folded: a lone "\\r" or
+    any other byte difference is still a real mismatch."""
+    return data.replace(b"\r\n", b"\n")
+
+
 def build_timed(cmd, what):
     start = time.perf_counter()
     proc = run_capture(cmd)
@@ -97,8 +115,9 @@ def timed_run(cmd, expected_stdout, what):
     if proc.returncode != 0:
         raise SystemExit(
             f"run failed ({what}): {' '.join(cmd)}\n"
+            + proc.stdout.decode("utf-8", "replace")
             + proc.stderr.decode("utf-8", "replace"))
-    if proc.stdout != expected_stdout:
+    if normalize_output(proc.stdout) != expected_stdout:
         raise SystemExit(
             f"OUTPUT MISMATCH during timing ({what}): "
             f"expected {expected_stdout!r}, got {proc.stdout!r}")
@@ -189,18 +208,21 @@ def build_workload(name, tmp, rustc, include_python):
             f"Python {platform.python_version()}",
             [sys.executable, py_src], None, None))
 
-    # Verify byte-identical output before timing (also the warmup run).
+    # Verify identical output (CRLF-normalized) before timing
+    # (also the warmup run).
     outputs = []
     for variant in variants:
         proc = run_capture(variant.cmd)
         if proc.returncode != 0:
             raise SystemExit(
                 f"verification run failed ({name} / {variant.label}):\n"
+                + proc.stdout.decode("utf-8", "replace")
                 + proc.stderr.decode("utf-8", "replace"))
-        outputs.append(proc.stdout)
+        outputs.append(normalize_output(proc.stdout))
     if len(set(outputs)) != 1:
         detail = "\n".join(
-            f"  {v.label}: {out!r}" for v, out in zip(variants, outputs))
+            f"  {v.label}: {out!r} (CRLF-normalized)"
+            for v, out in zip(variants, outputs))
         raise SystemExit(f"OUTPUT MISMATCH in workload {name}:\n{detail}")
     return variants, outputs[0]
 
@@ -236,7 +258,9 @@ def render_report(results, runs, include_python, rustc):
                  "strip=symbols)"
                  + (f" vs Python {platform.python_version()} (interpreter, "
                     "startup included)." if include_python else "."))
-    lines.append(f"- Method: outputs verified byte-identical across variants "
+    lines.append(f"- Method: outputs verified identical across variants "
+                 "(exact bytes after CRLF-to-LF normalization, for "
+                 "Python text-mode stdout on Windows) "
                  f"before timing; 1 warmup (the verification run) + {runs} "
                  "timed whole-process wall-clock runs per variant, "
                  "interleaved round-robin with rotating order; median "
@@ -314,7 +338,9 @@ def main():
     rustc = find_rustc()
     include_python = not args.skip_python
     results = []
-    with tempfile.TemporaryDirectory(prefix="onyx-bench-suite-") as tmp:
+    with tempfile.TemporaryDirectory(
+            prefix="onyx-bench-suite-",
+            ignore_cleanup_errors=True) as tmp:
         for name, desc in selected:
             print(f"[{name}] building + verifying outputs...", flush=True)
             variants, out = build_workload(name, tmp, rustc, include_python)

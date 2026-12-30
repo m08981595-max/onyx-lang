@@ -62,6 +62,7 @@ mini benchmark; the closing line does not claim Windows Server):
   ONYX_WINDOWS_BENCH=1 ONYX_WINDOWS_BENCH_ONLY=compute \
       ONYX_WINDOWS_BENCH_RUNS=1 python3 tests/test_windows_benchmark.py
 """
+import io
 import os
 import subprocess
 import sys
@@ -129,19 +130,57 @@ def _closing_note(forced):
             "not a personal Windows 11 device proof by itself")
 
 
+def _run_child(cmd, label, out=None):
+    """Run a child, capture both streams, and replay them in
+    full to the CI log; return the exit code.
+
+    Captured-and-replayed, not inherited: when Windows CI run
+    52655087920 went red, the step log available afterwards
+    did not show which child failed or why, and the raw logs
+    need admin permission this project does not have.  On
+    failure the child's complete stdout and stderr are
+    printed between explicit markers, so the cause is in the
+    log itself; on success both streams are echoed as they
+    would have appeared.  Bytes are written through
+    unchanged (Arabic diagnostics included), never decoded
+    with a locale encoding.  The cost is live progress: a
+    child's output appears when it exits, not line by line."""
+    if out is None:
+        out = sys.stdout.buffer
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True)
+    if proc.returncode != 0:
+        out.write(
+            f"[windows-benchmark] FAILED: {label} exited "
+            f"{proc.returncode}; full child output follows.\n"
+            f"===== {label} STDOUT BEGIN =====\n".encode())
+        out.write(proc.stdout)
+        if proc.stdout and not proc.stdout.endswith(b"\n"):
+            out.write(b"\n")
+        out.write(f"===== {label} STDERR BEGIN =====\n".encode())
+        out.write(proc.stderr)
+        if proc.stderr and not proc.stderr.endswith(b"\n"):
+            out.write(b"\n")
+        out.write(f"===== {label} OUTPUT END =====\n".encode())
+    else:
+        out.write(proc.stdout)
+        out.write(proc.stderr)
+    out.flush()
+    return proc.returncode
+
+
 def run_milestone4():
     """Run tests/test_milestone4.py exactly as its own CI step
-    would; return its exit code.  Output is inherited so the CI
-    log shows the test result itself, not a summary of it."""
+    would; return its exit code.  Its full output reaches the
+    CI log either way (see _run_child)."""
     cmd = [sys.executable, MILESTONE4]
     print(f"[windows-benchmark] milestone-4 first: "
           f"{' '.join(cmd)}", flush=True)
-    proc = subprocess.run(cmd, cwd=ROOT)
-    if proc.returncode != 0:
+    rc = _run_child(cmd, "test_milestone4.py")
+    if rc != 0:
         print(f"[windows-benchmark] FAILED: test_milestone4.py "
-              f"exited {proc.returncode}; failing this step and "
+              f"exited {rc}; failing this step and "
               "not running the benchmark.", flush=True)
-    return proc.returncode
+    return rc
 
 
 def run_benchmark(env, forced=False):
@@ -162,14 +201,16 @@ def run_benchmark(env, forced=False):
             if env.get(key):
                 print(f"[windows-benchmark] {key}={env[key]}",
                       flush=True)
-        # Inherit stdout/stderr: per-workload progress and raw runs
-        # reach the CI log live, exactly as a dedicated step's would.
-        proc = subprocess.run(cmd, cwd=ROOT)
-        if proc.returncode != 0:
+        # Capture and replay in full (see _run_child): on
+        # failure the suite's complete stdout/stderr -- the
+        # OUTPUT MISMATCH detail, the rustc diagnostics --
+        # is printed between markers in this log.
+        rc = _run_child(cmd, "run_suite.py")
+        if rc != 0:
             print(f"[windows-benchmark] FAILED: run_suite.py exited "
-                  f"{proc.returncode}; failing this step so the "
+                  f"{rc}; failing this step so the "
                   "failure is visible, not absorbed.", flush=True)
-            return proc.returncode
+            return rc
         try:
             with open(report_path, encoding="utf-8") as f:
                 report = f.read()
@@ -325,6 +366,47 @@ class Milestone4HookTest(unittest.TestCase):
         note = _closing_note(forced=False)
         self.assertIn("self-hosted Windows runner", note)
         self.assertIn("windows-latest is Windows Server", note)
+
+
+class ChildOutputTest(unittest.TestCase):
+    """Diagnosability (Windows CI run 52655087920 went red
+    with no usable log): a failing child's complete stdout
+    and stderr are printed between markers, byte for byte;
+    a succeeding child's output is echoed unchanged."""
+
+    def test_failure_prints_full_stdout_and_stderr(self):
+        out = io.BytesIO()
+        cmd = [sys.executable, "-c",
+               "import sys; print('out-line');"
+               " sys.stderr.buffer.write("
+               "'err-سبب\\n'.encode('utf-8'));"
+               " sys.exit(3)"]
+        rc = _run_child(cmd, "child.py", out=out)
+        self.assertEqual(rc, 3)
+        text = out.getvalue().decode("utf-8")
+        self.assertIn("FAILED: child.py exited 3", text)
+        self.assertIn("===== child.py STDOUT BEGIN =====", text)
+        self.assertIn("out-line", text)
+        self.assertIn("===== child.py STDERR BEGIN =====", text)
+        self.assertIn("err-سبب", text)
+        self.assertIn("===== child.py OUTPUT END =====", text)
+        # Order: stdout block before stderr block before end.
+        self.assertLess(text.index("out-line"),
+                        text.index("err-سبب"))
+        self.assertLess(text.index("err-سبب"),
+                        text.index("OUTPUT END"))
+
+    def test_success_echoes_output_without_failure_markers(self):
+        out = io.BytesIO()
+        cmd = [sys.executable, "-c",
+               "import sys; print('ok-line');"
+               " print('warn-line', file=sys.stderr)"]
+        rc = _run_child(cmd, "child.py", out=out)
+        self.assertEqual(rc, 0)
+        text = out.getvalue().decode("utf-8")
+        self.assertIn("ok-line", text)
+        self.assertIn("warn-line", text)
+        self.assertNotIn("FAILED", text)
 
 
 if __name__ == "__main__":

@@ -34,7 +34,8 @@ def build_html(source):
         with open(src, "w", encoding="utf-8") as f:
             f.write(source)
         proc = subprocess.run([sys.executable, ONYX, "build", src, "-o", out],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
         html = ""
         if os.path.exists(out):
             with open(out, encoding="utf-8") as f:
@@ -52,7 +53,8 @@ def run_js(source, driver):
         path = os.path.join(tmp, "run.js")
         with open(path, "w", encoding="utf-8") as f:
             f.write(HARNESS + script + "\n" + driver + "\n")
-        run = subprocess.run([NODE, path], capture_output=True, text=True)
+        run = subprocess.run([NODE, path], capture_output=True,
+                             text=True, encoding="utf-8", errors="replace")
         return run.returncode, run.stdout, run.stderr
 
 

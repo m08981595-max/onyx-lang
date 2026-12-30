@@ -18,6 +18,31 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 import onyx  # noqa: E402
 
 
+def prog_path(tmp):
+    """Built-program path inside a temp dir.  Windows gets the
+    .exe suffix every other harness in this repo uses
+    (test_milestone3, run_suite, onyx cmd_run): a bare "prog"
+    relies on CreateProcess extension-appending rules for a
+    path with no extension, which is exactly the kind of
+    platform assumption that fails only in Windows CI."""
+    return os.path.join(
+        tmp, "prog.exe" if sys.platform == "win32" else "prog")
+
+
+class ProgPathTest(unittest.TestCase):
+    """Windows CI regression guard: the built program's name
+    carries .exe on win32 and no suffix elsewhere, matching
+    every other harness (see prog_path)."""
+
+    def test_suffix_matches_platform(self):
+        path = prog_path("tmpdir")
+        if sys.platform == "win32":
+            self.assertTrue(path.endswith("prog.exe"), path)
+        else:
+            self.assertTrue(path.endswith("prog"), path)
+            self.assertFalse(path.endswith(".exe"), path)
+
+
 def report_for(source):
     rust, compiler = onyx.compile_source(source, include_tests=False)
     onyx._assert_no_unsafe(rust)
@@ -366,10 +391,13 @@ def run_program(source):
     exactly the defect family these regressions pin down."""
     rust, compiler = onyx.compile_source(source, include_tests=False)
     onyx._assert_no_unsafe(rust)
-    with tempfile.TemporaryDirectory() as tmp:
-        exe = os.path.join(tmp, "prog")
+    with tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True) as tmp:
+        exe = prog_path(tmp)
         onyx.rustc_build(rust, exe)
-        proc = subprocess.run([exe], capture_output=True, text=True)
+        proc = subprocess.run([exe], capture_output=True,
+                              text=True, encoding="utf-8",
+                              errors="replace")
     if proc.returncode != 0:
         raise AssertionError(
             f"program failed rc={proc.returncode}: {proc.stderr}")
@@ -1151,10 +1179,13 @@ def run_checked(source):
     accepted fails here as a rustc rejection."""
     rust, compiler = onyx.compile_source(source, include_tests=False)
     onyx._assert_no_unsafe(rust)
-    with tempfile.TemporaryDirectory() as tmp:
-        exe = os.path.join(tmp, "prog")
+    with tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True) as tmp:
+        exe = prog_path(tmp)
         onyx.rustc_build(rust, exe)
-        proc = subprocess.run([exe], capture_output=True, text=True)
+        proc = subprocess.run([exe], capture_output=True,
+                              text=True, encoding="utf-8",
+                              errors="replace")
     if proc.returncode != 0:
         raise AssertionError(
             f"program failed rc={proc.returncode}: {proc.stderr}")
@@ -1212,11 +1243,13 @@ class SplitEscapeTest(unittest.TestCase):
             self.assertIn("borrowed split: 1 site(s)", report)
         else:
             self.assertNotIn("borrowed split", report)
-        with tempfile.TemporaryDirectory() as tmp:
-            exe = os.path.join(tmp, "prog")
+        with tempfile.TemporaryDirectory(
+                    ignore_cleanup_errors=True) as tmp:
+            exe = prog_path(tmp)
             onyx.rustc_build(rust, exe)
             proc = subprocess.run([exe], capture_output=True,
-                                  text=True)
+                                  text=True, encoding="utf-8",
+                                  errors="replace")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn(needle, proc.stderr)
 
