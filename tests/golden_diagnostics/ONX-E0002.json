@@ -1,0 +1,78 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E0002",
+      "severity": "error",
+      "category": "syntax",
+      "message": {
+        "en": "syntax error: unterminated string literal",
+        "ar": "قوس أو نص غير مقفول"
+      },
+      "span": {
+        "file": "ONX-E0002.onx",
+        "start": {
+          "line": 1,
+          "column": 5,
+          "byte_offset": 4,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 1,
+          "column": 9,
+          "byte_offset": 8,
+          "utf16_column": 9
+        }
+      },
+      "data": {
+        "detail": "syntax error: unterminated string literal"
+      },
+      "fix": {
+        "kind": "machine_applicable",
+        "title": {
+          "en": "close the string with \" before the end of the line, or use \"\"\" for many lines",
+          "ar": "اقفل النص قبل آخر السطر"
+        },
+        "edits": [
+          {
+            "span": {
+              "file": "ONX-E0002.onx",
+              "start": {
+                "line": 1,
+                "column": 9,
+                "byte_offset": 8,
+                "utf16_column": 9
+              },
+              "end": {
+                "line": 1,
+                "column": 9,
+                "byte_offset": 8,
+                "utf16_column": 9
+              }
+            },
+            "replacement": "\""
+          }
+        ],
+        "precondition": {
+          "source_sha256": "85af470a0a0bd1ba19553fe74d826c1dfb38d5c5b8e5f26290846fd74aecc503"
+        }
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E0002"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

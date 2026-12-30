@@ -1,0 +1,6 @@
+from helper import *
+
+print(double(21))
+
+test "double":
+    assert double(21) == 42

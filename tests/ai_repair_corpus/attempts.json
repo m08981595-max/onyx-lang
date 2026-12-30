@@ -1,0 +1,810 @@
+{
+ "date": "2026-12-30",
+ "repairing_model": "Muse Spark (subagent, depth 2/2)",
+ "protocol": "diagnostic.json regenerated from the fixed tool and the contract/result category label corrected before the trial; repairs authored from each case .onx files and diagnostic.json only; expected.txt read only by this runner, after building, to judge stdout; at most 3 build attempts per case (onx build main.onx -o prog, then run)",
+ "target": ">=40/50",
+ "case_count": 50,
+ "passed": 50,
+ "cases": [
+  {
+   "id": "syntax-01",
+   "category": "syntax",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "syntax-02",
+   "category": "syntax",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "syntax-03",
+   "category": "syntax",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "pass\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "syntax-04",
+   "category": "syntax",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "syntax-05",
+   "category": "syntax",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "syntax-06",
+   "category": "syntax",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "pass\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "syntax-07",
+   "category": "syntax",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "Hello, Sara!\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "syntax-08",
+   "category": "syntax",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "3\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "syntax-09",
+   "category": "syntax",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "syntax-10",
+   "category": "syntax",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "3\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "type-01",
+   "category": "type",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "50\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "type-02",
+   "category": "type",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "9.5\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "type-03",
+   "category": "type",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42!\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "type-04",
+   "category": "type",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "high\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "type-05",
+   "category": "type",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "4\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "type-06",
+   "category": "type",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "7\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "type-07",
+   "category": "type",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "type-08",
+   "category": "type",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "3\n3\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "type-09",
+   "category": "type",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "60\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "type-10",
+   "category": "type",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "some\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "name-01",
+   "category": "name",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "name-02",
+   "category": "name",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "name-03",
+   "category": "name",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "name-04",
+   "category": "name",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "4\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "name-05",
+   "category": "name",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "23\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "name-06",
+   "category": "name",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "name-07",
+   "category": "name",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "ready\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "name-08",
+   "category": "name",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "6\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "name-09",
+   "category": "name",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "name-10",
+   "category": "name",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "contract-01",
+   "category": "contract/result",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "contract-02",
+   "category": "contract/result",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "70\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "contract-03",
+   "category": "contract/result",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "contract-04",
+   "category": "contract/result",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "0\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "contract-05",
+   "category": "contract/result",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "0\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "contract-06",
+   "category": "contract/result",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "saved\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "contract-07",
+   "category": "contract/result",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "contract-08",
+   "category": "contract/result",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "done\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "contract-09",
+   "category": "contract/result",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "contract-10",
+   "category": "contract/result",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "answer\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "import-01",
+   "category": "import",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "import-02",
+   "category": "import",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "100\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "import-03",
+   "category": "import",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "100\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "import-04",
+   "category": "import",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "import-05",
+   "category": "import",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "import-06",
+   "category": "import",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "import-07",
+   "category": "import",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "import-08",
+   "category": "import",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "import-09",
+   "category": "import",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  },
+  {
+   "id": "import-10",
+   "category": "import",
+   "success": true,
+   "attempts": [
+    {
+     "attempt": 1,
+     "command": "onx build --format json main.onx -o prog && ./prog",
+     "build_exit_code": 0,
+     "diagnostic_code": null,
+     "run_exit_code": 0,
+     "stdout": "42\n",
+     "stdout_matches_expected": true
+    }
+   ]
+  }
+ ]
+}

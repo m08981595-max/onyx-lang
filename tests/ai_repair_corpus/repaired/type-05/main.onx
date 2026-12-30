@@ -1,0 +1,4 @@
+print(len("onyx"))
+
+test "len":
+    assert len("onyx") == 4

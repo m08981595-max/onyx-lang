@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E0004",
+      "severity": "error",
+      "category": "syntax",
+      "message": {
+        "en": "syntax error: unexpected character '$'",
+        "ar": "حرف أو اسم أو قيمة غير صالحة"
+      },
+      "span": {
+        "file": "ONX-E0004.onx",
+        "start": {
+          "line": 1,
+          "column": 7,
+          "byte_offset": 6,
+          "utf16_column": 7
+        },
+        "end": {
+          "line": 1,
+          "column": 8,
+          "byte_offset": 7,
+          "utf16_column": 8
+        }
+      },
+      "data": {
+        "detail": "syntax error: unexpected character '$'"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "remove this character",
+          "ar": "شيل الحرف ده"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E0004"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

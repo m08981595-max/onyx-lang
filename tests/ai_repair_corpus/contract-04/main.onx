@@ -1,0 +1,8 @@
+def withdraw(balance: int, amount: int) -> int:
+    requires amount < balance
+    return balance - amount
+
+print(withdraw(100, 100))
+
+test "withdraw":
+    assert withdraw(100, 100) == 0

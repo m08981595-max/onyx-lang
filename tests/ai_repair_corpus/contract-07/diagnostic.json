@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E4004",
+      "severity": "error",
+      "category": "result",
+      "message": {
+        "en": "print cannot print a result[int]; match it with case ok(v) / case err(e) first",
+        "ar": "print ما يقدرش يطبع result[int]؛ عالِجه بـmatch الأول: case ok(v) للنجاح وcase err(e) للخطأ"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 1,
+          "column": 6,
+          "byte_offset": 5,
+          "utf16_column": 6
+        },
+        "end": {
+          "line": 1,
+          "column": 7,
+          "byte_offset": 6,
+          "utf16_column": 7
+        }
+      },
+      "data": {
+        "detail": "print cannot print a result[int]; match it with case ok(v) / case err(e) first"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "handle the result on every path: match it with case ok(v) / case err(e), return it, or pass it to a function whose result parameter is handled there",
+          "ar": "عالِج الـresult على كل مسار: match بـcase ok(v) / case err(e)، أو ارجعه، أو مرّره لدالة تعالج وسيطها"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E4004"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

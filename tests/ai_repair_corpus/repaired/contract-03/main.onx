@@ -1,0 +1,9 @@
+def next_number(n: int) -> int:
+    ensures result == n + 1
+    y = n + 1
+    return y
+
+print(next_number(41))
+
+test "next_number":
+    assert next_number(41) == 42

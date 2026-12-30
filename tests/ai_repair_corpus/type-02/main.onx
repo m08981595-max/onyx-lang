@@ -1,0 +1,7 @@
+def average() -> float:
+    return 9
+
+print(average() + 0.5)
+
+test "average":
+    assert average() == 9.0

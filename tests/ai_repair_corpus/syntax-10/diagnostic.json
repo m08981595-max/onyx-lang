@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E0001",
+      "severity": "error",
+      "category": "syntax",
+      "message": {
+        "en": "syntax error: expected ']', found ')'",
+        "ar": "خطأ في الصياغة"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 2,
+          "column": 25,
+          "byte_offset": 51,
+          "utf16_column": 25
+        },
+        "end": {
+          "line": 2,
+          "column": 26,
+          "byte_offset": 52,
+          "utf16_column": 26
+        }
+      },
+      "data": {
+        "detail": "syntax error: expected ']', found ')'"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "close the list with ]",
+          "ar": "اقفل القائمة بـ]"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E0001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

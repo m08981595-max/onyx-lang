@@ -18,6 +18,149 @@ build and are excluded from the final binary.
 This is a proof-of-concept bootstrap, not a claim of being the fastest
 or most stable language. See SPEC.md for scope, trade-offs and limits.
 """
+import sys
+
+
+def _argv_is_check(argv):
+    """True when the command word is `check` (--format may lead).
+
+    Decided before importing the compiler modules: `onx check`
+    writes no file at all, bytecode cache included, from every
+    entry point (`./onx check`, `python3 onyx.py check`, and
+    `python3 -m onyx check` alike), so the no-bytecode flag
+    must be set before frontend/verifier/diagnostics load.
+    Importing onyx as a library never sets it.
+    """
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--format":
+            i += 2
+            continue
+        if token.startswith("--format="):
+            i += 1
+            continue
+        return token == "check"
+    return False
+
+
+if __name__ == "__main__" and _argv_is_check(sys.argv[1:]):
+    sys.dont_write_bytecode = True
+    # `python3 -m onyx check` is the one entry whose loader
+    # writes onyx's own bytecode cache before this code runs
+    # (the flag above already covers every module imported
+    # from here).  Remove exactly that file -- identified by
+    # an mtime inside this process's start window, so a warm
+    # cache from an earlier command (including one stamped
+    # in the future by clock skew) is never touched -- and
+    # repeat at exit in case anything imported onyx again.
+    # The cache path comes from importlib, so a
+    # PYTHONPYCACHEPREFIX / -X pycache_prefix location is
+    # cleaned too, not just __pycache__ beside the source.
+    # Declared residue: a *stale* cache from an earlier
+    # command is overwritten by CPython's loader before any
+    # ONYX code can run, so check removes the loader-written
+    # file but cannot restore the stale bytes it replaced;
+    # that one prior file is not preserved (see PLAN.md /
+    # MILESTONE5-DESIGN.md section 4).  A valid warm cache
+    # is not rewritten by the loader and stays untouched.
+    import atexit as _atexit
+    import importlib.util as _importlib_util
+    import os as _os
+    import time as _time
+
+    def _process_start_epoch():
+        try:
+            if sys.platform.startswith("linux"):
+                with open("/proc/self/stat", "rb") as _f:
+                    _rest = _f.read().rsplit(b")", 1)[1].split()
+                _start_ticks = int(_rest[19])  # field 22
+                # Boot epoch from CLOCK_BOOTTIME (the clock
+                # starttime counts), not /proc/stat btime,
+                # whose whole-second floor would make a warm
+                # cache look newly written.
+                _boot = _time.time() - _time.clock_gettime(
+                    _time.CLOCK_BOOTTIME)
+                return _boot + _start_ticks / _os.sysconf(
+                    "SC_CLK_TCK")
+            if sys.platform == "win32":
+                import ctypes
+
+                class _FileTime(ctypes.Structure):
+                    _fields_ = [("low", ctypes.c_uint32),
+                                ("high", ctypes.c_uint32)]
+
+                _creation = _FileTime()
+                _exit = _FileTime()
+                _kernel = _FileTime()
+                _user = _FileTime()
+                _k32 = ctypes.windll.kernel32
+                if _k32.GetProcessTimes(
+                        _k32.GetCurrentProcess(),
+                        ctypes.byref(_creation),
+                        ctypes.byref(_exit),
+                        ctypes.byref(_kernel),
+                        ctypes.byref(_user)):
+                    _ft = (_creation.high << 32) | _creation.low
+                    return _ft / 10_000_000 - 11644473600
+        except Exception:
+            pass
+        return _time.time() - 1.0
+
+    _check_start = _process_start_epoch()
+    # Upper bound captured now: a cache the loader just wrote
+    # cannot be stamped after this moment (2s of slack for
+    # coarse filesystem timestamps), while a prior cache
+    # stamped in the future by clock skew can -- and must
+    # survive, at exit as well as now, so the bound does not
+    # move with the clock while check runs.
+    _cache_deadline = _time.time() + 2.0
+    try:
+        _own_cache = _importlib_util.cache_from_source(
+            _os.path.abspath(__file__))
+    except Exception:
+        _own_cache = _os.path.join(
+            _os.path.dirname(_os.path.abspath(__file__)),
+            "__pycache__",
+            f"onyx.{sys.implementation.cache_tag}.pyc")
+
+    def _remove_own_cache():
+        try:
+            mtime = _os.stat(_own_cache).st_mtime
+            if not (_check_start - 0.02 <= mtime
+                    <= _cache_deadline):
+                return
+            _os.unlink(_own_cache)
+        except OSError:
+            return
+        # Remove directories the loader created for the cache
+        # while they are empty: __pycache__ beside the source,
+        # or the whole mirrored tree up to and including a
+        # PYTHONPYCACHEPREFIX root.  rmdir only succeeds on an
+        # empty directory, so anything pre-existing with
+        # content stops the climb untouched.
+        prefix = getattr(sys, "pycache_prefix", None)
+        current = _os.path.dirname(_os.path.abspath(_own_cache))
+        while True:
+            try:
+                _os.rmdir(current)
+            except OSError:
+                break
+            if not prefix:
+                break
+            if _os.path.abspath(current) == _os.path.abspath(
+                    prefix):
+                break
+            parent = _os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+
+    _remove_own_cache()
+    _atexit.register(_remove_own_cache)
+
+import diagnostics
+import formatter
 import frontend as ir
 import verifier
 import hashlib
@@ -28,7 +171,6 @@ import secrets
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -95,7 +237,15 @@ SCALARS = {"int", "float", "bool", "str", "str_ref"}
 #   result<T>           ok(T) or err(str); must be handled (decision 5)
 #   struct:<Name>       value type; copy() is explicit, mut is explicit
 #   enum:<Name>         unit variants; exhaustive match required
-# <Name> is the internal (possibly module-mangled) name.
+# <Name> is the internal (possibly module-mangled) name.  When
+# the name as written in the source differs from the internal
+# name -- an imported type, written module.Name but mangled
+# module__Name -- the encoding carries both, display first:
+# struct:<display>\x1f<internal>.  A name the programmer wrote
+# containing "__" (struct x__y) is not import mangling and is
+# copied into messages exactly as written; guessing the split
+# from "__" alone turned x__y into x.y.  \x1f cannot appear in
+# an identifier or a module name, so the two halves never blur.
 # --------------------------------------------------------------------------
 def _is_list(t):
     return isinstance(t, str) and t.startswith("list_")
@@ -139,7 +289,15 @@ def _is_enum(t):
 
 
 def _type_name(t):
-    return t.split(":", 1)[1]
+    """Internal (lookup/Rust) name of a struct/enum type."""
+    return t.split(":", 1)[1].rsplit("\x1f", 1)[-1]
+
+
+def _type_display(t):
+    """Name as written in the source, for messages: the display
+    half of the encoding when present, else the name itself --
+    never a "__" guessed into a dot."""
+    return t.split(":", 1)[1].split("\x1f", 1)[0]
 
 
 def _is_container(t):
@@ -195,7 +353,7 @@ def disp_type(t):
     if _is_result(t):
         return f"result[{disp_type(_result_inner(t))}]"
     if _is_struct(t) or _is_enum(t):
-        return _type_name(t).replace("__", ".")
+        return _type_display(t)
     return t
 
 
@@ -214,13 +372,44 @@ def rust_type(t):
     raise AssertionError(f"internal: no Rust type for {t!r}")
 
 
+def _path_slot(path):
+    """A path embedded in a diagnostic message, as one literal.
+
+    Unquoted, a path containing " / " plus Arabic (a directory
+    named ``out `` beside `` عربي ...``) posed as the bilingual
+    separator: message.en was truncated inside the path and
+    message.ar started mid-path.  Quoting/escaping the slot
+    (quote_literal, so a quote or backslash in the name cannot
+    end it early) makes the whole path one literal in both
+    halves; the caller marks the same path in ``scrub_paths``
+    so the envelope still replaces it with its deterministic
+    display form instead of leaking the absolute spelling.
+    """
+    return diagnostics.quote_literal(str(path))
+
+
 class OnyxError(Exception):
     def __init__(self, message, line=None, col=None, fix_en=None,
-                 fix_ar=None):
+                 fix_ar=None, code=None, hint=None, file=None,
+                 data=None, diagnostic=None, scrub_paths=None):
         self.line = line
         self.col = col
         self.fix_en = fix_en
         self.fix_ar = fix_ar
+        # Milestone 5.0: every rejection is one structured
+        # Diagnostic with a stable registry code, an Arabic and an
+        # English message, and a manual or proven machine fix.
+        # The human text below is unchanged from before 5.0.
+        if diagnostic is not None:
+            self.diagnostic = diagnostic
+            if file is not None and self.diagnostic.file is None:
+                self.diagnostic.file = file
+        else:
+            self.diagnostic = diagnostics.make_diagnostic(
+                message, line=line, col=col, fix_en=fix_en,
+                fix_ar=fix_ar, code=code, hint=hint, file=file,
+                data=data, scrub_paths=scrub_paths)
+        self.code = self.diagnostic.code
         text = f"line {line}: " if line else ""
         text += message
         if col:
@@ -228,6 +417,106 @@ class OnyxError(Exception):
         if fix_en:
             text += f"; fix: {fix_en} / إصلاح: {fix_ar}"
         super().__init__(text)
+
+
+# Milestone 5.0 diagnostic sink: active only for --format json.
+# Human output is printed exactly as before (to stderr in JSON
+# mode); the sink additionally collects the structured form.
+_diag_sink = None
+
+
+def _record_diagnostic(diag):
+    if _diag_sink is not None:
+        _diag_sink["diagnostics"].append(diag)
+
+
+def _report_error(text, message=None, code=None, hint=None, file=None,
+                  data=None, scrub_paths=None):
+    """Print an error exactly as before; record its Diagnostic."""
+    print(text, file=sys.stderr)
+    if _diag_sink is not None:
+        msg = message if message is not None else text
+        if msg.startswith("error: "):
+            msg = msg[len("error: "):]
+        _record_diagnostic(diagnostics.make_diagnostic(
+            msg, code=code, hint=hint, file=file, data=data,
+            scrub_paths=scrub_paths))
+
+
+def _record_contracts(compiler):
+    """Contracts summary + unproven warnings for the envelope."""
+    if _diag_sink is None:
+        return
+    verifier_obj = getattr(compiler, "contract_verifier", None)
+    if verifier_obj is None:
+        return
+    _record_contracts_from(verifier_obj, broken=0)
+
+
+def _is_stdlib_path(path):
+    """True for a file inside the tool's own stdlib directory."""
+    if not path:
+        return False
+    stdlib = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "stdlib")
+    try:
+        return os.path.commonpath(
+            [os.path.realpath(path), os.path.realpath(stdlib)]) \
+            == os.path.realpath(stdlib)
+    except ValueError:
+        return False
+
+
+def _record_contracts_from(verifier_obj, broken=0):
+    if _diag_sink is None or verifier_obj is None:
+        return
+    counts = {"proven": 0, "unproven": 0, "broken": 0}
+    for name in verifier_obj.functions:
+        for index, (kind, stmt, _cond, text) in enumerate(
+                verifier_obj.contracts_of(name)):
+            # Library contracts are not the user's: counting them
+            # and warning about each unproven one leaked the
+            # stdlib (paths, internal names) into every envelope
+            # that imported it.  A stdlib file built directly as
+            # the entry file has no _onyx_file_path on its own
+            # statements, so its contracts still count.
+            if _is_stdlib_path(getattr(stmt, "_onyx_file_path", None)):
+                continue
+            status, reason = verifier_obj.statuses.get(
+                (name, index), ("unproven", "not analyzed"))
+            if status in counts:
+                counts[status] += 1
+            if status == "unproven" and not _diag_sink.get(
+                    "unproven_recorded"):
+                # Imported definitions carry an internal
+                # module__name; show the stamped module.name.
+                display = getattr(
+                    verifier_obj.functions[name].node,
+                    "_onyx_display_name", name)
+                en = (f"contract is unproven ({reason}) — "
+                      f"runtime check kept: {display} {kind} "
+                      f"{text}")
+                _record_diagnostic(diagnostics.make_diagnostic(
+                    en,
+                    line=stmt.lineno,
+                    col=getattr(stmt, "col_offset", 0) + 1,
+                    code="ONX-W8002",
+                    file=getattr(stmt, "_onyx_file_path", None),
+                    data={"function": display, "contract": text,
+                          "reason": reason},
+                    # Explicit halves: the contract text may
+                    # contain a division between Arabic names,
+                    # which is not a bilingual separator.
+                    message_en=en,
+                    message_ar=diagnostics.REGISTRY["ONX-W8002"]
+                    ["message"]["ar"]))
+    # The broken contract that raised is already in statuses, so
+    # seeding counts with it double-counted it (broken: 2 for one
+    # broken contract in the goldens).  The seed is only a floor
+    # for a break raised before its status was recorded.
+    counts["broken"] = max(counts["broken"], broken)
+    _diag_sink["unproven_recorded"] = True
+    _diag_sink["contracts"] = counts
 
 
 def _canonical_path(path):
@@ -340,13 +629,196 @@ def _write_restored_bytes(path, data):
         os.close(fd)
 
 
+def _fix_family_text(message):
+    """Message text for fix-family matching, user names removed.
+
+    A user type name must never select the fix family: ``struct
+    Import has no field`` is a struct error, not an import error,
+    ``enum Match has no variant`` is not a match-case error, and
+    a type list mentioning ``dict[str, int]`` does not make a
+    missing-annotation error a dict error.  Quoted names are
+    emptied (via _classify_text), capitalized type names and the
+    name after struct/enum are stripped, and compound type
+    spellings (dict[...]/list[...]/result[...], nested) become
+    one placeholder.
+
+    Lowercase names are user names too, and several templates
+    embed one unquoted: ``assigning a dict value here would
+    alias`` (a struct named dict), ``def f(mut binding:
+    list[int])`` in the read-only advice, ``x = field.copy()``
+    in the loop-copy advice, ``match on a append``, ``struct
+    field has no field``, ``def f(variant: int)`` in the
+    missing-annotation advice, ``found dict and int`` in the
+    list-element advice, ``def dict(...)`` in the cannot-infer
+    advice, and ``use a variant like dict.a`` / ``like
+    zebra.dict`` (enum or variant name).  Each such slot is
+    stripped by its template anchor below, so the embedded
+    name can never pick the dict/binding/field/variant/append
+    family; the
+    template's own prose words (a real ``dict key``, ``has no
+    field``, ``append takes``) stay and still select theirs.
+    A compound spelling never matches a plain-name slot (the
+    bracket breaks it), so ``match on a dict[str, int]`` keeps
+    its dictcontainer placeholder, not a stripped name.  A
+    non-composable combining mark before the trap word
+    (``q\\u0301dict``, ``x\\u093edict``, ``x\\u203fdict`` --
+    valid names; Mn/Mc/Pc are XID_Continue but not ``\\w``)
+    used to split the name at the mark/connector in every slot
+    and in ``_family_has``'s boundary, leaving ``dict`` as a
+    word; the identifier class now includes Mn/Mc/Pc (and
+    U+2118/U+212E) in all three places.
+    """
+    text = diagnostics._classify_text(message)
+    # Identifier class with Mn/Mc/Pc included (see
+    # diagnostics._ident_class): q<mark>dict / x<connector>dict
+    # is one name, so
+    # every slot below strips it whole instead of leaving the
+    # trap word after the mark standing as prose.
+    idc = diagnostics._ident_class(text)
+    idd = diagnostics._ident_class(text, ".")
+    idlist = diagnostics._ident_class(text, r".,\s")
+    idf = diagnostics._ident_class(text, "-")
+    # Embedded lowercase user names, by template slot.  Order
+    # matters only where slots nest (the mut advice first).
+    slots = [
+        # read-only advice: def f(mut <name>: <type>)
+        (rf"\bdef\s+{idd}+\s*\(\s*mut\s+{idd}+\s*:[^)]*\)",
+         "def f(mut X: X)"),
+        # missing-annotation advice: def <fn>(<name>: int)
+        (rf"\bdef\s+{idd}+\s*\(\s*{idd}+\s*:", "def X(X:"),
+        # cannot-infer advice: def <fn>(...) -> int:
+        (rf"\bdef\s+{idd}+\s*\(", "def X("),
+        # list/dict element advice: found <type> and <type>
+        (rf"\bfound\s+{idd}+(?:\[X\])?\s+and\s+"
+         rf"{idd}+(?:\[X\])?", "found X and X"),
+        # enum advice: use a variant like <enum>.<variant>
+        # (either side may be the trapped name)
+        (rf"\blike\s+{idc}+(?:\.{idc}+)+", "like X.X"),
+        # alias: assigning a <type> value here would alias
+        (rf"\bassigning an?\s+{idd}+\s+value here would alias",
+         "assigning a X value here would alias"),
+        # match subject: match on a <type> is/needs/must ...
+        (rf"\bmatch on\s+(?:an?\s+)?{idd}+\s+"
+         r"(?=is not|needs a wildcard|must handle)",
+         "match on a X "),
+        (rf"\bmissing case\(s\):\s*{idlist}+(?=\s*/|$)",
+         "missing case(s): X"),
+        (rf"\bcase\s+{idc}+(?:\.{idc}+)+:", "case X:"),
+        (rf"\bvariant of\s+{idd}+,", "variant of X,"),
+        (rf"\bon an?\s+{idd}+\s+would catch\b",
+         "on a X would catch"),
+        (rf"\bdead case\s+{idd}+:", "dead case X:"),
+        (rf"\bduplicate case for\s+{idd}+;",
+         "duplicate case for X;"),
+        # field access on a plain type / attribute name
+        (rf"\ban?\s+{idd}+\s+has no field\s+\.{idc}+",
+         "a X has no field .X"),
+        (rf"\bcannot assign a field on an?\s+{idd}+",
+         "cannot assign a field on a X"),
+        (rf"\bcannot assign an index on an?\s+{idd}+",
+         "cannot assign an index on a X"),
+        (rf"\bso\s+\.{idc}+\s+is not a variant\b",
+         "so .X is not a variant"),
+        # struct construction by display name
+        (rf"\bconstruct\s+{idd}+\s+either\b", "construct X either"),
+        (rf"^{idd}+\(\.\.\.\)\s+is missing field\(s\):[^()]*",
+         "X(...) is missing field(s): X "),
+        (rf"^{idd}+\(\.\.\.\)\s+takes\s+(\d+)\s+field value\(s\)"
+         r"\s*\([^)]*\)",
+         r"X(...) takes \1 field value(s) (X)"),
+        # plain type slots in conversion/print/store advice
+        (rf"\bcannot convert\s+{idd}+\s+to\s+"
+         r"(int|float|str|bool)\b",
+         r"cannot convert X to \1"),
+        (rf"\bprint cannot print an?\s+{idd}+",
+         "print cannot print a X"),
+        (rf"\bcannot put an?\s+{idd}+\s+in an f-string",
+         "cannot put a X in an f-string"),
+        (rf"\ban?\s+{idd}+\s+cannot be stored\b",
+         "a X cannot be stored"),
+        (rf"\bthis\s+{idd}+\s+is discarded\b",
+         "this X is discarded"),
+        (rf"^{idd}+\s+puts a result inside a container",
+         "X puts a result inside a container"),
+        (rf"\bfield\s+\"\"\s+cannot be an?\s+{idd}+",
+         "field \"\" cannot be a X"),
+        # type slots after got/not/return/redeclare/compare
+        (rf",\s+got\s+{idd}+(?:\s+and\s+{idd}+)?", ", got X"),
+        (rf",\s+not\s+{idd}+(?=[;.]|$)", ", not X"),
+        (rf"\bmust return an?\s+{idd}+", "must return a X"),
+        (rf"\balready\s+{idd}+,\s+cannot redeclare as\s+{idd}+",
+         "already X, cannot redeclare as X"),
+        (rf"\bdifferent types:\s+{idd}+\s+and\s+{idd}+",
+         "different types: X and X"),
+        (rf"\bcomparing an?\s+{idd}+\s+with an?\s+{idd}+",
+         "comparing a X with a X"),
+        (rf"\bcannot compare\s+{idd}+\s+with\s+{idd}+",
+         "cannot compare X with X"),
+        (rf"\bin on an?\s+{idd}+", "in on a X"),
+        (rf"\bcannot index an?\s+{idd}+", "cannot index a X"),
+        (rf"\bis\s+{idd}+$", "is X"),
+        # name slots in copy/annotation/module advice
+        (rf"{idd}+\.copy\(\)", "X.copy()"),
+        (rf"\be\.g\.\s+{idd}+:", "e.g. X:"),
+        (rf"{idf}+\.(?:onx|onyx)(?!{idc})", "X.onx"),
+        (rf"\buse\s+{idd}+\.<name>", "use X.<name>"),
+        # the Arabic half repeats the name unquoted too
+        (r"(إسناد|اكتب|حالة|حالات|تحويل|يطبع|تحط)\s+"
+         rf"{idc}+(?:\.{idc}+)*",
+         r"\1 X"),
+    ]
+    for pattern, replacement in slots:
+        text = re.sub(pattern, replacement, text,
+                      flags=re.IGNORECASE)
+    # The name after struct/enum, lowercase included: struct
+    # field has no field / enum field has no variant are struct
+    # and enum errors, never container/field ones.  The verb
+    # lookahead keeps legit prose (in struct field "...") whole,
+    # and "body" is prose ("a struct body is one field per
+    # line"), not a name slot -- judged by an identifier
+    # boundary, so a struct named body<mark>dict still strips.
+    text = re.sub(
+        rf"\b(struct|enum)\s+(?!body(?!{idc})){idd}+"
+        r"(?=\s+(?:has|is|contains|needs|must|cannot)\b)",
+        r"\1", text, flags=re.IGNORECASE)
+    # Capitalized type names, marks included: Q<mark>dict is
+    # one name and strips whole, not Q alone leaving dict.
+    text = re.sub(rf"\b[A-Z]{idc}*(?!{idc})", "X", text)
+    # Strip compound type spellings, innermost first.
+    while True:
+        stripped = re.sub(
+            r"\b(dict|list|result)\[[^\[\]]*\]",
+            lambda m: "result" if m.group(1).lower() == "result"
+            else m.group(1).lower() + "container",
+            text, flags=re.IGNORECASE)
+        if stripped == text:
+            break
+        text = stripped
+    return text.lower()
+
+
+def _family_has(text, needle):
+    """Whole-phrase family match: ``match`` must not match the
+    ``match`` inside ``mismatch``, nor ``import`` the head of a
+    longer word; the needle's own punctuation still counts.
+    The boundary is the identifier class (Mn/Mc/Pc
+    included), so the ``dict`` in ``q<mark>dict`` /
+    ``x<connector>dict`` -- or a name
+    starting ``dict<mark>`` -- is inside a name, not a word."""
+    boundary = diagnostics._ident_class(text)
+    return re.search(rf"(?<!{boundary})" + re.escape(needle) +
+                     rf"(?!{boundary})", text) is not None
+
+
 def _fix_for_ui_message(message):
     """A concrete suggested fix for a ui error, by message family."""
-    m = message.lower()
-    if "duplicate" in m:
+    # User names must not select the fix family.
+    m = _fix_family_text(message)
+    if _family_has(m, "duplicate"):
         return ("remove one of them or rename it",
                 "شيل واحد منهم أو غيّر اسمه")
-    if "reserved" in m or "shadows" in m or "same name" in m:
+    if _family_has(m, "reserved") or _family_has(m, "shadows") \
+            or _family_has(m, "same name"):
         return ("rename it to a name that is not reserved",
                 "غيّر الاسم لاسم مش محجوز")
     if "nested too deeply" in m:
@@ -355,30 +827,30 @@ def _fix_for_ui_message(message):
     if "surrogate" in m:
         return ("remove the surrogate escape (\\ud800-\\udfff)",
                 "شيل هروب الـsurrogate")
-    if "undefined" in m or "unknown action" in m:
+    if _family_has(m, "undefined") or _family_has(m, "unknown action"):
         return ("declare it with state first, or fix the name",
                 "عرّفه بـstate الأول أو صلّح الاسم")
-    if "no silent int-to-float" in m or "type mismatch" in m:
+    if _family_has(m, "no silent int-to-float"):
         return ("write a float literal like 2.0 or convert with float(...)",
                 "اكتب رقم عشري زي 2.0 أو حوّل بـfloat(...)")
-    if "indentation" in m or "tabs" in m:
+    if _family_has(m, "indentation") or _family_has(m, "tabs"):
         return ("align it with spaces under the block it belongs to",
                 "ظبط محاذاته بمسافات تحت البلوك اللي هو فيه")
-    if "empty" in m or "no elements" in m or "no children" in m \
-            or "no body" in m:
+    if _family_has(m, "empty") or _family_has(m, "no elements") \
+            or _family_has(m, "no children") or _family_has(m, "no body"):
         return ("add the missing element or statement",
                 "ضيف العنصر أو الجملة الناقصة")
-    if "only one" in m:
+    if _family_has(m, "only one"):
         return ("keep one and remove or restyle the other",
                 "سيب واحد وشيل التاني أو غيّر شكله")
-    if "on_click" in m or "dead button" in m:
+    if _family_has(m, "on_click") or _family_has(m, "dead button"):
         return ("add on_click=<action> naming an action in the ui block",
                 "ضيف on_click=<action> باسم أكشن في بلوك الواجهة")
-    if "literal" in m:
+    if _family_has(m, "literal"):
         return ("write a plain literal: a number, True/False or a "
                 "quoted string",
                 "اكتب قيمة ثابتة: رقم أو True/False أو نص بين علامات")
-    if "unknown" in m:
+    if _family_has(m, "unknown"):
         return ("use one of the supported ui elements/properties",
                 "استعمل عنصر أو خاصية من المدعومين في الواجهة")
     return ("check the ui block syntax here, e.g. window title=\"...\", "
@@ -391,7 +863,25 @@ def _ui_error(message, line, col=1, fix_en=None, fix_ar=None):
     if fix_en is None:
         fix_en, fix_ar = _fix_for_ui_message(message)
     return OnyxError(message, line, col=col or 1, fix_en=fix_en,
-                     fix_ar=fix_ar)
+                     fix_ar=fix_ar, hint="ui")
+
+
+# Fix titles shared by the result-handling family and by the
+# print/f-string/str() rejection of a result value, and the
+# generic printable-value fix for a non-result value there.
+_RESULT_FIX = (
+    "handle the result on every path: match it with "
+    "case ok(v) / case err(e), return it, or pass it to a "
+    "function whose result parameter is handled there",
+    "عالِج الـresult على كل مسار: match بـcase ok(v) / "
+    "case err(e)، أو ارجعه، أو مرّره لدالة تعالج وسيطها")
+_PRINTABLE_FIX = (
+    "use a printable value instead: a field of a struct, an "
+    "element or len(...) of a list, len(...) or a matched "
+    "value from a dict, or an int/float/bool/str/enum value",
+    "استعمل قيمة قابلة للطباعة: حقل من struct، أو عنصر أو "
+    "len(...) من list، أو len(...) أو قيمة معالجة من dict، "
+    "أو قيمة int/float/bool/str/enum")
 
 
 def _fix_for_m3_message(message):
@@ -399,17 +889,67 @@ def _fix_for_m3_message(message):
     error, by message family.  Every milestone-3 rejection (result
     handling, struct/enum/match, dict, import, files/input) must
     tell the programmer how to fix it in both languages."""
-    m = message.lower()
+    # User names (quoted or type names) must not select the fix
+    # family; a type mismatch keeps the registry fix for its
+    # code instead of whichever family its expected/actual type
+    # spelling happens to mention (dict[...], result[...], a
+    # struct named Import/Match).
+    m = _fix_family_text(message)
+    if _family_has(m, "type mismatch"):
+        return None
+    # A reserved name is its own family (ONX-E2003), whatever
+    # slot it sits in: field "result" / variant "result" used
+    # to fall through to the struct-field / enum-variant
+    # families below, whose fixes talk about field types and
+    # variant lines instead of the actual problem.  The quoted
+    # name is emptied in _fix_family_text, so only the
+    # template's own "reserved name" can match here -- a type
+    # or variable merely named reserved is stripped/quoted
+    # away and keeps its own family's fix.
+    if _family_has(m, "reserved name"):
+        return ("choose a different name", "اختار اسمًا تاني")
+    # ONX-E5003 has its own titles: the generic import family
+    # below talks about helper.onx/helper.onyx and import
+    # cycles, which is the wrong fix for a duplicate, missing
+    # or clashing imported name.
+    if _family_has(m, "imported twice"):
+        return ("remove the duplicate import (keep one), or "
+                "alias one with as",
+                "شيل الاستيراد المكرر وسيب واحد، أو سمِّ واحد "
+                "بـas")
+    if 'has no ""' in m and _family_has(m, "module"):
+        return ("import a name the module defines (the message "
+                "lists them), or fix the spelling",
+                "استورد اسمًا تعرّفه الوحدة (الرسالة فيها "
+                "القائمة)، أو صلّح الإملاء")
+    if _family_has(m, "imported name") and _family_has(m, "clashes"):
+        return ("alias the imported name with as, or rename "
+                "the local definition",
+                "سمِّ الاسم المستورد بـas، أو غيّر اسم "
+                "التعريف المحلي")
+    # print / f-string / str() of a non-printable value: the
+    # advice in the message mentions a field, which used to
+    # select the struct family below ("give every field a
+    # type...") for a list, dict, struct and result alike.
+    # Only an actual result[...] gets the result fix -- a user
+    # struct named Result is stripped to X by _fix_family_text,
+    # so it can never match the result needles here.
+    if _family_has(m, "print cannot print") \
+            or _family_has(m, "in an f-string") \
+            or (_family_has(m, "cannot convert")
+                and _family_has(m, "to str")):
+        if _family_has(m, "cannot print a result") \
+                or _family_has(m, "cannot put a result") \
+                or _family_has(m, "cannot convert result"):
+            return _RESULT_FIX
+        return _PRINTABLE_FIX
     families = [
         (("never handled", "is discarded", "before it was handled",
           "must handle both", "cannot be compared",
-          "cannot print a result", "needs a declared result",
+          "cannot print a result", "cannot put a result",
+          "cannot convert result", "needs a declared result",
           "pass-only", "only passed on", "main() cannot return a result"),
-         ("handle the result on every path: match it with "
-          "case ok(v) / case err(e), return it, or pass it to a "
-          "function whose result parameter is handled there",
-          "عالِج الـresult على كل مسار: match بـcase ok(v) / "
-          "case err(e)، أو ارجعه، أو مرّره لدالة تعالج وسيطها")),
+         _RESULT_FIX),
         (("inside a container", "in a list", "in a dict",
           "struct field", "cannot be stored"),
          ("match the result first and store the ok value (or the "
@@ -420,9 +960,45 @@ def _fix_for_m3_message(message):
           "duplicate case", "duplicate wildcard"),
          ("remove the dead/duplicate case, or move case _: last",
           "شيل الحالة الميتة/المكررة، أو حط case _: آخر حالة")),
+        # mut/for/copy templates name dict in their own prose
+        # ("mut is only for list, dict or struct", "for can
+        # iterate over ..., or dict keys", "copy() is for
+        # list/dict/struct/result values"), so the dict family
+        # below used to claim all three even with an innocent
+        # zebra type.  Their whole template phrases come first,
+        # with fixes for what each actually asks.
+        (("mut is only for",),
+         ("remove mut, or change the parameter type to a "
+          "list, dict or struct",
+          "شيل mut، أو غيّر نوع الوسيط لـlist أو dict أو "
+          "struct")),
+        (("for can iterate",),
+         ("iterate over range(...), a list, or dict keys "
+          "instead",
+          "كرّر على range(...) أو list أو مفاتيح dict "
+          "بدلًا من كده")),
+        (("copy() is for",),
+         ("copy only a list, dict, struct or result value; "
+          "use other values as they are",
+          "انسخ قيمة list أو dict أو struct أو result بس؛ "
+          "واستعمل باقي القيم زي ما هي")),
+        # Read-only/alias before binding/import/dict/field/
+        # variant/append: its needles are whole template
+        # phrases no other family message carries, while a
+        # lowercase user name embedded in its advice (def
+        # f(mut dict: ...), assigning a binding value, x =
+        # field.copy()) used to select those families first.
+        # _fix_family_text strips those slots; this order is
+        # the belt to that braces.
+        (("read-only parameter", "loop copy", "mutate", "mutated",
+          "would alias or silently copy"),
+         ("copy explicitly with .copy(), or declare the parameter "
+          "mut so the change is visible to the caller",
+          "انسخ صراحة بـ.copy()، أو اعلن الوسيط mut عشان "
+          "التغيير يبان للمستدعي")),
         (("binding", "unqualified", "would catch every",
           "pattern must name", "enum.variant pattern",
-          "has no variant", "not exhaustive", "missing case",
+          "not exhaustive", "missing case",
           "needs a wildcard", "or-pattern", "case pattern",
           "pattern needs", "literal pattern"),
          ("name each case explicitly, e.g. case Status.todo: for "
@@ -431,7 +1007,13 @@ def _fix_for_m3_message(message):
           "سمِّ كل حالة صراحة: case Status.todo: للـenum، و"
           "case ok(v) / case err(e) للـresult، وcase _: آخر "
           "حالة للقيم البسيطة")),
-        (("import", "module"),
+        (("cannot find module", "import cycle", "imported twice",
+          "imported name", "ambiguous import", "dotted imports",
+          "only plain local imports", "from module import",
+          "import goes at", "may only contain",
+          "imported modules", "cannot be a module name",
+          "import chain", "cannot be imported",
+          "cannot be used as a value", 'has no ""'),
          ("import one local module by name (import tasks, then "
           "tasks.name), keep one of helper.onx/helper.onyx, and "
           "break any import cycle",
@@ -445,21 +1027,17 @@ def _fix_for_m3_message(message):
           "اعلن النوع زي d: dict[str, int] = {}، وخلي المفاتيح "
           "int/str/bool ونوع قيمة واحد، وعالِج d[key] بـmatch "
           "لأن المفتاح الغائب قيمة err")),
-        (("struct", "field", "contains itself"),
+        (("struct has", "struct contains", "struct body",
+          "struct construction", "fields belong to structs",
+          "field", "contains itself"),
          ("give every field a type and a value, copy explicitly "
           "with .copy(), and declare a parameter mut if the "
           "function must change the caller's struct",
           "ادّي كل حقل نوع وقيمة، وانسخ صراحة بـ.copy()، واعلن "
           "الوسيط mut لو الدالة لازم تغيّر struct المستدعي")),
-        (("enum", "variant"),
+        (("enum has", "enum body", "variant"),
          ("write one variant per line and use Enum.variant",
           "اكتب variant واحد في كل سطر واستعمل Enum.variant")),
-        (("read-only parameter", "loop copy", "mutate",
-          "would alias or silently copy"),
-         ("copy explicitly with .copy(), or declare the parameter "
-          "mut so the change is visible to the caller",
-          "انسخ صراحة بـ.copy()، أو اعلن الوسيط mut عشان "
-          "التغيير يبان للمستدعي")),
         (("del is not supported", "remove_at", "remove(key)",
           "pop()", "append", "insert"),
          ("use xs.remove_at(i) / d.remove(key) and match the "
@@ -480,29 +1058,42 @@ def _fix_for_m3_message(message):
           "function to int/float/bool/str/list signatures",
           "انقل المنطق ده لبرنامج من غير ui، أو خلي توقيع دالة "
           "الواجهة int/float/bool/str/list بس")),
-        (("match",),
+        (("match needs a value", "match on a",
+          "match on dictcontainer", "match on listcontainer",
+          "match on result", 'match variable ""'),
          ("match an enum, a result or a scalar, covering every "
           "case explicitly",
           "طابِق enum أو result أو قيمة بسيطة وغطِّ كل الحالات "
           "صراحة")),
     ]
     for needles, fix in families:
-        if any(n in m for n in needles):
+        if any(_family_has(m, n) for n in needles):
             return fix
     return None
 
 
-def err(node, message, fix_en=None, fix_ar=None):
+def err(node, message, fix_en=None, fix_ar=None, hint=None,
+        scrub_paths=None):
+    # The ui/depth/surrogate families are selected by the
+    # caller's explicit hint, never by scanning the message:
+    # a user name or dict key spelled "surrogate", "nested too
+    # deeply", "ui block" or "ui code" must not hijack the ui
+    # fix family (undefined variable "surrogate" is a name
+    # error, a duplicate "ui block" key is a dict error, and a
+    # type named surrogate in an expected-type slot is a type
+    # mismatch -- none of them is a ui/depth/surrogate error).
+    if hint not in (None, "ui", "nested", "surrogate"):
+        raise ValueError(f"unknown err hint {hint!r}")
     col = getattr(node, "col_offset", None)
-    if "ui block" in message or "ui code" in message:
+    if hint == "ui":
         return _ui_error(message, getattr(node, "lineno", None),
                          col + 1 if col is not None else 1,
                          fix_en=fix_en, fix_ar=fix_ar)
     # Depth and surrogate errors always carry a column and a fix,
     # in normal code as well as in the ui block.
-    if fix_en is None and ("nested too deeply" in message
-                           or "surrogate" in message):
-        fix_en, fix_ar = _fix_for_ui_message(message)
+    if fix_en is None and hint in ("nested", "surrogate"):
+        fix_en, fix_ar = _fix_for_ui_message(
+            "nested too deeply" if hint == "nested" else "surrogate")
     if fix_en is None:
         # Milestone-3 semantic errors carry an English/Arabic fix.
         fix = _fix_for_m3_message(message)
@@ -510,7 +1101,71 @@ def err(node, message, fix_en=None, fix_ar=None):
             fix_en, fix_ar = fix
     return OnyxError(message, getattr(node, "lineno", None),
                      col=col + 1 if col is not None else None,
-                     fix_en=fix_en, fix_ar=fix_ar)
+                     fix_en=fix_en, fix_ar=fix_ar,
+                     file=getattr(node, "_onyx_file_path", None),
+                     scrub_paths=scrub_paths)
+
+
+def _unprintable_advice(t):
+    """(advice_en, advice_ar, fix_en, fix_ar) for print / an
+    f-string / str() of a value of type ``t`` that is not a
+    scalar or enum.  The advice and fix name what this type
+    actually offers -- a field for a struct, elements/length
+    for a list, a matched key value/length for a dict, match
+    for a result -- never one generic "print a field, or match
+    it" dressed on every type, and never the struct-copy fix
+    the word "field" used to select."""
+    if _is_result(t):
+        return ("match it with case ok(v) / case err(e) first",
+                "عالِجه بـmatch الأول: case ok(v) للنجاح "
+                "وcase err(e) للخطأ",
+                _RESULT_FIX[0], _RESULT_FIX[1])
+    if _is_list(t):
+        return ("use its length with len(...), or its elements "
+                "one by one in a for loop",
+                "استعمل طولها بـlen(...)، أو عناصرها واحد "
+                "واحد في حلقة for",
+                "use len(...) for the count, or loop over the "
+                "list and use each element (each element must "
+                "itself be printable)",
+                "استعمل len(...) للعدد، أو كرّر على الـlist "
+                "واستعمل كل عنصر (وكل عنصر لازم يكون قابلًا "
+                "للطباعة هو كمان)")
+    if _is_dict(t):
+        return ("use its length with len(...), or match the "
+                "value for a key first (d[key] is a result)",
+                "استعمل طوله بـlen(...)، أو عالِج قيمة مفتاح "
+                "بـmatch الأول لأن d[key] قيمة result",
+                "use len(...) for the count, or match d[key] "
+                "with case ok(v) / case err(e) and use the ok "
+                "value or err message",
+                "استعمل len(...) للعدد، أو عالِج d[key] "
+                "بـmatch: case ok(v) للنجاح وcase err(e) "
+                "للخطأ، واستعمل قيمة ok أو رسالة err")
+    if _is_struct(t):
+        return ("use one of its fields instead of the whole "
+                "struct",
+                "استعمل حقلًا من حقوله بدل الـstruct كله",
+                "use one of its fields (a field that is itself "
+                "printable), not the whole struct value",
+                "استعمل حقلًا من حقوله يكون قابلًا للطباعة، "
+                "مش قيمة الـstruct كلها")
+    if t == "void":
+        return ("the call gives back no value, so call it as "
+                "a statement or return a value from it",
+                "الدالة ما بترجعش قيمة؛ ناديها كجملة لوحدها، "
+                "أو خلّيها ترجع قيمة",
+                "call the void function as its own statement, "
+                "or make it return an int/float/bool/str/enum "
+                "value to use here",
+                "نادي الدالة اللي ما بترجعش قيمة كجملة "
+                "لوحدها، أو خلّيها ترجع قيمة "
+                "int/float/bool/str/enum تستعملها هنا")
+    return ("use an int, float, bool, str or enum value "
+            "instead",
+            "استعمل قيمة int أو float أو bool أو str أو "
+            "enum بدلها",
+            _PRINTABLE_FIX[0], _PRINTABLE_FIX[1])
 
 
 def rust_str_literal(s):
@@ -838,11 +1493,178 @@ def _sign_flip(a):
     return frozenset({"pos": "neg", "neg": "pos", "zero": "zero"}[s] for s in a)
 
 
+def _elementary_cycles(nodes, adjacency, limit):
+    """Elementary directed cycles, each once, bounded.
+
+    ``nodes`` is the deterministic node order; every cycle is
+    returned starting at its smallest node in that order, so
+    rotations of one cycle are one result while two cycles
+    sharing a node (a->b->a and a->c->a, a figure-8, a
+    self-loop beside another cycle) are two.  Johnson's
+    algorithm with blocking, restricted to nodes that can lie
+    on a cycle at all, so a dense import graph cannot make
+    check enumerate exponentially many cycles or wander
+    exponentially many dead-end paths: enumeration stops
+    after ``limit`` cycles and reports ``truncated`` (the
+    caller declares the count a lower bound) instead of
+    hanging or silently merging distinct cycles.
+    Returns (cycles, truncated).
+    """
+    order = {node: i for i, node in enumerate(nodes)}
+    adj = {node: [dst for dst in adjacency.get(node, ())
+                  if dst in order] for node in nodes}
+
+    def components(allowed):
+        # Kosaraju, iterative: import graphs can be deep.
+        visited, finish = set(), []
+        for root in nodes:
+            if root not in allowed or root in visited:
+                continue
+            stack = [(root, False)]
+            while stack:
+                node, expanded = stack.pop()
+                if expanded:
+                    finish.append(node)
+                    continue
+                if node in visited:
+                    continue
+                visited.add(node)
+                stack.append((node, True))
+                for dst in adj[node]:
+                    if dst in allowed and dst not in visited:
+                        stack.append((dst, False))
+        reverse = {node: [] for node in allowed}
+        for node in allowed:
+            for dst in adj[node]:
+                if dst in allowed:
+                    reverse[dst].append(node)
+        comps, seen = [], set()
+        for root in reversed(finish):
+            if root in seen:
+                continue
+            comp, stack = set(), [root]
+            seen.add(root)
+            while stack:
+                node = stack.pop()
+                comp.add(node)
+                for src in reverse[node]:
+                    if src not in seen:
+                        seen.add(src)
+                        stack.append(src)
+            comps.append(comp)
+        return comps
+
+    cyclic = set()
+    for comp in components(set(nodes)):
+        if len(comp) > 1:
+            cyclic.update(comp)
+        else:
+            only = next(iter(comp))
+            if only in adj[only]:
+                cyclic.add(only)
+    cycles = []
+
+    class _CycleLimit(Exception):
+        pass
+
+    try:
+        for start in nodes:
+            if start not in cyclic:
+                continue
+            allowed = {node for node in cyclic
+                       if order[node] >= order[start]}
+            comp = None
+            for candidate in components(allowed):
+                if start in candidate:
+                    comp = candidate
+                    break
+            if comp is None or (len(comp) == 1
+                                and start not in adj[start]):
+                continue
+            blocked, waiting, path = set(), {node: set()
+                                             for node in comp}, []
+
+            def unblock(node):
+                stack = [node]
+                while stack:
+                    current = stack.pop()
+                    if current not in blocked:
+                        continue
+                    blocked.discard(current)
+                    stack.extend(waiting[current])
+                    waiting[current] = set()
+
+            def circuit(node):
+                found = False
+                path.append(node)
+                blocked.add(node)
+                for dst in adj[node]:
+                    if dst not in comp:
+                        continue
+                    if dst == start:
+                        cycles.append(list(path))
+                        found = True
+                        if len(cycles) > limit:
+                            raise _CycleLimit
+                    elif dst not in blocked:
+                        if circuit(dst):
+                            found = True
+                if found:
+                    unblock(node)
+                else:
+                    for dst in adj[node]:
+                        if dst in comp:
+                            waiting[dst].add(node)
+                path.pop()
+                return found
+
+            circuit(start)
+    except _CycleLimit:
+        return cycles[:limit], True
+    return cycles, False
+
+
 class Compiler:
-    def __init__(self, source, overflow_checks=True, base_dir=None):
+    def __init__(self, source, overflow_checks=True, base_dir=None,
+                 source_overrides=None, contract_budget=None,
+                 skip_contracts=False, collect_errors=False,
+                 check_mode=False):
         self.source = source
         self.base_dir = base_dir or os.getcwd()
         self.overflow_checks = overflow_checks
+        # Milestone 5.1 check preparation.  Defaults are the
+        # build behaviour exactly: full contract verification
+        # under the verifier's whole-build budget, first error
+        # raises.  `onx check` passes a declared small prover
+        # budget (or skip_contracts for --fast), collect_errors
+        # so independent function/test/top-level errors are all
+        # reported instead of the first one, and check_mode so
+        # imported stdlib ensures are not re-proven (their
+        # requires still bind call sites).
+        self.contract_budget = contract_budget
+        self.skip_contracts = skip_contracts
+        self.collect_errors = collect_errors
+        self.check_mode = check_mode
+        self.collected_errors = []
+        self._collected_keys = set()
+        # Import-cycle diagnostics by canonical cause (check
+        # collect mode): every elementary cycle is its own
+        # diagnostic, including cycles sharing a module,
+        # collected before assembly stops on the cycle (a
+        # structural failure, like syntax).  Build raises
+        # the first cycle exactly as before.
+        self._cycle_errors = {}
+        self._cycle_detections = {}
+        self._import_edges = {}
+        # Functions whose Rust generation already collected an
+        # error: JS generation skips them in collect mode, so a
+        # ui-reachable function reports its error once (from the
+        # Rust pass), never a second JS copy of the same cause.
+        self._collect_failed_functions = set()
+        # {realpath: source text} replacing module files on disk;
+        # used only to verify a machine-applicable fix in an
+        # imported module by recompiling, never to build.
+        self.source_overrides = source_overrides or {}
         self._ret_sign_cache = {}
         # Milestone 4: every copy the generated Rust performs for
         # a source-level value (explicit .copy() and the implicit
@@ -860,16 +1682,27 @@ class Compiler:
         # the owned lowering used to list.
         self.borrowed_sites = []
         self._program_borrowed_sites = None
-        source, self.ui = extract_ui(source)
+        source, self.ui = extract_ui(
+            source, collect_errors=self.collect_errors)
+        if self.ui is not None:
+            # Check-mode ui item errors (broken window/state
+            # included): recorded once here, then element and
+            # action checking still runs in validate(), so a
+            # broken state/window cannot hide them.
+            for _ui_error_item in self.ui.get("errors", []):
+                self._collect_error(_ui_error_item)
         try:
             self.tree, self.test_names = ir.parse_module(source)
         except ir.FrontendSyntaxError as e:
-            raise OnyxError(f"syntax error: {e.message}", e.line,
-                            col=e.col, fix_en=e.fix_en, fix_ar=e.fix_ar)
+            raise self._attach_collected(OnyxError(
+                f"syntax error: {e.message}", e.line,
+                col=e.col, fix_en=e.fix_en, fix_ar=e.fix_ar,
+                code=e.diagnostic.code))
         except (RecursionError, MemoryError):
             fix_en, fix_ar = _fix_for_ui_message("nested too deeply")
-            raise OnyxError("expression is nested too deeply", 1, col=1,
-                            fix_en=fix_en, fix_ar=fix_ar)
+            raise self._attach_collected(OnyxError(
+                "expression is nested too deeply", 1, col=1,
+                fix_en=fix_en, fix_ar=fix_ar))
         # Reject absurd expression depth with an ONYX error, not
         # RecursionError. The parser guards parenthesized nesting;
         # flat chains (1 + 1 + ..., not not not ..., a.b.b...) build a
@@ -881,7 +1714,8 @@ class Compiler:
             node, depth = stack.pop()
             if depth > 200 or (isinstance(node, ir.BoolOp)
                                and len(node.values) > 500):
-                raise err(node, "expression is nested too deeply")
+                raise err(node, "expression is nested too deeply",
+                          hint="nested")
             for child in ir.iter_child_nodes(node):
                 # Operator/context leaves carry no source position and
                 # are not nesting; counting them would report the
@@ -892,7 +1726,7 @@ class Compiler:
             if isinstance(node, ir.Constant) and isinstance(node.value, str):
                 if any(0xD800 <= ord(c) <= 0xDFFF for c in node.value):
                     raise err(node, "lone surrogate in string literal is "
-                                    "not supported")
+                                    "not supported", hint="surrogate")
         # Decision-5 pass graph, filled during generate(): which
         # (function, result-parameter) nodes genuinely handle their
         # parameter (match/return) and which only pass it on, so a
@@ -907,6 +1741,13 @@ class Compiler:
         self.structs = {}         # internal name -> {fields, node}
         self.enums = {}           # internal name -> {variants, node}
         self.imported_names = set()
+        # Internal (mangled) definition name -> name as written
+        # in the source (module.Name for an imported definition,
+        # the plain name otherwise, "__" and all).  Filled by
+        # _load_modules, which is where mangling happens and
+        # therefore the only place that can tell import mangling
+        # from a "__" the programmer wrote.
+        self.display_names = {}
         self.reserved_local_names = set()
         # Imported module files as read at compile time (path ->
         # sha256 of the normalized source).  run_embedded_tests
@@ -915,6 +1756,15 @@ class Compiler:
         # instead of leaving an artifact that no longer matches
         # the source on disk.
         self._module_files = {}
+        # Module files whose loading was attempted, recorded
+        # before the read/parse that may fail: `onx check` on a
+        # directory must count a helper reached through an
+        # import as reached even when its syntax/structure/
+        # read failure aborts assembly, or it rechecks the
+        # same file as an orphan and reports the same cause
+        # twice.  Attached to the escaping error below, since
+        # a failed constructor returns no compiler object.
+        self._attempted_module_files = set()
         # Real module path -> the named candidate path(s) it was
         # found through (before realpath).  The snapshot records
         # each named path's link state, so a module reached
@@ -922,26 +1772,175 @@ class Compiler:
         # a link planted or retargeted during the test run is
         # detected and undone, exactly like the main source.
         self._module_named_paths = {}
-        self._load_modules()
-        self._collect()
-        self._check_ui_scope()
-        self._check_exit_in_tests()
-        self._check_param_function_names()
-        self._check_transitive_calls()
-        self._infer_signatures()
+        try:
+            self._load_modules()
+            self._collect()
+            self._check_ui_scope()
+            self._check_exit_in_tests()
+            self._check_param_function_names()
+            self._check_transitive_calls()
+            self._infer_signatures()
+        except OnyxError as e:
+            self._attach_collected(e)
+            raise
         # Milestone 2: verify contracts. A contract proven broken
         # fails here, before any output is produced, with a concrete
         # counterexample at the contract's line.
+        if self.skip_contracts:
+            # `onx check --fast`: the verifier does not run at
+            # all, and the caller declares the skip in text and
+            # in checks_skipped.  No contract is claimed proven
+            # or broken here; generated code (discarded by
+            # check) keeps every runtime contract check.
+            self.contract_report = []
+            self.contract_verifier = None
+            return
+        skip_ensures = None
+        ensures_order = None
+        per_function_budget = None
+        if self.check_mode:
+            skip_ensures = {
+                name for name, sig in self.functions.items()
+                if _is_stdlib_path(
+                    getattr(sig.node, "_onyx_file_path", None))}
+            # Functions using % or // are the prover's hard
+            # cases (unbounded parity in stdlib is_even alone
+            # eats seconds and still ends unproven): in check
+            # they go last under a per-function soft cap, so
+            # easy contracts still prove inside the small
+            # declared budget instead of all degrading behind
+            # one hard function.
+            def _hard(sig):
+                return any(
+                    isinstance(node, ir.BinOp) and isinstance(
+                        node.op, (ir.Mod, ir.FloorDiv))
+                    for node in ir.walk(sig.node))
+            ensures_order = sorted(
+                self.functions,
+                key=lambda name: _hard(self.functions[name]))
+            if self.contract_budget:
+                per_function_budget = self.contract_budget / 4
         try:
             self.contract_report, self.contract_verifier = \
-                verifier.verify_contracts(self)
+                verifier.verify_contracts(
+                    self, time_budget=self.contract_budget,
+                    skip_ensures_names=skip_ensures,
+                    budget_label="check" if self.check_mode
+                    else "build",
+                    per_function_budget=per_function_budget,
+                    ensures_order=ensures_order,
+                    collect_broken=self.collect_errors)
         except verifier.BrokenContract as e:
-            raise OnyxError(
-                e.message, e.line, col=e.col,
-                fix_en="change the function/call so the contract holds, "
-                       "or correct the contract",
-                fix_ar="غيّر الدالة أو الاستدعاء عشان العقد يتحقق، أو "
-                       "صلّح العقد نفسه")
+            broken = list(getattr(
+                getattr(e, "verifier", None), "broken", None)
+                or [e])
+            _record_contracts_from(getattr(e, "verifier", None),
+                                   broken=len(broken))
+            errors = []
+            for item in broken:
+                diag = item.diagnostic
+                diag.fix_en = (
+                    "change the function/call so the contract "
+                    "holds, or correct the contract")
+                diag.fix_ar = ("غيّر الدالة أو الاستدعاء عشان العقد "
+                               "يتحقق، أو صلّح العقد نفسه")
+                errors.append(OnyxError(
+                    item.message, item.line, col=item.col,
+                    fix_en=diag.fix_en, fix_ar=diag.fix_ar,
+                    diagnostic=diag))
+            if not self.collect_errors:
+                raise errors[0]
+            # Check collects every broken contract the verifier
+            # proved, then still type-checks the bodies so
+            # independent errors are reported in the same run.
+            for _broken in errors:
+                self._collect_error(_broken)
+            self.contract_verifier = getattr(e, "verifier", None)
+            self.contract_report = []
+            return
+        _record_contracts(self)
+
+    def _display_name(self, internal):
+        """Name as written in the source for an internal
+        (possibly module-mangled) definition name."""
+        return self.display_names.get(internal, internal)
+
+    def _attach_collected(self, error):
+        """Carry already-collected diagnostics on an escaping
+        structural error (check mode): a syntax/missing-module
+        failure in one branch must not hide import cycles or
+        ui item errors already collected from another, and a
+        failed constructor returns no compiler to read them
+        from.  Attempted module files ride along as before,
+        so a directory check does not recheck a reached
+        helper as an orphan."""
+        attached = list(getattr(self, "collected_errors", []))
+        seen = {id(item) for item in attached}
+        cycle_errors = getattr(self, "_cycle_errors", {})
+        for cause, (nodes, importer) in getattr(
+                self, "_cycle_detections", {}).items():
+            # Enumeration never ran (a structural error in
+            # another branch aborted the load): the cycles
+            # the DFS did reach are still reported with it.
+            if cause not in cycle_errors:
+                cycle_errors[cause] = self._cycle_error(
+                    nodes, importer)
+        for item in cycle_errors.values():
+            if id(item) not in seen:
+                attached.append(item)
+        error._onyx_collected_errors = attached
+        error._onyx_attempted_files = set(
+            getattr(self, "_attempted_module_files", ()))
+        return error
+
+    def _collect_error(self, error):
+        """Append one collected diagnostic, deduplicated.
+
+        The same statement can be generated more than once in
+        collect mode (loop-body fixpoint passes, Rust then JS);
+        an identical code/file/line/column/message is one
+        diagnostic, never a cascade repeated per pass.  Two
+        distinct statements cannot share all five.
+        """
+        diag = error.diagnostic
+        key = (diag.code, diag.file or "", diag.line, diag.col,
+               diag.message_en)
+        if key not in self._collected_keys:
+            self._collected_keys.add(key)
+            self.collected_errors.append(error)
+
+    def _collect_or_raise(self, error):
+        """Collect in check mode; raise first-error in build."""
+        if self.collect_errors:
+            self._collect_error(error)
+        else:
+            raise error
+
+    def _contract_proven(self, name, index):
+        """True only when the verifier ran and proved it.
+
+        With `onx check --fast` there is no verifier, so nothing
+        is proven and every runtime contract check stays in the
+        (discarded) generated code -- a skip never removes a
+        check silently."""
+        verifier_obj = getattr(self, "contract_verifier", None)
+        return verifier_obj is not None and \
+            verifier_obj.is_proven(name, index)
+
+    def _type_str(self, kind, internal):
+        """Encoded struct/enum type carrying its display name.
+
+        Every construction of a struct/enum type goes through
+        here, so the same type always encodes to the same
+        string (annotation, inference and construction agree)
+        and disp_type can copy the source spelling -- x__y for
+        a local type, helper.x__y for an imported one -- instead
+        of guessing where import mangling split the name.
+        """
+        display = self._display_name(internal)
+        if display == internal:
+            return f"{kind}:{internal}"
+        return f"{kind}:{display}\x1f{internal}"
 
     # -- modules (milestone 3: import) --------------------------------------
     def _check_tree_shape(self, tree):
@@ -950,7 +1949,8 @@ class Compiler:
             node, depth = stack.pop()
             if depth > 200 or (isinstance(node, ir.BoolOp)
                                and len(node.values) > 500):
-                raise err(node, "expression is nested too deeply")
+                raise err(node, "expression is nested too deeply",
+                          hint="nested")
             for child in ir.iter_child_nodes(node):
                 if not isinstance(child, ir._Op):
                     stack.append((child, depth + 1))
@@ -958,7 +1958,7 @@ class Compiler:
             if isinstance(node, ir.Constant) and isinstance(node.value, str):
                 if any(0xD800 <= ord(c) <= 0xDFFF for c in node.value):
                     raise err(node, "lone surrogate in string literal is "
-                                    "not supported")
+                                    "not supported", hint="surrogate")
 
     def _resolve_module(self, modname, importer_dir, node):
         """Local .onx next to the importer first, then the stdlib."""
@@ -993,16 +1993,25 @@ class Compiler:
         # silently picked either; the stdlib candidate only
         # matters when no local module exists.
         def not_regular(path):
-            return err(node, f'module "{modname}" at {path} '
+            # Attempted (so a directory check does not recheck
+            # the FIFO/broken link as an orphan) and one cause
+            # with the walk/read error for the same file.
+            self._attempted_module_files.add(path)
+            error = err(node, f'module "{modname}" at '
+                             f'{_path_slot(path)} '
                              f'is not a regular file (a FIFO, '
                              f'directory, device, or broken '
                              f'link cannot be imported) / '
-                             f'الوحدة "{modname}" في {path} '
+                             f'الوحدة "{modname}" في '
+                             f'{_path_slot(path)} '
                              f'ليست ملفًا عاديًا ولا يمكن '
                              f'استيرادها',
                        fix_en=f"replace it with a regular "
                               f"{modname}.onx file",
-                       fix_ar=f"استبدلها بملف {modname}.onx عادي")
+                       fix_ar=f"استبدلها بملف {modname}.onx عادي",
+                       scrub_paths=[path])
+            error._check_unreadable_cause = os.path.realpath(path)
+            return error
         local = candidates[:-1]
         for path in local:
             if os.path.lexists(path) \
@@ -1022,6 +2031,102 @@ class Compiler:
                         f'that name / مش لاقي وحدة "{modname}"؛ اعمل ملف '
                         f'{modname}.onx جنب الملف ده أو صلّح الاسم')
 
+    def _cycle_error(self, nodes, importer_node):
+        """One import-cycle diagnostic for a directed cycle.
+
+        Basenames only: absolute paths in a diagnostic would
+        make JSON output vary by machine/directory (5.0
+        determinism).  One cycle is one cause however many
+        check entries reach it: entry a reports b -> a -> b
+        and entry b reports a -> b -> a for the same directed
+        cycle, so the identity is the canonical rotation of
+        the cycle's file identities (direction/order kept, so
+        a genuinely different cycle over the same files --
+        sharing a module included -- still counts separately;
+        hardlink/symlink aliases share an identity).  Without
+        this a 60-file cycle filled the 50-diagnostic cap
+        with rotations of itself and hid real errors.
+        """
+        cycle = " -> ".join(
+            os.path.basename(k) if k != "<main>" else k
+            for k in list(nodes) + [nodes[0]])
+        # Code and fix explicit: check may construct hundreds
+        # of cycle diagnostics (dense graph, many entries),
+        # and message classification/fix-family scanning per
+        # diagnostic dominated that path.  The fix text is
+        # the import family's, exactly as err() selected.
+        col = getattr(importer_node, "col_offset", None)
+        error = OnyxError(
+            f"import cycle detected: {cycle}; break the "
+            f"cycle by moving the shared definitions "
+            f"into a third module / دورة استيراد؛ انقل "
+            f"التعريفات المشتركة لوحدة تالتة",
+            getattr(importer_node, "lineno", None),
+            col=col + 1 if col is not None else None,
+            fix_en=("import one local module by name (import "
+                    "tasks, then tasks.name), keep one of "
+                    "helper.onx/helper.onyx, and break any "
+                    "import cycle"),
+            fix_ar=("استورد وحدة محلية واحدة بالاسم (import "
+                    "tasks وبعدين tasks.name)، وسيب واحد بس "
+                    "من helper.onx/helper.onyx، واكسر أي "
+                    "دورة استيراد"),
+            code="ONX-E5002",
+            file=getattr(importer_node, "_onyx_file_path", None))
+        error._check_cycle_cause = self._cycle_cause(nodes)
+        return error
+
+    @staticmethod
+    def _cycle_cause(nodes):
+        identities = [_file_identity(k) for k in nodes]
+        return min(tuple(identities[i:] + identities[:i])
+                   for i in range(len(identities)))
+
+    def _collect_import_cycles(self, records):
+        """Every elementary import cycle, one diagnostic each.
+
+        The DFS back edges recorded during loading name only
+        the first cycle through a shared module: a imports b
+        and c, both import a, and the a->c->a cycle is no
+        back edge of that DFS tree, so it used to merge into
+        the a->b->a diagnostic.  Enumerating the loaded
+        import graph (Johnson, bounded -- see
+        _elementary_cycles) names each elementary cycle
+        once, in canonical rotation, at its closing import;
+        a cycle already recorded during loading is replaced
+        by that canonical form so the shown diagnostic does
+        not depend on which entry reached it first.  When
+        enumeration hits its bound the diagnostics carry a
+        flag so the truncation count is declared a lower
+        bound, never an exact total it is not.
+        """
+        nodes = sorted(records, key=lambda k: (
+            os.path.basename(k) if k != "<main>" else k, k))
+        adjacency = {node: [] for node in nodes}
+        for (src, dst) in self._import_edges:
+            if src in adjacency and dst in adjacency:
+                adjacency[src].append(dst)
+        for node in nodes:
+            adjacency[node].sort(key=lambda k: (
+                os.path.basename(k) if k != "<main>" else k, k))
+        cycles, truncated = _elementary_cycles(
+            nodes, adjacency, CHECK_CYCLE_ENUMERATION_LIMIT)
+        for cycle_nodes in cycles:
+            importer = self._import_edges[
+                (cycle_nodes[-1], cycle_nodes[0])]
+            error = self._cycle_error(cycle_nodes, importer)
+            self._cycle_errors[error._check_cycle_cause] = error
+        if truncated:
+            for cause, (detected, importer) in \
+                    self._cycle_detections.items():
+                if cause not in self._cycle_errors:
+                    self._cycle_errors[cause] = \
+                        self._cycle_error(detected, importer)
+        for error in self._cycle_errors.values():
+            if truncated:
+                error._check_cycle_enumeration_truncated = True
+            self._collect_error(error)
+
     def _load_modules(self):
         """Resolve imports recursively and merge into one tree.
 
@@ -1036,7 +2141,7 @@ class Compiler:
         order = []     # records in dependency order (imports first)
 
         def own_names(tree, modname, is_main):
-            own = {}
+            own, nodes = {}, {}
             for stmt in tree.body:
                 if isinstance(stmt, ir.FunctionDef) and \
                         not stmt.name.startswith("__onyx_test_"):
@@ -1052,17 +2157,34 @@ class Compiler:
                                     + ("" if is_main else
                                        f' in module "{modname}"'))
                 own[stmt.name] = kind
-            return own
+                nodes[stmt.name] = stmt
+            return own, nodes
 
         def load(modname, path, importer_node, chain):
             key = path or "<main>"
             if key in chain:
-                cycle = " -> ".join(chain[chain.index(key):] + [key])
-                raise err(importer_node,
-                          f"import cycle detected: {cycle}; break the "
-                          f"cycle by moving the shared definitions "
-                          f"into a third module / دورة استيراد؛ انقل "
-                          f"التعريفات المشتركة لوحدة تالتة")
+                nodes = chain[chain.index(key):]
+                if not self.collect_errors:
+                    raise self._cycle_error(nodes, importer_node)
+                # Check mode: record this cycle and keep
+                # loading the other imports, so a second
+                # cycle sharing a module with this one (and
+                # independent errors behind it) is not hidden
+                # by the first back edge the DFS happens to
+                # hit.  The in-progress record is the target:
+                # its own names are already known, and after
+                # the load every elementary cycle in the
+                # import graph is enumerated (see
+                # _collect_import_cycles), so cycles no DFS
+                # back edge names (a chord cycle) count too.
+                # The diagnostic itself is materialized only
+                # then (or on an escaping structural error):
+                # constructing it per back edge doubled the
+                # diagnostic cost of a cyclic project.
+                self._cycle_detections.setdefault(
+                    self._cycle_cause(nodes),
+                    (list(nodes), importer_node))
+                return records[key]
             if key in records:
                 return records[key]
             if len(chain) > 500:
@@ -1087,14 +2209,22 @@ class Compiler:
                     self.base_dir
                 is_main = True
             else:
-                source = read_source(path)
+                # Recorded before the read: an unreadable or
+                # unparseable helper was still reached through
+                # this import (see _attempted_module_files).
+                self._attempted_module_files.add(path)
+                source = self.source_overrides.get(
+                    os.path.realpath(path))
+                if source is None:
+                    source = read_source(path)
                 self._module_files[path] = hashlib.sha256(
                     source.encode("utf-8")).hexdigest()
                 _src, ui = extract_ui(source)
                 if ui is not None:
                     raise err(importer_node,
                               f'module "{modname}" has a ui block; '
-                              f'imported modules cannot contain ui')
+                              f'imported modules cannot contain ui',
+                              hint="ui")
                 try:
                     tree, test_names = ir.parse_module(source)
                 except ir.FrontendSyntaxError as e:
@@ -1102,7 +2232,8 @@ class Compiler:
                         f'syntax error in module "{modname}" '
                         f'({os.path.basename(path)}): {e.message}',
                         e.line, col=e.col, fix_en=e.fix_en,
-                        fix_ar=e.fix_ar)
+                        fix_ar=e.fix_ar, code=e.diagnostic.code,
+                        file=path)
                 except (RecursionError, MemoryError):
                     fix_en, fix_ar = _fix_for_ui_message(
                         "nested too deeply")
@@ -1128,10 +2259,11 @@ class Compiler:
                                         f'import at the top level; '
                                         f'importing must not run code '
                                         f'-- move this into a function')
+            own, own_nodes = own_names(tree, modname, is_main)
             record = {"key": key, "modname": modname, "tree": tree,
                       "test_names": test_names, "dir": mod_dir,
-                      "is_main": is_main, "own": own_names(tree, modname,
-                                                           is_main),
+                      "is_main": is_main, "own": own,
+                      "own_nodes": own_nodes,
                       "from_map": {}, "alias_map": {}, "prefix": ""}
             records[key] = record
             # Resolve this module's imports (recursively) before
@@ -1149,6 +2281,8 @@ class Compiler:
                                             f'be a module name')
                         target_path = self._resolve_module(
                             a.name, mod_dir, stmt)
+                        self._import_edges.setdefault(
+                            (key, target_path), stmt)
                         target = load(a.name, target_path, stmt,
                                       chain + [key])
                         local = a.asname or a.name
@@ -1167,6 +2301,8 @@ class Compiler:
                                         f'a module name')
                     target_path = self._resolve_module(
                         stmt.module, mod_dir, stmt)
+                    self._import_edges.setdefault(
+                        (key, target_path), stmt)
                     target = load(stmt.module, target_path, stmt,
                                   chain + [key])
                     for a in stmt.names:
@@ -1188,6 +2324,16 @@ class Compiler:
             return record
 
         main_record = load("<main>", None, None, [])
+        if self.collect_errors:
+            self._collect_import_cycles(records)
+            if self._cycle_errors:
+                # Structural stop, after every elementary
+                # cycle is collected: the collected list
+                # rides on this error (see _attach_collected)
+                # so no cycle hides behind another, while
+                # body errors behind a cycle stay behind it
+                # until it is fixed, as with syntax.
+                raise next(iter(self._cycle_errors.values()))
         # Prefixes: main keeps plain names; imported definitions are
         # module__name (a counter disambiguates same-named modules
         # from different directories).
@@ -1195,18 +2341,40 @@ class Compiler:
         for record in order:
             if record["is_main"]:
                 record["prefix"] = ""
-                continue
-            base = record["modname"]
-            prefix = base + "__"
-            n = 2
-            while prefix in used_prefixes:
-                prefix = f"{base}{n}__"
-                n += 1
-            used_prefixes.add(prefix)
-            record["prefix"] = prefix
+            else:
+                base = record["modname"]
+                prefix = base + "__"
+                n = 2
+                while prefix in used_prefixes:
+                    prefix = f"{base}{n}__"
+                    n += 1
+                used_prefixes.add(prefix)
+                record["prefix"] = prefix
+                for name in record["own"]:
+                    self.imported_names.add(prefix + name)
+                self.reserved_local_names.update(
+                    record["alias_map"])
+            # Record how each definition was written, before
+            # renaming erases it: module.Name for an imported
+            # definition, the plain name (with any "__" the
+            # programmer wrote) for a local one.  Two different
+            # source names can mangle to one internal name --
+            # a local x__y and an imported x.y both become
+            # x__y -- and that clash is an explicit error
+            # naming both as written, never one silently
+            # standing in for the other.
             for name in record["own"]:
-                self.imported_names.add(prefix + name)
-            self.reserved_local_names.update(record["alias_map"])
+                internal = record["prefix"] + name
+                display = name if record["is_main"] else \
+                    f'{record["modname"]}.{name}'
+                existing = self.display_names.get(internal)
+                if existing is not None and existing != display:
+                    raise err(
+                        record["own_nodes"][name],
+                        f'duplicate definition: "{display}" and '
+                        f'"{existing}" resolve to the same '
+                        f'internal name; rename one of them')
+                self.display_names[internal] = display
         self.reserved_local_names.update(main_record["alias_map"])
         self.has_imports = len(order) > 1
         for record in order:
@@ -1408,8 +2576,25 @@ class Compiler:
         def internal(target, orig):
             return target["prefix"] + orig
 
+        def stamp(node):
+            # Stamp the name the programmer wrote, for
+            # diagnostics: an imported definition's internal
+            # module__name must never leak into a message
+            # (helper.Item, not helper__Item), and a name
+            # containing "__" stays exactly as written, local
+            # (x__y) or imported (helper.x__y).  The original
+            # (unqualified) name is stamped too: reserved-name
+            # checks judge it, not the mangled form, whose last
+            # "__" segment is not the name (x__result is not
+            # the reserved name result).
+            node._onyx_original_name = node.name
+            node._onyx_display_name = (
+                node.name if record["is_main"] else
+                f'{record["modname"]}.{node.name}')
+
         def visit(node):
             if isinstance(node, ir.StructDef):
+                stamp(node)
                 node.name = rename.get(node.name, node.name)
                 for stmt in node.body:
                     if isinstance(stmt, ir.AnnAssign):
@@ -1421,10 +2606,14 @@ class Compiler:
                         visit(stmt)
                 return node
             if isinstance(node, ir.EnumDef):
+                stamp(node)
                 node.name = rename.get(node.name, node.name)
                 return node
             if isinstance(node, ir.FunctionDef):
                 if not node.name.startswith("__onyx_test_"):
+                    if record["is_main"] or \
+                            node.name in record["own"]:
+                        stamp(node)
                     node.name = rename.get(node.name, node.name)
                 for a in node.args.args:
                     if a.annotation is not None:
@@ -1445,10 +2634,13 @@ class Compiler:
                                         f'"{target["modname"]}" has '
                                         f'no "{node.attr}"; it '
                                         f'defines: {known}')
+                    # Position at the module name, where the
+                    # qualified name starts (helper.f), not at
+                    # the attribute name alone.
                     return ir.Name(id=internal(target, node.attr),
                                    ctx=ir.Load(),
                                    lineno=node.lineno,
-                                   col_offset=node.col_offset)
+                                   col_offset=node.value.col_offset)
                 if isinstance(node.value, ir.Attribute) and \
                         isinstance(node.value.value, ir.Name) and \
                         node.value.value.id in alias_map:
@@ -1460,10 +2652,10 @@ class Compiler:
                                         f'so .{node.attr} is not a '
                                         f'variant access')
                     return ir.Attribute(
-                        value=ir.Name(id=internal(target, enum_name),
-                                      ctx=ir.Load(),
-                                      lineno=node.lineno,
-                                      col_offset=node.col_offset),
+                        value=ir.Name(
+                            id=internal(target, enum_name),
+                            ctx=ir.Load(), lineno=node.lineno,
+                            col_offset=node.value.value.col_offset),
                         attr=node.attr, ctx=ir.Load(),
                         lineno=node.lineno,
                         col_offset=node.col_offset)
@@ -1551,7 +2743,7 @@ class Compiler:
                       f'not implement milestone 3); put this logic in '
                       f'a non-ui program / "{problem}" مش مدعوم في '
                       f'ملف فيه ui لسه؛ انقل المنطق ده لبرنامج من '
-                      f'غير واجهة')
+                      f'غير واجهة', hint="ui")
 
     # -- collection ---------------------------------------------------------
     def _check_transitive_calls(self):
@@ -1577,7 +2769,7 @@ class Compiler:
                 seen.add(name)
                 if name not in self.imported_names and \
                         self.functions[name].node.lineno > stmt.lineno:
-                    raise err(stmt, f'"{name}" is called before it is defined; '
+                    raise err(stmt, f'"{self._display_name(name)}" is called before it is defined; '
                                     f'move its def above this line')
                 stack.extend(calls_of.get(name, ()))
 
@@ -1646,16 +2838,21 @@ class Compiler:
                   "بيستدعيه main أو الكود الأعلى كمان")
         for i, (tname, _line) in enumerate(self.test_names):
             node = self.test_nodes[f"__onyx_test_{i}"]
+            # Escaped: a test name is arbitrary text, and a raw
+            # quote in it would end the quoted span early and
+            # let a " / " + Arabic inside the name pose as the
+            # bilingual separator (see diagnostics.quote_literal).
+            quoted = diagnostics.quote_literal(tname)
             for sub in ir.walk(node):
                 if isinstance(sub, ir.Return):
                     raise err(
                         sub,
                         f'return is not allowed inside embedded '
-                        f'test "{tname}": returning early would '
+                        f'test {quoted}: returning early would '
                         f'silently skip the asserts after it; a '
                         f'test ends by falling off its end / '
                         f'return ممنوعة جوّه الاختبار المدمج '
-                        f'"{tname}": الرجوع المبكر هيتخطى '
+                        f'{quoted}: الرجوع المبكر هيتخطى '
                         f'الـasserts اللي بعده بصمت؛ الاختبار '
                         f'بينتهي بوصوله لآخره',
                         fix_en="remove the return; guard the "
@@ -1666,11 +2863,11 @@ class Compiler:
                     raise err(
                         sub,
                         f'exit() is not allowed inside embedded '
-                        f'test "{tname}": exiting the test runner '
+                        f'test {quoted}: exiting the test runner '
                         f'early would skip the remaining '
                         f'mandatory tests silently, so no test '
                         f'may end the process / exit() ممنوعة '
-                        f'جوّه الاختبار المدمج "{tname}": الخروج '
+                        f'جوّه الاختبار المدمج {quoted}: الخروج '
                         f'المبكر من مشغّل الاختبارات هيتخطى باقي '
                         f'الاختبارات الإجبارية بصمت، فمفيش اختبار '
                         f'ينهي العملية',
@@ -1680,7 +2877,7 @@ class Compiler:
                 continue
             for sub in ir.walk(sig.node):
                 if is_exit_call(sub):
-                    display = name.replace("__", ".")
+                    display = self._display_name(name)
                     raise err(
                         sub,
                         f'exit() in function "{display}" is not '
@@ -1709,16 +2906,22 @@ class Compiler:
         # whatever the definition order in the file.
         for stmt in self.tree.body:
             if isinstance(stmt, ir.StructDef):
-                if _is_reserved(stmt.name.split("__")[-1]):
-                    raise err(stmt, f'"{stmt.name}" is a reserved name in ONYX')
+                if _is_reserved(getattr(stmt, "_onyx_original_name",
+                                        stmt.name)):
+                    raise err(stmt, f'"{self._display_name(stmt.name)}" '
+                                    f'is a reserved name in ONYX')
                 if stmt.name in self.structs or stmt.name in self.enums:
-                    raise err(stmt, f'duplicate type "{stmt.name}"')
+                    raise err(stmt, f'duplicate type '
+                                    f'"{self._display_name(stmt.name)}"')
                 self.structs[stmt.name] = {"fields": None, "node": stmt}
             elif isinstance(stmt, ir.EnumDef):
-                if _is_reserved(stmt.name.split("__")[-1]):
-                    raise err(stmt, f'"{stmt.name}" is a reserved name in ONYX')
+                if _is_reserved(getattr(stmt, "_onyx_original_name",
+                                        stmt.name)):
+                    raise err(stmt, f'"{self._display_name(stmt.name)}" '
+                                    f'is a reserved name in ONYX')
                 if stmt.name in self.structs or stmt.name in self.enums:
-                    raise err(stmt, f'duplicate type "{stmt.name}"')
+                    raise err(stmt, f'duplicate type '
+                                    f'"{self._display_name(stmt.name)}"')
                 self.enums[stmt.name] = {"variants": None, "node": stmt}
         for name, info in self.structs.items():
             stmt = info["node"]
@@ -1739,7 +2942,7 @@ class Compiler:
                                      f'name in ONYX; rename it')
                 if fname in seen:
                     raise err(fstmt, f'duplicate field "{fname}" in '
-                                     f'struct "{disp_type("struct:" + name)}"')
+                                     f'struct "{self._display_name(name)}"')
                 seen.add(fname)
                 ftype = self._annotation(fstmt.annotation, fstmt)
                 if ftype is None or ftype == "void":
@@ -1762,7 +2965,7 @@ class Compiler:
                                      f'قيمة ok أو رسالة err')
                 fields.append((fname, ftype))
             if not fields:
-                raise err(stmt, f'struct "{disp_type("struct:" + name)}" '
+                raise err(stmt, f'struct "{self._display_name(name)}" '
                                 f'needs at least one field')
             info["fields"] = fields
         for name, info in self.enums.items():
@@ -1781,11 +2984,11 @@ class Compiler:
                                      f'name in ONYX; rename it')
                 if vname in seen:
                     raise err(vstmt, f'duplicate variant "{vname}" in '
-                                     f'enum "{disp_type("enum:" + name)}"')
+                                     f'enum "{self._display_name(name)}"')
                 seen.add(vname)
                 variants.append(vname)
             if not variants:
-                raise err(stmt, f'enum "{disp_type("enum:" + name)}" '
+                raise err(stmt, f'enum "{self._display_name(name)}" '
                                 f'needs at least one variant')
             info["variants"] = variants
         self._check_struct_recursion()
@@ -1799,9 +3002,11 @@ class Compiler:
                 if _is_reserved(stmt.name):
                     raise err(stmt, f'"{stmt.name}" is a reserved name in ONYX')
                 if stmt.name in self.functions:
-                    raise err(stmt, f'duplicate function "{stmt.name}"')
+                    raise err(stmt, f'duplicate function '
+                                    f'"{self._display_name(stmt.name)}"')
                 if stmt.name in self.structs or stmt.name in self.enums:
-                    raise err(stmt, f'"{stmt.name}" is already a struct/'
+                    raise err(stmt, f'"{self._display_name(stmt.name)}" '
+                                    f'is already a struct/'
                                     f'enum name; rename the function')
                 if stmt.decorator_list:
                     raise err(stmt, "decorators are not supported in v0.1")
@@ -1854,7 +3059,7 @@ class Compiler:
                         and sub.func.id in defined_at
                         and sub.func.id not in self.imported_names
                         and defined_at[sub.func.id] > idx):
-                    raise err(sub, f'function "{sub.func.id}" is called before '
+                    raise err(sub, f'function "{self._display_name(sub.func.id)}" is called before '
                                    f'it is defined; move the def above this line')
         if "main" in self.functions and self.functions["main"].params:
             raise err(self.functions["main"].node,
@@ -1865,10 +3070,12 @@ class Compiler:
         if self.ui is not None and self.top_stmts:
             raise err(self.top_stmts[0],
                       "a file with a ui block cannot have top-level code in "
-                      "v0.1; put logic in functions, actions and tests")
+                      "v0.1; put logic in functions, actions and tests",
+                      hint="ui")
         if self.ui is not None and "main" in self.functions:
             raise err(self.functions["main"].node,
-                      "a file with a ui block cannot also define main() in v0.1")
+                      "a file with a ui block cannot also define main() in v0.1",
+                      hint="ui")
 
     def _check_struct_recursion(self):
         # A struct containing itself directly (or through result)
@@ -1906,7 +3113,8 @@ class Compiler:
                     if nxt not in graph:
                         continue
                     if state.get(nxt) == 1:
-                        cycle_nodes = path[position[nxt]:] + [nxt]
+                        cycle_nodes = [self._display_name(n) for n in
+                                       path[position[nxt]:] + [nxt]]
                         if len(cycle_nodes) > 12:
                             cycle = " -> ".join(
                                 cycle_nodes[:6] + ["..."]
@@ -1948,23 +3156,24 @@ class Compiler:
             return None
         if _depth > 8:
             raise err(ctx, "type annotation is nested too deeply; "
-                           "split it with a struct")
+                           "split it with a struct", hint="nested")
         if isinstance(node, ir.Name):
             if node.id in ("int", "float", "bool", "str"):
                 return node.id
             if node.id in self.structs:
-                return "struct:" + node.id
+                return self._type_str("struct", node.id)
             if node.id in self.enums:
-                return "enum:" + node.id
+                return self._type_str("enum", node.id)
             if node.id in ("list", "dict", "result"):
                 raise err(ctx, f'"{node.id}" needs its element type: '
                                f'write {node.id}[int] / اكتب '
                                f'{node.id}[int] بنوع العنصر')
-            raise err(ctx, f'unknown type "{node.id}"; use int, float, '
-                           f'bool, str, list[...], dict[K, V], '
+            raise err(ctx, f'unknown type '
+                           f'"{self._display_name(node.id)}"; use int, '
+                           f'float, bool, str, list[...], dict[K, V], '
                            f'result[T], or a struct/enum defined or '
                            f'imported in this program / نوع غير معروف '
-                           f'"{node.id}"')
+                           f'"{self._display_name(node.id)}"')
         if allow_void and isinstance(node, ir.Constant) and node.value is None:
             return "void"
         if isinstance(node, ir.Subscript) and isinstance(node.value, ir.Name):
@@ -2057,7 +3266,7 @@ class Compiler:
         if isinstance(node, ir.Attribute):
             if isinstance(node.value, ir.Name) and \
                     node.value.id in self.enums:
-                return "enum:" + node.value.id
+                return self._type_str("enum", node.value.id)
             t = self.infer(node.value, env)
             if _is_struct(t):
                 for fname, ftype in self.structs[_type_name(t)]["fields"]:
@@ -2135,7 +3344,7 @@ class Compiler:
             if name in ("abs", "min", "max") and node.args:
                 return self.infer(node.args[0], env)
             if name in self.structs:
-                return "struct:" + name
+                return self._type_str("struct", name)
             if name == "ok" and node.args:
                 inner = self.infer(node.args[0], env)
                 if inner == "str_ref":
@@ -2188,7 +3397,7 @@ class Compiler:
                     new = next(iter(found))
                 elif len(found) > 1:
                     raise err(sig.node,
-                              f'function "{sig.name}" returns inconsistent types '
+                              f'function "{self._display_name(sig.name)}" returns inconsistent types '
                               f'{sorted(disp_type(t) for t in found)}; '
                               f'annotate one return type')
                 else:
@@ -2201,8 +3410,10 @@ class Compiler:
         for sig in self.functions.values():
             if sig.ret is None:
                 raise err(sig.node,
-                          f'cannot infer the return type of "{sig.name}"; '
-                          f'annotate it, e.g. def {sig.name}(...) -> int:')
+                          f'cannot infer the return type of '
+                          f'"{self._display_name(sig.name)}"; annotate '
+                          f'it, e.g. def {self._display_name(sig.name)}'
+                          f'(...) -> int:')
         main_sig = self.functions.get("main")
         if main_sig is not None and _is_result(main_sig.ret):
             # Nobody matches main's return value, so a result there
@@ -2508,11 +3719,34 @@ class Compiler:
             variants = ", ".join(info["variants"])
             parts.append("#[derive(Clone, Copy, PartialEq, Eq)]\n"
                          f"enum {name} {{ {variants} }}")
+        if self.collect_errors:
+            self._collect_failed_functions = set()
         for sig in self.functions.values():
-            parts.append(self._gen_function(sig))
+            if self.collect_errors:
+                # Each function body is an independent unit
+                # (and each statement inside it, see gen_block):
+                # signatures were inferred before generation, so
+                # one body's error does not cascade into the
+                # next body.  The partial Rust is discarded by
+                # check; build never takes this path.
+                before = len(self.collected_errors)
+                try:
+                    parts.append(self._gen_function(sig))
+                except OnyxError as e:
+                    self._collect_error(e)
+                if len(self.collected_errors) > before:
+                    self._collect_failed_functions.add(sig.name)
+            else:
+                parts.append(self._gen_function(sig))
         if include_tests:
             for i, (name, _line) in enumerate(self.test_names):
-                parts.append(self._gen_test(i, name))
+                if self.collect_errors:
+                    try:
+                        parts.append(self._gen_test(i, name))
+                    except OnyxError as e:
+                        self._collect_error(e)
+                else:
+                    parts.append(self._gen_test(i, name))
             # Completion markers (layer 2 of the exit-in-test
             # fix): after each test returns, the runner prints a
             # marker carrying a per-run random token that only
@@ -2548,14 +3782,88 @@ class Compiler:
             ctx = Ctx(self, "<main>", "void", [],
                       var_signs=self.var_signs(self.top_stmts, {}),
                       body_stmts=self.top_stmts)
-            lines = ctx.gen_block(self.top_stmts, 0)
-            ctx.finish()
+            if self.collect_errors:
+                lines = self._gen_top_collect(ctx)
+            else:
+                lines = ctx.gen_block(self.top_stmts, 0)
+                ctx.finish()
             parts.append("fn main() {\n" + "\n".join(lines) + "\n}")
-        self._check_result_pass_cycles()
+        if self.collect_errors:
+            try:
+                self._check_result_pass_cycles()
+            except OnyxError as e:
+                self._collect_error(e)
+        else:
+            self._check_result_pass_cycles()
         if not include_tests:
             self._program_copy_sites = list(self.copy_sites)
             self._program_borrowed_sites = list(self.borrowed_sites)
         return "\n\n".join(parts) + "\n"
+
+    def _gen_top_collect(self, ctx):
+        """Top-level generation collecting independent errors.
+
+        A failed statement poisons the names it would have
+        defined: a later statement that only fails because one
+        of those names is now undefined is a cascade of the
+        first error, not a new diagnostic, and is suppressed.
+        Any other later error is independent and reported.
+        """
+        lines = []
+        poisoned = set()
+        # Nested bodies inherit this set (gen_block copies it
+        # on entry), so a use inside if/while/for/match of a
+        # name whose top-level definition failed is suppressed
+        # as the same cascade, not reported undefined again.
+        ctx._collect_poisoned = poisoned
+        for stmt in self.top_stmts:
+            snap = ctx._collect_snapshot(stmt)
+            try:
+                lines.extend(ctx.gen_stmt(stmt, 0))
+            except OnyxError as e:
+                ctx._collect_restore(snap)
+                if not ctx._is_poisoned_undefined(e, poisoned):
+                    self._collect_error(e)
+                ctx._install_poison_placeholder(stmt, 0)
+                poisoned.update(ctx._defined_names(stmt))
+            if not ctx._dead and ctx._always_exits(stmt):
+                ctx._dead += 1
+        try:
+            ctx.finish()
+        except OnyxError as e:
+            self._collect_error(e)
+        return lines
+
+    def validate(self):
+        """Type-check everything `build` checks, writing nothing.
+
+        This is the `onx check` core.  In this architecture the
+        type checker is interleaved with Rust/JS generation, so
+        validation runs the generation passes and discards
+        their output: no file is written, rustc is never
+        invoked, and embedded tests are type-checked but never
+        run.  Errors accumulate in ``collected_errors`` when
+        collect_errors is set; otherwise the first raises, as
+        in build.
+        """
+        rust = self.generate(include_tests=False)
+        _assert_no_unsafe(rust)
+        if self.test_names:
+            # Test bodies are type-checked (build would fail on
+            # a type error inside a test before running it) but
+            # never executed here.
+            if self.collect_errors:
+                for i, (name, _line) in enumerate(self.test_names):
+                    try:
+                        self._gen_test(i, name)
+                    except OnyxError as e:
+                        self._collect_error(e)
+            else:
+                for i, (name, _line) in enumerate(self.test_names):
+                    self._gen_test(i, name)
+        if self.ui is not None:
+            generate_ui_html(self)
+        return self.collected_errors
 
     def _check_result_pass_cycles(self):
         """Reject result parameters that are only ever passed on.
@@ -2631,17 +3939,17 @@ class Compiler:
             members = sorted(scc)
             if len(members) > 12:
                 cycle = ", ".join(
-                    f'"{fn}" parameter "{param}"'
+                    f'"{self._display_name(fn)}" parameter "{param}"'
                     for fn, param in members[:6]) \
                     + f", ... ({len(members)} parameters " \
                       f"in the cycle)"
             else:
                 cycle = ", ".join(
-                    f'"{fn}" parameter "{param}"'
+                    f'"{self._display_name(fn)}" parameter "{param}"'
                     for fn, param in members)
             raise err(self._result_param_nodes[(fn_name, param_name)],
                       f'the result parameter "{param_name}" of '
-                      f'"{fn_name}" is only passed on in a cycle '
+                      f'"{self._display_name(fn_name)}" is only passed on in a cycle '
                       f'({cycle}) and never genuinely handled; '
                       f'match it with case ok(v) / case err(e) or '
                       f'return it somewhere in the cycle / وسيط '
@@ -2723,11 +4031,11 @@ class Compiler:
             param_names = {name for name, _t, _m in sig.params}
             for name, _t, is_mut in sig.params:
                 if is_mut:
-                    raise err(sig.node, f'parameter "{name}" is mut but the '
+                    self._collect_or_raise(err(sig.node, f'parameter "{name}" is mut but the '
                                         f'function has ensures; ensures speaks '
                                         f'about the entered value, so a mut '
                                         f'parameter cannot change here — drop '
-                                        f'ensures or drop mut')
+                                        f'ensures or drop mut'))
             for stmt in body:
                 for sub in ir.walk(stmt):
                     target = None
@@ -2760,61 +4068,72 @@ class Compiler:
                         if isinstance(node_, ir.Name):
                             target = node_.id
                     if target in param_names:
-                        raise err(sub, f'parameter "{target}" cannot change '
+                        self._collect_or_raise(err(sub, f'parameter "{target}" cannot change '
                                        f'inside a function with ensures; '
                                        f'ensures speaks about the entered '
-                                       f'value — use a new variable')
+                                       f'value — use a new variable'))
         lines = []
         for contract_index, (kind, stmt) in enumerate(contracts):
-            cond, text = self._contract_parts(stmt)
-            if self.overflow_checks and self.contract_verifier.is_proven(
-                    sig.name, contract_index):
-                # Proven at compile time under i64 semantics: the
-                # runtime check is removed. In --unchecked-overflow
-                # mode it stays, because the proof assumes overflow
-                # fails loudly instead of wrapping.
-                continue
-            if kind == "requires":
-                ctx.in_contract = True
-                try:
-                    code, t = ctx.gen_expr(cond, 0)
-                finally:
-                    ctx.in_contract = False
-                if t != "bool":
-                    raise err(stmt, "a requires condition must be bool (a comparison)")
-                msg = (f'contract violated: requires {text} '
-                       f'in function "{sig.name}" (line {stmt.lineno})')
-                lines.append(f'    if !({code}) {{ __onyx_fail({rust_str_literal(msg)}); }}')
-            else:
-                if sig.ret == "void":
-                    raise err(stmt, "ensures needs a return value; this function returns nothing")
-                ctx.env["result"] = [sig.ret, 0, "__onyx_result"]
-                ctx.in_contract = True
-                # The condition is generated once here but its
-                # code is injected at every return, so its copy
-                # sites must not be recorded once here: capture
-                # them, take them back out of the report, and let
-                # _gen_return record them again at each injection,
-                # so the report counts the clones actually in the
-                # generated Rust (two returns, two clones).  A
-                # requires condition needs no such capture: it is
-                # emitted once, at function entry, above.
-                copies_before = len(self.copy_sites)
-                try:
-                    code, t = ctx.gen_expr(cond, 0)
-                finally:
-                    ctx.in_contract = False
-                    del ctx.env["result"]
-                if t != "bool":
-                    raise err(stmt, "an ensures condition must be bool (a comparison)")
-                sites = self.copy_sites[copies_before:]
-                del self.copy_sites[copies_before:]
-                msg = (f'contract violated: ensures {text} '
-                       f'in function "{sig.name}" (line {stmt.lineno})')
-                ctx.ensures.append((code, msg, sites))
+            try:
+                cond, text = self._contract_parts(stmt)
+                if self.overflow_checks and self._contract_proven(
+                        sig.name, contract_index):
+                    # Proven at compile time under i64 semantics: the
+                    # runtime check is removed. In --unchecked-overflow
+                    # mode it stays, because the proof assumes overflow
+                    # fails loudly instead of wrapping.
+                    continue
+                if kind == "requires":
+                    ctx.in_contract = True
+                    try:
+                        code, t = ctx.gen_expr(cond, 0)
+                    finally:
+                        ctx.in_contract = False
+                    if t != "bool":
+                        raise err(stmt, "a requires condition must be bool (a comparison)")
+                    msg = (f'contract violated: requires {text} '
+                           f'in function "{self._display_name(sig.name)}" '
+                           f'(line {stmt.lineno})')
+                    lines.append(f'    if !({code}) {{ __onyx_fail({rust_str_literal(msg)}); }}')
+                else:
+                    if sig.ret == "void":
+                        raise err(stmt, "ensures needs a return value; this function returns nothing")
+                    ctx.env["result"] = [sig.ret, 0, "__onyx_result"]
+                    ctx.in_contract = True
+                    # The condition is generated once here but its
+                    # code is injected at every return, so its copy
+                    # sites must not be recorded once here: capture
+                    # them, take them back out of the report, and let
+                    # _gen_return record them again at each injection,
+                    # so the report counts the clones actually in the
+                    # generated Rust (two returns, two clones).  A
+                    # requires condition needs no such capture: it is
+                    # emitted once, at function entry, above.
+                    copies_before = len(self.copy_sites)
+                    try:
+                        code, t = ctx.gen_expr(cond, 0)
+                    finally:
+                        ctx.in_contract = False
+                        del ctx.env["result"]
+                    if t != "bool":
+                        raise err(stmt, "an ensures condition must be bool (a comparison)")
+                    sites = self.copy_sites[copies_before:]
+                    del self.copy_sites[copies_before:]
+                    msg = (f'contract violated: ensures {text} '
+                           f'in function "{self._display_name(sig.name)}" '
+                           f'(line {stmt.lineno})')
+                    ctx.ensures.append((code, msg, sites))
+            except OnyxError as e:
+                if not self.collect_errors:
+                    raise
+                # A broken contract condition does not hide
+                # the other contracts or the body errors.
+                self._collect_error(e)
         if sig.ret != "void" and not _ends_with_return(body):
-            raise err(sig.node,
-                      f'function "{sig.name}" must return a {disp_type(sig.ret)} on every path')
+            self._collect_or_raise(err(
+                sig.node,
+                f'function "{self._display_name(sig.name)}" must '
+                f'return a {disp_type(sig.ret)} on every path'))
         lines.extend(ctx.gen_block(body, 0))
         ctx.finish()
         if sig.ret != "void":
@@ -2831,7 +4150,8 @@ class Compiler:
     def _gen_test(self, index, name):
         node = self.test_nodes[f"__onyx_test_{index}"]
         body = [s for s in node.body if not self._is_docstring(s)]
-        ctx = Ctx(self, f'test "{name}"', "void", [], in_test=True,
+        ctx = Ctx(self, 'test ' + diagnostics.quote_literal(name),
+                  "void", [], in_test=True,
                   var_signs=self.var_signs(node.body, {}),
                   body_stmts=body)
         lines = ctx.gen_block(body, 0)
@@ -2862,6 +4182,10 @@ class Ctx:
                  var_signs=None, body_stmts=None):
         self.c = compiler
         self.fn_name = fn_name
+        # Name as written for messages (helper.zebra, never the
+        # internal helper__zebra an imported definition is
+        # renamed to); fn_name itself stays the internal key.
+        self.fn_display = compiler._display_name(fn_name)
         self.ret_type = ret_type
         self.ensures = ensures
         self.in_test = in_test
@@ -2901,6 +4225,13 @@ class Ctx:
         self.in_contract = False
         self._temp_counter = 0
         self._reads = set()
+        # Names poisoned by a failed statement in an enclosing
+        # block (collect mode): a nested if/while/for/match
+        # body inherits them so its use of such a name is the
+        # same cascade, not a new undefined-name diagnostic.
+        # Each block copies on entry and restores on exit, so
+        # poison created inside a branch never leaks past it.
+        self._collect_poisoned = set()
 
     def _unhandled_error(self, name, node):
         if name in self.result_params:
@@ -2990,6 +4321,224 @@ class Ctx:
         self.result_pending[name] = stmt
 
     # -- blocks and dead code -------------------------------------------------
+    @staticmethod
+    def _defined_names(stmt):
+        """Names a statement would define (for cascade poison)."""
+        names = set()
+        for node in ir.walk(stmt):
+            if isinstance(node, ir.Name) and \
+                    isinstance(node.ctx, ir.Store):
+                names.add(node.id)
+            elif isinstance(node, (ir.FunctionDef,
+                                   ir.AsyncFunctionDef,
+                                   ir.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ir.alias):
+                names.add(node.asname or node.name.split(".")[0])
+            elif isinstance(node, ir.MatchCase):
+                for sub in ir.walk(node.pattern):
+                    if isinstance(sub, ir.Name) and sub.id != "_":
+                        names.add(sub.id)
+            elif isinstance(node, ir.ExceptHandler) and node.name:
+                names.add(node.name)
+            elif isinstance(node, (ir.StructDef, ir.EnumDef)):
+                names.add(node.name)
+        return names
+
+    @staticmethod
+    def _is_poisoned_undefined(error, poisoned):
+        """True for a name cascade of a failed statement.
+
+        Undefined-name (E2001/E6001) is the plain form.  The
+        E2006 form arises when the poisoned name is rebound
+        inside a block after its outer definition failed
+        (``y: int = "a"`` then ``if True: y = 5`` then a use):
+        the block binding ends with the block, so the use
+        reports "created inside a block" / "may be used
+        before it is assigned" -- a misleading message whose
+        only cause is the first failure (with a sound outer
+        definition the same program is clean), so it is the
+        same cascade and is suppressed for that name alone.
+        A genuine block-local name (no failed outer
+        definition, so not poisoned here) still reports.
+
+        Calling the poisoned name is not a cascade when the
+        name is a known variable: ``y: int = "a"`` then
+        ``y()`` reports "is a variable, not a function",
+        exactly as the sound ``y: int = 5`` does -- fixing
+        the definition would not make ``y`` callable, so
+        the misuse is independent and must not be swallowed
+        with the undefined-name forms.  That message is
+        only raised for a name present as a variable (env
+        entry, ui local, or ui state, placeholder included),
+        never for a truly undefined or uninferable poisoned
+        name, whose call stays "unknown function" and is
+        suppressed below as cascade.
+        """
+        if not poisoned:
+            return False
+        if error.code not in ("ONX-E2001", "ONX-E6001",
+                              "ONX-E2006"):
+            return False
+        if "is a variable, not a function" in \
+                error.diagnostic.message_en:
+            return False
+        name = error.diagnostic.data.get("name")
+        if name in poisoned:
+            return True
+        message = error.diagnostic.message_en
+        return any(f'undefined name "{item}"' in message
+                   or f'undefined variable "{item}"' in message
+                   or f'variable "{item}" was created inside '
+                      f'a block' in message
+                   or f'variable "{item}" may be used before '
+                      f'it is assigned' in message
+                   or f'"{item}" is called before it is '
+                      f'defined' in message
+                   or f'function "{item}" is called before '
+                      f'it is defined' in message
+                   for item in poisoned)
+
+    def _install_poison_placeholder(self, stmt, depth):
+        """Keep a failed definition's intended type (check).
+
+        ``y: int = "a"`` fails, but the declared type is
+        known: registering ``y`` as a poisoned int lets
+        later statements be checked against the type the
+        programmer declared, so a wrong-type rebind inside
+        a block (``if True: y = "s"``), a wrong-type use, or
+        an independent undefined name after ``y`` in the
+        same statement (``print(y + missing)``) is reported
+        as itself instead of being swallowed by cascade
+        suppression -- while a right-type rebind/use stays
+        clean and no phantom undefined/E2006 appears.  A
+        plain assignment whose value type is inferable
+        (``y = f()`` with a bad argument) gets the same
+        recovery; an uninferable one stays poison-only, so
+        its later uses are suppressed as cascade and the
+        statement remains the collection unit.  Never
+        replaces a visible sound entry, never registers a
+        reserved/definition name, and build never installs
+        one (collect mode only).
+        """
+        if not self.c.collect_errors:
+            return
+        if isinstance(stmt, ir.AnnAssign) and \
+                isinstance(stmt.target, ir.Name):
+            name = stmt.target.id
+            try:
+                intended = self.c._annotation(
+                    stmt.annotation, stmt)
+            except OnyxError:
+                return
+        elif isinstance(stmt, ir.Assign) and \
+                len(stmt.targets) == 1 and \
+                isinstance(stmt.targets[0], ir.Name):
+            name = stmt.targets[0].id
+            env = {key: entry[0]
+                   for key, entry in self.env.items()
+                   if entry[1] <= depth}
+            intended = self.c.infer(stmt.value, env)
+        else:
+            return
+        if intended in (None, "void", "unknown"):
+            return
+        intended = {"str_ref": "str",
+                    "list_str_ref": "list_str"}.get(
+                        intended, intended)
+        try:
+            self._declare_check(stmt, name)
+        except OnyxError:
+            return
+        existing = self.env.get(name)
+        if existing is not None and existing[1] <= depth:
+            return
+        self.env[name] = [intended, depth, name, "poisoned",
+                          True]
+
+    def _check_poison_rebind(self, node, name, intended, got):
+        """Report a for/match rebind against a poisoned type.
+
+        A loop/match variable shadowing a sound variable is
+        its own error; shadowing a poisoned placeholder is
+        the cascade recovery above, so only a type that
+        disagrees with the declared intended type is an
+        independent error, collected without hiding the
+        body behind it.
+        """
+        got = {"str_ref": "str",
+               "list_str_ref": "list_str"}.get(got, got)
+        if intended is None or got == intended:
+            return
+        self.c._collect_error(err(
+            node, f'type mismatch for "{name}": expected '
+                  f'{disp_type(intended)}, got '
+                  f'{disp_type(got)}'))
+
+    def _collect_snapshot(self, stmt=None):
+        """Cheap per-statement snapshot for collect mode.
+
+        Only entries the statement can define are copied:
+        copying the whole environment per statement made a
+        10,000-assignment top level quadratic (32s).  Other
+        state is lengths/small dicts; result-obligation sets
+        are copied only when result parameters exist.
+        """
+        if stmt is None:
+            defined = set(self.env)
+        else:
+            defined = self._defined_names(stmt)
+        has_results = bool(self.c._result_param_nodes)
+        return {
+            "env": {name: (list(self.env[name])
+                           if name in self.env else None)
+                    for name in defined},
+            "result_pending": dict(self.result_pending),
+            "exit_states": len(self._exit_states),
+            "loop_exits": [(len(s.get("break", [])),
+                            len(s.get("continue", [])))
+                           for s in self._loop_exits],
+            "iterating": list(self.iterating),
+            "loop_depth": self.loop_depth,
+            "dead": self._dead,
+            "temp_counter": self._temp_counter,
+            "in_contract": self.in_contract,
+            "dict_view_node": self._dict_view_node,
+            "copies": len(self.c.copy_sites),
+            "borrowed": len(self.c.borrowed_sites),
+            "genuine": set(self.c._result_genuine)
+            if has_results else None,
+            "pass_edges": {k: set(v) for k, v in
+                           self.c._result_pass_edges.items()}
+            if has_results else None,
+        }
+
+    def _collect_restore(self, snap):
+        for name, entry in snap["env"].items():
+            if entry is None:
+                self.env.pop(name, None)
+            else:
+                self.env[name] = list(entry)
+        self.result_pending = dict(snap["result_pending"])
+        del self._exit_states[snap["exit_states"]:]
+        del self._loop_exits[len(snap["loop_exits"]):]
+        for collector, (breaks, continues) in zip(
+                self._loop_exits, snap["loop_exits"]):
+            del collector.get("break", [])[breaks:]
+            del collector.get("continue", [])[continues:]
+        self.iterating = list(snap["iterating"])
+        self.loop_depth = snap["loop_depth"]
+        self._dead = snap["dead"]
+        self._temp_counter = snap["temp_counter"]
+        self.in_contract = snap["in_contract"]
+        self._dict_view_node = snap["dict_view_node"]
+        del self.c.copy_sites[snap["copies"]:]
+        del self.c.borrowed_sites[snap["borrowed"]:]
+        if snap["genuine"] is not None:
+            self.c._result_genuine = set(snap["genuine"])
+            self.c._result_pass_edges = {
+                k: set(v) for k, v in snap["pass_edges"].items()}
+
     def gen_block(self, stmts, depth):
         """Generate a statement block, tracking unreachable code.
 
@@ -2997,13 +4546,52 @@ class Ctx:
         an if/match whose every branch exits) are dead: they are
         still type-checked, but handling a result there does not
         discharge the live obligation on the paths that exited.
+
+        In collect mode (`onx check`) each statement is its own
+        collection unit, inside function/test bodies too: a
+        failed statement is recorded, the context is restored
+        to before it, names it would have defined are poisoned
+        (a later undefined-name error for one of them is a
+        cascade and is suppressed), and independent later
+        statements are still checked.  Three independent errors
+        in one body therefore report three diagnostics.  Build
+        never collects and raises the first error as before.
+
+        Poison crosses into nested bodies: this block starts
+        from a copy of the enclosing block's poisoned names,
+        so a use inside if/while/for/match of a name whose
+        definition failed outside is suppressed as the same
+        cascade.  The copy is discarded on exit (the enclosing
+        set is restored), so poison created inside a branch
+        does not leak past it: a genuine use after the branch
+        is still reported undefined.
         """
         lines = []
         outer_dead = self._dead
-        for stmt in stmts:
-            lines.extend(self.gen_stmt(stmt, depth))
-            if not self._dead and self._always_exits(stmt):
-                self._dead += 1
+        outer_poisoned = self._collect_poisoned
+        poisoned = set(outer_poisoned)
+        self._collect_poisoned = poisoned
+        try:
+            for stmt in stmts:
+                if self.c.collect_errors:
+                    snap = self._collect_snapshot(stmt)
+                    try:
+                        lines.extend(self.gen_stmt(stmt, depth))
+                    except OnyxError as e:
+                        self._collect_restore(snap)
+                        if not self._is_poisoned_undefined(
+                                e, poisoned):
+                            self.c._collect_error(e)
+                        self._install_poison_placeholder(
+                            stmt, depth)
+                        poisoned.update(
+                            self._defined_names(stmt))
+                else:
+                    lines.extend(self.gen_stmt(stmt, depth))
+                if not self._dead and self._always_exits(stmt):
+                    self._dead += 1
+        finally:
+            self._collect_poisoned = outer_poisoned
         self._dead = outer_dead
         return lines
 
@@ -3118,16 +4706,21 @@ class Ctx:
     # -- helpers --------------------------------------------------------------
     def lookup(self, node, name):
         if name not in self.env:
-            raise err(node, f'undefined variable "{name}"')
+            # A definition used as a value (helper.zebra) reaches
+            # here under its internal name; display it as written
+            # so the message and data.name never leak helper__zebra.
+            raise err(node, f'undefined variable '
+                            f'"{self.c._display_name(name)}"')
         entry = self.env[name]
         return entry
 
     def check_visible(self, node, name, depth):
         entry = self.lookup(node, name)
         if entry[1] > depth:
-            raise err(node, f'variable "{name}" was created inside a block and is not '
+            raise err(node, f'variable "{self.c._display_name(name)}" '
+                            f'was created inside a block and is not '
                             f'visible here; declare it before the block, '
-                            f'e.g. {name}: int')
+                            f'e.g. {self.c._display_name(name)}: int')
         return entry
 
     def _assigned_snapshot(self):
@@ -3243,15 +4836,10 @@ class Ctx:
         if isinstance(stmt, ir.If):
             return self._gen_if(stmt, depth)
         if isinstance(stmt, ir.While):
-            cond, t = self.gen_expr(stmt.test, depth)
-            if t != "bool":
-                raise err(stmt, "a while condition must be bool (write an explicit comparison)")
+            cond, const = self._gen_condition(stmt, depth, "while")
             if stmt.orelse:
                 raise err(stmt, "while/else is not supported in v0.1")
             lines = [f"{pad}while {cond} {{"]
-            const = stmt.test.value if isinstance(
-                stmt.test, ir.Constant) and isinstance(
-                stmt.test.value, bool) else None
             lines.extend(self._gen_loop_body(
                 stmt.body, depth, guaranteed_once=const is True,
                 never_runs=const is False))
@@ -3284,7 +4872,7 @@ class Ctx:
                     detail = ": " + stmt.msg.value
                 else:
                     raise err(stmt, "an assert message must be a plain string in v0.1")
-            msg = f'assertion failed in {self.fn_name} (line {stmt.lineno}){detail}'
+            msg = f'assertion failed in {self.fn_display} (line {stmt.lineno}){detail}'
             return [f"{pad}if !({cond}) {{ __onyx_fail({rust_str_literal(msg)}); }}"]
         if isinstance(stmt, (ir.Break, ir.Continue)):
             if self.loop_depth == 0:
@@ -3302,12 +4890,16 @@ class Ctx:
                         f"(see SPEC.md for the supported subset)")
 
     def _declare_check(self, node, name):
+        # Assigning to a definition (helper.zebra = ...) reaches
+        # here under its internal name; every template displays
+        # it as written (helper.zebra), data.name included.
+        display = self.c._display_name(name)
         if _is_reserved(name):
-            raise err(node, f'"{name}" is a reserved name in ONYX')
+            raise err(node, f'"{display}" is a reserved name in ONYX')
         if name in self.c.functions:
-            raise err(node, f'"{name}" is already a function name')
+            raise err(node, f'"{display}" is already a function name')
         if name in self.c.structs or name in self.c.enums:
-            raise err(node, f'"{name}" is already a struct/enum name')
+            raise err(node, f'"{display}" is already a struct/enum name')
 
     def _is_fresh_value(self, value_node, t):
         """A freshly produced container value (literal, call, copy,
@@ -3675,6 +5267,10 @@ class Ctx:
             while len(existing) < 5:
                 existing.append("local" if len(existing) == 3 else True)
             existing[4] = True
+            if existing[3] == "poisoned":
+                # A sound rebind of the declared type: the
+                # name is an ordinary variable from here.
+                existing[3] = "local"
             self._note_result_assign(stmt, name, existing[0], depth)
             return [f"{pad}{existing[2]} = {code};"]
         stored = "str" if t == "str_ref" else t
@@ -3704,11 +5300,14 @@ class Ctx:
                 return []
             code, t = self.gen_typed_value(stmt.value, depth, declared)
             self._check_list_value(stmt, stmt.value, t)
+            coerced = self.coerce(stmt.value, code, t, declared)
             while len(existing) < 5:
                 existing.append("local" if len(existing) == 3 else True)
             existing[4] = True
+            if existing[3] == "poisoned":
+                existing[3] = "local"
             self._note_result_assign(stmt, name, declared, depth)
-            return [f"{pad}{name} = {self.coerce(stmt.value, code, t, declared)};"]
+            return [f"{pad}{name} = {coerced};"]
         if declared == "list_str" and isinstance(stmt.value, ir.Call):
             # Declared list[str] in ONYX, Vec<&str> in Rust: the
             # internal type never appears in the language.
@@ -3748,13 +5347,23 @@ class Ctx:
             if t not in ("str", "str_ref"):
                 raise err(stmt, "can only append a string to a string")
             rhs = self._fresh_temp()
+            if len(entry) > 3 and entry[3] == "poisoned":
+                entry[3] = "local"
             return [f"{pad}{{ let {rhs} = {code}; "
                     f"{entry[2]}.push_str(&*{rhs}); }}"]
         fake = ir.BinOp(left=ir.Name(id=name, ctx=ir.Load()), op=stmt.op,
                          right=stmt.value)
         fake.lineno = stmt.lineno
+        fake.col_offset = getattr(stmt, "col_offset", 0)
+        fake.left.lineno = stmt.lineno
+        fake.left.col_offset = getattr(stmt, "col_offset", 0)
+        if getattr(stmt, "_onyx_file_path", None):
+            fake._onyx_file_path = stmt._onyx_file_path
         code, t = self.gen_expr(fake, depth)
-        return [f"{pad}{entry[2]} = {self.coerce(stmt, code, t, entry[0])};"]
+        coerced = self.coerce(stmt, code, t, entry[0])
+        if len(entry) > 3 and entry[3] == "poisoned":
+            entry[3] = "local"
+        return [f"{pad}{entry[2]} = {coerced};"]
 
 
     # -- place assignment (field / index / dict key) -------------------------
@@ -4111,9 +5720,26 @@ class Ctx:
                     has_catchall = True
                 elif key is not None:
                     if key in covered:
-                        raise err(case, f"duplicate case for {key}; "
-                                        f"each case must cover "
-                                        f"something new")
+                        # One spelling for the duplicated case,
+                        # whatever the literal: the coverage key
+                        # (lit:'abc' / lit:"a'b") is internal,
+                        # and repr's quote choice made data.name
+                        # appear for one string and vanish for
+                        # another.  A string case is the escaped
+                        # double-quoted literal (data.name is the
+                        # exact string); int/bool/enum/ok/err
+                        # keep their plain spelling.
+                        if isinstance(pattern, ir.Constant) and \
+                                isinstance(pattern.value, str):
+                            shown = diagnostics.quote_literal(
+                                pattern.value)
+                        elif isinstance(pattern, ir.Constant):
+                            shown = str(pattern.value)
+                        else:
+                            shown = key
+                        raise err(case, f"duplicate case for "
+                                        f"{shown}; each case "
+                                        f"must cover something new")
                     covered.add(key)
                 if bind is not None:
                     if binding is not None:
@@ -4151,11 +5777,16 @@ class Ctx:
                 binding_names.add(binding[0])
                 bname, btype = binding
                 self._declare_check(case, bname)
-                if bname in self.env and self.env[bname][1] <= depth:
-                    raise err(case, f'match variable "{bname}" would '
-                                    f'shadow the existing variable; '
-                                    f'use a new name')
                 saved = self.env.get(bname)
+                if saved is not None and saved[1] <= depth:
+                    if len(saved) > 3 and saved[3] == "poisoned":
+                        self._check_poison_rebind(
+                            case, bname, saved[0], btype)
+                    else:
+                        raise err(case, f'match variable '
+                                        f'"{bname}" would shadow '
+                                        f'the existing variable; '
+                                        f'use a new name')
                 self.env[bname] = [btype, depth + 1, bname, "match"]
                 if _is_result(btype):
                     # ok(v) where v is itself a result: v starts
@@ -4371,13 +6002,13 @@ class Ctx:
             raise err(stmt, "return is not allowed in top-level code")
         if self.ret_type == "void":
             if stmt.value is not None:
-                raise err(stmt, f'function "{self.fn_name}" returns nothing, '
+                raise err(stmt, f'function "{self.fn_display}" returns nothing, '
                                 f'but this return has a value')
             if not self._dead:
                 self._exit_states.append(self._pending_snapshot())
             return [f"{pad}return;"]
         if stmt.value is None:
-            raise err(stmt, f'function "{self.fn_name}" must return a {disp_type(self.ret_type)}')
+            raise err(stmt, f'function "{self.fn_display}" must return a {disp_type(self.ret_type)}')
         code, t = self.gen_typed_value(stmt.value, depth, self.ret_type)
         # Returning a result/struct variable transfers it to the
         # caller (value semantics; generated Rust clones), so no
@@ -4416,17 +6047,43 @@ class Ctx:
         lines.append(f"{pad}}}")
         return lines
 
-    def _gen_if(self, stmt, depth):
-        pad = "    " * (depth + 1)
-        cond, t = self.gen_expr(stmt.test, depth)
-        if t != "bool":
-            raise err(stmt, "an if condition must be bool (write an explicit comparison)")
-        before = self._assigned_snapshot()
-        scope_before = self._scope_snapshot()
-        pending_before = self._pending_snapshot()
+    def _gen_condition(self, stmt, depth, kind):
+        """(cond_code, const_or_None) for an if/while header.
+
+        In collect mode a broken header is recorded and the
+        body is still checked as live code, so header errors
+        do not hide independent body errors; build raises.
+        """
+        snap = self._collect_snapshot(stmt) \
+            if self.c.collect_errors else None
+        try:
+            cond, t = self.gen_expr(stmt.test, depth)
+            if t != "bool":
+                raise err(stmt, f"a{'' if kind == 'while' else 'n'} "
+                                f"{kind} condition must be bool "
+                                f"(write an explicit comparison)")
+        except OnyxError as e:
+            if not self.c.collect_errors:
+                raise
+            self._collect_restore(snap)
+            # A header that only fails on a poisoned name is
+            # the earlier failure's cascade; the body is still
+            # checked below for independent errors.
+            if not self._is_poisoned_undefined(
+                    e, self._collect_poisoned):
+                self.c._collect_error(e)
+            return "true", None
         const = stmt.test.value if isinstance(
             stmt.test, ir.Constant) and isinstance(
             stmt.test.value, bool) else None
+        return cond, const
+
+    def _gen_if(self, stmt, depth):
+        pad = "    " * (depth + 1)
+        cond, const = self._gen_condition(stmt, depth, "if")
+        before = self._assigned_snapshot()
+        scope_before = self._scope_snapshot()
+        pending_before = self._pending_snapshot()
         lines = [f"{pad}if {cond} {{"]
         if const is False:
             self._dead += 1
@@ -4512,11 +6169,16 @@ class Ctx:
             raise err(stmt, "for/else is not supported in v0.1")
         var = stmt.target.id
         self._declare_check(stmt, var)
-        if var in self.env and self.env[var][1] <= depth:
-            raise err(stmt, f'loop variable "{var}" would shadow the '
-                            f'existing variable; use a new name')
-        pad = "    " * (depth + 1)
         previous = self.env.get(var)
+        poison_type = None
+        if previous is not None and previous[1] <= depth:
+            if len(previous) > 3 and previous[3] == "poisoned":
+                poison_type = previous[0]
+            else:
+                raise err(stmt, f'loop variable "{var}" would '
+                                f'shadow the existing variable; '
+                                f'use a new name')
+        pad = "    " * (depth + 1)
         header = None
         var_type = None
         if (isinstance(stmt.iter, ir.Call) and isinstance(stmt.iter.func, ir.Name)
@@ -4595,6 +6257,8 @@ class Ctx:
             else:
                 raise err(stmt, f"for can iterate over range(...), a "
                                 f"list, or dict keys, not {disp_type(t)}")
+            self._check_poison_rebind(
+                stmt, var, poison_type, var_type)
             self.env[var] = [var_type, depth + 1, var, "loop"]
             root = self._root_name(stmt.iter)
             if root is None and isinstance(stmt.iter, ir.Call) \
@@ -4626,6 +6290,7 @@ class Ctx:
             lines.append(f"{pad}}}")
             self._restore_loop_var(var, previous, var_type, depth)
             return lines
+        self._check_poison_rebind(stmt, var, poison_type, var_type)
         lines = [f"{pad}{header}"]
         self.env[var] = [var_type, depth + 1, var, "loop"]
         range_args = [_int_literal(a) for a in stmt.iter.args]
@@ -4838,11 +6503,11 @@ class Ctx:
                 node.value.id not in self.env:
             variants = self.c.enums[node.value.id]["variants"]
             if node.attr not in variants:
-                raise err(node, f'enum {node.value.id.replace("__", ".")} '
+                raise err(node, f'enum {self.c._display_name(node.value.id)} '
                                 f'has no variant "{node.attr}"; its '
                                 f'variants are: {", ".join(variants)}')
             return (f"{node.value.id}::{node.attr}",
-                    "enum:" + node.value.id)
+                    self.c._type_str("enum", node.value.id))
         if self._place_type(node, depth) is not None:
             # A field place (bx.name, pts[j].x, rows[i].items):
             # borrow the place, sequencing its index expressions
@@ -4953,7 +6618,7 @@ class Ctx:
         if isinstance(v, str):
             if any(0xD800 <= ord(c) <= 0xDFFF for c in v):
                 raise err(node, "lone surrogate in string literal is not "
-                                "supported")
+                                "supported", hint="surrogate")
             return f"{rust_str_literal(v)}.to_string()", "str"
         raise err(node, f"unsupported literal: {v!r}")
 
@@ -5022,10 +6687,16 @@ class Ctx:
                         if fused[i] is not None:
                             code, t = self.gen_expr(fused[i], depth)
                             if t != "int":
+                                advice_en, advice_ar, \
+                                    fix_en, fix_ar = \
+                                    _unprintable_advice(t)
                                 raise err(
                                     operand,
                                     f"cannot convert {disp_type(t)} "
-                                    f"to str; use a field or match it")
+                                    f"to str; {advice_en} / ما ينفعش "
+                                    f"تحويل {disp_type(t)} لـstr؛ "
+                                    f"{advice_ar}",
+                                    fix_en=fix_en, fix_ar=fix_ar)
                             temp = self._fresh_temp()
                             lets.append(f"let {temp} = {code};")
                             capacities.append("20usize")
@@ -5232,7 +6903,8 @@ class Ctx:
         for part in node.values:
             if isinstance(part, ir.Constant) and isinstance(part.value, str):
                 if any(0xD800 <= ord(c) <= 0xDFFF for c in part.value):
-                    raise err(node, "lone surrogate in string literal is not supported")
+                    raise err(node, "lone surrogate in string literal is not supported",
+                          hint="surrogate")
                 fmt_parts.append(part.value.replace("{", "{{").replace("}", "}}"))
             elif isinstance(part, ir.FormattedValue):
                 if part.format_spec is not None or part.conversion != -1:
@@ -5240,8 +6912,13 @@ class Ctx:
                                     "supported in v0.1; use a plain {expr}")
                 code, t = self.gen_expr(part.value, depth)
                 if t not in SCALARS and not _is_enum(t):
+                    advice_en, advice_ar, fix_en, fix_ar = \
+                        _unprintable_advice(t)
                     raise err(node, f"cannot put a {disp_type(t)} in an "
-                                    f"f-string; use a field or match it")
+                                    f"f-string; {advice_en} / ما ينفعش "
+                                    f"تحط {disp_type(t)} في f-string؛ "
+                                    f"{advice_ar}",
+                              fix_en=fix_en, fix_ar=fix_ar)
                 fmt_parts.append("{}")
                 args.append(self.format_scalar(code, t))
             else:
@@ -5366,7 +7043,7 @@ class Ctx:
         if isinstance(node, ir.Constant) and isinstance(node.value, str):
             if any(0xD800 <= ord(c) <= 0xDFFF for c in node.value):
                 raise err(node, "lone surrogate in string literal is "
-                                "not supported")
+                                "not supported", hint="surrogate")
             # A literal borrows as &'static str: no allocation for
             # separators/prefixes in read-only contexts.
             return rust_str_literal(node.value), "str_ref", True
@@ -5515,8 +7192,13 @@ class Ctx:
             for a in node.args:
                 code, t = self.gen_expr(a, depth)
                 if t not in SCALARS and not _is_enum(t):
-                    raise err(node, f"print cannot print a {disp_type(t)}; "
-                                    f"print a field, or match it first")
+                    advice_en, advice_ar, fix_en, fix_ar = \
+                        _unprintable_advice(t)
+                    raise err(node, f"print cannot print a "
+                                    f"{disp_type(t)}; {advice_en} / "
+                                    f"print ما يقدرش يطبع "
+                                    f"{disp_type(t)}؛ {advice_ar}",
+                              fix_en=fix_en, fix_ar=fix_ar)
                 codes.append(self.format_scalar(code, t))
             fmt = " ".join(["{}"] * len(codes))
             if codes:
@@ -5540,7 +7222,8 @@ class Ctx:
         if name in self.c.functions:
             sig = self.c.functions[name]
             if len(node.args) != len(sig.params):
-                raise err(node, f'"{name}" takes {len(sig.params)} argument(s), '
+                raise err(node, f'"{self.c._display_name(name)}" takes '
+                                f'{len(sig.params)} argument(s), '
                                 f'got {len(node.args)}')
             # No aliasing a mut variable anywhere else in this call
             # expression, in any argument order or nested call: the read
@@ -5610,13 +7293,16 @@ class Ctx:
                             target=(name, pname))
             return f"{sig.rust_name}({', '.join(codes)})", sig.ret
         if name in self.c.enums:
-            raise err(node, f'"{name.replace("__", ".")}" is an enum; '
+            display = self.c._display_name(name)
+            raise err(node, f'"{display}" is an enum; '
                             f'use a variant like '
-                            f'{name.replace("__", ".")}.'
+                            f'{display}.'
                             f'{self.c.enums[name]["variants"][0]}')
         if name in self.env:
-            raise err(node, f'"{name}" is a variable, not a function')
-        raise err(node, f'unknown function "{name}"')
+            raise err(node, f'"{self.c._display_name(name)}" is a '
+                            f'variable, not a function')
+        raise err(node, f'unknown function '
+                        f'"{self.c._display_name(name)}"')
 
 
     def _gen_result_predicate(self, node, name, depth):
@@ -5708,7 +7394,7 @@ class Ctx:
 
     def _gen_struct_construct(self, node, name, depth):
         fields = self.c.structs[name]["fields"]
-        display = name.replace("__", ".")
+        display = self.c._display_name(name)
         field_types = dict(fields)
         # Written order is evaluation order, like Python keyword
         # arguments: P(b=trace(2), a=trace(1)) runs trace(2)
@@ -5763,7 +7449,7 @@ class Ctx:
                  for fname, _ftype in fields]
         return (f"{{ {' '.join(lets)} "
                 f"{name} {{ {', '.join(parts)} }} }}"), \
-            "struct:" + name
+            self.c._type_str("struct", name)
 
     def _gen_io_builtin(self, node, name, depth):
         def arg_str(index):
@@ -5887,8 +7573,12 @@ class Ctx:
         if name == "str":
             if t in SCALARS or _is_enum(t):
                 return f'format!("{{}}", {self.format_scalar(code, t)})', "str"
+            advice_en, advice_ar, fix_en, fix_ar = \
+                _unprintable_advice(t)
             raise err(node, f"cannot convert {disp_type(t)} to str; "
-                            f"use a field or match it")
+                            f"{advice_en} / ما ينفعش تحويل "
+                            f"{disp_type(t)} لـstr؛ {advice_ar}",
+                      fix_en=fix_en, fix_ar=fix_ar)
         if name == "bool":
             if t == "bool":
                 return code, "bool"
@@ -7554,14 +9244,17 @@ class _UiEntry:
         return bool(self.text) and not self.comment
 
 
-def extract_ui(source):
+def extract_ui(source, collect_errors=False):
     """Remove a top-level `ui Name:` block; return (source, ui_spec|None).
 
     The BOM is stripped here, once, exactly as the lexer/parser
     strip it: a ui block after a BOM is still a ui block, and every
     line/column below counts from the same stripped text. A raw NUL
     anywhere in the file is rejected here too, so ui text cannot
-    smuggle one past the lexer's check."""
+    smuggle one past the lexer's check.  In check mode
+    (collect_errors) each top-level ui item is a collection
+    unit and its errors land in spec["errors"] instead of
+    hiding the items behind it; build raises the first."""
     try:
         # A doubled BOM raises here, before the parser could strip
         # the second one: one BOM in total, like CPython.
@@ -7608,7 +9301,8 @@ def extract_ui(source):
             continue
         break
     block = lines[start + 1:end]
-    spec = _parse_ui_block(name, block, start + 2, contexts)
+    spec = _parse_ui_block(name, block, start + 2, contexts,
+                           collect_errors=collect_errors)
     blanked = lines[:start] + [""] * (end - start) + lines[end:]
     return "\n".join(blanked), spec
 
@@ -7670,19 +9364,29 @@ def _parse_props(text, kind, line, base_col=1):
             pos += 1
         if pos >= len(text):
             return props, positions
+        # The key is an ONYX identifier, captured and normalized
+        # exactly like a ui/state/action name (the lexer's own scan,
+        # combining marks included, then XID validation + NFKC via
+        # _ui_name). An ASCII-only key regex used to reject an
+        # Arabic/Greek/fullwidth property name as unparseable ui
+        # syntax (ONX-E6001) before the unknown-property check below
+        # could name it (ONX-E6002); a fullwidth spelling of a real
+        # property (ｓｉｚｅ) now normalizes to that property, and
+        # duplicates are judged on the normalized key.
+        raw_key, key_end = _scan_ui_name(text, pos)
         m = re.match(
-            r'([A-Za-z_][A-Za-z0-9_]*)='
-            r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s]+)',
-            text[pos:])
+            r'=("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s]+)',
+            text[key_end:]) if raw_key else None
         if not m:
             raise _ui_error(
                 f"cannot parse {kind} properties near: {text[pos:]!r}",
                 line, base_col + pos,
                 "write properties as key=value, e.g. padding=24",
                 "اكتب الخصائص بصيغة key=value زي padding=24")
-        key, raw_value = m.group(1), m.group(2)
-        key_col = base_col + pos + m.start(1)
-        value_col = base_col + pos + m.start(2)
+        raw_value = m.group(1)
+        key_col = base_col + pos
+        value_col = base_col + key_end + m.start(1)
+        key = _ui_name(raw_key, line, key_col)
         if key not in UI_PROPS[kind]:
             raise _ui_error(
                 f'unknown {kind} property "{key}"; allowed: '
@@ -7702,7 +9406,7 @@ def _parse_props(text, kind, line, base_col=1):
             value = raw_value
         props[key] = value
         positions[key] = (key_col, value_col, raw_value)
-        pos += m.end()
+        pos = key_end + m.end()
 
 
 def _check_ui_props(kind, props, line, positions=None):
@@ -7791,7 +9495,45 @@ def _structural_error(entry):
         "الأسطر في قيمة state أو جوه action")
 
 
-def _parse_ui_block(name, block, first_line, contexts=None):
+def _ui_recovery_placeholder(spec, entry):
+    """Placeholder for a failed state/action item (check only).
+
+    The name was written, so element/action uses of it are
+    not independent undefined/unknown errors; registering a
+    neutral placeholder lets those independent checks run
+    without cascade.  A duplicate keeps the first real
+    definition; a reserved/invalid name registers nothing.
+    """
+    text = entry.text
+    keyword = text.split(None, 1)[0].rstrip(":") if text else ""
+    if keyword not in ("state", "action"):
+        return
+    head = re.match(rf"^{keyword}\s+", text)
+    if not head:
+        return
+    raw_name, _end = _scan_ui_name(text, head.end())
+    if not raw_name:
+        return
+    try:
+        var = _ui_name(raw_name, entry.line,
+                       entry.col + head.end())
+    except OnyxError:
+        return
+    if _is_reserved(var):
+        return
+    if keyword == "state":
+        if var not in spec["states"]:
+            spec["states"][var] = 0
+            spec.setdefault("state_lines", {})[var] = entry.line
+            spec.setdefault("state_cols", {})[var] = entry.col
+    elif var not in spec["actions"]:
+        spec["actions"][var] = {"stmts": [], "line_offset": 0,
+                                "line": entry.line,
+                                "col": entry.col}
+
+
+def _parse_ui_block(name, block, first_line, contexts=None,
+                    collect_errors=False):
     entries = _ui_entries(block, first_line, contexts)
     meaningful = [e for e in entries if e.meaningful]
     if not meaningful:
@@ -7801,7 +9543,9 @@ def _parse_ui_block(name, block, first_line, contexts=None):
                         "ضيف أسطر واجهة تحت ui")
     base_indent = meaningful[0].indent
     spec = {"name": name, "title": name, "states": {}, "actions": {},
-            "elements": [], "line": first_line - 1, "col": 1}
+            "elements": [], "line": first_line - 1, "col": 1,
+            "errors": [], "extra_actions": [], "extra_states": [],
+            "extra_titles": []}
     seen_window = False
     i = 0
     while i < len(entries):
@@ -7809,168 +9553,247 @@ def _parse_ui_block(name, block, first_line, contexts=None):
         if not entry.meaningful:
             i += 1
             continue
-        if entry.continuation:
-            raise _structural_error(entry)
-        indent, text, line = entry.indent, entry.text, entry.line
-        if indent != base_indent:
-            raise _ui_error("unexpected indentation in ui block",
-                            line, entry.col)
-        keyword = text.split(None, 1)[0].rstrip(":")
-        if keyword == "window":
-            if seen_window:
+        start_i = i
+        try:
+            if entry.continuation:
+                raise _structural_error(entry)
+            indent, text, line = entry.indent, entry.text, entry.line
+            if indent != base_indent:
+                raise _ui_error("unexpected indentation in ui block",
+                                line, entry.col)
+            keyword = text.split(None, 1)[0].rstrip(":")
+            if keyword == "window":
+                duplicate_window = seen_window
+                if duplicate_window:
+                    duplicate_error = _ui_error(
+                        "duplicate window line: only one window per ui "
+                        "block", line, entry.col,
+                        "remove one window line and keep a single "
+                        'window title="..."',
+                        "شيل سطر window واحد وسيب عنوان واحد")
+                    if not collect_errors:
+                        raise duplicate_error
+                    # The duplicate line is still its own
+                    # collection unit: record the duplicate,
+                    # then validate its props/title below
+                    # without replacing the first window.
+                    spec["errors"].append(duplicate_error)
+                seen_window = True
+                props, positions = _parse_props(
+                    text[len("window"):], "window", line,
+                    base_col=entry.col + len("window"))
+                if "title" not in props:
+                    raise _ui_error('window needs title="..."', line,
+                                    entry.col,
+                                    'write window title="My App"',
+                                    'اكتب window title="تطبيقي"')
+                _key_col, value_col, raw_title = positions["title"]
+                if raw_title[:1] not in ("\"", "'") \
+                        or not isinstance(props["title"], str):
+                    raise _ui_error(
+                        'window title must be a quoted string: '
+                        'window title="..."', line, value_col,
+                        'put the title in quotes, e.g. window title="My App"',
+                        "حط العنوان بين علامات تنصيص")
+                if duplicate_window:
+                    spec["extra_titles"].append(
+                        (props["title"], line, value_col))
+                else:
+                    spec["title"] = props["title"]
+                    spec["title_line"] = line
+                    spec["title_col"] = value_col
+                i += 1
+            elif keyword == "state":
+                head = re.match(r"^state\s+", text)
+                raw_var, var_end = _scan_ui_name(
+                    text, head.end()) if head else ("", 0)
+                m = re.match(r"\s*=\s*(.+)$", text[var_end:]) if raw_var \
+                    else None
+                if not m:
+                    raise _ui_error("state syntax is:  state count = 0",
+                                    line, entry.col,
+                                    "write state count = 0",
+                                    "اكتب state count = 0")
+                # The raw line, not entry.text: trailing spaces on the
+                # first line of a triple-quoted value are string content.
+                raw_line = entry.raw[entry.indent:]
+                if raw_line.endswith("\r"):
+                    raw_line = raw_line[:-1]
+                raw_value = raw_line[var_end + m.start(1):]
+                var_col = entry.col + head.end()
+                var = _ui_name(raw_var, line, var_col)
+                value_col = entry.col + var_end + m.start(1)
+                if _is_reserved(var):
+                    raise _ui_error(f'"{var}" is a reserved name', line,
+                                    var_col)
+                duplicate_state = var in spec["states"]
+                if duplicate_state:
+                    duplicate_error = _ui_error(
+                        f'duplicate state "{var}"', line, var_col)
+                    if not collect_errors:
+                        raise duplicate_error
+                    # Still parse/validate the duplicate's
+                    # value below; the first state wins.
+                    spec["errors"].append(duplicate_error)
+                # A triple-quoted state value may span lines (the grammar
+                # says state = literal, and triple-quoted strings are
+                # string literals): consume exactly the continuation
+                # lines that start inside the string / unclosed brackets,
+                # raw and byte-for-byte (blank lines and leading spaces
+                # are content), and resume at the first line after the
+                # closing line, so following ui items keep their real
+                # line/column and are never swallowed. An unclosed string
+                # consumes to the end of the block and the literal parser
+                # then reports it at the value's own line/column.
+                parts = [raw_value]
+                j = i + 1
+                while j < len(entries) and entries[j].continuation:
+                    raw_cont = entries[j].raw
+                    if raw_cont.endswith("\r"):
+                        raw_cont = raw_cont[:-1]
+                    parts.append(raw_cont)
+                    j += 1
+                try:
+                    value = _safe_literal("\n".join(parts), line, value_col)
+                except OnyxError as e:
+                    raise _ui_error(
+                        "a state initial value must be a literal (int, "
+                        "float, bool or string) in v0.1",
+                        e.line or line, e.col or value_col,
+                        e.fix_en, e.fix_ar)
+                if not isinstance(value, (int, float, bool, str)):
+                    raise _ui_error(
+                        "a state initial value must be int, float, bool or "
+                        "string in v0.1", line, value_col)
+                surrogate_pos = None
+                if isinstance(value, str) and any(
+                        0xD800 <= ord(c) <= 0xDFFF for c in value):
+                    # Point the later surrogate rejection at the escape
+                    # itself, which may sit on a continuation line of a
+                    # triple-quoted value, not at the state line.
+                    joined = "\n".join(parts)
+                    pos = _surrogate_escape_pos(joined)
+                    if pos is not None:
+                        rel_line, rel_col = pos
+                        surrogate_pos = (
+                            line + rel_line - 1,
+                            rel_col + (value_col - 1 if rel_line == 1 else 0))
+                if duplicate_state:
+                    spec["extra_states"].append(
+                        (var, value, line, value_col, surrogate_pos))
+                else:
+                    spec["states"][var] = value
+                    spec.setdefault("state_lines", {})[var] = line
+                    spec.setdefault("state_cols", {})[var] = value_col
+                    if surrogate_pos is not None:
+                        spec.setdefault(
+                            "state_surrogate_pos", {})[var] = surrogate_pos
+                i = j
+            elif keyword == "action":
+                head = re.match(r"^action\s+", text)
+                raw_action, action_end = _scan_ui_name(
+                    text, head.end()) if head else ("", 0)
+                if not raw_action or not re.match(
+                        r"\s*:\s*$", text[action_end:]):
+                    raise _ui_error("action syntax is:  action increment:",
+                                    line, entry.col,
+                                    "write action increment: with a plain "
+                                    "name and a colon",
+                                    "اكتب action increment: باسم ونقطتين")
+                name_col = entry.col + head.end()
+                action_name = _ui_name(raw_action, line, name_col)
+                if _is_reserved(action_name):
+                    raise _ui_error(f'"{action_name}" is a reserved name',
+                                    line, name_col)
+                duplicate_action = action_name in spec["actions"]
+                if duplicate_action:
+                    duplicate_error = _ui_error(
+                        f'duplicate action "{action_name}"',
+                        line, name_col)
+                    if not collect_errors:
+                        raise duplicate_error
+                    # The duplicate body is still collected
+                    # and checked as its own ui unit; the
+                    # first action keeps the name.
+                    spec["errors"].append(duplicate_error)
+                body, i = _collect_ui_body(entries, i, base_indent)
+                if not any(e.meaningful for e in body):
+                    raise _ui_error(f'action "{action_name}" has no body',
+                                    line, entry.col,
+                                    "indent at least one statement under "
+                                    "the action",
+                                    "حط جملة واحدة على الأقل تحت الأكشن")
+                parsed_action = _parse_action_body(
+                    body, line, entry.col)
+                if duplicate_action:
+                    spec["extra_actions"].append(
+                        (action_name, parsed_action))
+                else:
+                    spec["actions"][action_name] = parsed_action
+            elif keyword in ("column", "row", "text", "button"):
+                element, i = _parse_ui_element(entries, i, base_indent)
+                spec["elements"].append(element)
+            else:
                 raise _ui_error(
-                    "duplicate window line: only one window per ui "
-                    "block", line, entry.col,
-                    "remove one window line and keep a single "
-                    'window title="..."',
-                    "شيل سطر window واحد وسيب عنوان واحد")
-            seen_window = True
-            props, positions = _parse_props(
-                text[len("window"):], "window", line,
-                base_col=entry.col + len("window"))
-            if "title" not in props:
-                raise _ui_error('window needs title="..."', line,
-                                entry.col,
-                                'write window title="My App"',
-                                'اكتب window title="تطبيقي"')
-            _key_col, value_col, raw_title = positions["title"]
-            if raw_title[:1] not in ("\"", "'") \
-                    or not isinstance(props["title"], str):
-                raise _ui_error(
-                    'window title must be a quoted string: '
-                    'window title="..."', line, value_col,
-                    'put the title in quotes, e.g. window title="My App"',
-                    "حط العنوان بين علامات تنصيص")
-            spec["title"] = props["title"]
-            spec["title_line"] = line
-            spec["title_col"] = value_col
-            i += 1
-        elif keyword == "state":
-            head = re.match(r"^state\s+", text)
-            raw_var, var_end = _scan_ui_name(
-                text, head.end()) if head else ("", 0)
-            m = re.match(r"\s*=\s*(.+)$", text[var_end:]) if raw_var \
-                else None
-            if not m:
-                raise _ui_error("state syntax is:  state count = 0",
-                                line, entry.col,
-                                "write state count = 0",
-                                "اكتب state count = 0")
-            # The raw line, not entry.text: trailing spaces on the
-            # first line of a triple-quoted value are string content.
-            raw_line = entry.raw[entry.indent:]
-            if raw_line.endswith("\r"):
-                raw_line = raw_line[:-1]
-            raw_value = raw_line[var_end + m.start(1):]
-            var_col = entry.col + head.end()
-            var = _ui_name(raw_var, line, var_col)
-            value_col = entry.col + var_end + m.start(1)
-            if _is_reserved(var):
-                raise _ui_error(f'"{var}" is a reserved name', line,
-                                var_col)
-            if var in spec["states"]:
-                raise _ui_error(f'duplicate state "{var}"', line, var_col)
-            # A triple-quoted state value may span lines (the grammar
-            # says state = literal, and triple-quoted strings are
-            # string literals): consume exactly the continuation
-            # lines that start inside the string / unclosed brackets,
-            # raw and byte-for-byte (blank lines and leading spaces
-            # are content), and resume at the first line after the
-            # closing line, so following ui items keep their real
-            # line/column and are never swallowed. An unclosed string
-            # consumes to the end of the block and the literal parser
-            # then reports it at the value's own line/column.
-            parts = [raw_value]
-            j = i + 1
-            while j < len(entries) and entries[j].continuation:
-                raw_cont = entries[j].raw
-                if raw_cont.endswith("\r"):
-                    raw_cont = raw_cont[:-1]
-                parts.append(raw_cont)
-                j += 1
-            try:
-                value = _safe_literal("\n".join(parts), line, value_col)
-            except OnyxError as e:
-                raise _ui_error(
-                    "a state initial value must be a literal (int, "
-                    "float, bool or string) in v0.1",
-                    e.line or line, e.col or value_col,
-                    e.fix_en, e.fix_ar)
-            if not isinstance(value, (int, float, bool, str)):
-                raise _ui_error(
-                    "a state initial value must be int, float, bool or "
-                    "string in v0.1", line, value_col)
-            spec["states"][var] = value
-            spec.setdefault("state_lines", {})[var] = line
-            spec.setdefault("state_cols", {})[var] = value_col
-            if isinstance(value, str) and any(
-                    0xD800 <= ord(c) <= 0xDFFF for c in value):
-                # Point the later surrogate rejection at the escape
-                # itself, which may sit on a continuation line of a
-                # triple-quoted value, not at the state line.
-                joined = "\n".join(parts)
-                pos = _surrogate_escape_pos(joined)
-                if pos is not None:
-                    rel_line, rel_col = pos
-                    spec.setdefault("state_surrogate_pos", {})[var] = (
-                        line + rel_line - 1,
-                        rel_col + (value_col - 1 if rel_line == 1 else 0))
-            i = j
-        elif keyword == "action":
-            head = re.match(r"^action\s+", text)
-            raw_action, action_end = _scan_ui_name(
-                text, head.end()) if head else ("", 0)
-            if not raw_action or not re.match(
-                    r"\s*:\s*$", text[action_end:]):
-                raise _ui_error("action syntax is:  action increment:",
-                                line, entry.col,
-                                "write action increment: with a plain "
-                                "name and a colon",
-                                "اكتب action increment: باسم ونقطتين")
-            name_col = entry.col + head.end()
-            action_name = _ui_name(raw_action, line, name_col)
-            if _is_reserved(action_name):
-                raise _ui_error(f'"{action_name}" is a reserved name',
-                                line, name_col)
-            if action_name in spec["actions"]:
-                raise _ui_error(f'duplicate action "{action_name}"',
-                                line, name_col)
-            body, i = _collect_ui_body(entries, i, base_indent)
-            if not any(e.meaningful for e in body):
-                raise _ui_error(f'action "{action_name}" has no body',
-                                line, entry.col,
-                                "indent at least one statement under "
-                                "the action",
-                                "حط جملة واحدة على الأقل تحت الأكشن")
-            spec["actions"][action_name] = _parse_action_body(
-                body, line, entry.col)
-        elif keyword in ("column", "row", "text", "button"):
-            element, i = _parse_ui_element(entries, i, base_indent)
-            spec["elements"].append(element)
-        else:
-            raise _ui_error(
-                f'unknown ui element "{keyword}"; v0.1 supports '
-                "window, state, column, row, text, button, action",
-                line, entry.col)
+                    f'unknown ui element "{keyword}"; v0.1 supports '
+                    "window, state, column, row, text, button, action",
+                    line, entry.col)
+        except OnyxError as e:
+            if not collect_errors:
+                raise
+            # One top-level ui item is one collection unit
+            # in check mode: a broken window/state line
+            # must not hide independent element/action
+            # errors behind it.  Recovery skips to the next
+            # top-level item (bodies/continuations belong
+            # to the failed item) and registers a placeholder
+            # state/action name where one was written, so
+            # uses of it do not cascade as undefined/unknown.
+            # Build keeps first-error exactly as before.
+            spec["errors"].append(e)
+            _ui_recovery_placeholder(spec, entry)
+            i = start_i + 1
+            while i < len(entries) and not (
+                    entries[i].meaningful
+                    and not entries[i].continuation
+                    and entries[i].indent == base_indent):
+                i += 1
     if not spec["elements"]:
-        raise _ui_error("the ui block has no elements to show",
-                        spec["line"], 1,
-                        "add a column with text/button elements",
-                        "ضيف column فيه عناصر text/button")
+        error = _ui_error("the ui block has no elements to show",
+                          spec["line"], 1,
+                          "add a column with text/button elements",
+                          "ضيف column فيه عناصر text/button")
+        if not collect_errors:
+            raise error
+        # With broken elements already reported, "no
+        # elements" is their cascade, not a second cause.
+        if not spec["errors"]:
+            spec["errors"].append(error)
     primaries = []
     _walk_ui_elements(
         spec["elements"],
         lambda el: primaries.append(el) if el["kind"] == "button"
         and el["props"].get("style", "primary") == "primary" else None)
     if len(primaries) > 1:
-        raise _ui_error(
+        error = _ui_error(
             "only one primary button per screen in v0.1 (one clear "
             "main action); mark the others style=secondary",
             primaries[1]["line"], primaries[1].get("col", 1),
             "add style=secondary to the other buttons",
             "ضيف style=secondary لباقي الزراير")
-    _walk_ui_elements(spec["elements"],
-                      lambda el: _validate_button(spec, el))
+        if not collect_errors:
+            raise error
+        spec["errors"].append(error)
+
+    def validate_button(el):
+        try:
+            _validate_button(spec, el)
+        except OnyxError as e:
+            if not collect_errors:
+                raise
+            spec["errors"].append(e)
+
+    _walk_ui_elements(spec["elements"], validate_button)
     return spec
 
 
@@ -8338,6 +10161,10 @@ class JsGen:
     def __init__(self, compiler):
         self.c = compiler
         self.ui = compiler.ui
+        # Reachable functions JS cannot generate (lists,
+        # reserved names): collected in check mode and skipped
+        # in gen_program, so element/action errors still show.
+        self._skip_functions = set()
         def _scan(obj, line=None, col=1):
             if isinstance(obj, str) and any(0xD800 <= ord(c) <= 0xDFFF for c in obj):
                 raise _ui_error(
@@ -8349,15 +10176,40 @@ class JsGen:
             if isinstance(obj, (list, tuple)):
                 for v in obj:
                     _scan(v, line, col)
-        _scan(compiler.ui.get("title"), compiler.ui.get("title_line"),
-              compiler.ui.get("title_col", 1))
+        def _collect_scan(scan):
+            # A broken window title / state value is one
+            # diagnostic in check mode, never a wall hiding
+            # independent element/action errors behind it.
+            try:
+                scan()
+            except OnyxError as e:
+                if not getattr(compiler, "collect_errors", False):
+                    raise
+                compiler._collect_error(e)
+
+        _collect_scan(lambda: _scan(
+            compiler.ui.get("title"),
+            compiler.ui.get("title_line"),
+            compiler.ui.get("title_col", 1)))
+        for _title, _tline, _tcol in compiler.ui.get(
+                "extra_titles", []):
+            _collect_scan(
+                lambda _v=_title, _l=_tline, _c=_tcol:
+                _scan(_v, _l, _c))
         for _name, _val in compiler.ui.get("states", {}).items():
             _sline, _scol = compiler.ui.get(
                 "state_surrogate_pos", {}).get(
                     _name,
                     (compiler.ui.get("state_lines", {}).get(_name),
                      compiler.ui.get("state_cols", {}).get(_name, 1)))
-            _scan(_val, _sline, _scol)
+            _collect_scan(
+                lambda _v=_val, _l=_sline, _c=_scol:
+                _scan(_v, _l, _c))
+        for _name, _val, _sline, _scol, _spos in compiler.ui.get(
+                "extra_states", []):
+            _l, _c = _spos or (_sline, _scol)
+            _collect_scan(
+                lambda _v=_val, _l=_l, _c=_c: _scan(_v, _l, _c))
         def _scan_elements(elements):
             for el in elements:
                 _scan(el.get("props", {}), el.get("line"),
@@ -8395,6 +10247,10 @@ class JsGen:
         for _act in compiler.ui.get("actions", {}).values():
             for _st in _act["stmts"]:
                 _depth_check(_st)
+        for _name, _act in compiler.ui.get("extra_actions", []):
+            for _st in _act["stmts"]:
+                _collect_scan(
+                    lambda _st=_st: _depth_check(_st))
         _scan_elements(compiler.ui.get("elements", []))
         for action in compiler.ui.get("actions", {}).values():
             for node in ir.walk(ir.Module(body=action["stmts"],
@@ -8404,6 +10260,20 @@ class JsGen:
                           action.get("line_offset", 0)
                           + getattr(node, "lineno", 1),
                           getattr(node, "col_offset", 0) + 1)
+        for _name, action in compiler.ui.get("extra_actions", []):
+            for node in ir.walk(ir.Module(body=action["stmts"])):
+                if isinstance(node, ir.Constant) and \
+                        isinstance(node.value, str):
+                    _collect_scan(
+                        lambda _v=node.value,
+                        _l=action.get("line_offset", 0)
+                        + getattr(node, "lineno", 1),
+                        _c=getattr(node, "col_offset", 0) + 1:
+                        _scan(_v, _l, _c))
+        # Poisoned names from an enclosing block (collect
+        # mode), mirroring Ctx: nested ui bodies inherit a
+        # copy, branch-local poison does not leak out.
+        self._collect_poisoned = set()
         self.states = set(self.ui["states"])
         self.state_types = {}
         for name, value in self.ui["states"].items():
@@ -8411,7 +10281,7 @@ class JsGen:
                 t = "bool"
             elif isinstance(value, int):
                 if abs(value) > 2**53 - 1:
-                    raise _ui_error(
+                    error = _ui_error(
                         "ui state int is beyond the exact JS integer "
                         "range",
                         self.ui.get("state_lines", {}).get(
@@ -8419,12 +10289,29 @@ class JsGen:
                         self.ui.get("state_cols", {}).get(name, 1),
                         "use a smaller int or a float state",
                         "استعمل رقم أصغر أو حالة float")
+                    if not getattr(compiler, "collect_errors",
+                                   False):
+                        raise error
+                    compiler._collect_error(error)
                 t = "int"
             elif isinstance(value, float):
                 t = "float"
             else:
                 t = "str"
             self.state_types[name] = t
+        for name, value, sline, scol, _spos in self.ui.get(
+                "extra_states", []):
+            if isinstance(value, int) and \
+                    not isinstance(value, bool) and \
+                    abs(value) > 2**53 - 1:
+                error = _ui_error(
+                    "ui state int is beyond the exact JS integer "
+                    "range", sline, scol,
+                    "use a smaller int or a float state",
+                    "استعمل رقم أصغر أو حالة float")
+                if not getattr(compiler, "collect_errors", False):
+                    raise error
+                compiler._collect_error(error)
         self.reachable = []
         self.loop_depth = 0
         seen = set()
@@ -8440,6 +10327,8 @@ class JsGen:
 
         for action in self.ui["actions"].values():
             visit_stmts(action["stmts"])
+        for _name, action in self.ui.get("extra_actions", []):
+            visit_stmts(action["stmts"])
         def visit_elements(elements):
             for el in elements:
                 if "expr" in el:
@@ -8447,35 +10336,41 @@ class JsGen:
                 visit_elements(el.get("children", []))
         visit_elements(self.ui["elements"])
         for name in self.reachable:
-            if (_is_reserved(name) or name in (
-                    "Math", "String", "Number", "BigInt", "Error", "Object",
-                    "parseInt", "parseFloat", "NaN", "Infinity", "undefined",
-                    "Array", "Boolean", "Symbol", "Promise", "JSON", "Reflect",
-                    "Proxy", "globalThis", "window", "alert", "console",
-                    "document", "state", "render", "name", "status",
-                    "customElements", "locationbar", "menubar", "personalbar",
-                    "scrollbars", "statusbar", "toolbar", "frameElement")):
-                _node = compiler.functions[name].node
-                raise _ui_error(f'"{name}" is a reserved name in ONYX',
-                                _node.lineno,
-                                getattr(_node, "col_offset", 0) + 1)
-            sig = compiler.functions[name]
-            for pname, ptype, is_mut in sig.params:
-                if is_mut or ptype.startswith("list_"):
+            try:
+                if (_is_reserved(name) or name in (
+                        "Math", "String", "Number", "BigInt", "Error", "Object",
+                        "parseInt", "parseFloat", "NaN", "Infinity", "undefined",
+                        "Array", "Boolean", "Symbol", "Promise", "JSON", "Reflect",
+                        "Proxy", "globalThis", "window", "alert", "console",
+                        "document", "state", "render", "name", "status",
+                        "customElements", "locationbar", "menubar", "personalbar",
+                        "scrollbars", "statusbar", "toolbar", "frameElement")):
+                    _node = compiler.functions[name].node
+                    raise _ui_error(f'"{name}" is a reserved name in ONYX',
+                                    _node.lineno,
+                                    getattr(_node, "col_offset", 0) + 1)
+                sig = compiler.functions[name]
+                for pname, ptype, is_mut in sig.params:
+                    if is_mut or ptype.startswith("list_"):
+                        raise _ui_error(
+                            f'function "{name}" uses lists, which ui code '
+                            "does not support in v0.1; keep list logic out "
+                            "of actions", sig.node.lineno,
+                            getattr(sig.node, "col_offset", 0) + 1,
+                            "keep list logic out of ui actions/functions",
+                            "خلي منطق القوائم بره أكشنات الواجهة")
+                if sig.ret and sig.ret.startswith("list_"):
                     raise _ui_error(
-                        f'function "{name}" uses lists, which ui code '
-                        "does not support in v0.1; keep list logic out "
-                        "of actions", sig.node.lineno,
+                        f'function "{name}" returns a list, which ui code '
+                        "does not support in v0.1", sig.node.lineno,
                         getattr(sig.node, "col_offset", 0) + 1,
                         "keep list logic out of ui actions/functions",
                         "خلي منطق القوائم بره أكشنات الواجهة")
-            if sig.ret and sig.ret.startswith("list_"):
-                raise _ui_error(
-                    f'function "{name}" returns a list, which ui code '
-                    "does not support in v0.1", sig.node.lineno,
-                    getattr(sig.node, "col_offset", 0) + 1,
-                    "keep list logic out of ui actions/functions",
-                    "خلي منطق القوائم بره أكشنات الواجهة")
+            except OnyxError as e:
+                if not getattr(compiler, "collect_errors", False):
+                    raise
+                compiler._collect_error(e)
+                self._skip_functions.add(name)
 
     def _err(self, node, offset, message):
         # Node line/column are already original-file positions for ui
@@ -8495,12 +10390,35 @@ class JsGen:
 
     def gen_program(self):
         parts = []
+        collect = getattr(self.c, "collect_errors", False)
         for name in self.reachable:
-            parts.append(self._gen_function(self.c.functions[name]))
-        for action_name, action in self.ui["actions"].items():
+            if collect:
+                if name in self._skip_functions or name in \
+                        self.c._collect_failed_functions:
+                    # Already reported once (JS-unsupported at
+                    # init, or the Rust pass collected its body
+                    # error): generating it again in JS would
+                    # duplicate the same cause at another column.
+                    continue
+                try:
+                    parts.append(
+                        self._gen_function(self.c.functions[name]))
+                except OnyxError as e:
+                    self.c._collect_error(e)
+            else:
+                parts.append(self._gen_function(self.c.functions[name]))
+        for action_name, action in (
+                list(self.ui["actions"].items())
+                + list(self.ui.get("extra_actions", []))):
             self.in_function = False
             self._hoist = []
-            lines = self._gen_stmts(action["stmts"], {}, [], action["line_offset"], "void")
+            try:
+                lines = self._gen_stmts(action["stmts"], {}, [], action["line_offset"], "void")
+            except OnyxError as e:
+                if not collect:
+                    raise
+                self.c._collect_error(e)
+                continue
             if self._hoist:
                 lines = ["let " + ", ".join(self._hoist) + ";"] + lines
             body = "\n".join("  " + ln for ln in lines)
@@ -8519,8 +10437,8 @@ class JsGen:
         for contract_index, (kind, stmt) in enumerate(contracts):
             cond, text = self.c._contract_parts(stmt)
             if self.c.overflow_checks and \
-                    self.c.contract_verifier.is_proven(sig.name,
-                                                       contract_index):
+                    self.c._contract_proven(sig.name,
+                                            contract_index):
                 # Proven at compile time under i64 semantics: no
                 # runtime check in JS either.  In
                 # --unchecked-overflow mode it stays, exactly like
@@ -8534,7 +10452,8 @@ class JsGen:
                 if t != "bool":
                     raise self._err(stmt, 0, "a requires condition must be bool")
                 msg = (f'contract violated: requires {text} '
-                       f'in function "{sig.name}" (line {stmt.lineno})')
+                       f'in function "{self.c._display_name(sig.name)}" '
+                       f'(line {stmt.lineno})')
                 lines.append(f"if (!({code})) {{ throw new Error({json.dumps(msg, ensure_ascii=False)}); }}")
             else:
                 ensures.append((cond, text, stmt))
@@ -8545,7 +10464,8 @@ class JsGen:
             if t != "bool":
                 raise self._err(stmt, 0, "an ensures condition must be bool")
             msg = (f'contract violated: ensures {text} '
-                   f'in function "{sig.name}" (line {stmt.lineno})')
+                   f'in function "{self.c._display_name(sig.name)}" '
+                   f'(line {stmt.lineno})')
             ensures_js.append((code, msg))
         self._hoist = []
         lines.extend(self._gen_stmts(body, locals_, ensures_js, 0, sig.ret))
@@ -8557,10 +10477,83 @@ class JsGen:
                 f"  __onyxEnter({json.dumps(sig.name)}, {sig.node.lineno});\n"
                 f"  try {{\n{inner}\n  }} finally {{ __onyxDepth -= 1; }}\n}}")
 
+    def _install_poison_placeholder(self, stmt, locals_):
+        """JS mirror of Ctx._install_poison_placeholder: a
+        failed ``y: int = "a"`` in an action keeps ``y`` as
+        a poisoned int local, so a wrong-type rebind inside
+        a block is reported as itself instead of swallowed
+        by cascade suppression, and a right-type rebind/use
+        stays clean.  Scalar types only (ui locals are
+        scalar); never replaces a local/state/function."""
+        if isinstance(stmt, ir.AnnAssign) and \
+                isinstance(stmt.target, ir.Name):
+            name = stmt.target.id
+            try:
+                intended = self.c._annotation(
+                    stmt.annotation, stmt)
+            except OnyxError:
+                return
+        elif isinstance(stmt, ir.Assign) and \
+                len(stmt.targets) == 1 and \
+                isinstance(stmt.targets[0], ir.Name):
+            name = stmt.targets[0].id
+            env = {key: entry[0]
+                   for key, entry in locals_.items()}
+            env.update(self.state_types)
+            intended = self.c.infer(stmt.value, env)
+        else:
+            return
+        if intended not in ("int", "float", "bool", "str"):
+            return
+        if name in locals_ or name in self.states or \
+                name in self.c.functions or _is_reserved(name):
+            return
+        locals_[name] = [intended, True, "poisoned"]
+        if name not in self._hoist:
+            self._hoist.append(name)
+
     def _gen_stmts(self, stmts, locals_, ensures, offset, ret_type):
+        """Generate JS statements; in collect mode each
+        statement is a unit (record, restore locals/hoist,
+        poison defined names, continue), mirroring Rust
+        gen_block so one action/function body reports its
+        independent errors without cascade.  Poison crosses
+        into nested if/while/for bodies (this block starts
+        from a copy of the enclosing set) and does not leak
+        back out of a branch."""
         lines = []
-        for stmt in stmts:
-            lines.extend(self._gen_stmt(stmt, locals_, ensures, offset, ret_type))
+        collect = getattr(self.c, "collect_errors", False)
+        outer_poisoned = self._collect_poisoned
+        poisoned = set(outer_poisoned)
+        self._collect_poisoned = poisoned
+        try:
+            for stmt in stmts:
+                if not collect:
+                    lines.extend(self._gen_stmt(
+                        stmt, locals_, ensures, offset, ret_type))
+                    continue
+                snap_locals = {k: list(v)
+                               for k, v in locals_.items()}
+                snap_hoist = list(getattr(self, "_hoist", []))
+                snap_loop = self.loop_depth
+                snap_in_function = self.in_function
+                try:
+                    lines.extend(self._gen_stmt(
+                        stmt, locals_, ensures, offset, ret_type))
+                except OnyxError as e:
+                    locals_.clear()
+                    locals_.update(snap_locals)
+                    self._hoist = snap_hoist
+                    self.loop_depth = snap_loop
+                    self.in_function = snap_in_function
+                    if not Ctx._is_poisoned_undefined(
+                            e, poisoned):
+                        self.c._collect_error(e)
+                    self._install_poison_placeholder(
+                        stmt, locals_)
+                    poisoned.update(Ctx._defined_names(stmt))
+        finally:
+            self._collect_poisoned = outer_poisoned
         return lines
 
     def _check_assign_type(self, stmt, offset, name, expected, got):
@@ -8650,12 +10643,18 @@ class JsGen:
             elif name in locals_:
                 expected = locals_[name][0]
             else:
-                raise self._err(stmt, offset, f'undefined variable "{name}" in ui code')
+                raise self._err(stmt, offset, f'undefined variable '
+                                              f'"{self.c._display_name(name)}" in ui code')
             fake = ir.BinOp(left=ir.Name(id=name, ctx=ir.Load()), op=stmt.op,
                              right=stmt.value)
             fake.lineno = stmt.lineno
+            fake.col_offset = getattr(stmt, "col_offset", 0)
+            fake.left.lineno = stmt.lineno
+            fake.left.col_offset = getattr(stmt, "col_offset", 0)
             code, t = self._gen_expr_t(fake, locals_, offset)
             self._check_assign_type(stmt, offset, name, expected, t)
+            if name in locals_:
+                locals_[name] = [expected, True]
             target = f"state.{name}" if name in self.states else name
             return [f"{target} = {code};"]
         if isinstance(stmt, ir.Return):
@@ -8674,9 +10673,25 @@ class JsGen:
             lines += ["  return result;", "}"]
             return lines
         if isinstance(stmt, (ir.If, ir.While)):
-            cond, t = self._gen_expr_t(stmt.test, locals_, offset)
-            if t != "bool":
-                raise self._err(stmt, offset, "a condition must be bool in ui code")
+            try:
+                cond, t = self._gen_expr_t(
+                    stmt.test, locals_, offset)
+                if t != "bool":
+                    raise self._err(
+                        stmt, offset,
+                        "a condition must be bool in ui code")
+            except OnyxError as e:
+                if not getattr(self.c, "collect_errors", False):
+                    raise
+                # Mirror Rust _gen_condition: a broken header
+                # is recorded (unless it only fails on a
+                # poisoned name -- that cascade is suppressed)
+                # and the body is still checked for
+                # independent errors.
+                if not Ctx._is_poisoned_undefined(
+                        e, self._collect_poisoned):
+                    self.c._collect_error(e)
+                cond = "true"
             kw = "if" if isinstance(stmt, ir.If) else "while"
             before = {n for n, v in locals_.items() if v[1]}
             before_keys = set(locals_)
@@ -8708,9 +10723,22 @@ class JsGen:
                 raise self._err(stmt, offset, "ui code supports for over range(...)")
             var = stmt.target.id
             self._check_js_name(stmt, offset, var)
-            if var in locals_ or var in self.states:
+            poisoned_local = locals_.get(var)
+            if var in self.states or (
+                    poisoned_local is not None and not (
+                        len(poisoned_local) > 2
+                        and poisoned_local[2] == "poisoned")):
                 raise self._err(stmt, offset, f'loop variable "{var}" would '
                                 f'shadow the existing variable; use a new name')
+            if poisoned_local is not None and \
+                    poisoned_local[0] != "int":
+                # Range binds int; against a poisoned declared
+                # type that is an independent type error,
+                # collected without hiding the body.
+                self.c._collect_error(self._err(
+                    stmt, offset,
+                    f'type mismatch for "{var}": expected '
+                    f'{disp_type(poisoned_local[0])}, got int'))
             args = []
             for a in stmt.iter.args:
                 code, t = self._gen_expr_t(a, locals_, offset)
@@ -8808,7 +10836,8 @@ class JsGen:
                                     f'used before it is assigned; assign it '
                                     f'on every path first')
                 return node.id, locals_[node.id][0]
-            raise self._err(node, offset, f'undefined name "{node.id}" in ui code '
+            raise self._err(node, offset, f'undefined name '
+                                          f'"{self.c._display_name(node.id)}" in ui code '
                                           f'(declare it with state, or assign it first)')
         if isinstance(node, ir.BinOp):
             lc, lt = self._gen_expr_t(node.left, locals_, offset)
@@ -8917,7 +10946,7 @@ class JsGen:
             if name in self.c.functions:
                 sig = self.c.functions[name]
                 if len(node.args) != len(sig.params):
-                    raise self._err(node, offset, f'"{name}" takes {len(sig.params)} argument(s)')
+                    raise self._err(node, offset, f'"{self.c._display_name(name)}" takes {len(sig.params)} argument(s)')
                 codes = []
                 for (pname, ptype, _m), arg in zip(sig.params, node.args):
                     code, t = self._gen_expr_t(arg, locals_, offset)
@@ -8969,7 +10998,21 @@ class JsGen:
                 if args[0][1] == "float":
                     return f"__onyxF{name.capitalize()}({args[0][0]}, {args[1][0]})", "float"
                 return f"Math.{name}({args[0][0]}, {args[1][0]})", args[0][1]
-            raise self._err(node, offset, f'unknown function "{name}" in ui code')
+            if name in locals_ or name in self.states:
+                # A known variable (a poisoned placeholder
+                # included), not an unknown name: say so,
+                # mirroring the Rust backend.  Cascade
+                # suppression keys on this form, so calling
+                # a poisoned known-type local reports as the
+                # independent misuse it is, while a truly
+                # undefined/uninferable name keeps the
+                # "unknown function" cascade form below.
+                raise self._err(
+                    node, offset,
+                    f'"{self.c._display_name(name)}" is a '
+                    f'variable, not a function')
+            raise self._err(node, offset, f'unknown function '
+                                          f'"{self.c._display_name(name)}" in ui code')
         raise self._err(node, offset,
                         f"unsupported in ui code in v0.1: {_friendly(node)}")
 
@@ -9001,7 +11044,7 @@ def generate_ui_html(compiler):
             style.append("align-items:" + {"start": "flex-start",
                                            "center": "center",
                                            "end": "flex-end"}[align])
-            inner = "\n".join(render_element(c) for c in el["children"])
+            inner = "\n".join(render_collect(c) for c in el["children"])
             return f'<div style="{";".join(style)}">\n{inner}\n</div>'
         if kind == "text":
             style = [f"font-size:{props.get('size', 16)}px",
@@ -9022,6 +11065,16 @@ def generate_ui_html(compiler):
             return (f'<p style="{";".join(style)}">'
                     f'{_html_escape(str(expr.value))}</p>')
         if kind == "button":
+            if not props.get("on_click"):
+                # Collected already by button validation in
+                # check mode (identical diagnostic, deduplicated
+                # by _collect_error); raising the ui error --
+                # never a KeyError crash -- keeps sibling
+                # element/action checking alive.
+                raise _ui_error(
+                    "every button needs on_click=<action> in v0.1 "
+                    "(no dead buttons)", el["line"],
+                    el.get("col", 1))
             counters["button"] += 1
             el_id = f"onyx-button-{counters['button']}"
             buttons.append((el_id, props["on_click"]))
@@ -9032,11 +11085,29 @@ def generate_ui_html(compiler):
         raise _ui_error(f'unknown ui element "{kind}"', el["line"],
                         el.get("col", 1))
 
+    def render_collect(el):
+        """One element is a collection unit in check mode: its
+        error is recorded and siblings, other elements, and
+        the actions (gen_program below) are still checked,
+        instead of the first element error hiding them all.
+        Build raises the first error as before."""
+        if not getattr(compiler, "collect_errors", False):
+            return render_element(el)
+        snap_bound = list(bound)
+        snap_buttons = list(buttons)
+        try:
+            return render_element(el)
+        except OnyxError as e:
+            bound[:] = snap_bound
+            buttons[:] = snap_buttons
+            compiler._collect_error(e)
+            return "<div></div>"
+
     if len(ui["elements"]) == 1 and ui["elements"][0]["kind"] in ("column", "row"):
-        body_html = render_element(ui["elements"][0])
+        body_html = render_collect(ui["elements"][0])
     else:
         body_html = ('<div style="display:flex;flex-direction:column;gap:12px">\n'
-                     + "\n".join(render_element(e) for e in ui["elements"]) + "\n</div>")
+                     + "\n".join(render_collect(e) for e in ui["elements"]) + "\n</div>")
 
     all_text = ui["title"]
     _walk_ui_elements(ui["elements"],
@@ -9145,7 +11216,8 @@ def find_rustc():
     found = shutil.which("rustc")
     if found:
         return found
-    raise OnyxError("rustc not found (looked in ~/.cargo/bin and PATH)")
+    raise OnyxError("rustc not found (looked in ~/.cargo/bin and PATH)",
+                    code="ONX-E7002")
 
 
 # Declared per-stream output caps for child processes whose output
@@ -9408,8 +11480,12 @@ def _install_built_binary(built, output_path):
                                        dir=dest_dir)
     except OSError as e:
         raise OnyxError(
-            f"could not write the binary to {output_path}: {e} "
-            f"/ تعذّرت كتابة الملف التنفيذي في {output_path}")
+            f"could not write the binary to "
+            f"{_path_slot(output_path)}: "
+            f"{e.strerror or 'I/O error'} "
+            f"/ تعذّرت كتابة الملف التنفيذي في "
+            f"{_path_slot(output_path)}",
+            scrub_paths=[output_path])
     staging_stat = os.fstat(fd)
     staging_identity = (staging_stat.st_dev, staging_stat.st_ino)
     try:
@@ -9421,10 +11497,12 @@ def _install_built_binary(built, output_path):
         if os.path.lexists(output_path) \
                 and not _is_regular_file(output_path):
             raise OnyxError(
-                f"output path {output_path} is not a regular "
-                f"file; refusing to write the binary there / "
-                f"مسار المخرجات {output_path} ليس ملفًا "
-                f"عاديًا؛ لن نكتب الملف التنفيذي هناك")
+                f"output path {_path_slot(output_path)} is not "
+                f"a regular file; refusing to write the binary "
+                f"there / مسار المخرجات "
+                f"{_path_slot(output_path)} ليس ملفًا "
+                f"عاديًا؛ لن نكتب الملف التنفيذي هناك",
+                scrub_paths=[output_path])
         os.replace(staging, output_path)
     except OnyxError:
         _unlink_if_identity(staging, staging_identity)
@@ -9432,18 +11510,23 @@ def _install_built_binary(built, output_path):
     except OSError as e:
         _unlink_if_identity(staging, staging_identity)
         raise OnyxError(
-            f"could not write the binary to {output_path}: {e} "
-            f"/ تعذّرت كتابة الملف التنفيذي في {output_path}")
+            f"could not write the binary to "
+            f"{_path_slot(output_path)}: "
+            f"{e.strerror or 'I/O error'} "
+            f"/ تعذّرت كتابة الملف التنفيذي في "
+            f"{_path_slot(output_path)}",
+            scrub_paths=[output_path])
 
 
 def rustc_build(rust_source, output_path, overflow_checks=True):
     if os.path.lexists(output_path) \
             and not _is_regular_file(output_path):
         raise OnyxError(
-            f"output path {output_path} is not a regular file; "
-            f"refusing to write the binary there / مسار "
-            f"المخرجات {output_path} ليس ملفًا عاديًا؛ لن "
-            f"نكتب الملف التنفيذي هناك")
+            f"output path {_path_slot(output_path)} is not a "
+            f"regular file; refusing to write the binary there "
+            f"/ مسار المخرجات {_path_slot(output_path)} ليس "
+            f"ملفًا عاديًا؛ لن نكتب الملف التنفيذي هناك",
+            scrub_paths=[output_path])
     rustc = find_rustc()
     with tempfile.TemporaryDirectory(prefix="onyx-build-") as tmp:
         src = os.path.join(tmp, "main.rs")
@@ -9553,6 +11636,10 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     if not compiler.test_names:
         print("warning: no embedded tests in this file "
               '(add  test "name":  blocks; see SPEC.md)', file=sys.stderr)
+        _record_diagnostic(diagnostics.make_diagnostic(
+            "no embedded tests in this file", code="ONX-W8001",
+            file=source_path,
+            data={"file": source_path} if source_path else None))
         return True
     declared = len(compiler.test_names)
     token = secrets.token_hex(16)
@@ -9590,11 +11677,15 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
                 output_limit=TEST_RUNNER_OUTPUT_LIMIT_BYTES,
                 marker_prefix=marker_prefix)
     if stale:
-        print("error: embedded tests FAILED — the source changed "
-              "after it was compiled ("
-              + ", ".join(stale)
-              + "); build aborted, no binary produced. Build "
-              "again from the source now on disk", file=sys.stderr)
+        _report_error(
+            "error: embedded tests FAILED — the source changed "
+            "after it was compiled ("
+            + ", ".join(_path_slot(p) for p in stale)
+            + "); build aborted, no binary produced. Build "
+            "again from the source now on disk",
+            code="ONX-E7201", file=source_path,
+            data={"file": source_path} if source_path else None,
+            scrub_paths=list(stale))
         return False
     # Restore before reporting anything: a test that rewrote
     # the source or a module by absolute path must not leave
@@ -9639,8 +11730,11 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
             stderr = stderr[:65536] + \
                 "\n[test stderr truncated at the declared cap]\n"
     if not quiet or not passed:
-        sys.stdout.write("".join(visible))
-        sys.stdout.flush()
+        # In --format json mode stdout carries only the envelope;
+        # human/test output goes to stderr.
+        _out = sys.stderr if _diag_sink is not None else sys.stdout
+        _out.write("".join(visible))
+        _out.flush()
     sys.stderr.write(stderr)
     if not passed:
         done = len([i for i in completed if 0 <= i < declared])
@@ -9667,8 +11761,8 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
         detail = (f"only {done} of {declared} declared test(s) "
                   f"completed")
         if missing:
-            detail += (f'; first test that did not complete: '
-                       f'"{missing[0]}"')
+            detail += ('; first test that did not complete: '
+                       + diagnostics.quote_literal(missing[0]))
         if changed:
             # Source integrity: the artifact is written after
             # the tests from the already-generated code, so a
@@ -9680,7 +11774,8 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
             # snapshot was restored above; fail explicitly.
             detail += ("; the source changed while the tests "
                        "were running ("
-                       + ", ".join(changed) + ")")
+                       + ", ".join(_path_slot(p)
+                                   for p in changed) + ")")
             # "Restored" is claimed only for entries the
             # restore re-verified against the snapshot
             # (bytes + link states + identity); anything
@@ -9691,12 +11786,15 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
                            "content")
             elif restore_failed and not restored:
                 detail += (" and could not be restored ("
-                           + ", ".join(restore_failed) + ")")
+                           + ", ".join(_path_slot(p) for p
+                                       in restore_failed) + ")")
             else:
                 detail += ("; restored to pre-test content: "
-                           + ", ".join(restored)
+                           + ", ".join(_path_slot(p)
+                                       for p in restored)
                            + "; could not be fully restored: "
-                           + ", ".join(restore_failed))
+                           + ", ".join(_path_slot(p) for p
+                                       in restore_failed))
             detail += ("; tests must not rewrite their own "
                        "source")
             if completed == list(range(declared)) \
@@ -9704,12 +11802,18 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
                     and not result.overflow:
                 reason = "every test completed, but the source " \
                          "was rewritten during the run"
-        print(f"error: embedded tests FAILED — {reason}; {detail}. "
-              f"Build aborted, no binary produced; every declared "
-              f"test must run and pass", file=sys.stderr)
+        _report_error(
+            f"error: embedded tests FAILED — {reason}; {detail}. "
+            f"Build aborted, no binary produced; every declared "
+            f"test must run and pass",
+            code="ONX-E7201", file=source_path,
+            data={"file": source_path} if source_path else None,
+            scrub_paths=(list(changed) + list(restored)
+                         + list(restore_failed)))
         return False
     if not quiet:
-        print(f"all {declared} embedded test(s) passed")
+        print(f"all {declared} embedded test(s) passed",
+              file=sys.stderr if _diag_sink is not None else sys.stdout)
     return True
 
 
@@ -10165,32 +12269,40 @@ def _output_write_error(output, source_path, compiler,
     non-regular output (FIFO, device, directory) is refused
     rather than replaced or blocked on; a symlink output is
     replaced as a link (its target is never written through,
-    and a link to the source/module is the clash above)."""
+    and a link to the source/module is the clash above).
+    Returns (text, scrub_paths): every path slot in the text
+    is quoted (_path_slot) and marked, so a path containing
+    " / " plus Arabic cannot truncate the bilingual message
+    and the envelope still shows the display form."""
     clash = _output_clash(output, source_path, compiler,
                           identities)
     if clash is not None:
         kind, clash_path = clash
         what = "the source file" if kind == "source" \
             else "an imported module"
-        return (f"error: output path {output} is {what} itself "
-                f"({clash_path}); building would overwrite it — "
-                f"choose a different -o path / مسار المخرجات هو "
+        return (f"error: output path {_path_slot(output)} is "
+                f"{what} itself ({_path_slot(clash_path)}); "
+                f"building would overwrite it — choose a "
+                f"different -o path / مسار المخرجات هو "
                 f"{'ملف المصدر' if kind == 'source' else 'وحدة مستوردة'} "
-                f"نفسه والبناء هيمحوه؛ اختر مسار -o تاني")
+                f"نفسه والبناء هيمحوه؛ اختر مسار -o تاني",
+                [output, clash_path])
     out_dir = os.path.dirname(os.path.abspath(output))
     if not os.path.isdir(out_dir):
         return (f"error: output directory does not exist "
                 f"or is not a directory: "
-                f"{out_dir}; choose a different -o path / "
-                f"مجلد المخرجات غير موجود: {out_dir}؛ اختر "
-                f"مسار -o تاني")
+                f"{_path_slot(out_dir)}; choose a different "
+                f"-o path / مجلد المخرجات غير موجود: "
+                f"{_path_slot(out_dir)}؛ اختر مسار -o تاني",
+                [out_dir])
     if os.path.lexists(output) and not os.path.islink(output) \
             and not _is_regular_file(output):
-        return (f"error: output path {output} is not a regular "
-                f"file; refusing to replace it — choose a "
-                f"different -o path / مسار المخرجات {output} "
-                f"ليس ملفًا عاديًا؛ لن نستبدله، اختر مسار "
-                f"-o تاني")
+        return (f"error: output path {_path_slot(output)} is "
+                f"not a regular file; refusing to replace it — "
+                f"choose a different -o path / مسار المخرجات "
+                f"{_path_slot(output)} ليس ملفًا عاديًا؛ لن "
+                f"نستبدله، اختر مسار -o تاني",
+                [output])
     return None
 
 
@@ -10227,27 +12339,75 @@ def read_source(path):
     waiting for a pipe writer (module files go through here
     too, and _resolve_module rejects a non-regular candidate
     before it can fall through to another module)."""
+    def unreadable(error):
+        # One cause per file: a directory check that reaches
+        # this file through an import and as an entry (or a
+        # walk error for the same broken link) reports it
+        # once, whatever path spelling each route used.
+        error._check_unreadable_cause = os.path.realpath(path)
+        return error
+
+    def cannot_read(detail):
+        return unreadable(OnyxError(
+            f"cannot read the source file "
+            f"{_path_slot(path)}: {detail} / مش قادر يقرأ "
+            f"ملف المصدر {_path_slot(path)}",
+            fix_en="fix the file or containing-directory "
+                   "permissions so onx can read it",
+            fix_ar="صلّح صلاحيات الملف أو المجلد اللي فيه "
+                   "عشان onx يقدر يقراه",
+            code="ONX-E7001", file=path,
+            data={"file": path}, scrub_paths=[path]))
+
+    try:
+        os.lstat(path)
+    except PermissionError as e:
+        # A parent directory without execute permission
+        # (e.g. mode 444: listable, not traversable) makes
+        # lexists/stat answer "not there"; the real cause is
+        # permission, never "file not found".
+        raise cannot_read(e.strerror or e)
+    except OSError:
+        pass
     if os.path.lexists(path) and not _is_regular_file(path):
-        raise OnyxError(
-            f"the source file {path} is not a regular file "
-            f"(a FIFO, directory, device, or broken link "
-            f"cannot be compiled)",
+        raise unreadable(OnyxError(
+            f"the source file {_path_slot(path)} is not a "
+            f"regular file (a FIFO, directory, device, or "
+            f"broken link cannot be compiled)",
             fix_en="point onx at a regular .onx file",
-            fix_ar="وجّه onx لملف .onx عادي")
+            fix_ar="وجّه onx لملف .onx عادي", code="ONX-E7001",
+            file=path, data={"file": path}, scrub_paths=[path]))
     data = _read_regular_bytes(path)
     if data is None:
         # Missing (the common case) keeps the FileNotFound
-        # the caller already reports; anything else changed
-        # under us into a non-regular file.
+        # the caller already reports.  A regular file that
+        # exists but cannot be opened is an explicit read
+        # error naming the real cause (permission denied),
+        # never the false "not a regular file"; anything
+        # else changed under us into a non-regular file.
         if not os.path.lexists(path):
             raise FileNotFoundError(2, "No such file or "
                                     "directory", path)
-        raise OnyxError(
-            f"the source file {path} is not a regular file "
-            f"(a FIFO, directory, device, or broken link "
-            f"cannot be compiled)",
-            fix_en="point onx at a regular .onx file",
-            fix_ar="وجّه onx لملف .onx عادي")
+        if _is_regular_file(path):
+            try:
+                fd = os.open(path, os.O_RDONLY
+                             | getattr(os, "O_NONBLOCK", 0)
+                             | getattr(os, "O_BINARY", 0))
+            except OSError as e:
+                raise cannot_read(e.strerror or e)
+            os.close(fd)
+            # It opened: the first read raced a replacement.
+            # Retry once; success falls through to decoding.
+            data = _read_regular_bytes(path)
+        if data is None:
+            raise unreadable(OnyxError(
+                f"the source file {_path_slot(path)} is not a "
+                f"regular file (a FIFO, directory, device, or "
+                f"broken link cannot be compiled)",
+                fix_en="point onx at a regular .onx file",
+                fix_ar="وجّه onx لملف .onx عادي",
+                code="ONX-E7001", file=path,
+                data={"file": path}, scrub_paths=[path]))
     try:
         source = data.decode("utf-8")
     except UnicodeDecodeError as e:
@@ -10267,23 +12427,25 @@ def read_source(path):
             line, col=col,
             fix_en="save the file as UTF-8 in your editor "
                    "(choose UTF-8 encoding) and build again",
-            fix_ar="احفظ الملف بترميز UTF-8 من المحرر وابنِ تاني")
+            fix_ar="احفظ الملف بترميز UTF-8 من المحرر وابنِ تاني",
+            code="ONX-E0004", file=path)
     return source.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _print_contract_report(compiler, quiet=False, ui_product=False):
     if not quiet:
+        _out = sys.stderr if _diag_sink is not None else sys.stdout
         for line in compiler.contract_report:
-            print(line)
+            print(line, file=_out)
         if ui_product:
             # The product is the HTML file, not generated Rust:
             # a Rust copy report would describe an artifact this
             # build did not produce.
             print("copies: not applicable to the HTML product "
-                  "(no Rust copy report for a ui build)")
+                  "(no Rust copy report for a ui build)", file=_out)
         else:
             for line in compiler.copy_report():
-                print(line)
+                print(line, file=_out)
 
 
 def cmd_build(path, output, overflow_checks=True, quiet=False,
@@ -10309,10 +12471,11 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         # checks are kept while silently changing nothing (or,
         # worse, removing a proven contract check the report
         # said was kept), so reject it explicitly for ui files.
-        print("error: --unchecked-overflow is not valid for ui "
-              "files: the generated JavaScript always keeps its "
-              "overflow and contract checks; build without the "
-              "flag", file=sys.stderr)
+        _report_error(
+            "error: --unchecked-overflow is not valid for ui "
+            "files: the generated JavaScript always keeps its "
+            "overflow and contract checks; build without the flag",
+            code="ONX-E6005", file=path)
         return 1
     if output is None:
         output = os.path.splitext(os.path.basename(path))[0]
@@ -10320,6 +12483,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
             output += ".html"
         elif sys.platform == "win32":
             output += ".exe"
+    if _diag_sink is not None:
+        _diag_sink["output"] = output
     # The output must never be the source or an imported module
     # (local, transitive, or stdlib -- symlink, hardlink, and
     # Windows case variants included): building used to succeed
@@ -10337,7 +12502,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
     write_error = _output_write_error(output, path, compiler,
                                       identities)
     if write_error is not None:
-        print(write_error, file=sys.stderr)
+        _report_error(write_error[0], code="ONX-E7001",
+                      scrub_paths=write_error[1])
         return 1
     if compiler.ui is not None:
         # Generate the UI before the report (and before writing):
@@ -10353,7 +12519,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         write_error = _output_write_error(output, path, compiler,
                                           identities)
         if write_error is not None:
-            print(write_error, file=sys.stderr)
+            _report_error(write_error[0], code="ONX-E7001",
+                      scrub_paths=write_error[1])
             return 1
         out_dir = os.path.dirname(os.path.abspath(output))
         fd, tmp_out = tempfile.mkstemp(prefix=".onx-ui-", dir=out_dir)
@@ -10366,7 +12533,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
                 output, path, compiler, identities)
             if write_error is not None:
                 _unlink_if_identity(tmp_out, tmp_identity)
-                print(write_error, file=sys.stderr)
+                _report_error(write_error[0], code="ONX-E7001",
+                      scrub_paths=write_error[1])
                 return 1
             os.replace(tmp_out, output)
         except BaseException:
@@ -10388,7 +12556,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
     write_error = _output_write_error(output, path, compiler,
                                       identities)
     if write_error is not None:
-        print(write_error, file=sys.stderr)
+        _report_error(write_error[0], code="ONX-E7001",
+                      scrub_paths=write_error[1])
         return 1
     out_dir = os.path.dirname(os.path.abspath(output))
     fd, tmp_out = tempfile.mkstemp(prefix=".onx-out-", dir=out_dir)
@@ -10421,7 +12590,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
             output, path, compiler, identities)
         if write_error is not None:
             remove_tmp()
-            print(write_error, file=sys.stderr)
+            _report_error(write_error[0], code="ONX-E7001",
+                      scrub_paths=write_error[1])
             return 1
         os.replace(tmp_out, output)
     except BaseException:
@@ -10443,8 +12613,10 @@ def cmd_run(path, overflow_checks=True, quiet=False, program_args=()):
     compiler = Compiler(source, overflow_checks=overflow_checks,
                         base_dir=os.path.dirname(os.path.abspath(path)))
     if compiler.ui is not None:
-        print("error: this file has a ui block; build it and open the "
-              "generated HTML file:  onx build " + path, file=sys.stderr)
+        _report_error(
+            "error: this file has a ui block; build it and open the "
+            "generated HTML file:  onx build " + path,
+            code="ONX-E6005", file=path)
         return 1
     with tempfile.TemporaryDirectory(prefix="onyx-run-") as tmp:
         exe = os.path.join(tmp, "program.exe" if sys.platform == "win32" else "program")
@@ -10454,6 +12626,11 @@ def cmd_run(path, overflow_checks=True, quiet=False, program_args=()):
             return rc
         sys.stdout.flush()
         proc = subprocess.run([exe] + list(program_args))
+        if proc.returncode != 0:
+            _record_diagnostic(diagnostics.make_diagnostic(
+                f"program exited with code {proc.returncode}",
+                code="ONX-E7301", file=path,
+                data={"exit_code": proc.returncode}))
         return proc.returncode
 
 
@@ -10463,7 +12640,9 @@ def cmd_test(path):
         source, include_tests=False,
         base_dir=os.path.dirname(os.path.abspath(path)))
     if not compiler.test_names:
-        print("error: no embedded tests in this file", file=sys.stderr)
+        _report_error("error: no embedded tests in this file",
+                      code="ONX-E7201", file=path,
+                      data={"file": path})
         return 1
     if not run_embedded_tests(compiler, source,
                               source_path=path):
@@ -10477,7 +12656,8 @@ def cmd_emit_ui(path):
         source, include_tests=False,
         base_dir=os.path.dirname(os.path.abspath(path)))
     if compiler.ui is None:
-        print("error: no ui block in this file", file=sys.stderr)
+        _report_error("error: no ui block in this file",
+                      code="ONX-E6002", file=path)
         return 1
     if compiler.test_names and not run_embedded_tests(
             compiler, source, source_path=path):
@@ -10495,6 +12675,927 @@ def cmd_emit_rust(path, include_tests=False, overflow_checks=True):
     sys.stdout.write(rust)
     return 0
 
+
+# Milestone 5.2 formatter preparation (local only until 5.0 and
+# 5.1 close VERIFIED_SUCCESS; see PLAN.md).  Conservative source
+# rewriting in formatter.py: whitespace only, comments preserved,
+# a syntactically broken file refused with its 5.0 diagnostic and
+# nothing written.  Before any mode returns formatted text, an
+# IR guard proves the formatted file parses (ui block included)
+# to the same IR and ui spec as the original, positions aside:
+# a formatter bug that moved a statement out of an inline suite
+# or broke the syntax is an internal error here, never a write.
+_FMT_POSITION_KEYS = {
+    "line", "col", "lineno", "col_offset", "line_offset",
+    "expr_col", "prop_positions", "state_lines", "state_cols",
+    "title_line", "title_col",
+}
+
+
+def _fmt_normalized_contract(text):
+    """Contract condition text with whitespace normalized:
+    its lexer tokens joined by one space.  The parser stores
+    the raw source slice as the contract's message text, so
+    comparing it verbatim made any spacing normalization
+    inside a contract (``requires x>0`` -> ``requires x > 0``,
+    a wrapped or joined long contract) look like a meaning
+    change and refuse a valid unformatted file.  Token raws
+    (string contents, name spellings, numbers) stay exact;
+    only the whitespace between tokens is normalized, which
+    is precisely what the formatter is allowed to change.
+    The condition node itself is still compared structurally
+    beside this text."""
+    try:
+        tokens = ir.Lexer(text).tokenize()
+    except Exception:
+        return text
+    return " ".join(
+        text[tok.start:tok.end] for tok in tokens
+        if tok.kind not in ("NEWLINE", "INDENT", "DEDENT", "END"))
+
+
+def _fmt_ir_key(value):
+    """Position-free structural key for IR nodes / ui specs."""
+    if isinstance(value, ir.Node):
+        if type(value).__name__ == "Call" \
+                and isinstance(value.args, list) \
+                and len(value.args) == 2 \
+                and type(value.func).__name__ == "Name" \
+                and value.func.id in ("__onyx_requires__",
+                                      "__onyx_ensures__") \
+                and type(value.args[1]).__name__ == "Constant" \
+                and isinstance(value.args[1].value, str):
+            return ("Call", value.func.id,
+                    _fmt_ir_key(value.args[0]),
+                    ("contract_text", _fmt_normalized_contract(
+                        value.args[1].value)),
+                    _fmt_ir_key(value.keywords))
+        return (type(value).__name__, tuple(
+            (field, _fmt_ir_key(getattr(value, field)))
+            for field in value._fields))
+    if isinstance(value, (list, tuple)):
+        return tuple(_fmt_ir_key(item) for item in value)
+    if isinstance(value, dict):
+        return tuple(sorted(
+            ((key, _fmt_ir_key(item)) for key, item in value.items()
+             if key not in _FMT_POSITION_KEYS),
+            key=lambda pair: repr(pair[0])))
+    if isinstance(value, float):
+        return ("float", repr(value))
+    return (type(value).__name__, value)
+
+
+def _fmt_parse(source, path):
+    """(module, test names, ui spec) exactly as build sees it."""
+    blanked, ui = extract_ui(source)
+    module, test_names = ir.parse_module(blanked)
+    return module, [name for name, _line in test_names], ui
+
+
+def _fmt_diff(original, formatted, path):
+    """Unified diff with a deterministic header (the file's
+    basename, however the path was spelled) and explicit
+    markers where a line's ending itself is the difference:
+    CRLF/CR endings and a missing final newline never merge
+    into the next diff line or vanish."""
+    import difflib
+    import re as _re
+
+    def records(text):
+        return [(m.group(1), m.group(2)) for m in _re.finditer(
+            r"([^\r\n]*)(\r\n|\r|\n|$)", text) if m.group(0)]
+
+    before, after = records(original), records(formatted)
+    if before == after:
+        return ""
+    name = os.path.basename(path.rstrip("/\\")) or path
+    out = [f"--- {name}\n", f"+++ {name} (formatted)\n"]
+    matcher = difflib.SequenceMatcher(
+        a=before, b=after, autojunk=False)
+    for group in matcher.get_grouped_opcodes(3):
+        first, last = group[0], group[-1]
+        def span(start, stop):
+            count = stop - start
+            if count == 1:
+                return str(start + 1)
+            return f"{start + 1 if count else start},{count}"
+
+        out.append(
+            f"@@ -{span(first[1], last[2])} "
+            f"+{span(first[3], last[4])} @@\n")
+        for tag, i1, i2, j1, j2 in group:
+            rows = []
+            if tag in ("replace", "delete"):
+                rows += [("-", record) for record in before[i1:i2]]
+            if tag in ("replace", "insert"):
+                rows += [("+", record) for record in after[j1:j2]]
+            if tag == "equal":
+                rows = [(" ", record) for record in before[i1:i2]]
+            for sign, (content, ending) in rows:
+                out.append(f"{sign}{content}\n")
+                if ending == "":
+                    out.append("\\ No newline at end of file\n")
+                elif ending == "\r\n":
+                    out.append("\\ line ends with CRLF\n")
+                elif ending == "\r":
+                    out.append("\\ line ends with CR\n")
+    return "".join(out)
+
+
+def _fmt_first_difference(original, formatted):
+    """1-based first line whose content or ending differs."""
+    import re as _re
+
+    def records(text):
+        return [(m.group(1), m.group(2)) for m in _re.finditer(
+            r"([^\r\n]*)(\r\n|\r|\n|$)", text) if m.group(0)]
+
+    before, after = records(original), records(formatted)
+    for index, (a, b) in enumerate(zip(before, after)):
+        if a != b:
+            return index + 1
+    return min(len(before), len(after)) + 1
+
+
+def _fmt_write(path, formatted):
+    """Write formatted text, preserving what a plain atomic
+    replace would silently break: a hardlinked file is written
+    in place (same inode, every name sees the new text, xattrs
+    kept), a read-only file is refused instead of replaced
+    behind its owner's back, and xattrs are copied onto the
+    atomic replacement where the OS supports them.  Declared
+    residue of the atomic path: the inode changes and ACLs /
+    ownership / timestamps may not survive it."""
+    target = os.path.realpath(path)
+    info = os.stat(target)
+    if not stat.S_IMODE(info.st_mode) & 0o222:
+        raise OnyxError(
+            f"cannot format {_path_slot(path)}: the file is "
+            f"read-only; make it writable first",
+            code="ONX-E7001", file=path, data={"file": path},
+            scrub_paths=[path])
+    data = formatted.encode("utf-8")
+    if info.st_nlink > 1:
+        with open(target, "r+b") as f:
+            f.seek(0)
+            f.write(data)
+            f.truncate()
+            f.flush()
+            os.fsync(f.fileno())
+        return
+    directory = os.path.dirname(target) or "."
+    fd, tmp = tempfile.mkstemp(
+        dir=directory, prefix=".onx-fmt-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            # Durability, not just atomic visibility: the new
+            # bytes are on disk before the rename points the
+            # name at them, so a system crash cannot leave the
+            # formatted name over unwritten contents.
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, stat.S_IMODE(info.st_mode))
+        except OSError:
+            pass
+        if hasattr(os, "listxattr"):
+            try:
+                for name in os.listxattr(target):
+                    os.setxattr(tmp, name,
+                                os.getxattr(target, name))
+            except OSError:
+                # xattrs exist but cannot be carried over:
+                # write in place rather than drop them silently.
+                os.unlink(tmp)
+                with open(target, "r+b") as f:
+                    f.seek(0)
+                    f.write(data)
+                    f.truncate()
+                    f.flush()
+                    os.fsync(f.fileno())
+                return
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def cmd_fmt(path, mode="print"):
+    raw = _read_regular_bytes(path)
+    if raw is None:
+        # Missing / non-regular / unreadable: read_source raises
+        # the same coded error every other command reports.
+        read_source(path)
+        raise OnyxError(
+            f"cannot read the source file {_path_slot(path)}",
+            code="ONX-E7001", file=path, data={"file": path},
+            scrub_paths=[path])
+    try:
+        original = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        read_source(path)  # raises the coded UTF-8 error
+        raise
+    normalized = original.replace("\r\n", "\n").replace("\r", "\n")
+    # Syntax validation exactly as build sees the file: the ui
+    # block extracted and checked, the rest parsed.  A broken
+    # file is refused here, before anything is written; type
+    # errors do not block formatting (that is onx check's job).
+    try:
+        before = _fmt_parse(normalized, path)
+    except ir.FrontendSyntaxError as e:
+        raise OnyxError(e.message, e.line, col=e.col,
+                        fix_en=e.fix_en, fix_ar=e.fix_ar, file=path)
+    try:
+        formatted = formatter.format_source(original)
+        after = _fmt_parse(formatted, path)
+    except (ValueError, ir.FrontendSyntaxError, OnyxError,
+            RecursionError) as e:
+        # The formatter refused its own output, or the output no
+        # longer parses as the same program: an internal error
+        # with a code, never a traceback, and nothing written.
+        detail = getattr(e, "message", None) or str(e)
+        raise OnyxError(
+            f"internal compiler error: formatting would change "
+            f"the program ({detail}); this is a compiler bug, "
+            f"please report it with the source file",
+            code="ONX-E9001", file=path)
+    try:
+        same_ir = _fmt_ir_key(before) == _fmt_ir_key(after)
+    except RecursionError:
+        same_ir = False
+    if not same_ir:
+        raise OnyxError(
+            "internal compiler error: formatting would change "
+            "the program's meaning (IR differs); this is a "
+            "compiler bug, please report it with the source file",
+            code="ONX-E9001", file=path)
+    if mode == "print":
+        sys.stdout.write(formatted)
+        return 0
+    if mode == "write":
+        if formatted != original:
+            _fmt_write(path, formatted)
+        return 0
+    # check / diff: a unified diff naming the changed lines.
+    diff = _fmt_diff(original, formatted, path)
+    if diff:
+        sys.stdout.write(diff)
+    if mode == "check" and formatted != original:
+        first = _fmt_first_difference(original, formatted)
+        message = (
+            f"{_path_slot(path)} is not formatted "
+            f"(first difference at line {first}); "
+            f"run onx fmt --write "
+            f"{'-- ' if path.startswith('-') else ''}"
+            f"{_path_slot(path)}")
+        print(f"error: {message}", file=sys.stderr)
+        _record_diagnostic(diagnostics.make_diagnostic(
+            message, line=first, col=1, code="ONX-E7501",
+            file=path, data={"file": path, "line": first},
+            scrub_paths=[path]))
+        return 1
+    return 0
+
+def cmd_lsp():
+    """`onx lsp`: minimal language server on stdio (slice 5.3).
+
+    JSON-RPC 2.0 with Content-Length framing; diagnostics from
+    the check core, hover, definition -- nothing else is
+    advertised.  stdout is the protocol channel, so nothing
+    human is printed there; see lsp.py for the exact scope and
+    the still-owed real-editor evidence.
+    """
+    import lsp as _lsp
+    return _lsp.serve_stdio(sys.modules[__name__])
+
+
+# Milestone 5.1 check preparation (local only until 5.0 closes
+# VERIFIED_SUCCESS; see PLAN.md).  The declared prover budget
+# for check is deliberately far below the build budget (10s):
+# whatever it cannot decide degrades to declared unproven with
+# the budget reason, never to a guess and never silently.
+# A contract broken only beyond this budget therefore passes
+# check as unproven-with-warning while build fails it; that
+# limit is printed in --help and in every check summary with
+# unproven contracts.
+CHECK_CONTRACT_BUDGET_SECONDS = 0.2
+CHECK_DIAGNOSTIC_LIMIT = 50
+# Elementary import cycles enumerated per check entry before
+# the count is declared a lower bound (see
+# _elementary_cycles): far above the 50-diagnostic cap, so
+# ordinary projects get exact dropped counts, while a dense
+# cyclic graph cannot make check enumerate forever.
+CHECK_CYCLE_ENUMERATION_LIMIT = 200
+
+
+def _check_contract_entries(compiler, entry_path):
+    """[(key, status, warning_diagnostic_or_None)] for check.
+
+    Stdlib contracts are not counted (as in the 5.0 envelope):
+    the library is verified when built or checked directly,
+    and counting it here leaked library names into every user
+    project that imports it.
+    """
+    verifier_obj = getattr(compiler, "contract_verifier", None)
+    if verifier_obj is None:
+        return None
+    entries = []
+    for name in verifier_obj.functions:
+        display = getattr(
+            verifier_obj.functions[name].node,
+            "_onyx_display_name", name)
+        for index, (kind, stmt, _cond, text) in enumerate(
+                verifier_obj.contracts_of(name)):
+            stmt_file = getattr(stmt, "_onyx_file_path", None)
+            if _is_stdlib_path(stmt_file):
+                continue
+            status, reason = verifier_obj.statuses.get(
+                (name, index), ("unproven", "not analyzed"))
+            # Identity is the contract statement itself (file
+            # identity + position + kind + text), never the
+            # display name: the same contract reached as an
+            # entry (f) and through an import (helper.f), or
+            # through a hardlink, is one contract counted once.
+            key = (_file_identity(stmt_file or entry_path),
+                   kind, text, stmt.lineno,
+                   getattr(stmt, "col_offset", 0) + 1)
+            diag = None
+            if status == "unproven":
+                en = (f"contract is unproven ({reason}) — "
+                      f"runtime check kept: {display} {kind} "
+                      f"{text}")
+                diag = diagnostics.make_diagnostic(
+                    en, line=stmt.lineno,
+                    col=getattr(stmt, "col_offset", 0) + 1,
+                    code="ONX-W8002",
+                    file=stmt_file or entry_path,
+                    data={"function": display, "contract": text,
+                          "reason": reason},
+                    message_en=en,
+                    message_ar=diagnostics.REGISTRY["ONX-W8002"]
+                    ["message"]["ar"])
+            entries.append((key, status, diag))
+    return entries
+
+
+def _check_one_entry(path, fast):
+    """Check one entry file; return a result dict.
+
+    Never writes a file, never invokes rustc, never runs
+    embedded tests or program code.  The diagnostic sink is
+    muted while compiling so cmd_check owns the diagnostics
+    (one warning per unproven contract, aggregated counts);
+    build's sink recording is unchanged.
+    """
+    global _diag_sink
+    result = {"path": path, "errors": [], "contracts": None,
+              "reached": {_file_identity(path)},
+              "verifier_ran": False}
+    saved_sink, _diag_sink = _diag_sink, None
+    try:
+        try:
+            source = read_source(path)
+        except FileNotFoundError:
+            result["errors"].append(OnyxError(
+                f"file not found: {_path_slot(path)}",
+                code="ONX-E7001", file=path,
+                data={"file": path}, scrub_paths=[path]))
+            return result
+        compiler = Compiler(
+            source,
+            base_dir=os.path.dirname(os.path.abspath(path)),
+            contract_budget=None if fast
+            else CHECK_CONTRACT_BUDGET_SECONDS,
+            skip_contracts=fast, collect_errors=True,
+            check_mode=True)
+        result["reached"].update(
+            _file_identity(p) for p in
+            list(compiler._module_files)
+            + list(compiler._attempted_module_files))
+        result["verifier_ran"] = \
+            compiler.contract_verifier is not None
+        result["contracts"] = _check_contract_entries(
+            compiler, path)
+        try:
+            compiler.validate()
+        except OnyxError as e:
+            compiler._collect_error(e)
+        result["errors"] = list(compiler.collected_errors)
+        return result
+    except OnyxError as e:
+        # Structural rejection (syntax, import, duplicate
+        # definition, signature): the program does not
+        # assemble, so body errors behind it cannot be
+        # collected -- but diagnostics already collected
+        # before it (every elementary import cycle, ui
+        # items) ride on the escaping error and are reported
+        # with it, never hidden behind it.  Modules
+        # attempted before the failure still count as
+        # reached, so a directory check does not recheck the
+        # broken helper as an orphan and repeat its cause.
+        result["reached"].update(
+            _file_identity(p) for p in
+            getattr(e, "_onyx_attempted_files", ()))
+        errors = list(getattr(e, "_onyx_collected_errors", []))
+        if all(item is not e for item in errors):
+            errors.append(e)
+        result["errors"] = errors
+        return result
+    finally:
+        _diag_sink = saved_sink
+
+
+# Declared directory-walk policy for `onx check <dir>` (also in
+# MILESTONE5-DESIGN.md section 4 and --help): symlinked
+# directories are followed, each real directory (device+inode)
+# is walked once so link cycles and aliases cannot loop or
+# double-check; a directory that cannot be read and a broken
+# symlink are explicit ONX-E7001 errors, never silent success;
+# .git/, __pycache__/ and .venv/ below the given root are
+# excluded by name (they are not project source), every other
+# directory -- hidden ones included -- is walked.  Pointing
+# check directly at an excluded directory walks it: the
+# exclusion is for children, not for the named root.  Files
+# are deduplicated by device+inode, so the same file through
+# a symlink or a hardlink is checked once, under its first
+# name (main.onx/main.onyx preferred).  Extension policy,
+# declared and consistent: the walk recognizes .onx/.onyx
+# case-insensitively (.ONX, .Onx, .ONYX are project source,
+# never silently ignored, and a root MAIN.ONX is the entry
+# point), and pointing check directly at such a file checks
+# it; module import file names stay exact lowercase
+# (helper.onx/helper.onyx), so an imported helper.ONX is
+# checked as an orphan and the import itself reports the
+# missing exact name instead of silently picking a spelling.
+CHECK_EXCLUDED_DIRS = {".git", "__pycache__", ".venv"}
+
+
+def _file_identity(path):
+    """(device, inode) identity, or a realpath fallback.
+
+    Hardlinks share an inode under different names and
+    realpaths, so path-based dedup double-counted them; a
+    zero inode (some Windows filesystems) falls back to the
+    canonical real path instead of merging unrelated files.
+    """
+    if not path:
+        return ("path", "")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ("path", _path_key(os.path.realpath(path)))
+    if not st.st_ino:
+        return ("path", _path_key(os.path.realpath(path)))
+    return ("inode", st.st_dev, st.st_ino)
+
+
+def _check_walk_error(path, detail_en, detail_ar, fix_en, fix_ar):
+    return OnyxError(
+        f"{detail_en} {_path_slot(path)} / {detail_ar} "
+        f"{_path_slot(path)}",
+        fix_en=fix_en, fix_ar=fix_ar, code="ONX-E7001",
+        file=path, data={"file": path}, scrub_paths=[path])
+
+
+def _check_dir_files(path):
+    """(files, errors) for a directory check, per the policy
+    above.  Errors are OnyxError diagnostics; walking
+    continues past them so one unreadable corner does not
+    hide the rest of the project, but the check fails."""
+    found, errors = [], []
+    visited = {_file_identity(path)}
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as e:
+            errors.append(_check_walk_error(
+                current,
+                f"cannot read directory ({e.strerror or e}):",
+                "مش قادر يقرأ المجلد:",
+                "fix the directory permissions so onx check "
+                "can read it, or point check at a readable "
+                "project directory",
+                "صلّح صلاحيات المجلد عشان onx check يقدر "
+                "يقراه، أو وجّه check لمجلد مشروع مقروء"))
+            continue
+        subdirs = []
+        for entry in entries:
+            name = entry.name
+            try:
+                is_dir = entry.is_dir(follow_symlinks=True)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                if name in CHECK_EXCLUDED_DIRS:
+                    continue
+                identity = _file_identity(entry.path)
+                if identity in visited:
+                    # Link cycle or alias of a directory
+                    # already walked: its files are covered.
+                    continue
+                visited.add(identity)
+                subdirs.append(entry.path)
+                continue
+            if entry.is_symlink() and not os.path.exists(entry.path):
+                walk_error = _check_walk_error(
+                    entry.path,
+                    "broken symlink in the checked directory:",
+                    "رابط رمزي مكسور في المجلد المفحوص:",
+                    "fix or remove the broken symlink so every "
+                    "file in the directory can be checked",
+                    "صلّح أو شيل الرابط الرمزي المكسور عشان "
+                    "كل ملف في المجلد يتفحص")
+                # Same cause as an import of this broken link
+                # reporting it not-regular: one diagnostic.
+                walk_error._check_unreadable_cause = \
+                    os.path.realpath(entry.path)
+                errors.append(walk_error)
+                continue
+            if name.lower().endswith((".onx", ".onyx")):
+                found.append(entry.path)
+        stack.extend(reversed(subdirs))
+    # Deduplicate by identity; main.* keeps its name so the
+    # directory entry point survives a hardlink alias.
+    found.sort(key=lambda p: (
+        os.path.basename(p).lower()
+        not in ("main.onx", "main.onyx"), p))
+    seen, unique = set(), []
+    for item in found:
+        identity = _file_identity(item)
+        if identity not in seen:
+            seen.add(identity)
+            unique.append(item)
+    unique.sort()
+    return unique, errors
+
+
+def _check_dedup_key(error):
+    """Identity of one diagnostic cause across check entries.
+
+    The same helper reached through an import and as its own
+    entry reports the same syntax/lex/structure/duplicate/
+    read failure with context decoration differing: a
+    ``syntax error in module "helper" (helper.onx):`` prefix,
+    an ``in module "helper"`` suffix, display names
+    ``helper.f`` / internal ``helper__f`` instead of ``f``,
+    and absolute vs relative path spellings.  The key strips
+    exactly that decoration (key only; the shown diagnostic
+    is unchanged) so one cause counts once, while code, file
+    identity, line, column and the remaining message still
+    separate genuinely distinct diagnostics.  An unreadable
+    file carries an explicit cause (real path) shared by the
+    walk, import and entry routes, across their codes.
+    Broken contracts key on the contract statement alone:
+    f vs helper.f differs only in display name.  An import
+    cycle carries its canonical-rotation identity (see
+    _load_modules): the same directed cycle reached from
+    different entries is reported with different rotations,
+    files and lines, and is still one diagnostic.
+    """
+    diag = error.diagnostic
+    cause = getattr(error, "_check_unreadable_cause", None)
+    if cause is not None:
+        return ("unreadable", _path_key(cause))
+    cycle_cause = getattr(error, "_check_cycle_cause", None)
+    if cycle_cause is not None:
+        return ("import-cycle", cycle_cause)
+    identity = _file_identity(diag.file) if diag.file else ""
+    if diag.code in ("ONX-E3001", "ONX-E3002"):
+        return (diag.code, identity, diag.line, diag.col)
+    message = diag.message_en
+    message = re.sub(
+        r'^syntax error in module "[^"]*" \([^)]*\): ',
+        "syntax error: ", message)
+    message = re.sub(r' in module "[^"]*"', "", message)
+    if diag.file:
+        stem = os.path.splitext(
+            os.path.basename(diag.file))[0]
+        if stem:
+            message = re.sub(
+                r"(?<![\w.])" + re.escape(stem)
+                + r"(?:\.|__)(?=[^\W\d_])", "", message)
+    if diag.code == "ONX-E7001":
+        # Path spelling (absolute import route vs relative
+        # entry route) is decoration, not a second cause.
+        message = re.sub(
+            r'"[^"]*(?:/|\\)[^"]*"', '"<path>"', message)
+    return (diag.code, identity, diag.line, diag.col, message)
+
+
+def _check_dir_path(path):
+    """Directory spelling check walks and displays spans under.
+
+    ``proj``, ``./proj``, ``proj/``, ``proj//``, ``proj/.``
+    and ``proj/sub/..`` are the same project and must produce
+    the same JSON bytes (span ``proj/orphan.onx``); the last
+    two used to fall into the nameless-path display and lose
+    the ``proj/`` prefix.  Lexical normalization is only
+    applied when no ``..`` cancels a symlink component:
+    ``proj/link/..`` resolves to the link target's parent,
+    not to ``proj``, so cancelling it lexically would check
+    a different directory silently -- that spelling walks
+    the resolved directory instead, which is the directory
+    the operating system would have walked anyway.  A
+    spelling that normalizes to ``.``/``..`` stays nameless
+    exactly as written in effect (no cwd name leaks).
+    """
+    drive, rest = os.path.splitdrive(path)
+    sep = os.sep
+    normalized_rest = rest.replace(os.altsep, sep) \
+        if os.altsep else rest
+    absolute = normalized_rest.startswith(sep)
+    stack = []  # (component, traversed prefix path)
+    prefix = drive + (sep if absolute else "")
+    for component in normalized_rest.split(sep):
+        if component in ("", "."):
+            continue
+        if component == "..":
+            if stack and stack[-1][0] != "..":
+                if os.path.islink(stack[-1][1]):
+                    return os.path.realpath(path)
+                stack.pop()
+                prefix = stack[-1][1] if stack else \
+                    drive + (sep if absolute else "")
+                continue
+            if absolute:
+                continue
+        traversed = os.path.join(prefix, component) \
+            if prefix else component
+        stack.append((component, traversed))
+        prefix = traversed
+    return os.path.normpath(path)
+
+
+def cmd_check(path, fast=False, deny_warnings=False):
+    """`onx check <file.onx|dir> [--fast] [--deny-warnings]`.
+
+    Checks syntax, imports, types, mut/copy rules, result
+    handling, match exhaustiveness, ui validity and contracts
+    (unless --fast, which declares the skip).  It does not run
+    embedded tests, does not invoke rustc, and writes no file.
+    A directory checks its main.onx entry plus every .onx file
+    not reached through its imports (or every file when there
+    is no main), so unimported files are checked only when a
+    directory is given explicitly.
+    """
+    errors = []          # [(OnyxError, entry_path)]
+    contract_state = {}  # key -> (status, warning diag, entry)
+    verifier_ran = False
+    verifier_missing = False
+
+    def absorb(result):
+        nonlocal verifier_ran, verifier_missing
+        for error in result["errors"]:
+            if error.diagnostic.file is None:
+                error.diagnostic.file = result["path"]
+            errors.append((error, result["path"]))
+        if result["verifier_ran"]:
+            verifier_ran = True
+        elif not fast:
+            verifier_missing = True
+        for key, status, diag in result["contracts"] or []:
+            # Worst status wins across entries: a contract
+            # proven in one entry's context (or vacuously, with
+            # no call sites there) but unproven/broken in
+            # another is not proven for the project.
+            rank = {"proven": 0, "unproven": 1, "broken": 2}
+            old = contract_state.get(key)
+            # Prefer the contract's own file as entry (plain
+            # display name f) over an importing entry
+            # (helper.f) when both report the same contract.
+            own = diag is not None and diag.file and \
+                _file_identity(result["path"]) == \
+                _file_identity(diag.file)
+            old_own = old is not None and old[1] is not None \
+                and old[1].file and \
+                _file_identity(old[2]) == \
+                _file_identity(old[1].file)
+            if old is None or rank.get(status, 0) > \
+                    rank.get(old[0], 0) or (
+                        rank.get(status, 0)
+                        == rank.get(old[0], 0)
+                        and own and not old_own):
+                contract_state[key] = (status, diag,
+                                       result["path"])
+
+    if os.path.isdir(path):
+        # Same project, same spans, whatever the spelling
+        # (proj/. and proj/sub/.. included; see
+        # _check_dir_path).  The envelope entry follows the
+        # normalized spelling so its display base agrees.
+        path = _check_dir_path(path)
+        if _diag_sink is not None:
+            _diag_sink["path"] = path
+        files, walk_errors = _check_dir_files(path)
+        for walk_error in walk_errors:
+            errors.append((walk_error, path))
+        if walk_errors:
+            # Part of the project could not be checked, so
+            # contract verification did not complete for the
+            # whole directory: declare it exactly as an
+            # unreadable entry file does (counts cover the
+            # entries that completed), instead of claiming
+            # only embedded tests were skipped.
+            verifier_missing = not fast
+        if not files and not walk_errors:
+            error = OnyxError(
+                f"no .onx files found in directory "
+                f"{_path_slot(path)}; point onx check at a "
+                f".onx file or a project directory containing "
+                f"one / لا ملفات .onx في المجلد "
+                f"{_path_slot(path)}؛ وجّه onx check لملف "
+                f".onx أو مجلد مشروع فيه ملف",
+                code="ONX-E7001", file=path,
+                data={"file": path}, scrub_paths=[path])
+            errors.append((error, path))
+            verifier_missing = not fast
+        elif not files:
+            # Walk errors already say why nothing could be
+            # checked; a second "no .onx files" would cascade.
+            verifier_missing = not fast
+        else:
+            # Root main entry, extension/name case-insensitive
+            # per the declared policy (MAIN.ONX counts), exact
+            # lowercase spelling preferred when several exist.
+            root_mains = [
+                item for item in files
+                if os.path.normpath(os.path.dirname(item))
+                == os.path.normpath(path)
+                and os.path.basename(item).lower()
+                in ("main.onx", "main.onyx")]
+            root_mains.sort(key=lambda item: (
+                {"main.onx": 0, "main.onyx": 1}.get(
+                    os.path.basename(item), 2), item))
+            main_entry = root_mains[0] if root_mains else None
+            if main_entry is not None:
+                result = _check_one_entry(main_entry, fast)
+                absorb(result)
+                for item in files:
+                    if _file_identity(item) not in \
+                            result["reached"]:
+                        absorb(_check_one_entry(item, fast))
+            else:
+                for item in files:
+                    absorb(_check_one_entry(item, fast))
+    else:
+        absorb(_check_one_entry(path, fast))
+
+    # Deduplicate: the same diagnostic reached through two
+    # entries (a shared imported module, a hardlink alias) is
+    # one diagnostic, never a cascade repeated per entry.
+    seen, unique_errors = set(), []
+    for error, entry in errors:
+        key = _check_dedup_key(error)
+        if key not in seen:
+            seen.add(key)
+            unique_errors.append((error, entry))
+
+    counts = {"proven": 0, "unproven": 0, "broken": 0}
+    warnings = []
+    for _key, (status, diag, entry) in sorted(
+            contract_state.items(),
+            key=lambda item: (str(item[0][0]), item[0][3],
+                              item[0][4], item[0][1])):
+        if status in counts:
+            counts[status] += 1
+        if status == "unproven" and diag is not None:
+            warnings.append((diag, entry))
+    # Broken contracts are errors already; the count must agree
+    # with the unique broken diagnostics even when a broken
+    # contract's status was not recorded.
+    broken_errors = sum(
+        1 for error, _entry in unique_errors
+        if error.code in ("ONX-E3001", "ONX-E3002"))
+    counts["broken"] = max(counts["broken"], broken_errors)
+
+    # The cap is 50 diagnostics in total, warnings included,
+    # and the truncation diagnostic is the final one of the
+    # 50 (so a truncated list shows 49 real diagnostics plus
+    # ONX-W8003 last).  Errors are kept before warnings so a
+    # flood of unproven-contract warnings cannot push the
+    # actual errors out of the list; within each severity the
+    # order is file/line/column/code.  Text and JSON show the
+    # same list in the same order with the same counts.
+    def _diag_order(diag):
+        return (diag.file or "", diag.line or 0, diag.col or 0,
+                diag.code, diag.message_en)
+
+    error_items = [(error.diagnostic, entry, error)
+                   for error, entry in unique_errors]
+    warning_items = [(diag, entry, None) for diag, entry in warnings]
+    error_items.sort(key=lambda item: _diag_order(item[0]))
+    warning_items.sort(key=lambda item: _diag_order(item[0]))
+    priority = error_items + warning_items
+    total = len(priority)
+    truncation = None
+    if total > CHECK_DIAGNOSTIC_LIMIT:
+        shown_items = priority[:CHECK_DIAGNOSTIC_LIMIT - 1]
+        dropped = total - len(shown_items)
+        # Import-cycle enumeration is bounded (a dense cyclic
+        # graph has exponentially many elementary cycles):
+        # when that bound was hit the total is a lower bound
+        # and the truncation diagnostic says so, in text and
+        # JSON alike, instead of an exact count it is not.
+        at_least = any(
+            getattr(error, "_check_cycle_enumeration_truncated",
+                    False)
+            for error, _entry in unique_errors)
+        if at_least:
+            en = (f"diagnostic list truncated: showing "
+                  f"{len(shown_items)} of at least {total} "
+                  f"diagnostics; at least {dropped} dropped "
+                  f"(import-cycle enumeration bound reached)")
+            ar = (f"قائمة التشخيصات اتقصّت: معروض "
+                  f"{len(shown_items)} من {total} تشخيص على "
+                  f"الأقل؛ {dropped} على الأقل اتحذف من "
+                  f"العرض (حد تعداد دورات الاستيراد اتوصل له)")
+        else:
+            en = (f"diagnostic list truncated: showing "
+                  f"{len(shown_items)} of {total} diagnostics; "
+                  f"{dropped} dropped")
+            ar = (f"قائمة التشخيصات اتقصّت: معروض "
+                  f"{len(shown_items)} من {total} تشخيص؛ "
+                  f"{dropped} اتحذف من العرض")
+        data = {"shown": len(shown_items), "dropped": dropped}
+        if at_least:
+            data["at_least"] = True
+        truncation = diagnostics.make_diagnostic(
+            en, code="ONX-W8003", data=data,
+            message_en=en, message_ar=ar)
+    else:
+        shown_items = priority
+    shown_items = sorted(shown_items,
+                         key=lambda item: _diag_order(item[0]))
+    shown_errors = sum(1 for diag, _e, _o in shown_items
+                       if diag.severity == "error")
+    shown_warnings = sum(1 for diag, _e, _o in shown_items
+                         if diag.severity == "warning") + \
+        (1 if truncation is not None else 0)
+
+    rc = 1 if unique_errors or (deny_warnings and warnings) else 0
+
+    if _diag_sink is not None:
+        _diag_sink["diagnostics"].extend(
+            diag for diag, _entry, _obj in shown_items)
+        if truncation is not None:
+            _diag_sink["diagnostics"].append(truncation)
+        _diag_sink["diag_entries"] = {
+            id(diag): entry for diag, entry, _obj in shown_items}
+        _diag_sink["check_fast"] = fast
+        if fast:
+            _diag_sink["contracts"] = None
+            _diag_sink["checks_skipped"] = [
+                "contracts", "embedded_tests"]
+        else:
+            _diag_sink["contracts"] = counts if verifier_ran \
+                else None
+            _diag_sink["checks_skipped"] = (
+                ["contracts", "embedded_tests"]
+                if verifier_missing else ["embedded_tests"])
+
+    for diag, _entry, error in shown_items:
+        if error is not None:
+            print(f"error: {error}", file=sys.stderr)
+        else:
+            print(f"warning: {diag.message_en}", file=sys.stderr)
+    if truncation is not None:
+        print(f"warning: {truncation.message_en} / "
+              f"{truncation.message_ar}", file=sys.stderr)
+    if fast:
+        contracts_text = "contracts skipped (--fast)"
+    elif verifier_ran:
+        contracts_text = (
+            f"contracts: {counts['proven']} proven, "
+            f"{counts['unproven']} unproven, "
+            f"{counts['broken']} broken")
+        if counts["unproven"]:
+            contracts_text += (
+                f"; check prover budget "
+                f"{CHECK_CONTRACT_BUDGET_SECONDS:g}s per entry "
+                f"(build budget 10s may prove or break more)")
+    else:
+        contracts_text = "contracts not checked (see errors)"
+    summary = f"{contracts_text}; embedded tests not run"
+    if rc == 0:
+        print(f"check ok: {path} ({shown_errors} error(s), "
+              f"{shown_warnings} warning(s); {summary})")
+    else:
+        reason = ""
+        if deny_warnings and warnings and not unique_errors:
+            reason = " (warnings denied by --deny-warnings)"
+        # Shown counts, identical to the JSON summary; the
+        # truncation diagnostic above names the total/dropped.
+        print(f"check failed: {shown_errors} error(s), "
+              f"{shown_warnings} warning(s){reason} ({summary})",
+              file=sys.stderr)
+    return rc
 
 USAGE = """ONYX v0.1 — symbol: silver falcon with a ribbon and orange lightning.
 Source files use the .onx extension (legacy .onyx files still accepted).
@@ -10530,6 +13631,131 @@ usage:
       stdin is inherited, so input() reads from the terminal/pipe.
   onx test <file.onx>
       Run only the embedded tests.
+  onx check <file.onx|dir> [--fast] [--deny-warnings]
+  onx check --help | onx check --version
+      Fast check without building: syntax, imports, types,
+      mut/copy rules, result handling, match exhaustiveness,
+      ui validity and contracts.  It writes no file (bytecode
+      cache included, from ./onx, python3 onyx.py, and
+      python3 -m onyx alike; declared residue from any
+      entry: CPython may write its own stdlib startup cache
+      under PYTHONPYCACHEPREFIX before ONYX code runs; and
+      with -m, CPython's loader also overwrites a stale
+      onyx cache before ONYX code runs, so check removes
+      the tool cache its loader wrote, valid prior caches
+      stay untouched, but stale bytes are not restored),
+      never invokes rustc, and does
+      not run embedded tests (that is onx test/build);
+      success means no error in what it checks, not that the
+      program is logically correct beyond its contracts.  A
+      directory checks main.onx plus every .onx file not
+      reached through its imports (every file when there is
+      no main.onx).  Directory policy: symlinked directories
+      are followed once per real directory (cycles/aliases
+      cannot loop or double-check), an unreadable directory
+      or broken symlink is an explicit error, and .git/,
+      __pycache__/ and .venv/ below the given root are
+      excluded by name (point check at one directly to walk
+      it); the same file through a symlink/hardlink is
+      checked once under the first name the deterministic
+      walk reaches (that name, alias included, is what spans
+      show), a symlinked main.onx resolves its imports
+      beside the link, not beside its target, and one
+      imported helper failure is one diagnostic however many
+      entries reach it.  Every elementary import cycle is
+      its own diagnostic, even cycles sharing a node (one
+      cycle in any rotation is still one diagnostic);
+      enumeration is bounded at 200 cycles per entry, past
+      which the truncation count says "at least".  Body
+      errors behind an import cycle wait until it is fixed.
+      An existing directory with no .onx files is an
+      explicit "no .onx files found" error.  Extension
+      policy: the walk recognizes .onx/.onyx
+      case-insensitively (.ONX is source, MAIN.ONX is the
+      entry point, a .ONX file given directly is checked);
+      import file names stay exact lowercase.  Independent
+      errors are collected per
+      statement/body/ui item/element/action without cascade
+      (a broken window/state line does not hide element or
+      action errors, and a duplicate window/state/action
+      is itself checked -- title, value, and body -- while
+      the first definition wins; a failed definition with a
+      known intended type keeps that type, so a wrong-type
+      rebind inside a block and an independent error after
+      the name in the same statement still report) and
+      reported up to 50 diagnostics in total, warnings
+      included, with the truncation diagnostic last naming
+      how many were dropped; syntax/structural errors and a
+      broken for/match header still report first and can
+      hide body errors behind them until fixed.  A broken
+      contract fails (every broken contract the verifier
+      proves is reported); an unproven contract passes with
+      a warning and its count.  The check prover budget is
+      0.2s per entry (build: 10s), so a contract check
+      leaves unproven may still be proven or broken by
+      build.  --fast skips contract verification entirely
+      and says so in text and in JSON checks_skipped.
+      --deny-warnings makes warnings fail the check.
+      Repeating --fast/--deny-warnings, or combining
+      check --help/--version with anything else, is a
+      usage error (exit 2).
+  onx fmt [--write | --check | --diff] [--] <file.onx>
+  onx fmt --help | onx fmt --version
+      Format one file with the one ONYX style (no settings):
+      4-space indent, spaces around binary operators and after
+      commas, none before : or inside brackets or around a
+      slice colon or a keyword-argument/ui-property =, at most
+      one blank line, exactly one before/after a top-level
+      def/struct/enum/ui/test block, 100-character line limit
+      (breaks at bracket commas, before binary/word operators
+      and ternary keywords, before/after a keyword-argument/
+      default = or a walrus :=, after top-level commas,
+      dict/slice/annotation colons and the import keyword; a
+      long string/name is never cut and a ui
+      window/state/element line,
+      which the ui parser reads as one physical line, stays
+      long rather than wrapping into invalid ui), comments
+      kept where they were attached, names/numbers/string
+      text untouched, an inline
+      suite (if x: a(); b()) stays inline, CRLF becomes LF and
+      one leading BOM is dropped, one final newline.  Without
+      a flag the formatted text prints; --write rewrites the
+      file in place (only when changed; atomic replace, except
+      a hardlinked file is written in place so every name sees
+      it and xattrs are kept/carried over where supported --
+      the atomic path may still change inode/ACLs/ownership/
+      timestamps, and a read-only file is refused, never
+      replaced); --check prints a diff (basename header,
+      CRLF/no-final-newline marked) and exits 1 when the file
+      is not formatted; --diff prints the diff and exits 0.
+      A syntactically broken file is refused with its
+      diagnostic and nothing is written; type errors do not
+      block formatting; the formatted text must parse to the
+      same IR/ui spec or nothing is written.  Repeating a
+      flag, combining --write/--check/--diff, or an unknown
+      fmt flag is a usage error (exit 2).  ``--`` before the
+      file names a file starting with ``-`` (fmt --write --
+      -odd.onx); everything after it is the one file name.
+  onx lsp
+  onx lsp --help | onx lsp --version
+      Minimal language server on stdio (JSON-RPC 2.0,
+      Content-Length framing, no network port): diagnostics
+      while typing from the same core as onx check (stable
+      ONX- codes, English/Arabic message and fix, unproven
+      contracts as warnings, the same 0.2s prover budget and
+      50-diagnostic cap), hover (signature, types, contracts,
+      attached comment documentation) and go-to-definition
+      (local and imported sibling modules; builtins and unknown
+      names answer null, never an invented location).  Full
+      document sync; unsaved text of open documents is what is
+      checked, including imported helpers.  Positions use the
+      negotiated encoding (utf-16 by default; utf-8/utf-32 when
+      the client offers only those), so Arabic and astral text
+      map correctly.  No completion, rename, code actions,
+      references or formatting over LSP in 1.0, and none is
+      advertised.  --format is rejected for lsp: stdout is the
+      protocol channel.  shutdown then exit ends the process
+      with exit code 0; exit without shutdown is 1.
   onx emit-rust <file.onx> [--tests] [--unchecked-overflow]
       Print the generated Rust (final program, or test runner with --tests).
   onx emit-ui <file.onx>
@@ -10537,30 +13763,835 @@ usage:
       Building a file with a ui block produces that HTML file instead of a
       native binary; embedded tests still run first, mandatorily.
   onx --version
+  Any command above except lsp also accepts --format json
+  (before or after the command): one structured
+  diagnostic envelope (schema 1.0, stable ONX- codes, English/Arabic
+  messages, spans, fixes) on stdout, human output on stderr, and
+  the same exit code as the text form.  emit-rust/emit-ui put the
+  generated text in the envelope's "output" field.
 """
 
 
+
+def _as_written_path(path):
+    """Display form for a path with no name of its own, or None.
+
+    ``.``, ``./``, ``..``, ``../``, ``./../`` and the root
+    ``/`` name no file: resolving them through abspath gave
+    the basename of whatever directory the caller stood in
+    (or its parent), so the same command from two directories
+    produced different JSON bytes.  They display exactly as
+    the user wrote them -- deterministic, and honest about
+    what was named.  Any root-only spelling (``/``, ``//``,
+    a Windows drive root) displays as ``/``.  The same holds
+    for any path whose last component is ``.`` or ``..``
+    (``a/..``, ``a/.``): its resolved basename is still a
+    directory the caller happened to stand in or above.
+    """
+    if not path:
+        return None
+    normalized = path.replace("\\", "/")
+    if not normalized.strip("/") \
+            or re.fullmatch(r"[A-Za-z]:/+", normalized):
+        return "/"
+    parts = [part for part in normalized.split("/") if part]
+    if parts and parts[-1] in (".", ".."):
+        return path
+    return None
+
+
+def _display_path(path, entry_dir, entry_path=None):
+    """Stable display form of a path for JSON diagnostics.
+
+    Relative to the entry file's directory (``main.onx``,
+    ``helper.onx``) regardless of the caller's cwd or of how the
+    path was spelled on the command line, ``stdlib/<name>`` for
+    the tool's library, and the plain basename for anything
+    outside the entry tree -- never an absolute path, so the same
+    project produces byte-identical JSON from any directory.
+    A nameless path (``./``, ``../``, ``/``) displays as
+    written; it has no basename that is not the caller's cwd.
+    """
+    if not path:
+        return path
+    written = _as_written_path(path)
+    if written is not None:
+        return written
+    if _is_stdlib_path(path) and not (
+            entry_path and os.path.realpath(path)
+            == os.path.realpath(entry_path)):
+        return "stdlib/" + os.path.basename(path)
+    absolute = os.path.abspath(path)
+    try:
+        rel = os.path.relpath(absolute, entry_dir)
+    except ValueError:
+        rel = os.path.basename(absolute)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        rel = os.path.basename(absolute)
+    return rel.replace(os.sep, "/") or "."
+
+
+_PATH_START_RE = re.compile(
+    # Not after ~ or . either: ``~/.cargo/bin`` and
+    # ``../main.onx`` are already deterministic display forms.
+    r"(?<![\w./\\~-])"
+    r"(?:[A-Za-z]:\\|\\\\|/)"
+    r"(?=[\w.+@%~\u0600-\u06ff\udc80-\udcff-])")
+_PATH_DELIMITERS = ";,)]}\n\u061b\u060c\u061f"
+
+
+def _path_display(candidate, roots):
+    """Display form of one absolute path candidate.
+
+    Under a known root (entry dir, stdlib) at a component
+    boundary it becomes root-display + relative path -- the
+    entry dir ``.../proj`` must not eat the head of a sibling
+    ``.../proj out/no such``.  Anything else becomes its
+    basename (last segment, spaces included), so the same
+    project produces the same bytes from any directory, on
+    any machine, whatever the caller's cwd or home is.
+    """
+    normalized = candidate.replace("\\", "/").rstrip("/")
+    for root, display in sorted(
+            roots, key=lambda r: len(r[0] or ""), reverse=True):
+        if not root or root == os.sep:
+            continue
+        root_norm = root.replace("\\", "/").rstrip("/")
+        if normalized == root_norm:
+            return display.rstrip("/") or "."
+        if normalized.startswith(root_norm + "/"):
+            return display + normalized[len(root_norm) + 1:]
+    base = normalized.rsplit("/", 1)[-1]
+    return base or "."
+
+
+def _scrub_unquoted(segment, roots, known):
+    """Scrub paths in one unquoted segment of a message.
+
+    Exact known paths (entry file, output path and its parent,
+    the diagnostic's own file) are replaced whole, spaces and
+    all, longest first.  Remaining absolute-path candidates are
+    extended across spaces only while the next word still looks
+    like path (it contains a separator, or the word after it
+    does, or the candidate runs to the end of a ``: path``
+    tail), so ``/var/my dir/no such`` at the end of an output
+    message scrubs to ``no such`` while ``at /var/my
+    dir/helper.onx is not a regular file`` stops before the
+    prose and scrubs to ``helper.onx``.
+    """
+    for path, display in sorted(
+            known, key=lambda k: len(k[0] or ""), reverse=True):
+        if not path:
+            continue
+        for variant in {path, path.replace(os.sep, "/")}:
+            # The lookahead also refuses a following space-word
+            # containing a separator: ``/tmp/x/proj`` inside
+            # ``/tmp/x/proj out/no`` is a sibling directory with
+            # a space in its name, not the known path itself.
+            pattern = re.compile(
+                r"(?<![\w./\\-])" + re.escape(variant) +
+                r"(?![\w.\-])(?! [^\s/\\]*[/\\])")
+            segment = pattern.sub(lambda _m, d=display: d, segment)
+    out, pos = [], 0
+    while True:
+        match = _PATH_START_RE.search(segment, pos)
+        if match is None:
+            out.append(segment[pos:])
+            break
+        start = match.start()
+        # Initial chunk: to whitespace or a delimiter.
+        end = start
+        while end < len(segment) and segment[end] not in " \t" \
+                and segment[end] not in _PATH_DELIMITERS:
+            end += 1
+        candidate = segment[start:end]
+        if candidate.startswith("//"):
+            # A URL or protocol-relative reference, not a path.
+            out.append(segment[pos:end])
+            pos = end
+            continue
+        if candidate.count("/") + candidate.count("\\") < 2 \
+                and not re.match(r"[A-Za-z]:\\", candidate):
+            # A lone /segment is division or a fragment, not a
+            # path worth scrubbing (``a / b``, ``/ int``).
+            out.append(segment[pos:end])
+            pos = end
+            continue
+        # Extend across spaces while the path continues.
+        while end < len(segment) and segment[end] == " ":
+            rest = segment[end + 1:]
+            if not rest or rest.startswith("/ "):
+                break
+            word_end = 0
+            while word_end < len(rest) \
+                    and rest[word_end] not in " \t" \
+                    and rest[word_end] not in _PATH_DELIMITERS:
+                word_end += 1
+            word = rest[:word_end]
+            after = rest[word_end:]
+            next_word = ""
+            if after.startswith(" "):
+                tail = after[1:]
+                next_end = 0
+                while next_end < len(tail) \
+                        and tail[next_end] not in " \t" \
+                        and tail[next_end] not in _PATH_DELIMITERS:
+                    next_end += 1
+                next_word = tail[:next_end]
+            tail_to_end = (
+                segment[:start].rstrip().endswith(":")
+                and ";" not in rest and "\n" not in rest
+                and " / " not in segment[start:])
+            if "/" in word or "\\" in word \
+                    or "/" in next_word or "\\" in next_word \
+                    or candidate.endswith(("/", "\\")) \
+                    or tail_to_end \
+                    or (not after and " " in candidate) \
+                    or (after[:1] in _PATH_DELIMITERS
+                        and " " in candidate):
+                end = end + 1 + word_end
+                candidate = segment[start:end]
+                if tail_to_end and not after:
+                    break
+                continue
+            break
+        # Trailing sentence punctuation is not part of the path.
+        trimmed = candidate.rstrip(".,:!?")
+        end -= len(candidate) - len(trimmed)
+        candidate = trimmed
+        out.append(segment[pos:start])
+        out.append(_path_display(candidate, roots))
+        pos = end
+    return "".join(out)
+
+
+def _scrub_paths(text, roots, known=(), quoted_known=()):
+    """Replace absolute paths in a message with display form.
+
+    No rewriting inside quoted literals, ever: a user literal
+    (dict key, test name, contract comparison, counterexample
+    string) that contains a path -- even this project's own
+    entry-dir path -- survives verbatim, in both halves, so
+    the envelope for a given source is byte-identical wherever
+    the project lives.  The one exception is a compiler path
+    slot: templates quote it (``_path_slot``, so a path with
+    " / " plus Arabic cannot pose as the bilingual separator)
+    and mark the exact path in the diagnostic's
+    ``scrub_paths``; ``quoted_known`` carries those
+    (path, display) pairs, and a double-quoted span whose
+    unescaped content is exactly a marked path -- nothing
+    more, nothing less -- becomes the quoted display form.
+    A user literal is never marked, so it stays verbatim even
+    when its text happens to equal a path.  Roots are only
+    the entry directory and the stdlib: cwd, home and
+    tool-dir roots made the bytes depend on where the caller
+    happened to stand.
+    """
+    if not isinstance(text, str):
+        return text
+    marked = {}
+    for path, display in quoted_known:
+        if path and display is not None:
+            marked[str(path)] = display
+            marked[str(path).replace(os.sep, "/")] = display
+    spans = diagnostics._quoted_spans(text)
+    parts, pos = [], 0
+    for start, end in spans:
+        parts.append(_scrub_unquoted(text[pos:start], roots, known))
+        span = text[start:end]
+        if marked and len(span) >= 2 and span[0] == '"' \
+                and span[-1] == '"':
+            inner = diagnostics._unquote_literal_content(
+                span[1:-1])
+            if inner in marked:
+                span = diagnostics.quote_literal(marked[inner])
+        parts.append(span)
+        pos = end
+    parts.append(_scrub_unquoted(text[pos:], roots, known))
+    return "".join(parts)
+
+
+def _json_safe(value):
+    """Replace lone surrogates so the envelope is valid JSON.
+
+    A filename that is not valid UTF-8 arrives in argv as
+    surrogateescape characters; dumping them raw produced
+    invalid UTF-8 bytes on stdout, not JSON.  Each undecodable
+    byte becomes U+FFFD in the envelope (the human stderr line
+    keeps the original bytes).
+    """
+    if isinstance(value, str):
+        return re.sub(r"[\ud800-\udfff]", "\ufffd", value)
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {_json_safe(k): _json_safe(v)
+                for k, v in value.items()}
+    return value
+
+
+def _verify_machine_fix(diag, real_file, source_text, sink):
+    """Recompile the fixed program; True only if it now compiles.
+
+    This is the actual verification behind ``machine_applicable``:
+    a candidate fix that fails, or that trades this diagnostic
+    for a new error (mut with a literal caller, a closer inside a
+    comment, deleting a shared import line), is downgraded to
+    ``manual`` by the caller.  Compile-level only -- no embedded
+    tests or program code run here.
+    """
+    global _diag_sink
+    # `onx check <dir>` records the entry each diagnostic came
+    # through; the sink path itself is the directory there.
+    entry = sink.get("diag_entries", {}).get(id(diag)) \
+        or sink.get("path")
+    if not entry or not real_file or not _is_regular_file(entry):
+        return False
+    if _is_stdlib_path(real_file) and os.path.realpath(real_file) \
+            != os.path.realpath(entry):
+        return False  # never offer to edit the library
+    data = source_text.encode("utf-8", "surrogateescape")
+    edits = []
+    for (e_line, e_col, e_end_line, e_end_col, replacement) \
+            in diag.edits:
+        start = diagnostics._position(source_text, e_line, e_col)[0]
+        end = diagnostics._position(
+            source_text, e_end_line, e_end_col)[0]
+        edits.append((start, end, replacement))
+    for start, end, replacement in sorted(edits, reverse=True):
+        data = data[:start] + replacement.encode("utf-8") + data[end:]
+    fixed = data.decode("utf-8", "surrogateescape") \
+        .replace("\r\n", "\n").replace("\r", "\n")
+    entry_dir = os.path.dirname(os.path.abspath(entry))
+    if os.path.realpath(real_file) == os.path.realpath(entry):
+        entry_source, overrides = fixed, {}
+    else:
+        raw = _read_regular_bytes(entry)
+        if raw is None:
+            return False
+        entry_source = raw.decode("utf-8", "surrogateescape") \
+            .replace("\r\n", "\n").replace("\r", "\n")
+        overrides = {os.path.realpath(real_file): fixed}
+    saved_sink, _diag_sink = _diag_sink, None
+    try:
+        # A check fix is verified under check semantics (same
+        # declared prover budget / --fast skip), not by silently
+        # spending the build budget inside a fast check.
+        check_kwargs = {}
+        if sink.get("command") == "check":
+            check_kwargs = {
+                "contract_budget": CHECK_CONTRACT_BUDGET_SECONDS,
+                "skip_contracts": bool(sink.get("check_fast")),
+                "check_mode": True}
+        compiler = Compiler(
+            entry_source,
+            overflow_checks=sink.get("overflow_checks", True),
+            base_dir=entry_dir, source_overrides=overrides,
+            **check_kwargs)
+        if compiler.ui is not None:
+            generate_ui_html(compiler)
+        else:
+            _assert_no_unsafe(
+                compiler.generate(include_tests=False))
+    except Exception:  # noqa: BLE001 - any failure downgrades
+        return False
+    finally:
+        _diag_sink = saved_sink
+    return True
+
+
+def _emit_json_envelope(command, rc, output=None):
+    """Print the section-3 envelope for a --format json run.
+
+    The envelope is written as UTF-8 bytes directly, never
+    through the locale encoding: under ``LC_ALL=C`` with UTF-8
+    mode off, ``print`` of the Arabic messages raised
+    UnicodeEncodeError and no envelope was emitted at all.
+    Lone surrogates (a filename that is not valid UTF-8) become
+    U+FFFD via _json_safe, so stdout is always valid JSON.
+    """
+    sink = _diag_sink or {"diagnostics": [], "contracts": None}
+    entry = sink.get("path")
+    # A nameless entry (``./``, ``../``, ``/``) has no entry
+    # directory of its own: dirname(abspath("./")) is the
+    # caller's cwd (or its parent), and using it as a scrub
+    # root or display base leaked that directory's name into
+    # the envelope.  It displays as written, with no root.
+    entry_dir = os.path.dirname(os.path.abspath(entry)) \
+        if entry and _as_written_path(entry) is None else None
+    tool_dir = os.path.dirname(os.path.abspath(__file__))
+    # Determinism: roots are only the stdlib and the entry
+    # file's directory.  cwd/home/tool-dir roots made the same
+    # envelope's bytes depend on where the caller stood and
+    # where the tool was installed; a path outside the entry
+    # tree now always reduces to its basename.
+    roots = [(os.path.join(tool_dir, "stdlib"), "stdlib/")]
+    if entry_dir:
+        roots.append((entry_dir, ""))
+
+    def display_of(path):
+        if not path:
+            return None
+        written = _as_written_path(path)
+        if written is not None:
+            return written
+        if entry_dir is None and not _is_stdlib_path(path):
+            return os.path.basename(path.rstrip("/\\")) or "."
+        return _display_path(path, entry_dir or tool_dir, entry)
+
+    # Exact known paths scrub whole, spaces included: the
+    # entry file, the output path and its parent directory
+    # (an output path with spaces must not scrub to a partial
+    # prefix plus a leaked tail).
+    known_base = []
+
+    def add_known(lst, path, display):
+        if not path or not display:
+            return
+        # An identity pair (``./`` displaying as ``./``) needs
+        # no rewriting, and a nameless pattern like ``.`` or
+        # ``/`` must never be a scrub key: it matches inside
+        # unrelated text.  The absolute form still maps to
+        # the display, so a message naming the resolved
+        # directory scrubs to the as-written form.
+        if path != display:
+            lst.append((path, display))
+        absolute = os.path.abspath(path)
+        if absolute != path and absolute != display:
+            lst.append((absolute, display))
+
+    add_known(known_base, entry, display_of(entry))
+    output_path = sink.get("output")
+    if output_path:
+        add_known(known_base, output_path, display_of(output_path))
+        # A nameless output (``-o ./``, ``-o ../``, ``-o /``)
+        # gets no parent knowns: its parent is the caller's
+        # cwd or above it, and the old given-parent key
+        # (``.`` -> the parent directory's basename) rewrote
+        # the dot in ``./`` itself, leaking that name.  The
+        # output as written, plus its absolute form above,
+        # is the whole deterministic display.
+        if _as_written_path(output_path) is None:
+            parent = os.path.dirname(
+                os.path.abspath(output_path))
+            add_known(known_base, parent, display_of(parent))
+            given_parent = os.path.dirname(output_path)
+            if given_parent \
+                    and _as_written_path(given_parent) is None:
+                add_known(known_base, given_parent,
+                          display_of(parent))
+    # Only a real command names the envelope: an unknown word
+    # (``--format build main.onx`` consumed the command as the
+    # format value, leaving the filename first) is not a command
+    # and must not be reported -- or leak a path -- as one.
+    if command not in ("build", "run", "test", "check", "fmt",
+                       "lsp", "emit-rust", "emit-ui", "--version",
+                       "--help", "-h", "help", ""):
+        command = ""
+    sources = {}
+
+    def load_source(real_file, display):
+        if display not in sources:
+            raw = _read_regular_bytes(real_file)
+            if raw is not None:
+                # surrogateescape keeps byte offsets exact for
+                # a file that is not valid UTF-8.
+                sources[display] = (
+                    raw.decode("utf-8", "surrogateescape"), raw)
+        return sources.get(display)
+
+    for diag in sink["diagnostics"]:
+        if diag.file is None and diag.line is not None:
+            diag.file = entry
+        real_file = diag.file
+        display = display_of(real_file)
+        diag.file = display
+        # Related positions keep their own file: None means the
+        # entry file (a requires call site in main while the
+        # contract is in an imported module), resolved here to
+        # the entry display form and its source, never to the
+        # primary span's file.
+        related = []
+        for entry_r in diag.related:
+            r_line, r_col, label_en, label_ar = entry_r[:4]
+            r_real = entry_r[4] if len(entry_r) > 4 else real_file
+            if r_real is None:
+                r_real = entry
+            r_display = display_of(r_real)
+            if r_real and r_display:
+                load_source(r_real, r_display)
+            related.append((r_line, r_col, label_en, label_ar,
+                            r_display))
+        diag.related = related
+        # The file as spelled on the command line / as recorded
+        # (``../main.onx``) is scrubbed to its display form too,
+        # so the envelope does not vary with the caller's cwd.
+        # Quoted user literals are never rewritten (see
+        # _scrub_paths); known compiler paths scrub whole.
+        diag_known = list(known_base)
+        add_known(diag_known, real_file, display)
+        # Quoted compiler path slots the template marked (see
+        # _path_slot): each becomes its quoted display form.
+        quoted_known = [
+            (marked, display_of(marked))
+            for marked in getattr(diag, "scrub_paths", [])]
+        diag.message_en = _scrub_paths(
+            diag.message_en, roots, diag_known, quoted_known)
+        diag.message_ar = _scrub_paths(
+            diag.message_ar, roots, diag_known, quoted_known)
+        diag.fix_en = _scrub_paths(
+            diag.fix_en, roots, diag_known, quoted_known)
+        diag.fix_ar = _scrub_paths(
+            diag.fix_ar, roots, diag_known, quoted_known)
+        for key, value in list(diag.data.items()):
+            if isinstance(value, str):
+                diag.data[key] = _scrub_paths(
+                    value, roots, diag_known, quoted_known)
+        if "detail" in diag.data:
+            diag.data["detail"] = diag.message_en
+        if "file" in diag.data and display:
+            diag.data["file"] = display
+        if real_file and diag.line is not None:
+            loaded = load_source(real_file, display)
+            if loaded is not None:
+                text, raw = loaded
+                diag.enrich(display, text, raw)
+                if diag.fix_kind == "machine_applicable" and not \
+                        _verify_machine_fix(diag, real_file, text,
+                                            sink):
+                    diag.fix_kind = "manual"
+                    diag.edits = []
+    contracts = sink.get("contracts")
+    # Invariant (design section 3.1): contracts absent always
+    # names "contracts" in checks_skipped -- for
+    # --help/--version/usage errors too.  `onx check` declares
+    # its own list because it always skips embedded tests, and
+    # "contracts" there means verification was skipped
+    # (--fast) or did not complete for every entry; counts then
+    # cover the entries that completed.  Other commands keep
+    # the 5.0 form: contracts present means [].
+    checks_skipped = sink.get("checks_skipped")
+    if checks_skipped is None:
+        checks_skipped = [] if contracts is not None \
+            else ["contracts"]
+    doc = diagnostics.envelope(
+        command, VERSION, sink["diagnostics"], ok=(rc == 0),
+        contracts=contracts, checks_skipped=checks_skipped,
+        output=output,
+        sources={name: text for name, (text, _raw)
+                 in sources.items()})
+    payload = json.dumps(_json_safe(doc), ensure_ascii=False,
+                         indent=2, sort_keys=False) + "\n"
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write(payload.encode("utf-8"))
+        buffer.flush()
+    else:
+        sys.stdout.write(payload)
+def _cli_token_display(token):
+    """A CLI token for a diagnostic message, path-scrubbed.
+
+    Usage messages used to embed the raw argv repr, whose
+    quoted absolute paths (spaces included) the envelope
+    scrubber must not rewrite inside quotes -- so they leaked
+    and broke byte determinism.  A path-like token reduces to
+    its basename at construction; a plain word stays as-is.
+    """
+    if "/" in token or "\\" in token:
+        return re.split(r"[/\\]", token.rstrip("/\\"))[-1] \
+            or token
+    return token
+
+
 def main(argv):
+    global _diag_sink
+    # Human output is UTF-8 whatever the locale says: under
+    # LC_ALL=C with UTF-8 mode off, printing an Arabic fix to
+    # stderr (or generated Rust with Arabic literals to stdout)
+    # raised UnicodeEncodeError instead of the diagnostic.
+    # surrogateescape keeps an undecodable filename's original
+    # bytes on stderr; the JSON envelope sanitizes them itself.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8",
+                               errors="surrogateescape")
+        except (AttributeError, ValueError, OSError):
+            pass
+    # --format may appear anywhere before `--` (program args after
+    # -- are the program's, never ours), including before the
+    # command: ``onx --format json build main.onx``.
+    head = argv[:argv.index("--")] if "--" in argv else list(argv)
+    tail = argv[len(head):]
+    fmt = None
+    cleaned = []
+    error = None
+    i = 0
+    while i < len(head):
+        if head[i] == "--format" or head[i].startswith("--format="):
+            if head[i] == "--format":
+                if i + 1 >= len(head):
+                    value = None
+                    i += 1
+                else:
+                    value = head[i + 1]
+                    i += 2
+            else:
+                value = head[i][len("--format="):]
+                i += 1
+            if fmt is not None:
+                # A second --format is a usage error, never a
+                # silent last-one-wins: ``--format json --format
+                # text`` used to emit plain text to a caller that
+                # asked for JSON first.
+                if error is None:
+                    error = ("duplicate --format (give it once, "
+                             "text or json)")
+                continue
+            if value is None:
+                error = "--format needs a value (text or json)"
+                fmt = ""
+            elif value not in ("text", "json"):
+                error = (f"invalid --format "
+                         f"{_cli_token_display(value)!r} "
+                         f"(use text or json)")
+                fmt = value
+            else:
+                fmt = value
+        else:
+            cleaned.append(head[i])
+            i += 1
+    if error is not None:
+        # A bad --format still gets a coded diagnostic in a JSON
+        # envelope (the caller asked for machine-readable output)
+        # plus the human line on stderr, exit 2 like every usage
+        # error.
+        print(f"error: {error}", file=sys.stderr)
+        _diag_sink = {"diagnostics": [diagnostics.make_diagnostic(
+            error, code="ONX-E7101")], "contracts": None,
+            "path": None}
+        try:
+            _emit_json_envelope(cleaned[0] if cleaned else "", 2)
+        finally:
+            _diag_sink = None
+        return 2
+    if fmt is not None and cleaned and cleaned[0] == "lsp" \
+            and not (len(cleaned) > 1
+                     and cleaned[1] in ("--help", "-h", "help",
+                                        "--version")):
+        # stdout is the LSP protocol channel; a diagnostic
+        # envelope (or plain text) on it would corrupt framing.
+        # lsp --help/--version with --format keep the envelope
+        # behaviour of check/fmt.
+        error = ("--format is not valid with lsp (stdout is the "
+                 "language-server protocol channel)")
+        print(f"error: {error}", file=sys.stderr)
+        if fmt == "json":
+            _diag_sink = {"diagnostics": [
+                diagnostics.make_diagnostic(error, code="ONX-E7101")],
+                "contracts": None, "path": None}
+            try:
+                _emit_json_envelope("lsp", 2)
+            finally:
+                _diag_sink = None
+        return 2
+    json_mode = fmt == "json"
+    if fmt is not None and not cleaned:
+        print("error: --format needs a command (see onx --help)",
+              file=sys.stderr)
+        if json_mode:
+            _diag_sink = {"diagnostics": [
+                diagnostics.make_diagnostic(
+                    "command-line usage error: --format without a "
+                    "command", code="ONX-E7101")],
+                "contracts": None, "path": None}
+            try:
+                _emit_json_envelope("", 2)
+            finally:
+                _diag_sink = None
+        return 2
+    if json_mode:
+        _diag_sink = {"diagnostics": [], "contracts": None,
+                      "path": None}
+    try:
+        rc, output = _main_inner(cleaned + tail, json_mode)
+    finally:
+        sink, _diag_sink = _diag_sink, None
+    if json_mode:
+        _diag_sink = sink
+        try:
+            _emit_json_envelope(sink.get("command", ""), rc, output)
+        finally:
+            _diag_sink = None
+    return rc
+
+
+def _main_inner(argv, json_mode):
     if not argv or argv[0] in ("-h", "--help", "help"):
+        if argv and len(argv) > 1:
+            # --help takes no arguments, exactly like --version:
+            # ``--help junk`` used to print usage and succeed
+            # while ``--version junk`` was a usage error.
+            if _diag_sink is not None:
+                _diag_sink["command"] = argv[0]
+            _report_error(
+                USAGE,
+                message="command-line usage error: "
+                        f"{argv[0]} takes no arguments: "
+                        f"{_cli_token_display(argv[1])!r}",
+                code="ONX-E7101")
+            return 2, None
+        if json_mode and argv:
+            if _diag_sink is not None:
+                _diag_sink["command"] = argv[0]
+            return 0, USAGE
         print(USAGE)
-        return 0
+        return 0, None
+    # --version takes no arguments: --format was already stripped
+    # by main, so anything left beside it is junk, in JSON mode
+    # too (``--version junk --format json`` used to succeed).
     if argv[0] == "--version" and len(argv) == 1:
+        if json_mode:
+            if _diag_sink is not None:
+                _diag_sink["command"] = "--version"
+            return 0, f"onx (ONYX) {VERSION}\n"
         print(f"onx (ONYX) {VERSION}")
-        return 0
-    cmd, rest = argv[0], argv[1:]
+        return 0, None
+    cmd, rest = argv[0], list(argv[1:])
+    if _diag_sink is not None:
+        _diag_sink["command"] = cmd
     program_args = []
+    fmt_dash_path = None
     if "--" in rest:
         i = rest.index("--")
-        program_args = rest[i + 1:]
-        rest = rest[:i]
-        if cmd != "run":
-            print("error: -- <program args> is only valid with run",
-                  file=sys.stderr)
-            return 2
+        if cmd == "fmt":
+            # ``fmt [--write|--check|--diff] -- <file>``: the
+            # one token after ``--`` is the file name even when
+            # it starts with ``-`` (or spells a flag); flags
+            # before it are still fmt flags, and a second path
+            # on either side is a usage error below.
+            after = rest[i + 1:]
+            if len(after) != 1:
+                _report_error(
+                    "error: fmt -- needs exactly one file name "
+                    "after it",
+                    code="ONX-E7101")
+                return 2, None
+            fmt_dash_path = after[0]
+            rest = rest[:i]
+        else:
+            program_args = rest[i + 1:]
+            rest = rest[:i]
+    # Strip --format (already parsed in main).
+    cleaned = []
+    i = 0
+    while i < len(rest):
+        if rest[i] == "--format":
+            i += 2
+        elif rest[i].startswith("--format="):
+            i += 1
+        else:
+            cleaned.append(rest[i])
+            i += 1
+    rest = cleaned
+    if program_args and cmd != "run":
+        _report_error("error: -- <program args> is only valid with run",
+                      code="ONX-E7101")
+        return 2, None
+    if "--" in argv and cmd != "run" and not program_args \
+            and fmt_dash_path is None:
+        # A bare trailing -- with no program args was also an
+        # error before 5.0 for non-run commands.
+        _report_error("error: -- <program args> is only valid with run",
+                      code="ONX-E7101")
+        return 2, None
+    if cmd == "check":
+        # `onx check --help` / `--version` are help/version,
+        # never a missing file named --help.  They take no
+        # other arguments; combining them with a path or a
+        # flag is a usage error (exit 2), as is repeating
+        # --fast/--deny-warnings (documented in --help).
+        if rest in (["--help"], ["-h"], ["help"]):
+            if json_mode:
+                return 0, USAGE
+            print(USAGE)
+            return 0, None
+        if rest == ["--version"]:
+            if json_mode:
+                return 0, f"onx (ONYX) {VERSION}\n"
+            print(f"onx (ONYX) {VERSION}")
+            return 0, None
+        for token in ("--help", "-h", "help", "--version"):
+            if token in rest:
+                _report_error(
+                    "error: check --help/--version take no "
+                    "other arguments",
+                    code="ONX-E7101")
+                return 2, None
+        for flag in ("--fast", "--deny-warnings"):
+            if rest.count(flag) > 1:
+                _report_error(
+                    f"error: duplicate {flag} (give it once)",
+                    code="ONX-E7101")
+                return 2, None
+    if cmd == "fmt":
+        if rest in (["--help"], ["-h"], ["help"]):
+            if json_mode:
+                return 0, USAGE
+            print(USAGE)
+            return 0, None
+        if rest == ["--version"]:
+            if json_mode:
+                return 0, f"onx (ONYX) {VERSION}\n"
+            print(f"onx (ONYX) {VERSION}")
+            return 0, None
+        for token in ("--help", "-h", "help", "--version"):
+            if token in rest:
+                _report_error(
+                    "error: fmt --help/--version take no "
+                    "other arguments",
+                    code="ONX-E7101")
+                return 2, None
+        unknown = [t for t in rest if t.startswith("-")
+                   and t not in ("--write", "--check", "--diff")]
+        if unknown:
+            _report_error(
+                f"error: unknown fmt flag "
+                f"{_cli_token_display(unknown[0])!r} (fmt takes "
+                f"--write, --check or --diff)",
+                code="ONX-E7101")
+            return 2, None
+        fmt_modes = [t for t in rest
+                     if t in ("--write", "--check", "--diff")]
+        if len(fmt_modes) > 1:
+            _report_error(
+                "error: fmt takes at most one of "
+                "--write/--check/--diff, given once",
+                code="ONX-E7101")
+            return 2, None
+    if cmd == "lsp":
+        if rest in (["--help"], ["-h"], ["help"]):
+            if json_mode:
+                return 0, USAGE
+            print(USAGE)
+            return 0, None
+        if rest == ["--version"]:
+            if json_mode:
+                return 0, f"onx (ONYX) {VERSION}\n"
+            print(f"onx (ONYX) {VERSION}")
+            return 0, None
+        for token in ("--help", "-h", "help", "--version"):
+            if token in rest:
+                _report_error(
+                    "error: lsp --help/--version take no "
+                    "other arguments",
+                    code="ONX-E7101")
+                return 2, None
     overflow_checks = True
     if "--unchecked-overflow" in rest:
         overflow_checks = False
         rest.remove("--unchecked-overflow")
+    if _diag_sink is not None:
+        _diag_sink["overflow_checks"] = overflow_checks
     quiet = False
     if "--quiet" in rest:
         quiet = True
@@ -10569,72 +14600,193 @@ def main(argv):
     if "--tests" in rest:
         include_tests = True
         rest.remove("--tests")
+    check_fast = False
+    if "--fast" in rest:
+        check_fast = True
+        rest.remove("--fast")
+    fmt_mode = "print"
+    for flag, mode in (("--write", "write"), ("--check", "check"),
+                       ("--diff", "diff")):
+        if flag in rest:
+            fmt_mode = mode
+            rest.remove(flag)
+    deny_warnings = False
+    if "--deny-warnings" in rest:
+        deny_warnings = True
+        rest.remove("--deny-warnings")
     output = None
     if "-o" in rest:
         i = rest.index("-o")
         if i + 1 >= len(rest):
-            print("error: -o needs an output path", file=sys.stderr)
-            return 2
+            _report_error("error: -o needs an output path",
+                          code="ONX-E7101")
+            return 2, None
         output = rest[i + 1]
         del rest[i:i + 2]
-    if cmd not in ("build", "run", "test", "emit-rust", "emit-ui") or len(rest) != 1:
-        print(USAGE, file=sys.stderr)
-        return 2
+    if cmd not in ("build", "run", "test", "check", "fmt", "lsp",
+                   "emit-rust", "emit-ui") or len(rest) != (
+            0 if fmt_dash_path is not None or cmd == "lsp" else 1):
+        _report_error(USAGE, message="command-line usage error: "
+                      f"unknown command or wrong arguments: "
+                      f"{' '.join(_cli_token_display(t) for t in argv)!r}",
+                      code="ONX-E7101")
+        return 2, None
     if include_tests and cmd != "emit-rust":
-        print("error: --tests is only valid with emit-rust", file=sys.stderr)
-        return 2
+        _report_error("error: --tests is only valid with emit-rust",
+                      code="ONX-E7101")
+        return 2, None
     if quiet and cmd not in ("build", "run"):
-        print("error: --quiet is only valid with build/run", file=sys.stderr)
-        return 2
+        _report_error("error: --quiet is only valid with build/run",
+                      code="ONX-E7101")
+        return 2, None
     if not overflow_checks and cmd not in ("build", "run", "emit-rust"):
-        print("error: --unchecked-overflow is not valid here", file=sys.stderr)
-        return 2
+        _report_error("error: --unchecked-overflow is not valid here",
+                      code="ONX-E7101")
+        return 2, None
     if output is not None and cmd != "build":
-        print("error: -o is only valid with build", file=sys.stderr)
-        return 2
+        _report_error("error: -o is only valid with build",
+                      code="ONX-E7101")
+        return 2, None
+    if check_fast and cmd != "check":
+        _report_error("error: --fast is only valid with check",
+                      code="ONX-E7101")
+        return 2, None
+    if fmt_mode != "print" and cmd != "fmt":
+        _report_error(
+            f"error: --{fmt_mode} is only valid with fmt",
+            code="ONX-E7101")
+        return 2, None
+    if deny_warnings and cmd != "check":
+        _report_error(
+            "error: --deny-warnings is only valid with check",
+            code="ONX-E7101")
+        return 2, None
+    path = fmt_dash_path if fmt_dash_path is not None \
+        else rest[0] if rest else None
+    if _diag_sink is not None:
+        # Recorded before output validation so the envelope's
+        # display forms are relative to the entry file, never
+        # to the caller's cwd.
+        _diag_sink["path"] = path
+        if output is not None:
+            _diag_sink["output"] = output
     if output is not None:
         import stat as _stat
         if not output or os.path.isdir(output):
-            print(f"error: output path is not a file: {output!r}",
-                  file=sys.stderr)
-            return 1
-        if os.path.exists(output) and not _stat.S_ISREG(os.stat(output).st_mode):
-            print(f"error: output path is not a regular file: {output}",
-                  file=sys.stderr)
-            return 1
+            _report_error(
+                f"error: output path is not a file: "
+                f"{_path_slot(output)}",
+                code="ONX-E7001", file=output,
+                data={"file": output}, scrub_paths=[output])
+            return 1, None
+        if os.path.exists(output) and not _stat.S_ISREG(
+                os.stat(output).st_mode):
+            _report_error(
+                f"error: output path is not a regular file: "
+                f"{_path_slot(output)}",
+                code="ONX-E7001", file=output, data={"file": output},
+                scrub_paths=[output])
+            return 1, None
         if _same_path(output, rest[0]):
-            print("error: output path is the source file itself",
-                  file=sys.stderr)
-            return 1
+            _report_error("error: output path is the source file itself",
+                          code="ONX-E7001", file=output,
+                          data={"file": output})
+            return 1, None
         parent = os.path.dirname(os.path.abspath(output))
         if not os.path.isdir(parent):
-            print(f"error: output directory does not exist: {parent}",
-                  file=sys.stderr)
-            return 1
-    path = rest[0]
+            _report_error(
+                f"error: output directory does not exist: "
+                f"{_path_slot(parent)}",
+                code="ONX-E7001", file=output, data={"file": output},
+                scrub_paths=[parent])
+            return 1, None
+    captured = None
+    saved_fd = None
+    old_stdout = sys.stdout
     try:
-        if cmd == "build":
-            return cmd_build(path, output, overflow_checks, quiet=quiet)
-        if cmd == "run":
-            return cmd_run(path, overflow_checks, quiet=quiet,
-                           program_args=program_args)
-        if cmd == "test":
-            return cmd_test(path)
-        if cmd == "emit-rust":
-            return cmd_emit_rust(path, include_tests, overflow_checks)
-        if cmd == "emit-ui":
-            return cmd_emit_ui(path)
-    except OnyxError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
-    except FileNotFoundError as e:
-        print(f"error: file not found: {e.filename or path}", file=sys.stderr)
-        return 1
-    except (UnicodeDecodeError, IsADirectoryError, PermissionError,
-            NotADirectoryError, OSError) as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
-    return 2
+        if json_mode and cmd in ("emit-rust", "emit-ui", "fmt"):
+            import io
+            captured = io.StringIO()
+            sys.stdout = captured
+        elif json_mode:
+            # Human and program output to stderr at the fd level,
+            # so child processes inherit it too; stdout stays the
+            # envelope alone.  Exit codes are unchanged.
+            sys.stdout.flush()
+            saved_fd = os.dup(1)
+            os.dup2(2, 1)
+        try:
+            if cmd == "build":
+                rc = cmd_build(path, output, overflow_checks,
+                               quiet=quiet)
+            elif cmd == "run":
+                rc = cmd_run(path, overflow_checks, quiet=quiet,
+                             program_args=program_args)
+            elif cmd == "test":
+                rc = cmd_test(path)
+            elif cmd == "check":
+                rc = cmd_check(path, fast=check_fast,
+                               deny_warnings=deny_warnings)
+            elif cmd == "fmt":
+                rc = cmd_fmt(path, fmt_mode)
+            elif cmd == "lsp":
+                rc = cmd_lsp()
+            elif cmd == "emit-rust":
+                rc = cmd_emit_rust(path, include_tests, overflow_checks)
+            else:
+                rc = cmd_emit_ui(path)
+        except OnyxError as e:
+            print(f"error: {e}", file=sys.stderr)
+            _record_diagnostic(e.diagnostic)
+            rc = 1
+        except FileNotFoundError as e:
+            missing = e.filename or path
+            print(f"error: file not found: {_path_slot(missing)}",
+                  file=sys.stderr)
+            _record_diagnostic(diagnostics.make_diagnostic(
+                f"file not found: {_path_slot(missing)}",
+                code="ONX-E7001", file=missing,
+                data={"file": missing}, scrub_paths=[missing]))
+            rc = 1
+        except (UnicodeDecodeError, IsADirectoryError, PermissionError,
+                NotADirectoryError, OSError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            _record_diagnostic(diagnostics.make_diagnostic(
+                f"{e.strerror or 'I/O error'}: "
+                f"{_path_slot(e.filename or path)}",
+                code="ONX-E7001", file=path,
+                scrub_paths=[e.filename or path],
+                data={"file": path}))
+            rc = 1
+        except Exception as e:  # noqa: BLE001
+            if not json_mode:
+                raise
+            # JSON mode must always emit a parseable envelope;
+            # an unexpected compiler failure is our bug, named so.
+            print(f"error: internal compiler error: {e}",
+                  file=sys.stderr)
+            _record_diagnostic(diagnostics.make_diagnostic(
+                f"internal compiler error: {type(e).__name__}: {e} "
+                f"(this is a compiler bug; please report it with "
+                f"the source file)",
+                code="ONX-E9001", file=path))
+            rc = 1
+    finally:
+        if captured is not None:
+            sys.stdout = old_stdout
+        if saved_fd is not None:
+            sys.stdout.flush()
+            os.dup2(saved_fd, 1)
+            os.close(saved_fd)
+    if captured is not None:
+        text = captured.getvalue()
+        # fmt --check exits 1 with the diff as its output; the
+        # envelope carries it like a successful print.
+        if rc == 0 or cmd == "fmt":
+            return rc, text
+        if text:
+            sys.stderr.write(text)
+    return rc, None
 
 
 if __name__ == "__main__":

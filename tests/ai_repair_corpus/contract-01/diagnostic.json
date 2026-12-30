@@ -1,0 +1,62 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E3001",
+      "severity": "error",
+      "category": "contract",
+      "message": {
+        "en": "contract broken: ensures result == n * 2 in function \"double\" — counterexample: n=0 (verified by running it); fix the function or the contract",
+        "ar": "العقد مكسور؛ المثال المضاد: n=0"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 2,
+          "column": 5,
+          "byte_offset": 31,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 2,
+          "column": 12,
+          "byte_offset": 38,
+          "utf16_column": 12
+        }
+      },
+      "data": {
+        "detail": "contract broken: ensures result == n * 2 in function \"double\" — counterexample: n=0 (verified by running it); fix the function or the contract",
+        "function": "double",
+        "contract": "result == n * 2",
+        "counterexample": "n=0"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "change the function/call so the contract holds, or correct the contract",
+          "ar": "غيّر الدالة أو الاستدعاء عشان العقد يتحقق، أو صلّح العقد نفسه"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E3001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 1
+  }
+}

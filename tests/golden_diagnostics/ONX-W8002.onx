@@ -1,0 +1,13 @@
+def square(n: int) -> int:
+    requires n >= 0
+    ensures result >= 0
+    total = 0
+    i = 0
+    while i < n:
+        total += n
+        i += 1
+    return total
+print(square(3))
+
+test "square":
+    assert square(3) == 9

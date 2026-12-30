@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E1006",
+      "severity": "error",
+      "category": "type",
+      "message": {
+        "en": "cannot compare int with str",
+        "ar": "نوع معامل العملية أو الفهرس أو الشرط غلط"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 2,
+          "column": 8,
+          "byte_offset": 37,
+          "utf16_column": 8
+        },
+        "end": {
+          "line": 2,
+          "column": 13,
+          "byte_offset": 42,
+          "utf16_column": 13
+        }
+      },
+      "data": {
+        "detail": "cannot compare int with str"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "use operands of the types this operation needs",
+          "ar": "استعمل معاملات بالأنواع اللي العملية محتاجاها"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E1006"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

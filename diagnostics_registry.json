@@ -1,0 +1,1029 @@
+{
+  "schema_version": "1.0",
+  "codes": [
+    {
+      "code": "ONX-E0001",
+      "category": "syntax",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "syntax error",
+        "ar": "خطأ في الصياغة"
+      },
+      "fix": {
+        "en": "check the syntax near here",
+        "ar": "راجع الصياغة قرب الموضع ده"
+      },
+      "data_keys": [
+        "detail"
+      ],
+      "docs_anchor": "errors/ONX-E0001"
+    },
+    {
+      "code": "ONX-E0002",
+      "category": "syntax",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "unclosed bracket or string",
+        "ar": "قوس أو نص غير مقفول"
+      },
+      "fix": {
+        "en": "close the bracket or string",
+        "ar": "اقفل القوس أو النص"
+      },
+      "data_keys": [
+        "detail"
+      ],
+      "docs_anchor": "errors/ONX-E0002"
+    },
+    {
+      "code": "ONX-E0003",
+      "category": "syntax",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "indentation error",
+        "ar": "خطأ في المحاذاة"
+      },
+      "fix": {
+        "en": "align the block with spaces",
+        "ar": "ظبط محاذاة البلوك بمسافات"
+      },
+      "data_keys": [
+        "detail"
+      ],
+      "docs_anchor": "errors/ONX-E0003"
+    },
+    {
+      "code": "ONX-E0004",
+      "category": "syntax",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "invalid character, name or literal",
+        "ar": "حرف أو اسم أو قيمة غير صالحة"
+      },
+      "fix": {
+        "en": "replace it with a valid ONYX name or literal",
+        "ar": "استبدله باسم أو قيمة صالحة في ONYX"
+      },
+      "data_keys": [
+        "detail",
+        "file"
+      ],
+      "docs_anchor": "errors/ONX-E0004"
+    },
+    {
+      "code": "ONX-E0005",
+      "category": "syntax",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "unsupported construct",
+        "ar": "تركيب غير مدعوم"
+      },
+      "fix": {
+        "en": "rewrite it with a supported ONYX construct",
+        "ar": "أعد كتابته بتركيب مدعوم في ONYX"
+      },
+      "data_keys": [
+        "detail"
+      ],
+      "docs_anchor": "errors/ONX-E0005"
+    },
+    {
+      "code": "ONX-E0006",
+      "category": "syntax",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "expression or block nested too deeply",
+        "ar": "تعبير أو بلوك متداخل بعمق زيادة"
+      },
+      "fix": {
+        "en": "split it into smaller parts",
+        "ar": "قسّمه لأجزاء أصغر"
+      },
+      "data_keys": [
+        "detail"
+      ],
+      "docs_anchor": "errors/ONX-E0006"
+    },
+    {
+      "code": "ONX-E1001",
+      "category": "type",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "type mismatch",
+        "ar": "عدم تطابق في النوع"
+      },
+      "fix": {
+        "en": "pass or assign a value of the expected type",
+        "ar": "مرّر أو اسند قيمة من النوع المتوقع"
+      },
+      "data_keys": [
+        "detail",
+        "expected",
+        "actual",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E1001"
+    },
+    {
+      "code": "ONX-E1002",
+      "category": "type",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "no silent int-to-float conversion",
+        "ar": "لا تحويل صامت من int إلى float"
+      },
+      "fix": {
+        "en": "write a float literal like 2.0 or convert with float(...)",
+        "ar": "اكتب رقمًا عشريًا زي 2.0 أو حوّل بـfloat(...)"
+      },
+      "data_keys": [
+        "detail",
+        "expected",
+        "actual"
+      ],
+      "docs_anchor": "errors/ONX-E1002"
+    },
+    {
+      "code": "ONX-E1003",
+      "category": "type",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "missing or uninferable type",
+        "ar": "نوع ناقص أو لا يمكن استنتاجه"
+      },
+      "fix": {
+        "en": "annotate the type explicitly",
+        "ar": "اكتب النوع صراحة"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E1003"
+    },
+    {
+      "code": "ONX-E1004",
+      "category": "type",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "wrong argument count or form",
+        "ar": "عدد أو شكل وسائط غلط"
+      },
+      "fix": {
+        "en": "pass exactly the arguments the function declares",
+        "ar": "مرّر الوسائط المعلنة بالضبط"
+      },
+      "data_keys": [
+        "detail",
+        "name",
+        "expected",
+        "actual"
+      ],
+      "docs_anchor": "errors/ONX-E1004"
+    },
+    {
+      "code": "ONX-E1005",
+      "category": "type",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "return type or return path error",
+        "ar": "خطأ في نوع الإرجاع أو مساراته"
+      },
+      "fix": {
+        "en": "return the declared type on every path",
+        "ar": "ارجع النوع المعلن على كل مسار"
+      },
+      "data_keys": [
+        "detail",
+        "expected",
+        "actual",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E1005"
+    },
+    {
+      "code": "ONX-E1006",
+      "category": "type",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "operator, index or condition operand has the wrong type",
+        "ar": "نوع معامل العملية أو الفهرس أو الشرط غلط"
+      },
+      "fix": {
+        "en": "use operands of the types this operation needs",
+        "ar": "استعمل معاملات بالأنواع اللي العملية محتاجاها"
+      },
+      "data_keys": [
+        "detail",
+        "expected",
+        "actual"
+      ],
+      "docs_anchor": "errors/ONX-E1006"
+    },
+    {
+      "code": "ONX-E1007",
+      "category": "type",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "mut rule violated",
+        "ar": "مخالفة لقاعدة mut"
+      },
+      "fix": {
+        "en": "declare the parameter mut, or copy explicitly with .copy()",
+        "ar": "اعلن الوسيط mut أو انسخ صراحة بـ.copy()"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E1007"
+    },
+    {
+      "code": "ONX-E1008",
+      "category": "type",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "container or field type error",
+        "ar": "خطأ في نوع حاوية أو حقل"
+      },
+      "fix": {
+        "en": "keep one element/key/value type and declare it",
+        "ar": "خلي نوع العنصر والمفتاح والقيمة واحدًا واعلنه"
+      },
+      "data_keys": [
+        "detail",
+        "expected",
+        "actual"
+      ],
+      "docs_anchor": "errors/ONX-E1008"
+    },
+    {
+      "code": "ONX-E1009",
+      "category": "type",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "numeric value outside the allowed range",
+        "ar": "قيمة رقمية برّه المدى المسموح"
+      },
+      "fix": {
+        "en": "use a value inside the declared range",
+        "ar": "استعمل قيمة داخل المدى المعلن"
+      },
+      "data_keys": [
+        "detail",
+        "actual"
+      ],
+      "docs_anchor": "errors/ONX-E1009"
+    },
+    {
+      "code": "ONX-E2001",
+      "category": "name",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "undefined or unknown name",
+        "ar": "اسم غير معرّف أو غير معروف"
+      },
+      "fix": {
+        "en": "define it first or fix the spelling",
+        "ar": "عرّفه الأول أو صلّح الاسم"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E2001"
+    },
+    {
+      "code": "ONX-E2002",
+      "category": "name",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "duplicate definition or shadowing",
+        "ar": "تعريف مكرر أو تظليل اسم"
+      },
+      "fix": {
+        "en": "rename or remove one of them",
+        "ar": "غيّر اسم واحد أو شيله"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E2002"
+    },
+    {
+      "code": "ONX-E2003",
+      "category": "name",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "reserved name",
+        "ar": "اسم محجوز"
+      },
+      "fix": {
+        "en": "choose a different name",
+        "ar": "اختار اسمًا تاني"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E2003"
+    },
+    {
+      "code": "ONX-E2004",
+      "category": "name",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "assignment would alias or silently copy",
+        "ar": "الإسناد هيعمل مشاركة أو نسخ صامت"
+      },
+      "fix": {
+        "en": "write .copy() for an explicit copy",
+        "ar": "اكتب .copy() للنسخ الصريح"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E2004"
+    },
+    {
+      "code": "ONX-E2005",
+      "category": "name",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "unknown type name",
+        "ar": "اسم نوع غير معروف"
+      },
+      "fix": {
+        "en": "use a built-in type or define/import the type",
+        "ar": "استعمل نوعًا مدمجًا أو عرّف النوع أو استورده"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E2005"
+    },
+    {
+      "code": "ONX-E2006",
+      "category": "name",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "name used before it is assigned or defined",
+        "ar": "استعمال اسم قبل إسناده أو تعريفه"
+      },
+      "fix": {
+        "en": "assign or define it before this use, on every path",
+        "ar": "اسنده أو عرّفه قبل الاستعمال ده على كل مسار"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E2006"
+    },
+    {
+      "code": "ONX-E2007",
+      "category": "name",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "invalid assignment or binding",
+        "ar": "إسناد أو ربط غير صالح"
+      },
+      "fix": {
+        "en": "assign to a plain variable, field, index or key",
+        "ar": "اسند لمتغير أو حقل أو فهرس أو مفتاح بسيط"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E2007"
+    },
+    {
+      "code": "ONX-E3001",
+      "category": "contract",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "ensures contract is broken",
+        "ar": "عقد ensures مكسور"
+      },
+      "fix": {
+        "en": "change the function so the contract holds, or correct the contract",
+        "ar": "غيّر الدالة عشان العقد يتحقق أو صلّح العقد"
+      },
+      "data_keys": [
+        "detail",
+        "function",
+        "contract",
+        "counterexample"
+      ],
+      "docs_anchor": "errors/ONX-E3001"
+    },
+    {
+      "code": "ONX-E3002",
+      "category": "contract",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "requires contract is broken at a call",
+        "ar": "عقد requires مكسور عند استدعاء"
+      },
+      "fix": {
+        "en": "fix the call or strengthen the caller's requires",
+        "ar": "صلّح الاستدعاء أو قوّي requires عند المستدعي"
+      },
+      "data_keys": [
+        "detail",
+        "function",
+        "contract",
+        "counterexample",
+        "call_line"
+      ],
+      "docs_anchor": "errors/ONX-E3002"
+    },
+    {
+      "code": "ONX-E3003",
+      "category": "contract",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "contract form error",
+        "ar": "خطأ في صيغة العقد"
+      },
+      "fix": {
+        "en": "write requires/ensures first in the function with one bool condition",
+        "ar": "اكتب requires/ensures أول الدالة بشرط bool واحد"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E3003"
+    },
+    {
+      "code": "ONX-E4001",
+      "category": "result",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "result value is not handled on every path",
+        "ar": "قيمة result غير معالجة على كل مسار"
+      },
+      "fix": {
+        "en": "match it with case ok(v) / case err(e), return it, or pass it to a handler",
+        "ar": "عالِجها بـmatch ok/err أو ارجعها أو مرّرها لمعالج"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E4001"
+    },
+    {
+      "code": "ONX-E4002",
+      "category": "result",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "match is not exhaustive",
+        "ar": "الـmatch غير شامل"
+      },
+      "fix": {
+        "en": "add the missing case(s)",
+        "ar": "ضيف الحالات الناقصة"
+      },
+      "data_keys": [
+        "detail",
+        "missing"
+      ],
+      "docs_anchor": "errors/ONX-E4002"
+    },
+    {
+      "code": "ONX-E4003",
+      "category": "result",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "invalid or dead match case",
+        "ar": "حالة match غير صالحة أو ميتة"
+      },
+      "fix": {
+        "en": "name each case explicitly and remove dead cases",
+        "ar": "سمِّ كل حالة صراحة وشيل الحالات الميتة"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E4003"
+    },
+    {
+      "code": "ONX-E4004",
+      "category": "result",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "result value used where it cannot be handled",
+        "ar": "استعمال result في موضع لا يعالجها"
+      },
+      "fix": {
+        "en": "match the result first and use the ok value or err message",
+        "ar": "عالِج الـresult الأول واستعمل قيمة ok أو رسالة err"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E4004"
+    },
+    {
+      "code": "ONX-E5001",
+      "category": "import",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "module not found",
+        "ar": "الوحدة غير موجودة"
+      },
+      "fix": {
+        "en": "create the module file next to this file or fix the name",
+        "ar": "اعمل ملف الوحدة جنب الملف ده أو صلّح الاسم"
+      },
+      "data_keys": [
+        "detail",
+        "module"
+      ],
+      "docs_anchor": "errors/ONX-E5001"
+    },
+    {
+      "code": "ONX-E5002",
+      "category": "import",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "import cycle or chain too deep",
+        "ar": "دورة استيراد أو سلسلة عميقة زيادة"
+      },
+      "fix": {
+        "en": "break the cycle by moving shared definitions to a third module",
+        "ar": "اكسر الدورة بنقل التعريفات المشتركة لوحدة تالتة"
+      },
+      "data_keys": [
+        "detail",
+        "module"
+      ],
+      "docs_anchor": "errors/ONX-E5002"
+    },
+    {
+      "code": "ONX-E5003",
+      "category": "import",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "imported name missing, duplicated or clashing",
+        "ar": "اسم مستورد غائب أو مكرر أو متصادم"
+      },
+      "fix": {
+        "en": "import a name the module defines, once, without clashing",
+        "ar": "استورد اسمًا تعرّفه الوحدة مرة واحدة بلا تصادم"
+      },
+      "data_keys": [
+        "detail",
+        "module",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E5003"
+    },
+    {
+      "code": "ONX-E5004",
+      "category": "import",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "import form or module content not allowed",
+        "ar": "صيغة استيراد أو محتوى وحدة غير مسموح"
+      },
+      "fix": {
+        "en": "import one local module by plain name; modules hold definitions only",
+        "ar": "استورد وحدة محلية واحدة بالاسم البسيط؛ الوحدات للتعريفات بس"
+      },
+      "data_keys": [
+        "detail",
+        "module",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E5004"
+    },
+    {
+      "code": "ONX-E6001",
+      "category": "ui",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "ui block structure or syntax error",
+        "ar": "خطأ في بنية أو صياغة بلوك الواجهة"
+      },
+      "fix": {
+        "en": "check the ui block syntax here",
+        "ar": "راجع صياغة بلوك الواجهة هنا"
+      },
+      "data_keys": [
+        "detail"
+      ],
+      "docs_anchor": "errors/ONX-E6001"
+    },
+    {
+      "code": "ONX-E6002",
+      "category": "ui",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "unknown ui element, property or reference",
+        "ar": "عنصر أو خاصية أو مرجع واجهة غير معروف"
+      },
+      "fix": {
+        "en": "use a supported ui element/property or define the referenced name",
+        "ar": "استعمل عنصرًا أو خاصية مدعومة أو عرّف الاسم المشار إليه"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E6002"
+    },
+    {
+      "code": "ONX-E6003",
+      "category": "ui",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "invalid ui value",
+        "ar": "قيمة واجهة غير صالحة"
+      },
+      "fix": {
+        "en": "use a value of the declared kind and range",
+        "ar": "استعمل قيمة من النوع والمدى المعلنين"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E6003"
+    },
+    {
+      "code": "ONX-E6004",
+      "category": "ui",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "duplicate, empty or dead ui element",
+        "ar": "عنصر واجهة مكرر أو فارغ أو ميت"
+      },
+      "fix": {
+        "en": "keep one, fill it, and wire every button with on_click",
+        "ar": "سيب واحد واملاه ووصّل كل زرار بـon_click"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E6004"
+    },
+    {
+      "code": "ONX-E6005",
+      "category": "ui",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "logic not supported in a ui file",
+        "ar": "منطق غير مدعوم في ملف واجهة"
+      },
+      "fix": {
+        "en": "move this logic to a non-ui program",
+        "ar": "انقل المنطق ده لبرنامج من غير واجهة"
+      },
+      "data_keys": [
+        "detail",
+        "name"
+      ],
+      "docs_anchor": "errors/ONX-E6005"
+    },
+    {
+      "code": "ONX-E7001",
+      "category": "io",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "file or output error",
+        "ar": "خطأ في ملف أو مخرجات"
+      },
+      "fix": {
+        "en": "point onx at a regular readable .onx file and a writable output path",
+        "ar": "وجّه onx لملف .onx عادي قابل للقراءة ومسار مخرجات قابل للكتابة"
+      },
+      "data_keys": [
+        "detail",
+        "file"
+      ],
+      "docs_anchor": "errors/ONX-E7001"
+    },
+    {
+      "code": "ONX-E7002",
+      "category": "toolchain",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "rustc not found",
+        "ar": "rustc غير موجود"
+      },
+      "fix": {
+        "en": "install Rust so rustc is in ~/.cargo/bin or PATH",
+        "ar": "ثبّت Rust عشان rustc يبقى في ~/.cargo/bin أو PATH"
+      },
+      "data_keys": [
+        "detail"
+      ],
+      "docs_anchor": "errors/ONX-E7002"
+    },
+    {
+      "code": "ONX-E7101",
+      "category": "cli",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "command-line usage error",
+        "ar": "خطأ في استعمال سطر الأوامر"
+      },
+      "fix": {
+        "en": "run onx --help and use a documented command form",
+        "ar": "شغّل onx --help واستعمل صيغة أمر موثقة"
+      },
+      "data_keys": [
+        "detail"
+      ],
+      "docs_anchor": "errors/ONX-E7101"
+    },
+    {
+      "code": "ONX-E7201",
+      "category": "test",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "embedded tests failed or are missing",
+        "ar": "الاختبارات المدمجة فشلت أو غائبة"
+      },
+      "fix": {
+        "en": "fix the failing test or the code it covers; add test blocks where required",
+        "ar": "صلّح الاختبار الفاشل أو الكود اللي بيغطيه وضيف بلوكات test عند اللزوم"
+      },
+      "data_keys": [
+        "detail",
+        "file"
+      ],
+      "docs_anchor": "errors/ONX-E7201"
+    },
+    {
+      "code": "ONX-E7301",
+      "category": "runtime",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "program exited with a non-zero code",
+        "ar": "البرنامج خرج بكود غير صفر"
+      },
+      "fix": {
+        "en": "read the program output on stderr and fix the runtime failure",
+        "ar": "اقرأ مخرجات البرنامج على stderr وصلّح فشل التشغيل"
+      },
+      "data_keys": [
+        "detail",
+        "exit_code",
+        "file"
+      ],
+      "docs_anchor": "errors/ONX-E7301"
+    },
+    {
+      "code": "ONX-E7501",
+      "category": "format",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "file is not formatted",
+        "ar": "الملف مش منسّق"
+      },
+      "fix": {
+        "en": "run onx fmt --write on the file",
+        "ar": "شغّل onx fmt --write على الملف"
+      },
+      "data_keys": [
+        "detail",
+        "file",
+        "line"
+      ],
+      "docs_anchor": "errors/ONX-E7501"
+    },
+    {
+      "code": "ONX-E9001",
+      "category": "internal",
+      "severity": "error",
+      "status": "active",
+      "message": {
+        "en": "compiler bug: rustc rejected generated code",
+        "ar": "عيب مترجم: rustc رفض الكود المولّد"
+      },
+      "fix": {
+        "en": "this is a compiler bug; please report it with the source file",
+        "ar": "ده عيب مترجم؛ بلّغ عنه مع ملف المصدر"
+      },
+      "data_keys": [
+        "detail"
+      ],
+      "docs_anchor": "errors/ONX-E9001"
+    },
+    {
+      "code": "ONX-E9002",
+      "category": "toolchain",
+      "severity": "error",
+      "status": "retired",
+      "message": {
+        "en": "rustc not found",
+        "ar": "rustc غير موجود"
+      },
+      "fix": {
+        "en": "install Rust so rustc is in ~/.cargo/bin or PATH",
+        "ar": "ثبّت Rust عشان rustc يبقى في ~/.cargo/bin أو PATH"
+      },
+      "data_keys": [
+        "detail"
+      ],
+      "docs_anchor": "errors/ONX-E9002",
+      "replacement": "ONX-E7002"
+    },
+    {
+      "code": "ONX-E9003",
+      "category": "io",
+      "severity": "error",
+      "status": "retired",
+      "message": {
+        "en": "file or output error",
+        "ar": "خطأ في ملف أو مخرجات"
+      },
+      "fix": {
+        "en": "point onx at a regular readable .onx file and a writable output path",
+        "ar": "وجّه onx لملف .onx عادي قابل للقراءة ومسار مخرجات قابل للكتابة"
+      },
+      "data_keys": [
+        "detail",
+        "file"
+      ],
+      "docs_anchor": "errors/ONX-E9003",
+      "replacement": "ONX-E7001"
+    },
+    {
+      "code": "ONX-E9004",
+      "category": "cli",
+      "severity": "error",
+      "status": "retired",
+      "message": {
+        "en": "command-line usage error",
+        "ar": "خطأ في استعمال سطر الأوامر"
+      },
+      "fix": {
+        "en": "run onx --help and use a documented command form",
+        "ar": "شغّل onx --help واستعمل صيغة أمر موثقة"
+      },
+      "data_keys": [
+        "detail"
+      ],
+      "docs_anchor": "errors/ONX-E9004",
+      "replacement": "ONX-E7101"
+    },
+    {
+      "code": "ONX-E9005",
+      "category": "test",
+      "severity": "error",
+      "status": "retired",
+      "message": {
+        "en": "embedded tests failed or are missing",
+        "ar": "الاختبارات المدمجة فشلت أو غائبة"
+      },
+      "fix": {
+        "en": "fix the failing test or the code it covers; add test blocks where required",
+        "ar": "صلّح الاختبار الفاشل أو الكود اللي بيغطيه وضيف بلوكات test عند اللزوم"
+      },
+      "data_keys": [
+        "detail",
+        "file"
+      ],
+      "docs_anchor": "errors/ONX-E9005",
+      "replacement": "ONX-E7201"
+    },
+    {
+      "code": "ONX-E9006",
+      "category": "runtime",
+      "severity": "error",
+      "status": "retired",
+      "message": {
+        "en": "program exited with a non-zero code",
+        "ar": "البرنامج خرج بكود غير صفر"
+      },
+      "fix": {
+        "en": "read the program output on stderr and fix the runtime failure",
+        "ar": "اقرأ مخرجات البرنامج على stderr وصلّح فشل التشغيل"
+      },
+      "data_keys": [
+        "detail",
+        "exit_code",
+        "file"
+      ],
+      "docs_anchor": "errors/ONX-E9006",
+      "replacement": "ONX-E7301"
+    },
+    {
+      "code": "ONX-W8001",
+      "category": "test",
+      "severity": "warning",
+      "status": "active",
+      "message": {
+        "en": "no embedded tests in this file",
+        "ar": "لا اختبارات مدمجة في الملف ده"
+      },
+      "fix": {
+        "en": "add test \"name\": blocks",
+        "ar": "ضيف بلوكات test \"name\":"
+      },
+      "data_keys": [
+        "detail",
+        "file"
+      ],
+      "docs_anchor": "errors/ONX-W8001"
+    },
+    {
+      "code": "ONX-W8002",
+      "category": "contract",
+      "severity": "warning",
+      "status": "active",
+      "message": {
+        "en": "contract is unproven; its runtime check is kept",
+        "ar": "العقد غير مثبت وفحصه وقت التشغيل باقٍ"
+      },
+      "fix": {
+        "en": "strengthen the contract or the code so it can be proven, or keep the runtime check",
+        "ar": "قوّي العقد أو الكود عشان يثبت أو سيب فحص وقت التشغيل"
+      },
+      "data_keys": [
+        "detail",
+        "function",
+        "contract",
+        "reason"
+      ],
+      "docs_anchor": "errors/ONX-W8002"
+    },
+    {
+      "code": "ONX-W8003",
+      "category": "cli",
+      "severity": "warning",
+      "status": "active",
+      "message": {
+        "en": "diagnostic list truncated; more errors were dropped",
+        "ar": "قائمة التشخيصات اتقصّت وفيه أخطاء تانية اتحذفت من العرض"
+      },
+      "fix": {
+        "en": "fix the shown errors and run onx check again to see the rest",
+        "ar": "صلّح الأخطاء المعروضة وشغّل onx check تاني عشان تشوف الباقي"
+      },
+      "data_keys": [
+        "detail",
+        "shown",
+        "dropped",
+        "at_least"
+      ],
+      "docs_anchor": "errors/ONX-W8003"
+    }
+  ]
+}

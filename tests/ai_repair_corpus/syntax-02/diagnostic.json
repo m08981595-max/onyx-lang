@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E0001",
+      "severity": "error",
+      "category": "syntax",
+      "message": {
+        "en": "syntax error: expected ')', found 'test'",
+        "ar": "خطأ في الصياغة"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 6,
+          "column": 1,
+          "byte_offset": 69,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 6,
+          "column": 5,
+          "byte_offset": 73,
+          "utf16_column": 5
+        }
+      },
+      "data": {
+        "detail": "syntax error: expected ')', found 'test'"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "close the call with )",
+          "ar": "اقفل الاستدعاء بـ)"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E0001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

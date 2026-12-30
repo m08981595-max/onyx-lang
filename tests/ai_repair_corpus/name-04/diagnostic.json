@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E2003",
+      "severity": "error",
+      "category": "name",
+      "message": {
+        "en": "\"len\" is a reserved name in ONYX",
+        "ar": "اسم محجوز"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 2,
+          "column": 5,
+          "byte_offset": 30,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 2,
+          "column": 8,
+          "byte_offset": 33,
+          "utf16_column": 8
+        }
+      },
+      "data": {
+        "detail": "\"len\" is a reserved name in ONYX",
+        "name": "len"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "choose a different name",
+          "ar": "اختار اسمًا تاني"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E2003"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

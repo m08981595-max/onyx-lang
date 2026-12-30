@@ -1,0 +1,62 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E4002",
+      "severity": "error",
+      "category": "result",
+      "message": {
+        "en": "match on Status is not exhaustive; missing case(s): Status.doing",
+        "ar": "الـmatch ناقص حالات؛ ضيف الحالات الناقصة أو case _:"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 7,
+          "column": 5,
+          "byte_offset": 75,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 7,
+          "column": 10,
+          "byte_offset": 80,
+          "utf16_column": 10
+        }
+      },
+      "data": {
+        "detail": "match on Status is not exhaustive; missing case(s): Status.doing",
+        "missing": [
+          "Status.doing"
+        ]
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "name each case explicitly, e.g. case Status.todo: for an enum, case ok(v) / case err(e) for a result, and case _: last for scalars",
+          "ar": "سمِّ كل حالة صراحة: case Status.todo: للـenum، وcase ok(v) / case err(e) للـresult، وcase _: آخر حالة للقيم البسيطة"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E4002"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

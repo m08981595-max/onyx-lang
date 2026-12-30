@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E5001",
+      "severity": "error",
+      "category": "import",
+      "message": {
+        "en": "cannot find module \"numss\": no numss.onx next to this file and no stdlib module with that name",
+        "ar": "مش لاقي وحدة \"numss\"؛ اعمل ملف numss.onx جنب الملف ده أو صلّح الاسم"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 1,
+          "column": 1,
+          "byte_offset": 0,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 1,
+          "column": 7,
+          "byte_offset": 6,
+          "utf16_column": 7
+        }
+      },
+      "data": {
+        "detail": "cannot find module \"numss\": no numss.onx next to this file and no stdlib module with that name",
+        "module": "numss"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "import one local module by name (import tasks, then tasks.name), keep one of helper.onx/helper.onyx, and break any import cycle",
+          "ar": "استورد وحدة محلية واحدة بالاسم (import tasks وبعدين tasks.name)، وسيب واحد بس من helper.onx/helper.onyx، واكسر أي دورة استيراد"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E5001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

@@ -1,0 +1,12 @@
+def add_item(mut xs: list[int], value: int) -> int:
+    xs.append(value)
+    return len(xs)
+
+items = [1, 2]
+print(add_item(items, 3))
+print(len(items))
+
+test "add_item":
+    sample = [1]
+    assert add_item(sample, 2) == 2
+    assert len(sample) == 2

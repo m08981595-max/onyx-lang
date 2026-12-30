@@ -1,0 +1,10 @@
+match parse_int("42"):
+    case ok(v):
+        print(v)
+
+test "parse_int":
+    match parse_int("42"):
+        case ok(v):
+            assert v == 42
+        case err(e):
+            assert False

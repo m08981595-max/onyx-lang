@@ -1,0 +1,7 @@
+def shout(word: str) -> str:
+    return word + "!"
+
+print(shout(42))
+
+test "shout":
+    assert shout("42") == "42!"

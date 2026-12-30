@@ -1,0 +1,4 @@
+def f(x: int) -> int:
+    requires x > 0
+    return x
+print(f(0))

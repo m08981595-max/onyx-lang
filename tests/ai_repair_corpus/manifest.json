@@ -1,0 +1,1085 @@
+{
+ "schema_version": "1.0",
+ "corpus": "ai_repair",
+ "milestone": "5.0",
+ "design_ref": "MILESTONE5-DESIGN.md slice 5.0 item 5",
+ "case_count": 50,
+ "categories": {
+  "syntax": 10,
+  "type": 10,
+  "name": 10,
+  "contract/result": 10,
+  "import": 10
+ },
+ "attempts_per_case": 3,
+ "target": ">=40/50 repaired to a successful build whose stdout equals expected_stdout, declared before the trial",
+ "model_input": "the case .onx files and diagnostic.json only; no manifest, no expected.txt, no human explanation",
+ "cases": [
+  {
+   "id": "syntax-01",
+   "category": "syntax",
+   "entry": "syntax-01/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "syntax-01/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "syntax-01/diagnostic.json",
+   "diagnostic_code": "ONX-E0001",
+   "diagnostic_category": "syntax",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "syntax-02",
+   "category": "syntax",
+   "entry": "syntax-02/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "syntax-02/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "syntax-02/diagnostic.json",
+   "diagnostic_code": "ONX-E0001",
+   "diagnostic_category": "syntax",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "syntax-03",
+   "category": "syntax",
+   "entry": "syntax-03/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "syntax-03/expected.txt",
+   "expected_stdout": "pass\n",
+   "diagnostic_file": "syntax-03/diagnostic.json",
+   "diagnostic_code": "ONX-E0003",
+   "diagnostic_category": "syntax",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "syntax-04",
+   "category": "syntax",
+   "entry": "syntax-04/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "syntax-04/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "syntax-04/diagnostic.json",
+   "diagnostic_code": "ONX-E0004",
+   "diagnostic_category": "syntax",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "syntax-05",
+   "category": "syntax",
+   "entry": "syntax-05/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "syntax-05/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "syntax-05/diagnostic.json",
+   "diagnostic_code": "ONX-E0005",
+   "diagnostic_category": "syntax",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "syntax-06",
+   "category": "syntax",
+   "entry": "syntax-06/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "syntax-06/expected.txt",
+   "expected_stdout": "pass\n",
+   "diagnostic_file": "syntax-06/diagnostic.json",
+   "diagnostic_code": "ONX-E0001",
+   "diagnostic_category": "syntax",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "syntax-07",
+   "category": "syntax",
+   "entry": "syntax-07/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "syntax-07/expected.txt",
+   "expected_stdout": "Hello, Sara!\n",
+   "diagnostic_file": "syntax-07/diagnostic.json",
+   "diagnostic_code": "ONX-E0002",
+   "diagnostic_category": "syntax",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "syntax-08",
+   "category": "syntax",
+   "entry": "syntax-08/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "syntax-08/expected.txt",
+   "expected_stdout": "3\n",
+   "diagnostic_file": "syntax-08/diagnostic.json",
+   "diagnostic_code": "ONX-E0001",
+   "diagnostic_category": "syntax",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "syntax-09",
+   "category": "syntax",
+   "entry": "syntax-09/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "syntax-09/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "syntax-09/diagnostic.json",
+   "diagnostic_code": "ONX-E0001",
+   "diagnostic_category": "syntax",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "syntax-10",
+   "category": "syntax",
+   "entry": "syntax-10/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "syntax-10/expected.txt",
+   "expected_stdout": "3\n",
+   "diagnostic_file": "syntax-10/diagnostic.json",
+   "diagnostic_code": "ONX-E0001",
+   "diagnostic_category": "syntax",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "type-01",
+   "category": "type",
+   "entry": "type-01/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "type-01/expected.txt",
+   "expected_stdout": "50\n",
+   "diagnostic_file": "type-01/diagnostic.json",
+   "diagnostic_code": "ONX-E1001",
+   "diagnostic_category": "type",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "type-02",
+   "category": "type",
+   "entry": "type-02/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "type-02/expected.txt",
+   "expected_stdout": "9.5\n",
+   "diagnostic_file": "type-02/diagnostic.json",
+   "diagnostic_code": "ONX-E1002",
+   "diagnostic_category": "type",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "type-03",
+   "category": "type",
+   "entry": "type-03/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "type-03/expected.txt",
+   "expected_stdout": "42!\n",
+   "diagnostic_file": "type-03/diagnostic.json",
+   "diagnostic_code": "ONX-E1001",
+   "diagnostic_category": "type",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "type-04",
+   "category": "type",
+   "entry": "type-04/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "type-04/expected.txt",
+   "expected_stdout": "high\n",
+   "diagnostic_file": "type-04/diagnostic.json",
+   "diagnostic_code": "ONX-E1006",
+   "diagnostic_category": "type",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "type-05",
+   "category": "type",
+   "entry": "type-05/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "type-05/expected.txt",
+   "expected_stdout": "4\n",
+   "diagnostic_file": "type-05/diagnostic.json",
+   "diagnostic_code": "ONX-E1004",
+   "diagnostic_category": "type",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "type-06",
+   "category": "type",
+   "entry": "type-06/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "type-06/expected.txt",
+   "expected_stdout": "7\n",
+   "diagnostic_file": "type-06/diagnostic.json",
+   "diagnostic_code": "ONX-E1001",
+   "diagnostic_category": "type",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "type-07",
+   "category": "type",
+   "entry": "type-07/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "type-07/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "type-07/diagnostic.json",
+   "diagnostic_code": "ONX-E1003",
+   "diagnostic_category": "type",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "type-08",
+   "category": "type",
+   "entry": "type-08/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "type-08/expected.txt",
+   "expected_stdout": "3\n3\n",
+   "diagnostic_file": "type-08/diagnostic.json",
+   "diagnostic_code": "ONX-E1007",
+   "diagnostic_category": "type",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "type-09",
+   "category": "type",
+   "entry": "type-09/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "type-09/expected.txt",
+   "expected_stdout": "60\n",
+   "diagnostic_file": "type-09/diagnostic.json",
+   "diagnostic_code": "ONX-E1008",
+   "diagnostic_category": "type",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "type-10",
+   "category": "type",
+   "entry": "type-10/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "type-10/expected.txt",
+   "expected_stdout": "some\n",
+   "diagnostic_file": "type-10/diagnostic.json",
+   "diagnostic_code": "ONX-E1006",
+   "diagnostic_category": "type",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "name-01",
+   "category": "name",
+   "entry": "name-01/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "name-01/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "name-01/diagnostic.json",
+   "diagnostic_code": "ONX-E2001",
+   "diagnostic_category": "name",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "name-02",
+   "category": "name",
+   "entry": "name-02/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "name-02/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "name-02/diagnostic.json",
+   "diagnostic_code": "ONX-E2001",
+   "diagnostic_category": "name",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "name-03",
+   "category": "name",
+   "entry": "name-03/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "name-03/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "name-03/diagnostic.json",
+   "diagnostic_code": "ONX-E2002",
+   "diagnostic_category": "name",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "name-04",
+   "category": "name",
+   "entry": "name-04/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "name-04/expected.txt",
+   "expected_stdout": "4\n",
+   "diagnostic_file": "name-04/diagnostic.json",
+   "diagnostic_code": "ONX-E2003",
+   "diagnostic_category": "name",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "name-05",
+   "category": "name",
+   "entry": "name-05/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "name-05/expected.txt",
+   "expected_stdout": "23\n",
+   "diagnostic_file": "name-05/diagnostic.json",
+   "diagnostic_code": "ONX-E2004",
+   "diagnostic_category": "name",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "name-06",
+   "category": "name",
+   "entry": "name-06/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "name-06/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "name-06/diagnostic.json",
+   "diagnostic_code": "ONX-E2005",
+   "diagnostic_category": "name",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "name-07",
+   "category": "name",
+   "entry": "name-07/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "name-07/expected.txt",
+   "expected_stdout": "ready\n",
+   "diagnostic_file": "name-07/diagnostic.json",
+   "diagnostic_code": "ONX-E2006",
+   "diagnostic_category": "name",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "name-08",
+   "category": "name",
+   "entry": "name-08/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "name-08/expected.txt",
+   "expected_stdout": "6\n",
+   "diagnostic_file": "name-08/diagnostic.json",
+   "diagnostic_code": "ONX-E2007",
+   "diagnostic_category": "name",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "name-09",
+   "category": "name",
+   "entry": "name-09/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "name-09/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "name-09/diagnostic.json",
+   "diagnostic_code": "ONX-E2001",
+   "diagnostic_category": "name",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "name-10",
+   "category": "name",
+   "entry": "name-10/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "name-10/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "name-10/diagnostic.json",
+   "diagnostic_code": "ONX-E2001",
+   "diagnostic_category": "name",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "contract-01",
+   "category": "contract/result",
+   "entry": "contract-01/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "contract-01/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "contract-01/diagnostic.json",
+   "diagnostic_code": "ONX-E3001",
+   "diagnostic_category": "contract",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "contract-02",
+   "category": "contract/result",
+   "entry": "contract-02/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "contract-02/expected.txt",
+   "expected_stdout": "70\n",
+   "diagnostic_file": "contract-02/diagnostic.json",
+   "diagnostic_code": "ONX-E3002",
+   "diagnostic_category": "contract",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "contract-03",
+   "category": "contract/result",
+   "entry": "contract-03/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "contract-03/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "contract-03/diagnostic.json",
+   "diagnostic_code": "ONX-E3003",
+   "diagnostic_category": "contract",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "contract-04",
+   "category": "contract/result",
+   "entry": "contract-04/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "contract-04/expected.txt",
+   "expected_stdout": "0\n",
+   "diagnostic_file": "contract-04/diagnostic.json",
+   "diagnostic_code": "ONX-E3002",
+   "diagnostic_category": "contract",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "contract-05",
+   "category": "contract/result",
+   "entry": "contract-05/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "contract-05/expected.txt",
+   "expected_stdout": "0\n",
+   "diagnostic_file": "contract-05/diagnostic.json",
+   "diagnostic_code": "ONX-E3001",
+   "diagnostic_category": "contract",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "contract-06",
+   "category": "contract/result",
+   "entry": "contract-06/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "contract-06/expected.txt",
+   "expected_stdout": "saved\n",
+   "diagnostic_file": "contract-06/diagnostic.json",
+   "diagnostic_code": "ONX-E4001",
+   "diagnostic_category": "result",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "contract-07",
+   "category": "contract/result",
+   "entry": "contract-07/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "contract-07/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "contract-07/diagnostic.json",
+   "diagnostic_code": "ONX-E4004",
+   "diagnostic_category": "result",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "contract-08",
+   "category": "contract/result",
+   "entry": "contract-08/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "contract-08/expected.txt",
+   "expected_stdout": "done\n",
+   "diagnostic_file": "contract-08/diagnostic.json",
+   "diagnostic_code": "ONX-E4002",
+   "diagnostic_category": "result",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "contract-09",
+   "category": "contract/result",
+   "entry": "contract-09/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "contract-09/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "contract-09/diagnostic.json",
+   "diagnostic_code": "ONX-E4001",
+   "diagnostic_category": "result",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "contract-10",
+   "category": "contract/result",
+   "entry": "contract-10/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "contract-10/expected.txt",
+   "expected_stdout": "answer\n",
+   "diagnostic_file": "contract-10/diagnostic.json",
+   "diagnostic_code": "ONX-E4003",
+   "diagnostic_category": "result",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "import-01",
+   "category": "import",
+   "entry": "import-01/main.onx",
+   "support_files": [
+    "import-01/helper.onx"
+   ],
+   "expected_stdout_file": "import-01/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "import-01/diagnostic.json",
+   "diagnostic_code": "ONX-E5001",
+   "diagnostic_category": "import",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "import-02",
+   "category": "import",
+   "entry": "import-02/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "import-02/expected.txt",
+   "expected_stdout": "100\n",
+   "diagnostic_file": "import-02/diagnostic.json",
+   "diagnostic_code": "ONX-E5001",
+   "diagnostic_category": "import",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "import-03",
+   "category": "import",
+   "entry": "import-03/main.onx",
+   "support_files": [],
+   "expected_stdout_file": "import-03/expected.txt",
+   "expected_stdout": "100\n",
+   "diagnostic_file": "import-03/diagnostic.json",
+   "diagnostic_code": "ONX-E5003",
+   "diagnostic_category": "import",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "import-04",
+   "category": "import",
+   "entry": "import-04/main.onx",
+   "support_files": [
+    "import-04/helper.onx"
+   ],
+   "expected_stdout_file": "import-04/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "import-04/diagnostic.json",
+   "diagnostic_code": "ONX-E5004",
+   "diagnostic_category": "import",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "import-05",
+   "category": "import",
+   "entry": "import-05/main.onx",
+   "support_files": [
+    "import-05/helper.onx"
+   ],
+   "expected_stdout_file": "import-05/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "import-05/diagnostic.json",
+   "diagnostic_code": "ONX-E5003",
+   "diagnostic_category": "import",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "import-06",
+   "category": "import",
+   "entry": "import-06/main.onx",
+   "support_files": [
+    "import-06/helper.onx"
+   ],
+   "expected_stdout_file": "import-06/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "import-06/diagnostic.json",
+   "diagnostic_code": "ONX-E5004",
+   "diagnostic_category": "import",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "import-07",
+   "category": "import",
+   "entry": "import-07/main.onx",
+   "support_files": [
+    "import-07/helper.onx"
+   ],
+   "expected_stdout_file": "import-07/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "import-07/diagnostic.json",
+   "diagnostic_code": "ONX-E5002",
+   "diagnostic_category": "import",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "import-08",
+   "category": "import",
+   "entry": "import-08/main.onx",
+   "support_files": [
+    "import-08/helper.onx"
+   ],
+   "expected_stdout_file": "import-08/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "import-08/diagnostic.json",
+   "diagnostic_code": "ONX-E5004",
+   "diagnostic_category": "import",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "import-09",
+   "category": "import",
+   "entry": "import-09/main.onx",
+   "support_files": [
+    "import-09/helper.onx"
+   ],
+   "expected_stdout_file": "import-09/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "import-09/diagnostic.json",
+   "diagnostic_code": "ONX-E5003",
+   "diagnostic_category": "import",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  },
+  {
+   "id": "import-10",
+   "category": "import",
+   "entry": "import-10/main.onx",
+   "support_files": [
+    "import-10/helper.onx"
+   ],
+   "expected_stdout_file": "import-10/expected.txt",
+   "expected_stdout": "42\n",
+   "diagnostic_file": "import-10/diagnostic.json",
+   "diagnostic_code": "ONX-E5004",
+   "diagnostic_category": "import",
+   "command": [
+    "onx",
+    "build",
+    "--format",
+    "json",
+    "main.onx",
+    "-o",
+    "prog"
+   ],
+   "exit_code": 1
+  }
+ ]
+}

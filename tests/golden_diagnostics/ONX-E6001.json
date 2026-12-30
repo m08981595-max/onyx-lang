@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E6001",
+      "severity": "error",
+      "category": "ui",
+      "message": {
+        "en": "ui syntax is:  ui App:   (a name, then a colon)",
+        "ar": "خطأ في بنية أو صياغة بلوك الواجهة"
+      },
+      "span": {
+        "file": "ONX-E6001.onx",
+        "start": {
+          "line": 1,
+          "column": 1,
+          "byte_offset": 0,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 1,
+          "column": 3,
+          "byte_offset": 2,
+          "utf16_column": 3
+        }
+      },
+      "data": {
+        "detail": "ui syntax is:  ui App:   (a name, then a colon)"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "write ui App: with a plain name and a colon",
+          "ar": "اكتب ui App: باسم بسيط ونقطتين"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E6001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

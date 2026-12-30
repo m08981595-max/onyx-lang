@@ -1,0 +1,7 @@
+def total_price(price: int, tax: int) -> int:
+    return price + tax
+
+print(total_price(30, 12))
+
+test "total_price":
+    assert total_price(30, 12) == 42

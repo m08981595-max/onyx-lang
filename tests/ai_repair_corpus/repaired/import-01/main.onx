@@ -1,0 +1,6 @@
+import helper
+
+print(helper.double(21))
+
+test "double":
+    assert helper.double(21) == 42

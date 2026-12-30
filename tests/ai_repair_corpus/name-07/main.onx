@@ -1,0 +1,9 @@
+def message() -> str:
+    if True:
+        text = "ready"
+    return text
+
+print(message())
+
+test "message":
+    assert message() == "ready"

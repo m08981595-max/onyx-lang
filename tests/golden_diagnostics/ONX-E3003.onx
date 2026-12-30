@@ -1,0 +1,5 @@
+def f(x: int) -> int:
+    y = x + 1
+    ensures result > x
+    return y
+print(f(1))

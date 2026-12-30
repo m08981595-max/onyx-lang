@@ -1,0 +1,15 @@
+def save() -> result[int]:
+    return ok(3)
+
+match save():
+    case ok(n):
+        print("saved")
+    case err(e):
+        print(e)
+
+test "save":
+    match save():
+        case ok(n):
+            assert n == 3
+        case err(e):
+            assert False

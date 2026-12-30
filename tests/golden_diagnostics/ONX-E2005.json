@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E2005",
+      "severity": "error",
+      "category": "name",
+      "message": {
+        "en": "unknown type \"Nope\"; use int, float, bool, str, list[...], dict[K, V], result[T], or a struct/enum defined or imported in this program",
+        "ar": "نوع غير معروف \"Nope\""
+      },
+      "span": {
+        "file": "ONX-E2005.onx",
+        "start": {
+          "line": 1,
+          "column": 1,
+          "byte_offset": 0,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 1,
+          "column": 2,
+          "byte_offset": 1,
+          "utf16_column": 2
+        }
+      },
+      "data": {
+        "detail": "unknown type \"Nope\"; use int, float, bool, str, list[...], dict[K, V], result[T], or a struct/enum defined or imported in this program",
+        "name": "Nope"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "use a built-in type or define/import the type",
+          "ar": "استعمل نوعًا مدمجًا أو عرّف النوع أو استورده"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E2005"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

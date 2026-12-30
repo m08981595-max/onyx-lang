@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E0003",
+      "severity": "error",
+      "category": "syntax",
+      "message": {
+        "en": "syntax error: expected an indented block",
+        "ar": "خطأ في المحاذاة"
+      },
+      "span": {
+        "file": "ONX-E0003.onx",
+        "start": {
+          "line": 1,
+          "column": 1,
+          "byte_offset": 0,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 1,
+          "column": 3,
+          "byte_offset": 2,
+          "utf16_column": 3
+        }
+      },
+      "data": {
+        "detail": "syntax error: expected an indented block"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "indent the block under this line, e.g. four spaces",
+          "ar": "اعمل مسافة بادئة للبلوك تحت السطر ده"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E0003"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

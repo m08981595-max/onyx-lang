@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E3003",
+      "severity": "error",
+      "category": "contract",
+      "message": {
+        "en": "requires/ensures must come first in the function, before any other statement",
+        "ar": "خطأ في صيغة العقد"
+      },
+      "span": {
+        "file": "ONX-E3003.onx",
+        "start": {
+          "line": 3,
+          "column": 5,
+          "byte_offset": 40,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 3,
+          "column": 12,
+          "byte_offset": 47,
+          "utf16_column": 12
+        }
+      },
+      "data": {
+        "detail": "requires/ensures must come first in the function, before any other statement"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "write requires/ensures first in the function with one bool condition",
+          "ar": "اكتب requires/ensures أول الدالة بشرط bool واحد"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E3003"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

@@ -110,7 +110,14 @@ def run(count=100000, seed=20261229):
             if compiler.ui is not None:
                 onyx.generate_ui_html(compiler)
             accepted += 1
-        except onyx.OnyxError:
+        except onyx.OnyxError as e:
+            # Milestone 5.0: every rejection carries a registered
+            # diagnostic code; an uncoded rejection is a crash.
+            if e.diagnostic.code not in onyx.diagnostics.REGISTRY:
+                crashes.append((i, "UncodedDiagnostic",
+                                e.diagnostic.code, source))
+                if len(crashes) >= 5:
+                    break
             rejected += 1
         except Exception as e:  # noqa: BLE001 - a crash is the finding
             crashes.append((i, type(e).__name__, str(e), source))

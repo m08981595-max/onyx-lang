@@ -1,0 +1,7 @@
+enum Status:
+    todo
+    done
+s = Status.todo
+match s:
+    case Status.todo:
+        print(1)

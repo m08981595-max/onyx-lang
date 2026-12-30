@@ -1,0 +1,7 @@
+def label(n: int) -> str:
+    return n
+
+print(label(7))
+
+test "label":
+    assert label(7) == "7"

@@ -1,0 +1,11 @@
+def clamp_low(n: int) -> int:
+    ensures result > 0
+    if n < 0:
+        return 0
+    return n
+
+print(clamp_low(-5))
+
+test "clamp_low":
+    assert clamp_low(-5) == 0
+    assert clamp_low(7) == 7

@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E6003",
+      "severity": "error",
+      "category": "ui",
+      "message": {
+        "en": "size must be an int between 8 and 96",
+        "ar": "قيمة واجهة غير صالحة"
+      },
+      "span": {
+        "file": "ONX-E6003.onx",
+        "start": {
+          "line": 3,
+          "column": 20,
+          "byte_offset": 49,
+          "utf16_column": 20
+        },
+        "end": {
+          "line": 3,
+          "column": 23,
+          "byte_offset": 52,
+          "utf16_column": 23
+        }
+      },
+      "data": {
+        "detail": "size must be an int between 8 and 96"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "write size=20 (an int from 8 to 96)",
+          "ar": "اكتب size=20 (رقم من 8 لـ96)"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E6003"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

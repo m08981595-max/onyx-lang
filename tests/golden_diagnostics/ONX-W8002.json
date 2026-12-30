@@ -1,0 +1,62 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "build",
+  "ok": true,
+  "diagnostics": [
+    {
+      "code": "ONX-W8002",
+      "severity": "warning",
+      "category": "contract",
+      "message": {
+        "en": "contract is unproven (loops are out of proof scope) — runtime check kept: square ensures result >= 0",
+        "ar": "العقد غير مثبت وفحصه وقت التشغيل باقٍ"
+      },
+      "span": {
+        "file": "ONX-W8002.onx",
+        "start": {
+          "line": 3,
+          "column": 5,
+          "byte_offset": 51,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 3,
+          "column": 12,
+          "byte_offset": 58,
+          "utf16_column": 12
+        }
+      },
+      "data": {
+        "detail": "contract is unproven (loops are out of proof scope) — runtime check kept: square ensures result >= 0",
+        "function": "square",
+        "contract": "result >= 0",
+        "reason": "loops are out of proof scope"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "strengthen the contract or the code so it can be proven, or keep the runtime check",
+          "ar": "قوّي العقد أو الكود عشان يثبت أو سيب فحص وقت التشغيل"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-W8002"
+    }
+  ],
+  "summary": {
+    "errors": 0,
+    "warnings": 1,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 1,
+    "unproven": 1,
+    "broken": 0
+  }
+}

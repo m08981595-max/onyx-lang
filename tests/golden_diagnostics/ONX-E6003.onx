@@ -1,0 +1,3 @@
+ui App:
+    window title="Hi"
+    text "hi" size=999

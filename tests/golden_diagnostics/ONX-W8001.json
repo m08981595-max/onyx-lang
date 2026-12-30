@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "build",
+  "ok": true,
+  "diagnostics": [
+    {
+      "code": "ONX-W8001",
+      "severity": "warning",
+      "category": "test",
+      "message": {
+        "en": "no embedded tests in this file",
+        "ar": "لا اختبارات مدمجة في الملف ده"
+      },
+      "span": null,
+      "data": {
+        "detail": "no embedded tests in this file",
+        "file": "ONX-W8001.onx"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "add test \"name\": blocks",
+          "ar": "ضيف بلوكات test \"name\":"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-W8001"
+    }
+  ],
+  "summary": {
+    "errors": 0,
+    "warnings": 1,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

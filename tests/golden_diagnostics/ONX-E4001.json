@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E4001",
+      "severity": "error",
+      "category": "result",
+      "message": {
+        "en": "the result assigned to \"r\" is never handled on every path; match it with case ok(v) / case err(e) so the error cannot be silently ignored",
+        "ar": "النتيجة في \"r\" لم تُعالج على كل مسار؛ استعمل match بـok/err"
+      },
+      "span": {
+        "file": "ONX-E4001.onx",
+        "start": {
+          "line": 3,
+          "column": 1,
+          "byte_offset": 41,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 3,
+          "column": 2,
+          "byte_offset": 42,
+          "utf16_column": 2
+        }
+      },
+      "data": {
+        "detail": "the result assigned to \"r\" is never handled on every path; match it with case ok(v) / case err(e) so the error cannot be silently ignored",
+        "name": "r"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "handle the result on every path: match it with case ok(v) / case err(e), return it, or pass it to a function whose result parameter is handled there",
+          "ar": "عالِج الـresult على كل مسار: match بـcase ok(v) / case err(e)، أو ارجعه، أو مرّره لدالة تعالج وسيطها"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E4001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

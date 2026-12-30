@@ -1,0 +1,12 @@
+struct Point:
+    x: int
+    y: int
+
+def point_y() -> int:
+    p = Point(x=1, y=42)
+    return p.z
+
+print(point_y())
+
+test "point_y":
+    assert point_y() == 42

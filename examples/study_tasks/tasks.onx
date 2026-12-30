@@ -133,7 +133,7 @@ def field_problem(name: str, text: str) -> str:
     return ""
 
 def new_task(id: int, title: str, subject: str, priority: int,
-             minutes: int, due: str) -> result[Task]:
+    minutes: int, due: str) -> result[Task]:
     requires id > 0
     problem = field_problem("title", title)
     if len(problem) > 0:
@@ -146,17 +146,16 @@ def new_task(id: int, title: str, subject: str, priority: int,
     if minutes <= 0:
         return err("minutes must be positive")
     if not valid_due(due):
-        return err(f"due date must be a real calendar date "
-                   f"YYYY-MM-DD, got: {due}")
+        return err(f"due date must be a real calendar date " f"YYYY-MM-DD, got: {due}")
     return ok(Task(id=id, title=clean_field(title),
-                   subject=clean_field(subject), priority=priority,
-                   status=Status.todo, minutes=minutes, due=due))
+        subject=clean_field(subject), priority=priority,
+        status=Status.todo, minutes=minutes, due=due))
 
 def task_to_line(task: Task) -> str:
     ensures len(result) > 0
     return (f"{task.id}\t{task.title}\t{task.subject}\t"
-            f"{task.priority}\t{status_name(task.status)}\t"
-            f"{task.minutes}\t{task.due}")
+        f"{task.priority}\t{status_name(task.status)}\t"
+        f"{task.minutes}\t{task.due}")
 
 def parse_task_line(line: str) -> result[Task]:
     parts = line.split("\t")
@@ -237,8 +236,7 @@ test "due dates are validated":
     assert not valid_due("2026-+1-01")
 
 test "new_task validates its fields":
-    match new_task(1, "  Arabic mission 3  ", "Arabic", 4, 90,
-                   "2026-12-30"):
+    match new_task(1, "  Arabic mission 3  ", "Arabic", 4, 90, "2026-12-30"):
         case ok(task):
             assert task.title == "Arabic mission 3"
             assert task.status == Status.todo
@@ -257,8 +255,7 @@ test "new_task validates its fields":
     # A carriage return in the title or subject would poison
     # the data file (it reads back as a line break), so it is
     # rejected at add time like a tab or newline.
-    match new_task(4, "bad\rtitle", "Arabic", 4, 90,
-                   "2026-12-30"):
+    match new_task(4, "bad\rtitle", "Arabic", 4, 90, "2026-12-30"):
         case ok(task):
             assert False
         case err(e):
@@ -275,8 +272,7 @@ test "new_task validates its fields":
             assert "real calendar date" in e
 
 test "task lines round trip":
-    match new_task(7, "English lecture", "English", 3, 60,
-                   "2027-01-02"):
+    match new_task(7, "English lecture", "English", 3, 60, "2027-01-02"):
         case ok(task):
             line = task_to_line(task)
             match parse_task_line(line):
@@ -296,8 +292,7 @@ test "task lines round trip":
             assert len(e) > 0
 
 test "overdue means open and past due":
-    match new_task(1, "History week 3", "History", 2, 45,
-                   "2026-12-20"):
+    match new_task(1, "History week 3", "History", 2, 45, "2026-12-20"):
         case ok(task):
             assert is_overdue(task, "2026-12-29")
             assert not is_overdue(task, "2026-12-01")

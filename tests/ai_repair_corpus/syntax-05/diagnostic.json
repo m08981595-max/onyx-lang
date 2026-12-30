@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E0005",
+      "severity": "error",
+      "category": "syntax",
+      "message": {
+        "en": "unsupported: lambda (see SPEC.md for the supported subset)",
+        "ar": "تركيب غير مدعوم"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 1,
+          "column": 10,
+          "byte_offset": 9,
+          "utf16_column": 10
+        },
+        "end": {
+          "line": 1,
+          "column": 16,
+          "byte_offset": 15,
+          "utf16_column": 16
+        }
+      },
+      "data": {
+        "detail": "unsupported: lambda (see SPEC.md for the supported subset)"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "rewrite it with a supported ONYX construct",
+          "ar": "أعد كتابته بتركيب مدعوم في ONYX"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E0005"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

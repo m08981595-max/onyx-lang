@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E2001",
+      "severity": "error",
+      "category": "name",
+      "message": {
+        "en": "struct Point has no field \"z\"; its fields are: x, y",
+        "ar": "اسم غير معرّف أو غير معروف"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 7,
+          "column": 13,
+          "byte_offset": 96,
+          "utf16_column": 13
+        },
+        "end": {
+          "line": 7,
+          "column": 14,
+          "byte_offset": 97,
+          "utf16_column": 14
+        }
+      },
+      "data": {
+        "detail": "struct Point has no field \"z\"; its fields are: x, y",
+        "name": "z"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "give every field a type and a value, copy explicitly with .copy(), and declare a parameter mut if the function must change the caller's struct",
+          "ar": "ادّي كل حقل نوع وقيمة، وانسخ صراحة بـ.copy()، واعلن الوسيط mut لو الدالة لازم تغيّر struct المستدعي"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E2001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

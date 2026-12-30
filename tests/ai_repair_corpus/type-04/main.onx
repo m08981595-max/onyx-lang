@@ -1,0 +1,10 @@
+def label(score: int) -> str:
+    if score < "50":
+        return "low"
+    return "high"
+
+print(label(80))
+
+test "label":
+    assert label(80) == "high"
+    assert label(10) == "low"

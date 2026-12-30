@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E6004",
+      "severity": "error",
+      "category": "ui",
+      "message": {
+        "en": "every button needs on_click=<action> in v0.1 (no dead buttons)",
+        "ar": "عنصر واجهة مكرر أو فارغ أو ميت"
+      },
+      "span": {
+        "file": "ONX-E6004.onx",
+        "start": {
+          "line": 3,
+          "column": 5,
+          "byte_offset": 34,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 3,
+          "column": 11,
+          "byte_offset": 40,
+          "utf16_column": 11
+        }
+      },
+      "data": {
+        "detail": "every button needs on_click=<action> in v0.1 (no dead buttons)"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "add on_click=<action> naming an action in the ui block",
+          "ar": "ضيف on_click=<action> باسم أكشن في بلوك الواجهة"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E6004"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

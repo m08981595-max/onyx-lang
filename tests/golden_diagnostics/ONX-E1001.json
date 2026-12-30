@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E1001",
+      "severity": "error",
+      "category": "type",
+      "message": {
+        "en": "type mismatch: expected int, got str",
+        "ar": "عدم تطابق في النوع"
+      },
+      "span": {
+        "file": "ONX-E1001.onx",
+        "start": {
+          "line": 1,
+          "column": 10,
+          "byte_offset": 9,
+          "utf16_column": 10
+        },
+        "end": {
+          "line": 1,
+          "column": 13,
+          "byte_offset": 12,
+          "utf16_column": 13
+        }
+      },
+      "data": {
+        "detail": "type mismatch: expected int, got str",
+        "expected": "int",
+        "actual": "str"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "pass or assign a value of the expected type",
+          "ar": "مرّر أو اسند قيمة من النوع المتوقع"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E1001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

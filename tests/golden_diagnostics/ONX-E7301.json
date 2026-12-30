@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "run",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E7301",
+      "severity": "error",
+      "category": "runtime",
+      "message": {
+        "en": "program exited with code 3",
+        "ar": "البرنامج خرج بكود غير صفر"
+      },
+      "span": null,
+      "data": {
+        "detail": "program exited with code 3",
+        "exit_code": 3,
+        "file": "ONX-E7301.onx"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "read the program output on stderr and fix the runtime failure",
+          "ar": "اقرأ مخرجات البرنامج على stderr وصلّح فشل التشغيل"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E7301"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

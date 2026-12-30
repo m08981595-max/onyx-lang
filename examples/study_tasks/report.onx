@@ -10,9 +10,9 @@ def task_row(task: tasks.Task) -> str:
     ensures len(result) > 0
     stars = text.repeat("*", task.priority)
     return (f"#{task.id} [{tasks.status_name(task.status)}] "
-            f"{text.pad_right(task.subject, 10)} "
-            f"{text.pad_right(stars, 5)} {task.due} "
-            f"{task.minutes}min  {task.title}")
+        f"{text.pad_right(task.subject, 10)} "
+        f"{text.pad_right(stars, 5)} {task.due} "
+        f"{task.minutes}min  {task.title}")
 
 def print_tasks(items: list[tasks.Task], only_status: str) -> int:
     shown = 0
@@ -90,11 +90,10 @@ def print_stats(items: list[tasks.Task]) -> None:
             case err(e):
                 open_for_subject = 0
         print(f"  {text.pad_right(subject, 12)} {count} task(s), "
-              f"{open_for_subject} open minute(s)")
+            f"{open_for_subject} open minute(s)")
 
 test "a task row names the task":
-    match tasks.new_task(3, "History week 3", "History", 2, 45,
-                         "2026-12-29"):
+    match tasks.new_task(3, "History week 3", "History", 2, 45, "2026-12-29"):
         case ok(task):
             row = task_row(task)
             assert "History week 3" in row

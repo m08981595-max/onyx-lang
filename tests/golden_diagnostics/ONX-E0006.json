@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E0006",
+      "severity": "error",
+      "category": "syntax",
+      "message": {
+        "en": "syntax error: expression is nested too deeply",
+        "ar": "تعبير أو بلوك متداخل بعمق زيادة"
+      },
+      "span": {
+        "file": "ONX-E0006.onx",
+        "start": {
+          "line": 1,
+          "column": 225,
+          "byte_offset": 224,
+          "utf16_column": 225
+        },
+        "end": {
+          "line": 1,
+          "column": 226,
+          "byte_offset": 225,
+          "utf16_column": 226
+        }
+      },
+      "data": {
+        "detail": "syntax error: expression is nested too deeply"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "split it into smaller steps with variables",
+          "ar": "قسّمها لخطوات أصغر بمتغيرات"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E0006"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

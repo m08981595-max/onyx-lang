@@ -1,0 +1,8 @@
+def answer() -> int:
+    x: int = 42
+    return x + 8
+
+print(answer())
+
+test "answer":
+    assert answer() == 50

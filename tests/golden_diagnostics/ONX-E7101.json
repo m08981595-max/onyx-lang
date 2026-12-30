@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E7101",
+      "severity": "error",
+      "category": "cli",
+      "message": {
+        "en": "command-line usage error: unknown command or wrong arguments: 'build'",
+        "ar": "خطأ في استعمال سطر الأوامر"
+      },
+      "span": null,
+      "data": {
+        "detail": "command-line usage error: unknown command or wrong arguments: 'build'"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "run onx --help and use a documented command form",
+          "ar": "شغّل onx --help واستعمل صيغة أمر موثقة"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E7101"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

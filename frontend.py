@@ -13,6 +13,8 @@ Syntax errors carry line, column and a suggested fix (English/Arabic).
 import sys
 import unicodedata
 
+import diagnostics
+
 MAX_DEPTH = 220
 MAX_INT_DIGITS = 4300
 # The recursive-descent parser uses ~16 Python frames per expression
@@ -31,6 +33,11 @@ class FrontendSyntaxError(Exception):
         self.col = col
         self.fix_en = fix_en
         self.fix_ar = fix_ar
+        # Milestone 5.0: every syntax rejection is one structured
+        # Diagnostic with a stable registry code.
+        self.diagnostic = diagnostics.make_diagnostic(
+            message, line=line, col=col, fix_en=fix_en,
+            fix_ar=fix_ar, hint="syntax")
 
     def __str__(self):
         return (f"syntax error: {self.message} (column {self.col}); "
@@ -1383,7 +1390,8 @@ class Parser:
                           "from the test name",
                           "شيل هروب الـsurrogate من اسم الاختبار")
         if any(n == name for n, _ in self.test_names):
-            raise _syntax(f'duplicate test name "{name}"',
+            raise _syntax('duplicate test name '
+                          + diagnostics.quote_literal(name),
                           name_tok.line + self.line_offset, name_tok.col,
                           "give each test a different name",
                           "ادّي كل اختبار اسم مختلف")

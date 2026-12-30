@@ -1,0 +1,82 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E1007",
+      "severity": "error",
+      "category": "type",
+      "message": {
+        "en": "\"xs\" is a read-only parameter here; declare it mut to let this function change the caller value: def f(mut xs: list[int])",
+        "ar": "\"xs\" للقراءة فقط؛ اكتب mut قبلها"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 2,
+          "column": 14,
+          "byte_offset": 61,
+          "utf16_column": 14
+        },
+        "end": {
+          "line": 2,
+          "column": 15,
+          "byte_offset": 62,
+          "utf16_column": 15
+        }
+      },
+      "data": {
+        "detail": "\"xs\" is a read-only parameter here; declare it mut to let this function change the caller value: def f(mut xs: list[int])",
+        "name": "xs"
+      },
+      "fix": {
+        "kind": "machine_applicable",
+        "title": {
+          "en": "copy explicitly with .copy(), or declare the parameter mut so the change is visible to the caller",
+          "ar": "انسخ صراحة بـ.copy()، أو اعلن الوسيط mut عشان التغيير يبان للمستدعي"
+        },
+        "edits": [
+          {
+            "span": {
+              "file": "main.onx",
+              "start": {
+                "line": 1,
+                "column": 14,
+                "byte_offset": 13,
+                "utf16_column": 14
+              },
+              "end": {
+                "line": 1,
+                "column": 14,
+                "byte_offset": 13,
+                "utf16_column": 14
+              }
+            },
+            "replacement": "mut "
+          }
+        ],
+        "precondition": {
+          "source_sha256": "c678604109c81edc6b223dcc8831863293c58a8cb6c9f9e8658429e73d7a4725"
+        }
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E1007"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

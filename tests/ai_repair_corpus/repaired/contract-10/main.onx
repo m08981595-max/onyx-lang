@@ -1,0 +1,9 @@
+score = 42
+match score:
+    case 42:
+        print("answer")
+    case _:
+        print("other")
+
+test "score":
+    assert 42 == 42

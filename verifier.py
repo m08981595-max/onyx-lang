@@ -95,6 +95,7 @@ from fractions import Fraction
 import math
 import time
 
+import diagnostics
 import frontend as ir
 
 I64_MIN = -(2 ** 63)
@@ -106,11 +107,31 @@ class Unsupported(Exception):
 
 
 class BrokenContract(Exception):
-    def __init__(self, message, line, col=1):
+    def __init__(self, message, line, col=1, file=None, related=None,
+                 message_en=None, message_ar=None):
         super().__init__(message)
         self.message = message
         self.line = line
         self.col = col
+        self.file = file
+        # Milestone 5.0: a broken contract is one structured
+        # Diagnostic (ONX-E3001 ensures / ONX-E3002 requires, with
+        # the counterexample and call site in data/related).  The
+        # primary span is the contract statement in its own file
+        # (an imported module's ensures points into that module,
+        # not into the entry file at the same line number), and a
+        # requires related span is the actual call site -- its
+        # line, column and file -- supplied by the caller, never
+        # reconstructed from the message text at column 1 of the
+        # contract's file.
+        # Both halves are constructed by the caller, so the
+        # counterexample (which may carry unquoted Arabic
+        # parameter names) survives in message.en and
+        # message.ar alike instead of depending on a text split.
+        self.diagnostic = diagnostics.make_diagnostic(
+            message, line=line, col=col, hint="contract",
+            file=file, related=related or [],
+            message_en=message_en, message_ar=message_ar)
 
 
 class _SolverLimit(Exception):
@@ -688,6 +709,22 @@ class Translator:
         self.allow_calls = allow_calls
         self.inline_depth = 0
 
+    def _display(self, name):
+        """Programmer-written name for a reason string.
+
+        An imported definition's internal ``helper__f`` must
+        never leak into an unproven-contract reason (W8002) or
+        the human contract report; the stamped display name is
+        ``helper.f``.  A name that is not a known function
+        (a builtin the prover does not model) stays as written.
+        """
+        if name in self.v.functions:
+            return self.v.display_name(name)
+        # A struct/enum definition named in a contract reaches
+        # here under its internal name too; the compiler's
+        # display map covers every definition kind.
+        return self.v.c._display_name(name)
+
     # -- size / sharing guards ----------------------------------------------
     # Every construction that would mention a subformula more than
     # once goes through _share first, and every translation result
@@ -812,7 +849,9 @@ class Translator:
         if isinstance(node, ir.Name):
             entry = env.get(node.id)
             if entry is None or entry[0] != "int":
-                raise Unsupported(f'"{node.id}" is not a known int here')
+                raise Unsupported(
+                    f'"{self._display(node.id)}" is not a known '
+                    f'int here')
             return entry[1], F_TRUE, F_TRUE
         if isinstance(node, ir.UnaryOp):
             if isinstance(node.op, (ir.USub, ir.UAdd, ir.Invert)):
@@ -1035,11 +1074,13 @@ class Translator:
             raise Unsupported("int(...) conversion is out of proof scope")
         if name in self.v.functions:
             if not self.allow_calls:
-                raise Unsupported(f'call to "{name}" inside a verified '
-                                  "body is out of proof scope")
+                raise Unsupported(
+                    f'call to "{self._display(name)}" inside a '
+                    "verified body is out of proof scope")
             value, defs = self._user_call(node, env, "int")
             return value, None, defs
-        raise Unsupported(f'call to "{name}" is out of proof scope')
+        raise Unsupported(f'call to "{self._display(name)}" '
+                          "is out of proof scope")
 
     def _user_call(self, node, env, want_kind):
         """Fresh result var constrained by the callee's ensures.
@@ -1115,7 +1156,9 @@ class Translator:
         if isinstance(node, ir.Name):
             entry = env.get(node.id)
             if entry is None or entry[0] != "bool":
-                raise Unsupported(f'"{node.id}" is not a known bool here')
+                raise Unsupported(
+                    f'"{self._display(node.id)}" is not a known '
+                    f'bool here')
             return entry[1], F_TRUE, F_TRUE
         if isinstance(node, ir.UnaryOp) and isinstance(node.op, ir.Not):
             formula, safety, defs = self.bool_expr(node.operand, env)
@@ -1220,8 +1263,9 @@ class Translator:
                 raise Unsupported("bool(...) conversion is out of proof scope")
             if name in self.v.functions:
                 if not self.allow_calls:
-                    raise Unsupported(f'call to "{name}" inside a verified '
-                                      "body is out of proof scope")
+                    raise Unsupported(
+                        f'call to "{self._display(name)}" inside a '
+                        "verified body is out of proof scope")
                 formula, defs = self._user_call(node, env, "bool")
                 return formula, None, defs
         raise Unsupported("expression is out of proof scope "
@@ -1817,18 +1861,35 @@ _MAX_PATHS = 64
 
 
 class Path:
-    __slots__ = ("env", "assumptions", "safety", "exact", "returned")
+    __slots__ = ("env", "assumptions", "safety", "exact",
+                 "exact_except_calls", "returned")
 
-    def __init__(self, env, assumptions=F_TRUE, safety=F_TRUE, exact=True):
+    def __init__(self, env, assumptions=F_TRUE, safety=F_TRUE,
+                 exact=True, exact_except_calls=None):
         self.env = env
         self.assumptions = assumptions
         self.safety = safety          # formula or None (unknown)
         self.exact = exact
+        # Exact apart from preceding user calls: the context
+        # values are modeled, only an earlier call might have
+        # failed first.  `onx check` collection may still
+        # report a later broken requires on such a path (see
+        # Verifier.collect_broken); ui state, loops, unknown
+        # values and unsupported context clear this too, so a
+        # state variable modeled as a fresh int can never
+        # produce a phantom broken contract.
+        self.exact_except_calls = exact \
+            if exact_except_calls is None else exact_except_calls
         self.returned = None          # (kind, value) once returned
+
+    def mark_inexact(self, call_only=False):
+        self.exact = False
+        if not call_only:
+            self.exact_except_calls = False
 
     def copy(self):
         clone = Path(dict(self.env), self.assumptions, self.safety,
-                     self.exact)
+                     self.exact, self.exact_except_calls)
         clone.returned = self.returned
         return clone
 
@@ -1860,13 +1921,49 @@ def _disp_type(t):
         return f"result[{_disp_type(t[7:-1])}]"
     if isinstance(t, str) and (t.startswith("struct:")
                                or t.startswith("enum:")):
-        return t.split(":", 1)[1].replace("__", ".")
+        # Display half of the encoding (see onyx.py): the name
+        # as written, module.Name for an imported type and
+        # x__y for a local one -- never "__" guessed as a dot.
+        return t.split(":", 1)[1].split("\x1f", 1)[0]
     return t
 
 class Verifier:
-    def __init__(self, compiler, time_budget=None):
+    def __init__(self, compiler, time_budget=None,
+                 skip_ensures_names=None, budget_label="build",
+                 per_function_budget=None, ensures_order=None,
+                 collect_broken=False):
         self.c = compiler
         self.functions = compiler.functions
+        # Milestone 5.1 check preparation: names whose ensures
+        # are not re-proven in this run (imported stdlib
+        # functions during `onx check`; the library is verified
+        # when it is built/checked directly).  Their requires
+        # are still aggregated at call sites, so a user call
+        # that breaks a library requires still fails.  Skipped
+        # ensures degrade to declared unproven, never proven.
+        self.skip_ensures_names = set(skip_ensures_names or ())
+        # Check mode only: one hard function must not eat the
+        # whole small check budget and turn every later easy
+        # contract unproven.  Each function's ensures get a
+        # soft cap; exceeding it degrades that function to
+        # unproven (prover limit), never to a guess, and the
+        # remaining budget still serves the other contracts
+        # and the requires phase.  Build passes neither this
+        # nor ensures_order, so build order/budget are exact.
+        self.per_function_budget = per_function_budget
+        self.ensures_order = ensures_order
+        # `onx check` collection mode: every broken contract the
+        # verifier can prove is reported in one run.  A broken
+        # ensures does not stop the requires phase, and a
+        # preceding user call does not hide a later broken
+        # requires behind "context is not exact" (the call-site
+        # arguments are still concretely re-checked against the
+        # contract; known guards/safety formulas still apply).
+        # Build never collects: it fails on the first broken
+        # contract exactly as before, with the strict
+        # execution-really-reaches-the-call rule unchanged.
+        self.collect_broken = collect_broken
+        self._soft_deadline = None
         self._contracts = {}
         self.statuses = {}   # (fn, contract index) -> (status, reason)
         self.site_results = {}  # id(call node) -> list of per-path results
@@ -1879,6 +1976,7 @@ class Verifier:
         # unproven with the time-budget reason.
         self.time_budget = _TOTAL_TIME_BUDGET if time_budget is None \
             else time_budget
+        self.budget_label = budget_label
         self.deadline = time.monotonic() + self.time_budget
         self._timed_out = False
         # Translation accounting for the whole build: entry points,
@@ -1899,8 +1997,9 @@ class Verifier:
         self._formula_sizes = {}
 
     def _timeout_reason(self):
-        return (f"prover time budget for this build exceeded "
-                f"({self.time_budget:g}s total); not proven")
+        return (f"prover time budget for this {self.budget_label} "
+                f"exceeded ({self.time_budget:g}s total); "
+                f"not proven")
 
     def _deadline_exceeded(self):
         if time.monotonic() > self.deadline:
@@ -1936,13 +2035,21 @@ class Verifier:
         if self._formula_size(formula) > _MAX_FORMULA_NODES:
             self._size_limit_hit = True
             return ("unknown", None)
-        budget = [_QUERY_NODE_BUDGET,
-                  min(self.deadline,
-                      time.monotonic() + _QUERY_TIME_BUDGET)]
+        cap = min(self.deadline,
+                  time.monotonic() + _QUERY_TIME_BUDGET)
+        if self._soft_deadline is not None:
+            cap = min(cap, self._soft_deadline)
+        budget = [_QUERY_NODE_BUDGET, cap]
         status, model = solve(formula, bounds, budget)
         if status == "unknown":
             self._deadline_exceeded()
         return status, model
+
+    def display_name(self, name):
+        """The name the programmer wrote (helper.f, not the
+        internal helper__f an imported definition is renamed to)."""
+        return getattr(self.functions[name].node,
+                       "_onyx_display_name", name)
 
     def contracts_of(self, name):
         if name not in self._contracts:
@@ -1969,9 +2076,17 @@ class Verifier:
             return ["contract report: no contracts in this file"]
         # Ensures first: a broken ensures is a fact about the function
         # itself, independent of any call site.
-        for name in self.functions:
-            self._verify_ensures(name)
-        if self.broken:
+        order = self.ensures_order or list(self.functions)
+        for name in order:
+            if self.per_function_budget is not None:
+                self._soft_deadline = min(
+                    self.deadline,
+                    time.monotonic() + self.per_function_budget)
+            try:
+                self._verify_ensures(name)
+            finally:
+                self._soft_deadline = None
+        if self.broken and not self.collect_broken:
             raise sorted(self.broken, key=lambda b: b.line)[0]
         if any(kind == "requires"
                for name in self.functions
@@ -2006,7 +2121,8 @@ class Verifier:
                 else:
                     detail = (f"unproven ({reason}) — runtime check kept "
                               "/ غير مثبت")
-                lines.append(f"  {name} {kind} {text} "
+                lines.append(f"  {self.display_name(name)} {kind} "
+                             f"{text} "
                              f"(line {stmt.lineno}): {detail}")
         return lines
 
@@ -2022,6 +2138,14 @@ class Verifier:
                    for i, (kind, stmt, cond, text) in enumerate(contracts)
                    if kind == "ensures"]
         if not ensures:
+            return
+        if name in self.skip_ensures_names:
+            for index, _stmt, _cond, _text in ensures:
+                self.statuses[(name, index)] = (
+                    "unproven",
+                    "stdlib ensures not re-proven in check; "
+                    "the library is verified when built or "
+                    "checked directly")
             return
         if self._deadline_exceeded():
             for index, _stmt, _cond, _text in ensures:
@@ -2157,13 +2281,17 @@ class Verifier:
                     shown = ", ".join(
                         f"{pname}={values[pname]!r}"
                         for pname, _t, _m in sig.params) or "no arguments"
+                    en = (f"contract broken: ensures {text} in "
+                          f'function "{self.display_name(name)}" '
+                          f"— counterexample: {shown} (verified "
+                          f"by running it); fix the function or "
+                          f"the contract")
+                    ar = f"العقد مكسور؛ المثال المضاد: {shown}"
                     self.broken.append(BrokenContract(
-                        f'contract broken: ensures {text} in function '
-                        f'"{name}" — counterexample: {shown} '
-                        f"(verified by running it); fix the function or "
-                        f"the contract / العقد مكسور؛ المثال المضاد: "
-                        f"{shown}", stmt.lineno,
-                        getattr(stmt, "col_offset", 0) + 1))
+                        f"{en} / {ar}", stmt.lineno,
+                        getattr(stmt, "col_offset", 0) + 1,
+                        file=getattr(stmt, "_onyx_file_path", None),
+                        message_en=en, message_ar=ar))
                     return "broken", "counterexample found"
                 solver_unknown = True
             elif status == "unknown":
@@ -2346,14 +2474,24 @@ class Verifier:
             broken = [s for s in per_site if s[0] == "broken"]
             if broken:
                 _status, _reason, info = broken[0]
-                call_line, shown = info
+                call_line, call_col, call_file, shown = info
+                en = (f"contract broken: requires {text} in "
+                      f'function "{self.display_name(name)}" '
+                      f"— call at line {call_line} with "
+                      f"counterexample: {shown} (verified); fix "
+                      f"the call or strengthen the caller's "
+                      f"requires")
+                ar = f"العقد مكسور؛ المثال المضاد: {shown}"
                 self.broken.append(BrokenContract(
-                    f'contract broken: requires {text} in function '
-                    f'"{name}" — call at line {call_line} with '
-                    f"counterexample: {shown} (verified); fix the call "
-                    f"or strengthen the caller's requires / العقد مكسور؛ "
-                    f"المثال المضاد: {shown}", stmt.lineno,
-                    getattr(stmt, "col_offset", 0) + 1))
+                    f"{en} / {ar}", stmt.lineno,
+                    getattr(stmt, "col_offset", 0) + 1,
+                    file=getattr(stmt, "_onyx_file_path", None),
+                    related=[(call_line, call_col,
+                              "call site that breaks the requires "
+                              "contract",
+                              "موضع الاستدعاء اللي بيكسر عقد "
+                              "requires", call_file)],
+                    message_en=en, message_ar=ar))
                 self.statuses[(name, index)] = ("broken", "counterexample")
             elif self._collection_limit_reason is not None:
                 # Collection/analysis stopped at the deadline/work
@@ -2420,7 +2558,7 @@ class Verifier:
                 next_active = next_active[:_MAX_PATHS]
                 finished = finished[:_MAX_PATHS]
                 for path in next_active:
-                    path.exact = False
+                    path.mark_inexact()
             active = next_active
             if not active:
                 break
@@ -2484,12 +2622,12 @@ class Verifier:
                 cond, share_defs = translator._share(cond)
             except Unsupported:
                 cond, cond_safety, cond_defs = None, None, F_TRUE
-                path.exact = False
+                path.mark_inexact()
             branches = []
             for taken, block in ((True, stmt.body), (False, stmt.orelse)):
                 branch = path.copy()
                 if self._contains_user_call(stmt.test):
-                    branch.exact = False
+                    branch.mark_inexact(call_only=True)
                 if cond is not None:
                     branch.assumptions = f_and([
                         branch.assumptions, cond_defs, share_defs,
@@ -2517,9 +2655,9 @@ class Verifier:
                 path.safety = _and_safety(path.safety, cond_safety)
                 self._account_path(path)
                 if self._contains_user_call(stmt.test):
-                    path.exact = False
+                    path.mark_inexact(call_only=True)
             except Unsupported:
-                path.exact = False
+                path.mark_inexact()
             return [path]
         if isinstance(stmt, ir.Expr):
             if mode == "ensures":
@@ -2537,7 +2675,7 @@ class Verifier:
                 elif isinstance(sub, (ir.AnnAssign, ir.AugAssign, ir.For)) \
                         and isinstance(sub.target, ir.Name):
                     path.env[sub.target.id] = ("unknown", None)
-            path.exact = False
+            path.mark_inexact()
             path.safety = None
             return [path]
         if mode == "ensures":
@@ -2548,7 +2686,7 @@ class Verifier:
             if isinstance(sub, ir.Assign) and sub.targets and \
                     isinstance(sub.targets[0], ir.Name):
                 path.env[sub.targets[0].id] = ("unknown", None)
-        path.exact = False
+        path.mark_inexact()
         path.safety = None
         return [path]
 
@@ -2558,7 +2696,7 @@ class Verifier:
             if not isinstance(target, ir.Name):
                 if mode == "ensures":
                     raise Unsupported("assignment target is out of proof scope")
-                path.exact = False
+                path.mark_inexact()
                 return path
             fake = ir.BinOp(left=ir.Name(id=target.id, ctx=ir.Load()),
                             op=stmt.op, right=stmt.value)
@@ -2567,12 +2705,12 @@ class Verifier:
             if not isinstance(stmt.target, ir.Name):
                 if mode == "ensures":
                     raise Unsupported("assignment target is out of proof scope")
-                path.exact = False
+                path.mark_inexact()
                 return path
             if stmt.value is None:
                 path.env[stmt.target.id] = ("unknown", None)
                 if mode == "caller":
-                    path.exact = False
+                    path.mark_inexact()
                 return path
             return self._assign_value(stmt.target.id, stmt.value, path,
                                       translator, mode)
@@ -2584,7 +2722,7 @@ class Verifier:
                 for sub in ir.walk(target):
                     if isinstance(sub, ir.Name):
                         path.env[sub.id] = ("unknown", None)
-            path.exact = False
+            path.mark_inexact()
             self._note_expr_effects(stmt.value, path, translator)
             return path
         return self._assign_value(stmt.targets[0].id, stmt.value, path,
@@ -2606,19 +2744,19 @@ class Verifier:
             if mode == "ensures":
                 raise
             path.env[target] = ("unknown", None)
-            path.exact = False
+            path.mark_inexact()
             self._note_expr_effects(value_node, path, translator)
             return path
         path.assumptions = f_and([path.assumptions, defs])
         path.safety = _and_safety(path.safety, safety)
         self._account_path(path)
         if self._contains_user_call(value_node):
-            path.exact = False
+            path.mark_inexact(call_only=True)
         return path
 
     def _note_expr_effects(self, node, path, translator):
         if self._contains_user_call(node):
-            path.exact = False
+            path.mark_inexact(call_only=True)
             path.safety = None
             return
         # Pure expression: record its safety when translatable.
@@ -2645,10 +2783,10 @@ class Verifier:
                     defs = f_and([defs, arg_defs])
                     self._account_join(defs)
             else:
-                path.exact = False
+                path.mark_inexact()
                 return
         except Unsupported:
-            path.exact = False
+            path.mark_inexact()
             return
         path.assumptions = f_and([path.assumptions, defs])
         path.safety = _and_safety(path.safety, safety)
@@ -2760,9 +2898,12 @@ class Verifier:
                     arg_safety, arg_defs, arg_exprs, True)
             exact = path.exact and not inner_preceded \
                 and not node.keywords and reach_safety is not None
+            exact_except_calls = path.exact_except_calls \
+                and not node.keywords and (
+                    reach_safety is not None or inner_preceded)
             self._analyze_call(node, path, translator, caller, guard,
                                reach_safety, reach_defs, reach_exprs,
-                               exact)
+                               exact, exact_except_calls)
             return
         if isinstance(node, ir.BoolOp):
             reached = guard
@@ -2865,7 +3006,8 @@ class Verifier:
                 preceded = True
 
     def _analyze_call(self, node, path, translator, caller, guard,
-                      reach_safety, reach_defs, reach_exprs, exact):
+                      reach_safety, reach_defs, reach_exprs, exact,
+                      exact_except_calls=False):
         name = node.func.id
         sig = self.functions[name]
         contracts = self.contracts_of(name)
@@ -2890,6 +3032,7 @@ class Verifier:
             return
         if guard is None:
             exact = False
+            exact_except_calls = False
             guard, reach_safety = F_TRUE, None
         context = f_and([path.assumptions, reach_defs, guard])
         preceding_safety = _and_safety(path.safety, reach_safety)
@@ -2897,7 +3040,8 @@ class Verifier:
             try:
                 results[index] = self._check_requires_one(
                     name, sig, cond, node, path, translator, caller,
-                    context, preceding_safety, reach_exprs, exact)
+                    context, preceding_safety, reach_exprs, exact,
+                    exact_except_calls)
             except _ProverLimit as e:
                 results[index] = ("unproven", str(e), None)
             except Exception:
@@ -2914,7 +3058,8 @@ class Verifier:
 
     def _check_requires_one(self, name, sig, cond, node, path, translator,
                             caller, context, preceding_safety,
-                            reach_exprs, exact):
+                            reach_exprs, exact,
+                            exact_except_calls=False):
         referenced = {sub.id for sub in ir.walk(cond)
                       if isinstance(sub, ir.Name)}
         env = {}
@@ -2934,6 +3079,8 @@ class Verifier:
                 part, part_defs = expr_safety(translator, arg, path.env)
                 if part is None:
                     exact = False
+                    if not self._contains_user_call(arg):
+                        exact_except_calls = False
                 all_safety_parts.append(part)
                 defs.append(part_defs)
                 continue
@@ -2978,14 +3125,28 @@ class Verifier:
         # Broken: exact context, preceding siblings and *every*
         # argument evaluate safely (execution really reaches the
         # call), and the requires condition is false.
-        if exact and all_safety is not None \
-                and preceding_safety is not None:
-            query = f_and([full_context, preceding_safety, all_safety,
+        if (exact and all_safety is not None
+                and preceding_safety is not None) or (
+                    self.collect_broken and exact_except_calls):
+            # In collect mode an unknown preceding safety (an
+            # earlier user call) is not assumed safe for the
+            # *proven* verdict -- it only stops hiding a
+            # call site whose arguments concretely violate the
+            # contract under every known guard/safety formula.
+            query = f_and([full_context,
+                           preceding_safety
+                           if preceding_safety is not None
+                           else F_TRUE,
+                           all_safety if all_safety is not None
+                           else F_TRUE,
                            neg_formula])
             status, model = self._solve(query, translator.scope.bounds)
             if status == "sat":
                 validated = self._validate_requires_counterexample(
                     sig, cond, node, path, caller, model, reach_exprs)
+                if validated is None and self.collect_broken:
+                    validated = self._validate_requires_args_only(
+                        sig, cond, node, path, caller, model)
                 if validated is not None:
                     caller_name, caller_sig, scope = caller
                     parts = []
@@ -3001,7 +3162,16 @@ class Verifier:
                         if f"{pname}=" not in " ".join(parts):
                             parts.append(f"{pname}={value!r}")
                     shown = ", ".join(parts) or "no arguments"
-                    return ("broken", "", (node.lineno, shown))
+                    # The call site is where the callee is
+                    # written, not the '(' the Call node points
+                    # at: print(helper.f(0)) relates to helper.
+                    func = getattr(node, "func", node)
+                    return ("broken", "", (
+                        node.lineno,
+                        getattr(func, "col_offset",
+                                getattr(node, "col_offset", 0)) + 1,
+                        getattr(node, "_onyx_file_path", None),
+                        shown))
                 return ("unproven",
                         f"call at line {node.lineno}: a counterexample "
                         "could not be validated by executing the "
@@ -3130,12 +3300,81 @@ class Verifier:
             return None
         return values
 
-def verify_contracts(compiler):
+    def _validate_requires_args_only(self, sig, cond, node, path,
+                                     caller, model):
+        """Collect-mode concrete re-check of the arguments alone.
+
+        Used only when the strict reach-the-call validation
+        failed because an earlier user call (itself possibly a
+        broken contract) precedes this site: `onx check`
+        reports every broken contract in one run instead of
+        making the user fix one to discover the next.  The
+        solver query already enforced every known guard and
+        safety formula; here the argument values are evaluated
+        concretely from the model/path environment and the
+        contract must really be false for them.  An argument
+        that needs a user call, or a local whose value came
+        from one, does not validate.
+        """
+        caller_name, caller_sig, scope = caller
+        env = {}
+        if caller_sig is not None:
+            for pname, ptype, _mut in caller_sig.params:
+                if ptype in ("int", "bool"):
+                    raw = model.get(scope.param_var(pname, ptype), 0)
+                    env[pname] = bool(raw) if ptype == "bool" else raw
+            try:
+                for kind, _stmt, req_cond, _text in \
+                        self.contracts_of(caller_name):
+                    if kind == "requires" and not concrete_bool(
+                            req_cond, env):
+                        return None
+            except _ConcreteFail:
+                return None
+        for local, (kind, value) in path.env.items():
+            if local in env:
+                continue
+            if kind == "int":
+                env[local] = lin_eval(value, model)
+            elif kind == "bool":
+                env[local] = formula_eval(value, model)
+        try:
+            values = [_concrete_value(arg, env)
+                      for arg in node.args]
+        except _ConcreteFail:
+            return None
+        if len(values) != len(sig.params):
+            return None
+        arg_env = {pname: value for (pname, _t, _m), value
+                   in zip(sig.params, values)}
+        try:
+            if concrete_bool(cond, arg_env):
+                return None
+        except _ConcreteFail:
+            return None
+        return values
+
+def verify_contracts(compiler, time_budget=None,
+                     skip_ensures_names=None, budget_label="build",
+                     per_function_budget=None, ensures_order=None,
+                     collect_broken=False):
     """Run verification; returns (report_lines, verifier).
 
     Raises BrokenContract when a contract is proven broken with a
-    verified counterexample.
+    verified counterexample.  ``time_budget`` overrides the
+    whole-build total (``onx check`` declares a much smaller
+    one; whatever it cannot decide degrades to unproven with
+    the budget reason, never to a guess).
     """
-    verifier = Verifier(compiler)
-    lines = verifier.verify()
+    verifier = Verifier(compiler, time_budget=time_budget,
+                        skip_ensures_names=skip_ensures_names,
+                        budget_label=budget_label,
+                        per_function_budget=per_function_budget,
+                        ensures_order=ensures_order,
+                        collect_broken=collect_broken)
+    try:
+        lines = verifier.verify()
+    except BrokenContract as e:
+        e.verifier = verifier
+        raise
     return lines, verifier

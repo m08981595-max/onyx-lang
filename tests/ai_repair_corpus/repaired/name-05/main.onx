@@ -1,0 +1,10 @@
+def sizes() -> int:
+    xs = [1, 2]
+    ys = xs.copy()
+    ys.append(3)
+    return len(xs) * 10 + len(ys)
+
+print(sizes())
+
+test "sizes":
+    assert sizes() == 23

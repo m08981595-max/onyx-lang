@@ -1,0 +1,12 @@
+def save() -> result[int]:
+    return ok(3)
+
+save()
+print("saved")
+
+test "save":
+    match save():
+        case ok(n):
+            assert n == 3
+        case err(e):
+            assert False

@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E1005",
+      "severity": "error",
+      "category": "type",
+      "message": {
+        "en": "function \"f\" must return a int on every path",
+        "ar": "خطأ في نوع الإرجاع أو مساراته"
+      },
+      "span": {
+        "file": "ONX-E1005.onx",
+        "start": {
+          "line": 1,
+          "column": 1,
+          "byte_offset": 0,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 1,
+          "column": 4,
+          "byte_offset": 3,
+          "utf16_column": 4
+        }
+      },
+      "data": {
+        "detail": "function \"f\" must return a int on every path",
+        "name": "f"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "return the declared type on every path",
+          "ar": "ارجع النوع المعلن على كل مسار"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E1005"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

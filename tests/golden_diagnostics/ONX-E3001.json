@@ -1,0 +1,62 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E3001",
+      "severity": "error",
+      "category": "contract",
+      "message": {
+        "en": "contract broken: ensures result > x in function \"f\" — counterexample: x=0 (verified by running it); fix the function or the contract",
+        "ar": "العقد مكسور؛ المثال المضاد: x=0"
+      },
+      "span": {
+        "file": "ONX-E3001.onx",
+        "start": {
+          "line": 2,
+          "column": 5,
+          "byte_offset": 26,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 2,
+          "column": 12,
+          "byte_offset": 33,
+          "utf16_column": 12
+        }
+      },
+      "data": {
+        "detail": "contract broken: ensures result > x in function \"f\" — counterexample: x=0 (verified by running it); fix the function or the contract",
+        "function": "f",
+        "contract": "result > x",
+        "counterexample": "x=0"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "change the function/call so the contract holds, or correct the contract",
+          "ar": "غيّر الدالة أو الاستدعاء عشان العقد يتحقق، أو صلّح العقد نفسه"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E3001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 1
+  }
+}

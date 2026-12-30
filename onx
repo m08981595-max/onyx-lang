@@ -7,6 +7,9 @@ compiler in onyx.py next to it:
 
     onx build <file.onx> [-o <output>] [--unchecked-overflow]
     onx run <file.onx> [--unchecked-overflow]
+    onx check <file.onx|dir> [--fast] [--deny-warnings]
+    onx fmt <file.onx> [--write | --check | --diff]
+    onx lsp
     onx test <file.onx>
     onx emit-rust <file.onx> [--tests] [--unchecked-overflow]
     onx emit-ui <file.onx>
@@ -15,7 +18,28 @@ compiler in onyx.py next to it:
 import os
 import sys
 
-sys.dont_write_bytecode = True
+
+def _is_check_command(argv):
+    """True when the command word is `check` (--format may lead)."""
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--format":
+            i += 2
+            continue
+        if token.startswith("--format="):
+            i += 1
+            continue
+        return token == "check"
+    return False
+
+
+# `onx check` writes no file at all, bytecode cache included, so
+# it must not refresh __pycache__ either.  Other commands cache
+# bytecode like any Python tool; a later check then starts warm
+# from that cache without writing anything itself.
+if _is_check_command(sys.argv[1:]):
+    sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import onyx

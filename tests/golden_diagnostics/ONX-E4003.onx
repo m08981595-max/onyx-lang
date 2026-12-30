@@ -1,0 +1,6 @@
+x = 1
+match x:
+    case _:
+        print(1)
+    case 2:
+        print(2)

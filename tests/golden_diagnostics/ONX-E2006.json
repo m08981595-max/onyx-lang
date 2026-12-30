@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E2006",
+      "severity": "error",
+      "category": "name",
+      "message": {
+        "en": "variable \"y\" was created inside a block and is not visible here; declare it before the block, e.g. y: int",
+        "ar": "استعمال اسم قبل إسناده أو تعريفه"
+      },
+      "span": {
+        "file": "ONX-E2006.onx",
+        "start": {
+          "line": 3,
+          "column": 7,
+          "byte_offset": 25,
+          "utf16_column": 7
+        },
+        "end": {
+          "line": 3,
+          "column": 8,
+          "byte_offset": 26,
+          "utf16_column": 8
+        }
+      },
+      "data": {
+        "detail": "variable \"y\" was created inside a block and is not visible here; declare it before the block, e.g. y: int",
+        "name": "y"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "assign or define it before this use, on every path",
+          "ar": "اسنده أو عرّفه قبل الاستعمال ده على كل مسار"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E2006"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

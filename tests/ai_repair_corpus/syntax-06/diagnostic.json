@@ -1,0 +1,78 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E0001",
+      "severity": "error",
+      "category": "syntax",
+      "message": {
+        "en": "syntax error: expected ':', found end of line",
+        "ar": "خطأ في الصياغة"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 2,
+          "column": 19,
+          "byte_offset": 48,
+          "utf16_column": 19
+        },
+        "end": {
+          "line": 2,
+          "column": 19,
+          "byte_offset": 48,
+          "utf16_column": 19
+        }
+      },
+      "data": {
+        "detail": "syntax error: expected ':', found end of line"
+      },
+      "fix": {
+        "kind": "machine_applicable",
+        "title": {
+          "en": "add : after the if condition",
+          "ar": "ضيف : بعد شرط if"
+        },
+        "edits": [
+          {
+            "span": {
+              "file": "main.onx",
+              "start": {
+                "line": 2,
+                "column": 19,
+                "byte_offset": 48,
+                "utf16_column": 19
+              },
+              "end": {
+                "line": 2,
+                "column": 19,
+                "byte_offset": 48,
+                "utf16_column": 19
+              }
+            },
+            "replacement": ":"
+          }
+        ],
+        "precondition": {
+          "source_sha256": "2f7a8002d1c7ce6472a44164aaf5b989bbb7140f573fb8110623f56ce776da24"
+        }
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E0001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

@@ -1,0 +1,20 @@
+enum Status:
+    todo
+    doing
+    done
+
+def label(s: Status) -> str:
+    match s:
+        case Status.todo:
+            return "todo"
+        case Status.doing:
+            return "doing"
+        case Status.done:
+            return "done"
+    return "unknown"
+
+print(label(Status.done))
+
+test "label":
+    assert label(Status.done) == "done"
+    assert label(Status.doing) == "doing"

@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E0001",
+      "severity": "error",
+      "category": "syntax",
+      "message": {
+        "en": "syntax error: expected an expression, found '='",
+        "ar": "خطأ في الصياغة"
+      },
+      "span": {
+        "file": "ONX-E0001.onx",
+        "start": {
+          "line": 1,
+          "column": 5,
+          "byte_offset": 4,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 1,
+          "column": 6,
+          "byte_offset": 5,
+          "utf16_column": 6
+        }
+      },
+      "data": {
+        "detail": "syntax error: expected an expression, found '='"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "write a value here (number, string, name, ...)",
+          "ar": "اكتب قيمة هنا (رقم، نص، اسم، ...)"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E0001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

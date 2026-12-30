@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E7002",
+      "severity": "error",
+      "category": "toolchain",
+      "message": {
+        "en": "rustc not found (looked in ~/.cargo/bin and PATH)",
+        "ar": "rustc غير موجود"
+      },
+      "span": null,
+      "data": {
+        "detail": "rustc not found (looked in ~/.cargo/bin and PATH)"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "install Rust so rustc is in ~/.cargo/bin or PATH",
+          "ar": "ثبّت Rust عشان rustc يبقى في ~/.cargo/bin أو PATH"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E7002"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

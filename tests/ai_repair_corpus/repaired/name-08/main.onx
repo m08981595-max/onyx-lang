@@ -1,0 +1,11 @@
+def count_up() -> int:
+    total = 0
+    for i in range(3):
+        j = i + 1
+        total = total + j
+    return total
+
+print(count_up())
+
+test "count_up":
+    assert count_up() == 6

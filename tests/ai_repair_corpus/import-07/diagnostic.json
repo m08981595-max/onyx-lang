@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E5002",
+      "severity": "error",
+      "category": "import",
+      "message": {
+        "en": "import cycle detected: helper.onx -> main.onx -> helper.onx; break the cycle by moving the shared definitions into a third module",
+        "ar": "دورة استيراد؛ انقل التعريفات المشتركة لوحدة تالتة"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 1,
+          "column": 1,
+          "byte_offset": 0,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 1,
+          "column": 7,
+          "byte_offset": 6,
+          "utf16_column": 7
+        }
+      },
+      "data": {
+        "detail": "import cycle detected: helper.onx -> main.onx -> helper.onx; break the cycle by moving the shared definitions into a third module"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "import one local module by name (import tasks, then tasks.name), keep one of helper.onx/helper.onyx, and break any import cycle",
+          "ar": "استورد وحدة محلية واحدة بالاسم (import tasks وبعدين tasks.name)، وسيب واحد بس من helper.onx/helper.onyx، واكسر أي دورة استيراد"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E5002"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

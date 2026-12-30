@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E1008",
+      "severity": "error",
+      "category": "type",
+      "message": {
+        "en": "a list must hold one type; found int and str",
+        "ar": "خطأ في نوع حاوية أو حقل"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 2,
+          "column": 14,
+          "byte_offset": 38,
+          "utf16_column": 14
+        },
+        "end": {
+          "line": 2,
+          "column": 15,
+          "byte_offset": 39,
+          "utf16_column": 15
+        }
+      },
+      "data": {
+        "detail": "a list must hold one type; found int and str"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "keep one element/key/value type and declare it",
+          "ar": "خلي نوع العنصر والمفتاح والقيمة واحدًا واعلنه"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E1008"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

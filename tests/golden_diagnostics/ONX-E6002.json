@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E6002",
+      "severity": "error",
+      "category": "ui",
+      "message": {
+        "en": "unknown ui element \"banana\"; v0.1 supports window, state, column, row, text, button, action",
+        "ar": "عنصر أو خاصية أو مرجع واجهة غير معروف"
+      },
+      "span": {
+        "file": "ONX-E6002.onx",
+        "start": {
+          "line": 3,
+          "column": 5,
+          "byte_offset": 34,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 3,
+          "column": 11,
+          "byte_offset": 40,
+          "utf16_column": 11
+        }
+      },
+      "data": {
+        "detail": "unknown ui element \"banana\"; v0.1 supports window, state, column, row, text, button, action",
+        "name": "banana"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "use one of the supported ui elements/properties",
+          "ar": "استعمل عنصر أو خاصية من المدعومين في الواجهة"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E6002"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

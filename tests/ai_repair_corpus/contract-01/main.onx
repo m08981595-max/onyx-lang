@@ -1,0 +1,8 @@
+def double(n: int) -> int:
+    ensures result == n * 2
+    return n + 2
+
+print(double(21))
+
+test "double":
+    assert double(21) == 42

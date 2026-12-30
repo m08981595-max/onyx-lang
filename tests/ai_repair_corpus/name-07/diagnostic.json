@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E2006",
+      "severity": "error",
+      "category": "name",
+      "message": {
+        "en": "variable \"text\" was created inside a block and is not visible here; declare it before the block, e.g. text: int",
+        "ar": "استعمال اسم قبل إسناده أو تعريفه"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 4,
+          "column": 12,
+          "byte_offset": 69,
+          "utf16_column": 12
+        },
+        "end": {
+          "line": 4,
+          "column": 16,
+          "byte_offset": 73,
+          "utf16_column": 16
+        }
+      },
+      "data": {
+        "detail": "variable \"text\" was created inside a block and is not visible here; declare it before the block, e.g. text: int",
+        "name": "text"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "assign or define it before this use, on every path",
+          "ar": "اسنده أو عرّفه قبل الاستعمال ده على كل مسار"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E2006"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

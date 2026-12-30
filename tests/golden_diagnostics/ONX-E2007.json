@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E2007",
+      "severity": "error",
+      "category": "name",
+      "message": {
+        "en": "\"i\" is a loop/match variable and cannot be reassigned; use a new variable",
+        "ar": "إسناد أو ربط غير صالح"
+      },
+      "span": {
+        "file": "ONX-E2007.onx",
+        "start": {
+          "line": 2,
+          "column": 5,
+          "byte_offset": 23,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 2,
+          "column": 6,
+          "byte_offset": 24,
+          "utf16_column": 6
+        }
+      },
+      "data": {
+        "detail": "\"i\" is a loop/match variable and cannot be reassigned; use a new variable",
+        "name": "i"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "assign to a plain variable, field, index or key",
+          "ar": "اسند لمتغير أو حقل أو فهرس أو مفتاح بسيط"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E2007"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

@@ -1,0 +1,4 @@
+def f() -> result[int]:
+    return ok(1)
+r = f()
+print(1)

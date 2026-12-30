@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E1009",
+      "severity": "error",
+      "category": "type",
+      "message": {
+        "en": "int literal is outside the i64 range",
+        "ar": "قيمة رقمية برّه المدى المسموح"
+      },
+      "span": {
+        "file": "ONX-E1009.onx",
+        "start": {
+          "line": 1,
+          "column": 5,
+          "byte_offset": 4,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 1,
+          "column": 24,
+          "byte_offset": 23,
+          "utf16_column": 24
+        }
+      },
+      "data": {
+        "detail": "int literal is outside the i64 range"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "use a value inside the declared range",
+          "ar": "استعمل قيمة داخل المدى المعلن"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E1009"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E5003",
+      "severity": "error",
+      "category": "import",
+      "message": {
+        "en": "\"lists\" is imported twice; keep one import or alias one with as",
+        "ar": "اسم مستورد غائب أو مكرر أو متصادم"
+      },
+      "span": {
+        "file": "ONX-E5003.onx",
+        "start": {
+          "line": 2,
+          "column": 1,
+          "byte_offset": 13,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 2,
+          "column": 7,
+          "byte_offset": 19,
+          "utf16_column": 7
+        }
+      },
+      "data": {
+        "detail": "\"lists\" is imported twice; keep one import or alias one with as",
+        "name": "lists"
+      },
+      "fix": {
+        "kind": "machine_applicable",
+        "title": {
+          "en": "remove the duplicate import (keep one), or alias one with as",
+          "ar": "شيل الاستيراد المكرر وسيب واحد، أو سمِّ واحد بـas"
+        },
+        "edits": [
+          {
+            "span": {
+              "file": "ONX-E5003.onx",
+              "start": {
+                "line": 2,
+                "column": 1,
+                "byte_offset": 13,
+                "utf16_column": 1
+              },
+              "end": {
+                "line": 3,
+                "column": 1,
+                "byte_offset": 26,
+                "utf16_column": 1
+              }
+            },
+            "replacement": ""
+          }
+        ],
+        "precondition": {
+          "source_sha256": "ca723e1f9dd41aa5fd596b031ea9bb950fd88d7509c6182aea7aaa3f51763435"
+        }
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E5003"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

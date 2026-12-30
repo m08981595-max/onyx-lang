@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E2003",
+      "severity": "error",
+      "category": "name",
+      "message": {
+        "en": "\"print\" is a reserved name in ONYX",
+        "ar": "اسم محجوز"
+      },
+      "span": {
+        "file": "ONX-E2003.onx",
+        "start": {
+          "line": 1,
+          "column": 1,
+          "byte_offset": 0,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 1,
+          "column": 4,
+          "byte_offset": 3,
+          "utf16_column": 4
+        }
+      },
+      "data": {
+        "detail": "\"print\" is a reserved name in ONYX",
+        "name": "print"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "choose a different name",
+          "ar": "اختار اسمًا تاني"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E2003"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

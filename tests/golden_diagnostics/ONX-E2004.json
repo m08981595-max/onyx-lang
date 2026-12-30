@@ -1,0 +1,81 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E2004",
+      "severity": "error",
+      "category": "name",
+      "message": {
+        "en": "assigning a list[int] value here would alias or silently copy it; write .copy() for an explicit copy",
+        "ar": "إسناد list[int] مرفوض؛ اكتب .copy() للنسخ الصريح"
+      },
+      "span": {
+        "file": "ONX-E2004.onx",
+        "start": {
+          "line": 2,
+          "column": 1,
+          "byte_offset": 23,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 2,
+          "column": 3,
+          "byte_offset": 25,
+          "utf16_column": 3
+        }
+      },
+      "data": {
+        "detail": "assigning a list[int] value here would alias or silently copy it; write .copy() for an explicit copy"
+      },
+      "fix": {
+        "kind": "machine_applicable",
+        "title": {
+          "en": "copy explicitly with .copy(), or declare the parameter mut so the change is visible to the caller",
+          "ar": "انسخ صراحة بـ.copy()، أو اعلن الوسيط mut عشان التغيير يبان للمستدعي"
+        },
+        "edits": [
+          {
+            "span": {
+              "file": "ONX-E2004.onx",
+              "start": {
+                "line": 2,
+                "column": 8,
+                "byte_offset": 30,
+                "utf16_column": 8
+              },
+              "end": {
+                "line": 2,
+                "column": 8,
+                "byte_offset": 30,
+                "utf16_column": 8
+              }
+            },
+            "replacement": ".copy()"
+          }
+        ],
+        "precondition": {
+          "source_sha256": "a6011ebb58e7492d43cb13c571b5525292f4a779c78c48e4004b11dca4c0d033"
+        }
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E2004"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

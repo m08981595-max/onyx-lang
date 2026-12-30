@@ -1,0 +1,5 @@
+double = lambda n: n * 2
+print(double(21))
+
+test "double":
+    assert double(21) == 42

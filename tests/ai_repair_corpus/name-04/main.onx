@@ -1,0 +1,8 @@
+def word_length() -> int:
+    len = 4
+    return len
+
+print(word_length())
+
+test "word_length":
+    assert word_length() == 4

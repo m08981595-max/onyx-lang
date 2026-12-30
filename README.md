@@ -56,7 +56,7 @@ runtime معلنًا في التقرير، لا حذف صامت. والاختب�
 
 ## الحالة بصدق
 
-الخطة إنجازات 0–6، كل إنجاز يقفل بتشغيل فعلي ومراجعة مستقلة
+الخطة إنجازات 0–8، كل إنجاز يقفل بتشغيل فعلي ومراجعة مستقلة
 قبل بدء اللي بعده ([`PLAN.md`](PLAN.md)). اللي تحت لقطة
 مؤرخة 2026-12-30 وستتقادم؛ المرجع الحي دائمًا `PLAN.md`:
 
@@ -102,6 +102,17 @@ runtime معلنًا في التقرير، لا حذف صامت. والاختب�
   الأرقام في [`benchmarks/README.md`](benchmarks/README.md).
   قياس الحلقة الأصلي مقابل Rust وC++ وPython في
   [`BENCHMARK.md`](BENCHMARK.md).
+- **إنجاز 5 / شريحة 5.0 (نواة التشخيصات المنظمة JSON):**
+  تشخيصات بأكواد `ONX-` ثابتة في سجل
+  (`diagnostics_registry.json`)، رسائل عربي/إنجليزي مع span
+  وإصلاح مقترح، وغلاف `--format json` حتمي البايتات لأي أمر
+  قائم بنفس كود الخروج. حالتها 2026-12-30: مراجعة مستقلة
+  رقم 16 نظيفة، ومدونة إصلاح AI ‏50/50
+  (`tests/ai_repair_corpus/`)، وCI ويندوز معلّق — الإغلاق
+  الرسمي للشريحة ينتظر CI الأخضر، فهي ليست
+  `VERIFIED_SUCCESS` بعد، ولا انتقال لشريحة 5.1 قبلها.
+  التفاصيل في [`PLAN.md`](PLAN.md) و
+  [`MILESTONE5-DESIGN.md`](MILESTONE5-DESIGN.md).
 - الحدود كما هي: المترجم يحوّل إلى Rust آمن بلا `unsafe` ثم
   `rustc -O`، فسقف السرعة Rust نفسه ولا backend أصلي بعد؛
   الواجهة توليد ويب انتقالي؛ لا مدير حزم ولا LSP ولا شبكة
@@ -110,6 +121,17 @@ runtime معلنًا في التقرير، لا حذف صامت. والاختب�
 
 مقارنة موثقة المصادر مع لغة Blood من Anomaly — بنقاط قوتها
 الحقيقية وحدودنا بصراحة — في [`COMPARISON.md`](COMPARISON.md).
+وقياس وجهًا لوجه مع Blood v0.0.27 (أحدث إصدار وقتها) على نفس
+آلة InstaBox المعزولة بعد split المقترض (2026-12-30، median
+من 7، مخرجات متطابقة، بصمة الإصدار الرسمي متحقققة قبل
+التشغيل؛ كل حمل لوحده ولا انتصار عام لأي طرف): compute تعادل
+0.170 مقابل 0.175، strings عند Blood ‏0.008 مقابل 0.014
+(~1.7x، بعد ~4.9x قبل split؛ جزء منه دلالات `len`)، lists
+عندنا 0.115 مقابل 0.952 (~8.3x في هذا الحمل وحده وسبب بطء
+Blood فيه غير مشخص)، allocation عندنا 0.038 مقابل 0.076
+(~2.0x في هذا الحمل وحده)، structs عند Blood ‏0.029 مقابل
+0.032 (~1.1x). الأرقام الخام والحدود في
+[`benchmarks/RESULTS-blood.md`](benchmarks/RESULTS-blood.md).
 
 الاسم **ONYX** نهائي بقرار عبد الله، مع معرفة إن فيه لغة
 قائمة اسمها Onyx تترجم إلى WebAssembly (onyxlang.io).
@@ -144,6 +166,33 @@ cd onyx-lang
 # فحص الكود المولّد، والاختبارات المدمجة بس
 ./onx emit-rust examples/contracts.onx
 ./onx test examples/contracts.onx
+
+# فحص سريع بلا بناء: أنواع وعقود وresult وmatch، بلا rustc
+# وبلا كتابة أي ملف وبلا تشغيل الاختبارات المدمجة (دي شغل
+# test/build)؛ أخطاء مستقلة متعددة لحد 50، و--fast يتخطى
+# العقود ويعلن التخطي، وميزانية prover الـcheck ‏0.2s/مدخل
+# (البناء 10s) فغير المثبت في check قد يثبت أو ينكسر في build
+./onx check examples/hello.onx
+./onx check examples/study_tasks
+./onx check --fast --format json examples/contracts.onx
+
+# تنسيق الكود بشكل واحد بلا إعدادات: طباعة، أو --write للكتابة،
+# أو --check (خروج 1 مع diff لو مش منسّق) أو --diff؛ التعليقات
+# والنصوص والأسماء ما تتغيرش، والملف الخاطئ نحوًا يترفض بتشخيصه
+# من غير كتابة (تحضير شريحة 5.2 محليًا، الإغلاق الرسمي بعد 5.0/5.1)
+./onx fmt --check examples/hello.onx
+./onx fmt --write examples/hello.onx
+
+# خادم لغة أدنى للمحررات: JSON-RPC على stdio، تشخيصات أثناء
+# الكتابة من نواة check نفسها + hover + الذهاب للتعريف (محلي
+# ومستورد)؛ بلا إكمال/إعادة تسمية/تنسيق عبر LSP في 1.0، ولا
+# يُعلن إلا المنفذ فعلًا (تحضير شريحة 5.3 محليًا بعميل اختبار
+# آلي؛ تجربة محرر حقيقي ويندوز/لينكس لسه قبل الإغلاق)
+./onx lsp
+
+# تشخيصات منظمة JSON (أكواد ONX- ثابتة، عربي/إنجليزي، span وإصلاح)
+# لأي أمر قائم، بنفس كود الخروج؛ البشري على stderr والغلاف على stdout
+./onx build --format json examples/hello.onx -o /tmp/hello
 ```
 
 إثبات Windows على GitHub Actions (`windows-latest` =
@@ -159,7 +208,7 @@ Server في سطر ختامه.
 ## الاختبارات والقياس
 
 ```bash
-python3 -m unittest discover -s tests  # اختبارات المترجم كاملة (436 اختبارًا مكتشفًا بالعدّ، 2026-12-30)
+python3 -m unittest discover -s tests  # اختبارات المترجم كاملة (535 اختبارًا مكتشفًا بالعدّ، 2026-12-30)
 python3 tools/differential.py          # مقارنة مع CPython: صفر فرق صامت في 191 حالة
 python3 tools/fuzz_frontend.py         # fuzz: 100 ألف مدخل مشوّه
 python3 tools/fuzz_contracts.py        # fuzz عقود بعقود واستدعاءات
@@ -168,12 +217,15 @@ python3 benchmarks/run_suite.py        # مجموعة قياس مقابل Rust �
 
 ## الملفات
 
-- `onx` / `onx.cmd` — الأمر الرسمي (build/run/test/emit-rust/emit-ui)
+- `onx` / `onx.cmd` — الأمر الرسمي (build/run/test/check/fmt/lsp/emit-rust/emit-ui)
+- `lsp.py` — خادم اللغة الأدنى (إنجاز 5، شريحة 5.3 تحضيرًا محليًا)
 - `logo.png` — شعار الصقر الفضي
 - `LICENSE` — رخصة MIT
 - `onyx.py` — المترجم الداخلي (bootstrap) اللي `onx` بيندهه
 - `frontend.py` — lexer/parser/IR خاص بلا Python `ast` (إنجاز 1)
 - `verifier.py` — مُثبت العقود وقت الترجمة (إنجاز 2)
+- `diagnostics.py` + `diagnostics_registry.json` — تشخيصات منظمة
+  JSON وسجل أكواد ONX- الثابت (إنجاز 5، شريحة 5.0)
 - `GRAMMAR.md` — مرجع نحو اللغة
 - `examples/` — hello، fib، contracts، lists، counter (واجهة)،
   milestone3، و`study_tasks/` (برنامج حقيقي 915 سطرًا/4 ملفات

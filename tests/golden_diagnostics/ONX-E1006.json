@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E1006",
+      "severity": "error",
+      "category": "type",
+      "message": {
+        "en": "arithmetic needs numbers, got str and int",
+        "ar": "نوع معامل العملية أو الفهرس أو الشرط غلط"
+      },
+      "span": {
+        "file": "ONX-E1006.onx",
+        "start": {
+          "line": 1,
+          "column": 9,
+          "byte_offset": 8,
+          "utf16_column": 9
+        },
+        "end": {
+          "line": 1,
+          "column": 10,
+          "byte_offset": 9,
+          "utf16_column": 10
+        }
+      },
+      "data": {
+        "detail": "arithmetic needs numbers, got str and int"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "use operands of the types this operation needs",
+          "ar": "استعمل معاملات بالأنواع اللي العملية محتاجاها"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E1006"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

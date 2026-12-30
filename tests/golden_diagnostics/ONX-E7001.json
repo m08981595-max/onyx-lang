@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E7001",
+      "severity": "error",
+      "category": "io",
+      "message": {
+        "en": "file not found: \"missing.onx\"",
+        "ar": "خطأ في ملف أو مخرجات"
+      },
+      "span": null,
+      "data": {
+        "detail": "file not found: \"missing.onx\"",
+        "file": "missing.onx"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "point onx at a regular readable .onx file and a writable output path",
+          "ar": "وجّه onx لملف .onx عادي قابل للقراءة ومسار مخرجات قابل للكتابة"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E7001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

@@ -1,0 +1,6 @@
+import nums
+
+print(nums.clamp(150, 0, 100))
+
+test "clamp":
+    assert nums.clamp(5, 0, 10) == 5

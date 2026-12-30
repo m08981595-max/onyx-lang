@@ -66,8 +66,8 @@ def find_index(items: list[tasks.Task], id: int) -> result[int]:
     return err(f"no task with id {id}")
 
 def add_task(mut items: list[tasks.Task], title: str, subject: str,
-             priority: int, minutes: int,
-             due: str) -> result[int]:
+    priority: int, minutes: int,
+    due: str) -> result[int]:
     id = next_id(items)
     match tasks.new_task(id, title, subject, priority, minutes, due):
         case ok(task):
@@ -76,8 +76,7 @@ def add_task(mut items: list[tasks.Task], title: str, subject: str,
         case err(e):
             return err(e)
 
-def set_status(mut items: list[tasks.Task], id: int,
-               status: tasks.Status) -> result[bool]:
+def set_status(mut items: list[tasks.Task], id: int, status: tasks.Status) -> result[bool]:
     match find_index(items, id):
         case ok(index):
             items[index].status = status
@@ -85,8 +84,7 @@ def set_status(mut items: list[tasks.Task], id: int,
         case err(e):
             return err(e)
 
-def remove_task(mut items: list[tasks.Task],
-                id: int) -> result[tasks.Task]:
+def remove_task(mut items: list[tasks.Task], id: int) -> result[tasks.Task]:
     match find_index(items, id):
         case ok(index):
             return items.remove_at(index)
@@ -158,14 +156,12 @@ def sort_for_display(mut items: list[tasks.Task]) -> None:
 
 test "add, find, complete and remove":
     items: list[tasks.Task] = []
-    match add_task(items, "Arabic mission 3", "Arabic", 5, 90,
-                   "2026-12-30"):
+    match add_task(items, "Arabic mission 3", "Arabic", 5, 90, "2026-12-30"):
         case ok(id):
             assert id == 1
         case err(e):
             assert False
-    match add_task(items, "English lecture 2", "English", 3, 60,
-                   "2026-12-31"):
+    match add_task(items, "English lecture 2", "English", 3, 60, "2026-12-31"):
         case ok(id):
             assert id == 2
         case err(e):
@@ -222,14 +218,12 @@ test "display order is priority then due date":
             assert id == 1
         case err(e):
             assert False
-    match add_task(items, "urgent later", "Arabic", 5, 30,
-                   "2027-01-05"):
+    match add_task(items, "urgent later", "Arabic", 5, 30, "2027-01-05"):
         case ok(id):
             assert id == 2
         case err(e):
             assert False
-    match add_task(items, "urgent sooner", "English", 5, 30,
-                   "2026-12-30"):
+    match add_task(items, "urgent sooner", "English", 5, 30, "2026-12-30"):
         case ok(id):
             assert id == 3
         case err(e):

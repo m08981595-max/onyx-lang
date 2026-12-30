@@ -49,11 +49,9 @@ def save_or_fail(path: str, items: list[tasks.Task]) -> int:
         case err(e):
             return fail(e)
 
-def command_add(path: str, mut items: list[tasks.Task],
-                argv: list[str], at: int) -> int:
+def command_add(path: str, mut items: list[tasks.Task], argv: list[str], at: int) -> int:
     if len(argv) < at + 5:
-        return fail("add needs: add <subject> <priority> <minutes> "
-                    "<due> <title...>")
+        return fail("add needs: add <subject> <priority> <minutes> " "<due> <title...>")
     subject = argv[at]
     priority = 0
     minutes = 0
@@ -79,8 +77,8 @@ def command_add(path: str, mut items: list[tasks.Task],
             return fail(e)
 
 def command_set_status(path: str, mut items: list[tasks.Task],
-                       argv: list[str], at: int,
-                       status: tasks.Status) -> int:
+    argv: list[str], at: int,
+    status: tasks.Status) -> int:
     if len(argv) < at + 1:
         return fail("this command needs a task id")
     id = 0
@@ -98,8 +96,7 @@ def command_set_status(path: str, mut items: list[tasks.Task],
         case err(e):
             return fail(e)
 
-def command_remove(path: str, mut items: list[tasks.Task],
-                   argv: list[str], at: int) -> int:
+def command_remove(path: str, mut items: list[tasks.Task], argv: list[str], at: int) -> int:
     if len(argv) < at + 1:
         return fail("remove needs a task id")
     id = 0
@@ -124,8 +121,7 @@ def ask(prompt: str) -> result[str]:
         case err(e):
             return err(e)
 
-def command_interactive(path: str,
-                        mut items: list[tasks.Task]) -> int:
+def command_interactive(path: str, mut items: list[tasks.Task]) -> int:
     subject = ""
     title = ""
     due = ""
@@ -210,11 +206,9 @@ def run(argv: list[str]) -> int:
             shown = report.print_tasks(items, only)
             return 0
         case "start":
-            return command_set_status(path, items, argv, at,
-                                      tasks.Status.doing)
+            return command_set_status(path, items, argv, at, tasks.Status.doing)
         case "done":
-            return command_set_status(path, items, argv, at,
-                                      tasks.Status.done)
+            return command_set_status(path, items, argv, at, tasks.Status.done)
         case "remove":
             return command_remove(path, items, argv, at)
         case "search":
@@ -226,8 +220,7 @@ def run(argv: list[str]) -> int:
             if len(argv) <= at:
                 return fail("overdue needs today's date YYYY-MM-DD")
             if not tasks.valid_due(argv[at]):
-                return fail("today must be a real calendar date "
-                            "YYYY-MM-DD")
+                return fail("today must be a real calendar date " "YYYY-MM-DD")
             shown = report.print_overdue(items, argv[at])
             return 0
         case "stats":

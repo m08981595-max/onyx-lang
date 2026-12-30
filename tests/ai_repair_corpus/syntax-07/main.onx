@@ -1,0 +1,7 @@
+def greeting(name: str) -> str:
+    return f"Hello, {name}!
+
+print(greeting("Sara"))
+
+test "greeting":
+    assert greeting("Sara") == "Hello, Sara!"

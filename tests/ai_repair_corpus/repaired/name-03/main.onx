@@ -1,0 +1,7 @@
+def transform(n: int) -> int:
+    return n * 2
+
+print(transform(21))
+
+test "transform":
+    assert transform(21) == 42

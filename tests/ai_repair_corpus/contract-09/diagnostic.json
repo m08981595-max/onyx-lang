@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E4001",
+      "severity": "error",
+      "category": "result",
+      "message": {
+        "en": "match on result[int] must handle both ok and err; missing: err",
+        "ar": "لازم تعالج ok وerr معًا"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 1,
+          "column": 1,
+          "byte_offset": 0,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 1,
+          "column": 6,
+          "byte_offset": 5,
+          "utf16_column": 6
+        }
+      },
+      "data": {
+        "detail": "match on result[int] must handle both ok and err; missing: err"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "handle the result on every path: match it with case ok(v) / case err(e), return it, or pass it to a function whose result parameter is handled there",
+          "ar": "عالِج الـresult على كل مسار: match بـcase ok(v) / case err(e)، أو ارجعه، أو مرّره لدالة تعالج وسيطها"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E4001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

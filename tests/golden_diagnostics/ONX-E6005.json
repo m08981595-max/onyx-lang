@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "<version>"
+  },
+  "command": "emit-rust",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E6005",
+      "severity": "error",
+      "category": "ui",
+      "message": {
+        "en": "\"struct/enum\" is not supported in a file with a ui block yet (the generated JavaScript does not implement milestone 3); put this logic in a non-ui program",
+        "ar": "\"struct/enum\" مش مدعوم في ملف فيه ui لسه؛ انقل المنطق ده لبرنامج من غير واجهة"
+      },
+      "span": {
+        "file": "ONX-E6005.onx",
+        "start": {
+          "line": 4,
+          "column": 1,
+          "byte_offset": 44,
+          "utf16_column": 1
+        },
+        "end": {
+          "line": 4,
+          "column": 7,
+          "byte_offset": 50,
+          "utf16_column": 7
+        }
+      },
+      "data": {
+        "detail": "\"struct/enum\" is not supported in a file with a ui block yet (the generated JavaScript does not implement milestone 3); put this logic in a non-ui program",
+        "name": "struct/enum"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "check the ui block syntax here, e.g. window title=\"...\", state count = 0, text \"hi\", button \"Go\" on_click=go",
+          "ar": "راجع صياغة بلوك الواجهة هنا"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E6005"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [
+    "contracts"
+  ]
+}

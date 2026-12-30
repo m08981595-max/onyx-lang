@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E1002",
+      "severity": "error",
+      "category": "type",
+      "message": {
+        "en": "no silent int-to-float conversion: write a float literal like 2.0 or convert explicitly with float(...)",
+        "ar": "لا تحويل صامت من int إلى float؛ اكتب 2.0 أو float(...)"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 2,
+          "column": 12,
+          "byte_offset": 35,
+          "utf16_column": 12
+        },
+        "end": {
+          "line": 2,
+          "column": 13,
+          "byte_offset": 36,
+          "utf16_column": 13
+        }
+      },
+      "data": {
+        "detail": "no silent int-to-float conversion: write a float literal like 2.0 or convert explicitly with float(...)"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "write a float literal like 2.0 or convert with float(...)",
+          "ar": "اكتب رقمًا عشريًا زي 2.0 أو حوّل بـfloat(...)"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E1002"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

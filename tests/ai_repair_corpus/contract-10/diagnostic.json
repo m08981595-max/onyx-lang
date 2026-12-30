@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E4003",
+      "severity": "error",
+      "category": "result",
+      "message": {
+        "en": "dead case after a catch-all case (case _ or a binding name): it already catches every value, so this case can never run; remove it or move the catch-all last",
+        "ar": "حالة ميتة بعد حالة شاملة: شيلها أو حط الشاملة آخر حالة"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 5,
+          "column": 5,
+          "byte_offset": 63,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 5,
+          "column": 9,
+          "byte_offset": 67,
+          "utf16_column": 9
+        }
+      },
+      "data": {
+        "detail": "dead case after a catch-all case (case _ or a binding name): it already catches every value, so this case can never run; remove it or move the catch-all last"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "remove the dead/duplicate case, or move case _: last",
+          "ar": "شيل الحالة الميتة/المكررة، أو حط case _: آخر حالة"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E4003"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}

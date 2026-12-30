@@ -1,0 +1,9 @@
+def make_total() -> int:
+    total = 42
+    return total
+
+print(make_total())
+print(total)
+
+test "make_total":
+    assert make_total() == 42

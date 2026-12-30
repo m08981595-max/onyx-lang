@@ -1,0 +1,9 @@
+def total() -> int:
+    subtotal = 40
+    tax = 2
+    return subtotal + tax
+
+print(total())
+
+test "total":
+    assert total() == 42

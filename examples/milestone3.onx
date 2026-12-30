@@ -39,8 +39,8 @@ test "classify handles its error":
 
 counts: dict[str, int] = {}
 readings = [Reading(sensor="temp", value=120, level=Level.low),
-            Reading(sensor="temp", value=80, level=Level.low),
-            Reading(sensor="pressure", value=40, level=Level.low)]
+    Reading(sensor="temp", value=80, level=Level.low),
+    Reading(sensor="pressure", value=40, level=Level.low)]
 for reading in readings:
     match classify(reading.value):
         case ok(level):

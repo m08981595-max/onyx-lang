@@ -1,0 +1,8 @@
+def count_scores() -> int:
+    scores = [10, 20, 30]
+    return len(scores)
+
+print(count_scores())
+
+test "count_scores":
+    assert count_scores() == 3

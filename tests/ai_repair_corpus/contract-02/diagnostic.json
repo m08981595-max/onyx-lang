@@ -1,0 +1,85 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E3002",
+      "severity": "error",
+      "category": "contract",
+      "message": {
+        "en": "contract broken: requires amount <= balance in function \"withdraw\" — call at line 7 with counterexample: balance=100, amount=300 (verified); fix the call or strengthen the caller's requires",
+        "ar": "العقد مكسور؛ المثال المضاد: balance=100, amount=300"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 3,
+          "column": 5,
+          "byte_offset": 76,
+          "utf16_column": 5
+        },
+        "end": {
+          "line": 3,
+          "column": 13,
+          "byte_offset": 84,
+          "utf16_column": 13
+        }
+      },
+      "data": {
+        "detail": "contract broken: requires amount <= balance in function \"withdraw\" — call at line 7 with counterexample: balance=100, amount=300 (verified); fix the call or strengthen the caller's requires",
+        "function": "withdraw",
+        "contract": "amount <= balance",
+        "counterexample": "balance=100, amount=300",
+        "call_line": 7
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "change the function/call so the contract holds, or correct the contract",
+          "ar": "غيّر الدالة أو الاستدعاء عشان العقد يتحقق، أو صلّح العقد نفسه"
+        },
+        "edits": []
+      },
+      "related": [
+        {
+          "span": {
+            "file": "main.onx",
+            "start": {
+              "line": 7,
+              "column": 7,
+              "byte_offset": 162,
+              "utf16_column": 7
+            },
+            "end": {
+              "line": 7,
+              "column": 15,
+              "byte_offset": 170,
+              "utf16_column": 15
+            }
+          },
+          "label": {
+            "en": "call site that breaks the requires contract",
+            "ar": "موضع الاستدعاء اللي بيكسر عقد requires"
+          }
+        }
+      ],
+      "docs_anchor": "errors/ONX-E3002"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 2,
+    "unproven": 0,
+    "broken": 1
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "onx",
+    "version": "0.1.0"
+  },
+  "command": "build",
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "ONX-E2001",
+      "severity": "error",
+      "category": "name",
+      "message": {
+        "en": "undefined variable \"total\"",
+        "ar": "اسم غير معرّف أو غير معروف"
+      },
+      "span": {
+        "file": "main.onx",
+        "start": {
+          "line": 6,
+          "column": 7,
+          "byte_offset": 84,
+          "utf16_column": 7
+        },
+        "end": {
+          "line": 6,
+          "column": 12,
+          "byte_offset": 89,
+          "utf16_column": 12
+        }
+      },
+      "data": {
+        "detail": "undefined variable \"total\"",
+        "name": "total"
+      },
+      "fix": {
+        "kind": "manual",
+        "title": {
+          "en": "define it first or fix the spelling",
+          "ar": "عرّفه الأول أو صلّح الاسم"
+        },
+        "edits": []
+      },
+      "related": [],
+      "docs_anchor": "errors/ONX-E2001"
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "notes": 0
+  },
+  "checks_skipped": [],
+  "contracts": {
+    "proven": 0,
+    "unproven": 0,
+    "broken": 0
+  }
+}
