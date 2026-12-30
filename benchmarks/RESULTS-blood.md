@@ -1,9 +1,11 @@
-# ONYX vs Blood v0.0.27 — head-to-head raw results (after borrowed split)
+# ONYX vs Blood v0.0.28 — head-to-head raw results (after borrowed split)
 
-- Date: 2026-12-30T09:03:01Z (run start; EET 11:03). This is a
-  re-measurement after the borrowed-`split` escape analysis, on the
-  then-current ONYX working tree; the earlier same-day post-split run
-  (04:33Z) and the pre-split v0.0.26 run are kept as history below.
+- Date: 2026-12-30T19:37:05Z (run start; EET 21:37), suite finished
+  19:37:34Z. This is a re-measurement after the borrowed-`split`
+  escape analysis, against the then-latest Blood release and the
+  then-current ONYX working tree; the earlier same-day v0.0.27 runs
+  (09:03Z and 04:33Z) and the pre-split v0.0.26 run are kept as
+  history below.
 - Machine: InstaBox `vivid-rocket-0689`, 4 vCPUs, AMD EPYC (model string as
   reported by /proc/cpuinfo), 7.8 GiB RAM, Linux 6.18.60-instabox x86_64,
   glibc 2.41. **All three variants ran on this same machine**, so the
@@ -11,35 +13,47 @@
   `RESULTS-linux.md` are from a different machine and whatever
   ONYX build that file's header records — see the cross-machine
   note at the end.
-- Toolchains: Blood `blood 0.0.27 (#b574eb11, store vintage #b6a0044a)`
+- Toolchains: Blood `blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
   (official release archive, see provenance below; latest release at run
-  time per the GitHub API, re-checked 2026-12-30T09:02Z,
-  published 2026-12-30T03:19:07Z);
+  time per the GitHub API, checked on the machine itself before
+  downloading, published 2026-12-30T09:29:24Z);
   rustc 1.99.0 (b940084d7 2026-09-28); Python 3.13.5 (ONYX compiler host);
-  clang 19.1.7 (Blood's linker dependency).
+  clang 19.1.7 (Blood's linker dependency). `BLOOD_CPU`/`BLOOD_JOBS`
+  were unset (Blood defaults).
 - ONYX build measured: a snapshot of the working tree taken
-  2026-12-30T09:02Z, after the borrowed-`split` escape analysis landed
-  (the `strings` build report announced `borrowed split: 1 site(s)`).
-  Snapshot SHA-256: `onyx.py`
-  `6b60ab40409dc36c59aeb8b74c98079ec02a005d050813e2379fc946cd659e78`,
+  2026-12-30T19:34Z, after the borrowed-`split` escape analysis landed
+  (the `strings` build report announced `borrowed split: 1 site(s)`)
+  and including that day's milestone-5 compiler work. Snapshot
+  SHA-256: `onyx.py`
+  `292a2882fe5b4c3d04f6f04b807170bc0fb5cdd43e29f1d08b4a8bd466a03dea`,
   `frontend.py`
-  `5d9fcd3af92960438e2761c9355de0b0a16bb19f3f77748eb96ec5076fe990d0`,
+  `3ebdc18abaa784b79b163b9c4f7bdd2280209f5eb0c627b2256bb57c201ac88d`,
   `verifier.py`
-  `e591224e822f90999ab2f82aceedc7c3496af334e540b966eb8f4bb596fd4c68`,
+  `08dcc74cf0204da11498ed63a6cfb20fa1e3b39a742102c82438d23cb0026f65`,
   `diagnostics.py`
-  `3f4ba2287aa1b4bd47e71855c0fa54edbca609d93821fe6453caf16e51c73752`.
+  `f17fcfa278e074bf0bbfda685b9ddc2a25fb1e7e6ea9119e9333b81f2a78e7ee`,
+  `formatter.py`
+  `56086f230e9fe7b9c497227697dddc3b8e287242a61bd7d8b969d62e105c7692`,
+  `packages.py`
+  `55dae997d4f9053e30382c6720d917ed42676e423a3b0a135338b5ec91be3862`,
+  `diagnostics_registry.json`
+  `f9aba6c3c75e3a656abc3239024dbdbf1be8134621e6916300a3781334701985`,
+  `onx`
+  `5c4690ead149fb77fecadadb1f5a732cc510fe147866aafb32e6ff913a2ce4e7`.
   The hashes were re-verified on the InstaBox machine after transfer,
   and the working tree still matched them when this report was
   written; the numbers are tied to the snapshot above, not to whatever
-  `onyx.py` contains at reading time.
+  `onyx.py` contains at reading time. All five ONYX binary sizes are
+  byte-identical to the 09:03Z run's, i.e. the milestone-5 compiler
+  changes did not change these workloads' generated-code size.
 - Workloads: the five milestone-4 workloads in `benchmarks/workloads/`
   (`compute`, `strings`, `lists`, `allocation`, `structs`), translated to
   Blood with the same algorithm and the same sizes (sources in the
   appendix; unchanged from the v0.0.26 run and accepted as-is by
-  v0.0.27). ONYX ran the unmodified `.onx` files; hand-written Rust ran
-  the unmodified `.rs` files with the same rustc flags as `run_suite.py`
-  (`--edition 2021 -O -C overflow-checks=on -C debuginfo=0
-  -C strip=symbols`).
+  v0.0.27 and v0.0.28). ONYX ran the unmodified `.onx` files;
+  hand-written Rust ran the unmodified `.rs` files with the same rustc
+  flags as `run_suite.py` (`--edition 2021 -O -C overflow-checks=on
+  -C debuginfo=0 -C strip=symbols`).
 - Method: outputs verified byte-identical across all three variants
   before timing (that run is the warmup), then 7 timed whole-process
   wall-clock runs per variant, interleaved round-robin with rotating
@@ -50,7 +64,7 @@
   (`blood build --release`) does **not** run tests; `blood test` was run
   separately before each build (all passed 1/1; the per-workload test
   times are listed with each workload). Blood ran with an isolated fresh
-  `HOME`, so its incremental cache in `~/.cache/blood` (~33 MB by the end
+  `HOME`, so its incremental cache in `~/.cache/blood` (~28 MB by the end
   of the run) started cold and warmed during the suite; its build times
   are single samples under that condition. ONYX/rustc have no such cache
   in this setup.
@@ -61,22 +75,24 @@
 ## Blood provenance and safety
 
 - Downloaded only on the isolated InstaBox machine, never installed
-  locally: `blood-0.0.27-linux-x86_64.tar.gz` (149,756,344 bytes) and
-  `SHA256SUMS.txt` from the official `anomalyco/blood` GitHub release
-  `v0.0.27` (the latest release at run time, checked through the GitHub
-  API on the machine itself before downloading).
+  locally: `blood-0.0.28-linux-x86_64.tar.gz` (149,681,457 bytes) and
+  `SHA256SUMS.txt` (631 bytes) from the official `anomalyco/blood`
+  GitHub release `v0.0.28` (the latest release at run time, checked
+  through the GitHub API on the machine itself before downloading).
 - SHA-256 verified before extraction or execution:
-  `cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a`
+  `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`
   — `sha256sum -c` against `SHA256SUMS.txt` reported OK, and the hash
   matches both the GitHub API asset digest and the hash printed in the
-  v0.0.27 release notes.
+  v0.0.28 release notes. `SHA256SUMS.txt` itself hashed to
+  `4aeba791cf32f29ca111e3b9774d04d0cbb91a7f79244fd4e271384c8a890150`,
+  matching its GitHub API asset digest.
 - No install script was run; the archive was extracted in a scratch
   directory with an isolated `HOME` and `./blood` executed from there.
-  After the run the whole scratch directory (454 MB: archive, extracted
-  toolchain, packages, binaries, ONYX snapshot, and the ~33 MB
-  isolated `~/.cache/blood`) was deleted from InstaBox and verified
-  absent, `~/.cache/blood` in the real home was verified absent,
-  `/data` free space returned to its pre-run value (8.7 GiB
+  After the run the whole scratch directory (469,401,253 bytes: archive,
+  extracted toolchain, packages, binaries, ONYX snapshot, and the
+  ~28 MB isolated `~/.cache/blood`) was deleted from InstaBox and
+  verified absent, `~/.cache/blood` in the real home was verified
+  absent, `/data` free space returned to its pre-run value (8.7 GiB
   available), and the machine was suspended back to its prior state.
 - Blood is early pre-alpha per its own README and release notes
   (ownership-checker gaps, unaudited crypto/TLS); this measurement says
@@ -84,94 +100,98 @@
 
 ## Summary (median seconds per run, same machine)
 
-| Workload | ONYX (safe) | Blood 0.0.27 (--release) | ONYX / Blood | Rust hand-written |
+| Workload | ONYX (safe) | Blood 0.0.28 (--release) | ONYX / Blood | Rust hand-written |
 |---|---:|---:|---:|---:|
-| compute | 0.168 | 0.175 | 0.97x | 0.169 |
-| strings | 0.014 | 0.010 | 1.51x | 0.012 |
-| lists | 0.114 | 0.920 | 0.12x | 0.113 |
-| allocation | 0.035 | 0.075 | 0.47x | 0.072 |
-| structs | 0.032 | 0.029 | 1.09x | 0.031 |
+| compute | 0.170 | 0.175 | 0.97x | 0.170 |
+| strings | 0.015 | 0.009 | 1.70x | 0.013 |
+| lists | 0.119 | 0.963 | 0.12x | 0.115 |
+| allocation | 0.036 | 0.075 | 0.48x | 0.071 |
+| structs | 0.030 | 0.027 | 1.11x | 0.031 |
 
 Reading, workload by workload (no aggregate verdict): `compute` is a
-three-way tie within noise (0.168 / 0.175 / 0.169). On `strings`, Blood
-is ~1.5x faster than ONYX by median (0.010 vs 0.014) and ~1.3x faster
-than the hand-written Rust mirror (0.012) — the Rust mirror pays
+three-way tie within noise (0.170 / 0.175 / 0.170). On `strings`, Blood
+is ~1.7x faster than ONYX by median (0.009 vs 0.015) and ~1.5x faster
+than the hand-written Rust mirror (0.013) — the Rust mirror pays
 `chars().count()` for ONYX `len` semantics while Blood `.len()` is the
 stored byte length (ASCII here, so outputs agree, but the work differs;
-that part of the gap is semantics, not codegen). At 8–21 ms per run the
-`strings` medians are noisy (Blood's own runs span 0.008–0.021 s); the
-earlier same-day run measured Blood 0.008 vs ONYX 0.014 (~1.7x). This
-is the post-borrowed-`split` number: the same workload measured ONYX
-0.041 vs Blood 0.008 (~4.9x) before the escape analysis. On `lists`,
-ONYX is ~8.1x faster than Blood (0.114 vs 0.920) — Blood's 5M-element
-push/sort/reverse/clone path is the outlier of the suite (consistent
-across all 7 runs, 0.889–0.974 s; cause not isolated — sort
+that part of the gap is semantics, not codegen). At 8–18 ms per run the
+`strings` medians are noisy; this run's raw ranges were tight for Blood
+(0.008–0.010 s) and ONYX (0.014–0.018 s), and the two earlier same-day
+v0.0.27 runs measured the same ratio at ~1.5x (09:03Z) and ~1.7x
+(04:33Z), so read it as a 1.5–1.7x band at this scale, not a precise
+constant. This is the post-borrowed-`split` number: the same workload
+measured ONYX 0.041 vs Blood 0.008 (~4.9x) before the escape analysis.
+On `lists`, ONYX is ~8.1x faster than Blood (0.119 vs 0.963) — Blood's
+5M-element push/sort/reverse/clone path is the outlier of the suite
+(consistent across all 7 runs, 0.892–0.979 s; cause not isolated — sort
 implementation vs growth policy not separated), and the result
 describes this integer-list workload only. On `allocation`, ONYX is
-~2.1x faster than Blood in this workload (0.035 vs 0.075; ONYX also
-measures below the hand-written Rust mirror, 0.072, whose `format!`
+~2.1x faster than Blood in this workload (0.036 vs 0.075; ONYX also
+measures below the hand-written Rust mirror, 0.071, whose `format!`
 label build differs from ONYX's fused `+ str(int)` codegen — see the
 translation notes). On `structs`, Blood is ~1.1x ahead by median
-(0.029 vs 0.032), at ~30 ms where process startup is a visible
-fraction and the raw ranges overlap.
+(0.027 vs 0.030), at ~30 ms where process startup is a visible
+fraction; this run's raw ranges (Blood 0.026–0.028, ONYX 0.030–0.033)
+did not overlap, but the absolute gap is ~3 ms.
 
 ## Per-workload raw results
 
 ### compute — data-dependent integer loop, 40M iterations
 
 - Verified identical output (all variants): `20000273086826`
-- Embedded tests: ONYX passed (inside build); Blood `blood test` passed (1/1, 0.73 s, run separately before the build).
+- Embedded tests: ONYX passed (inside build); Blood `blood test` passed (1/1, 1.12 s, run separately before the build).
 
 | Variant | Median (s) | Min (s) | Raw runs (s) | Binary size | Build time (s) |
 |---|---:|---:|---|---:|---:|
-| ONYX (safe) | 0.168 | 0.168 | 0.168, 0.168, 0.172, 0.171, 0.168, 0.168, 0.176 | 342,384 B | 0.51 |
-| Blood 0.0.27 | 0.175 | 0.173 | 0.186, 0.175, 0.174, 0.177, 0.174, 0.175, 0.173 | 194,888 B | 0.74 |
-| Rust (hand-written) | 0.169 | 0.168 | 0.169, 0.168, 0.168, 0.176, 0.168, 0.169, 0.170 | 337,584 B | 0.06 |
+| ONYX (safe) | 0.170 | 0.168 | 0.168, 0.171, 0.169, 0.170, 0.170, 0.171, 0.169 | 342,384 B | 1.10 |
+| Blood 0.0.28 | 0.175 | 0.173 | 0.175, 0.175, 0.175, 0.177, 0.176, 0.173, 0.176 | 194,888 B | 0.87 |
+| Rust (hand-written) | 0.170 | 0.168 | 0.170, 0.168, 0.170, 0.182, 0.170, 0.170, 0.173 | 337,568 B | 0.06 |
 
 ### strings — join / split / upper / len over 200 words, 6000 rounds
 
 - Verified identical output (all variants): `9474000`
-- Embedded tests: ONYX passed (inside build); Blood `blood test` passed (1/1, 0.61 s, run separately before the build).
+- Embedded tests: ONYX passed (inside build); Blood `blood test` passed (1/1, 0.83 s, run separately before the build).
 - ONYX build report announced `borrowed split: 1 site(s)` for this workload (parts borrow the source text, no per-part allocation).
 
 | Variant | Median (s) | Min (s) | Raw runs (s) | Binary size | Build time (s) |
 |---|---:|---:|---|---:|---:|
-| ONYX (safe) | 0.014 | 0.014 | 0.015, 0.014, 0.014, 0.017, 0.014, 0.014, 0.016 | 358,448 B | 1.01 |
-| Blood 0.0.27 | 0.010 | 0.008 | 0.021, 0.010, 0.009, 0.009, 0.008, 0.015, 0.010 | 264,520 B | 0.54 |
-| Rust (hand-written) | 0.012 | 0.012 | 0.012, 0.015, 0.012, 0.012, 0.012, 0.012, 0.016 | 346,816 B | 0.14 |
+| ONYX (safe) | 0.015 | 0.014 | 0.015, 0.015, 0.014, 0.014, 0.014, 0.015, 0.018 | 358,448 B | 1.09 |
+| Blood 0.0.28 | 0.009 | 0.008 | 0.009, 0.008, 0.008, 0.010, 0.009, 0.008, 0.009 | 264,520 B | 0.70 |
+| Rust (hand-written) | 0.013 | 0.012 | 0.021, 0.012, 0.013, 0.013, 0.012, 0.013, 0.013 | 346,816 B | 0.16 |
 
 ### lists — append 5M LCG values, sort, reverse, iterate, copy, iterate
 
 - Verified identical output (all variants): `480624877`
-- Embedded tests: ONYX passed (inside build); Blood `blood test` passed (1/1, 0.70 s, run separately before the build).
+- Embedded tests: ONYX passed (inside build); Blood `blood test` passed (1/1, 0.77 s, run separately before the build).
 
 | Variant | Median (s) | Min (s) | Raw runs (s) | Binary size | Build time (s) |
 |---|---:|---:|---|---:|---:|
-| ONYX (safe) | 0.114 | 0.110 | 0.111, 0.116, 0.114, 0.119, 0.110, 0.114, 0.112 | 349,064 B | 0.77 |
-| Blood 0.0.27 | 0.920 | 0.889 | 0.941, 0.920, 0.907, 0.889, 0.933, 0.915, 0.974 | 215,368 B | 1.01 |
-| Rust (hand-written) | 0.113 | 0.111 | 0.111, 0.114, 0.113, 0.114, 0.117, 0.112, 0.112 | 344,192 B | 0.18 |
+| ONYX (safe) | 0.119 | 0.112 | 0.112, 0.124, 0.117, 0.124, 0.121, 0.114, 0.119 | 349,064 B | 0.78 |
+| Blood 0.0.28 | 0.963 | 0.892 | 0.955, 0.975, 0.892, 0.963, 0.950, 0.974, 0.979 | 215,368 B | 0.98 |
+| Rust (hand-written) | 0.115 | 0.114 | 0.114, 0.128, 0.115, 0.121, 0.120, 0.115, 0.114 | 344,192 B | 0.20 |
 
 ### allocation — 2M short-lived list literals + built strings
 
 - Verified identical output (all variants): `2000020780000`
-- Embedded tests: ONYX passed (inside build); Blood `blood test` passed (1/1, 0.54 s, run separately before the build).
+- Embedded tests: ONYX passed (inside build); Blood `blood test` passed (1/1, 0.52 s, run separately before the build).
 
 | Variant | Median (s) | Min (s) | Raw runs (s) | Binary size | Build time (s) |
 |---|---:|---:|---|---:|---:|
-| ONYX (safe) | 0.035 | 0.034 | 0.037, 0.036, 0.035, 0.034, 0.036, 0.035, 0.034 | 345,024 B | 0.54 |
-| Blood 0.0.27 | 0.075 | 0.074 | 0.074, 0.074, 0.075, 0.076, 0.074, 0.077, 0.076 | 203,080 B | 0.56 |
-| Rust (hand-written) | 0.072 | 0.069 | 0.073, 0.069, 0.072, 0.069, 0.075, 0.070, 0.074 | 339,432 B | 0.07 |
+| ONYX (safe) | 0.036 | 0.035 | 0.035, 0.037, 0.035, 0.037, 0.036, 0.035, 0.041 | 345,024 B | 0.65 |
+| Blood 0.0.28 | 0.075 | 0.073 | 0.076, 0.073, 0.074, 0.074, 0.075, 0.075, 0.077 | 203,080 B | 0.57 |
+| Rust (hand-written) | 0.071 | 0.071 | 0.073, 0.071, 0.071, 0.073, 0.071, 0.076, 0.071 | 339,432 B | 0.09 |
 
 ### structs — list of 2000 structs updated by index, 20000 passes
 
 - Verified identical output (all variants): `285897000`
-- Embedded tests: ONYX passed (inside build); Blood `blood test` passed (1/1, 0.55 s, run separately before the build).
+- Embedded tests: ONYX passed (inside build); Blood `blood test` passed (1/1, 0.54 s, run separately before the build).
 
 | Variant | Median (s) | Min (s) | Raw runs (s) | Binary size | Build time (s) |
 |---|---:|---:|---|---:|---:|
-| ONYX (safe) | 0.032 | 0.029 | 0.029, 0.032, 0.029, 0.034, 0.037, 0.034, 0.029 | 343,864 B | 0.49 |
-| Blood 0.0.27 | 0.029 | 0.026 | 0.029, 0.026, 0.028, 0.034, 0.033, 0.032, 0.026 | 203,080 B | 0.54 |
-| Rust (hand-written) | 0.031 | 0.029 | 0.030, 0.031, 0.029, 0.036, 0.037, 0.029, 0.033 | 338,984 B | 0.08 |
+| ONYX (safe) | 0.030 | 0.030 | 0.033, 0.030, 0.030, 0.031, 0.030, 0.032, 0.030 | 343,864 B | 0.57 |
+| Blood 0.0.28 | 0.027 | 0.026 | 0.027, 0.028, 0.027, 0.027, 0.027, 0.027, 0.026 | 203,080 B | 0.54 |
+| Rust (hand-written) | 0.031 | 0.029 | 0.030, 0.031, 0.033, 0.031, 0.031, 0.029, 0.035 | 338,968 B | 0.09 |
+
 ## Fairness limits and translation notes
 
 - Same machine, same algorithm, same sizes, byte-identical outputs,
@@ -207,20 +227,25 @@ fraction and the raw ranges overlap.
     Blood's `--release` output was taken as produced.
   - Shared/virtualized machine: absolute times will move on other
     hardware; ratios on this machine are the result. `strings` runs are
-    ~8–21 ms and `structs` ~30 ms, so process startup is a visible
+    ~8–18 ms and `structs` ~30 ms, so process startup is a visible
     fraction there and the ratios are noisier than the longer workloads.
 
 ## Previous runs (historical)
 
-The first post-split head-to-head (2026-12-30T04:33Z, same InstaBox
-machine, same Blood v0.0.27 archive, ONYX snapshot
-`onyx.py 64e8a157…` from before that day's milestone-5 work) measured
-these medians: compute ONYX 0.170 / Blood 0.175 / Rust 0.170, strings
+The previous post-split head-to-head (2026-12-30T09:03Z, same InstaBox
+machine, Blood v0.0.27, ONYX snapshot from before that day's
+milestone-5 work) measured these medians: compute ONYX 0.168 / Blood
+0.175 / Rust 0.169, strings 0.014 / 0.010 / 0.012, lists 0.114 / 0.920 /
+0.113, allocation 0.035 / 0.075 / 0.072, structs 0.032 / 0.029 / 0.031.
+The first post-split run that day (04:33Z, same machine, same Blood
+v0.0.27 archive) measured: compute 0.170 / 0.175 / 0.170, strings
 0.014 / 0.008 / 0.013, lists 0.115 / 0.952 / 0.119, allocation
-0.038 / 0.076 / 0.069, structs 0.032 / 0.029 / 0.031. The re-measurement
-above (09:03Z, current tree) agrees within run-to-run noise on every
-workload; the largest median move is Blood `strings` 0.008 → 0.010,
-inside its own raw spread.
+0.038 / 0.076 / 0.069, structs 0.032 / 0.029 / 0.031. The
+re-measurement above (19:37Z, Blood v0.0.28, current ONYX tree) agrees
+with both within run-to-run noise on every workload; both compilers
+changed between runs (Blood 0.0.27 → 0.0.28, ONYX gained milestone-5
+compiler work with unchanged workload binary sizes), so per-workload
+deltas cannot be attributed to one side alone.
 
 The first head-to-head (2026-12-29, same InstaBox machine, Blood
 v0.0.26, ONYX **before** the borrowed-`split` escape analysis and before
@@ -228,7 +253,7 @@ the fused `str(int)` allocation codegen) measured these medians:
 compute ONYX 0.173 / Blood 0.176, strings 0.041 / 0.008, lists
 0.119 / 0.991, allocation 0.089 / 0.074, structs 0.030 / 0.027. Those
 numbers are history, not a baseline to mix with the table above: both
-compilers changed since (Blood 0.0.26 → 0.0.27, ONYX gained borrowed
+compilers changed since (Blood 0.0.26 → 0.0.28, ONYX gained borrowed
 split and fused string building), so per-workload deltas cannot be
 attributed to one side alone without re-running the old pair.
 
