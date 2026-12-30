@@ -1812,21 +1812,16 @@ class SplitEscapeTest(unittest.TestCase):
 
     # -- 26: today's rejections stay rejections --------------------
     def test_26_rejections_unchanged(self):
+        # Returning a local split list (Claude fix 3, move) and
+        # printing it (fix 4) are accepted now; both are covered
+        # in tests/test_claude_fixes.py.  The rejections below
+        # are unchanged.
         cases = (
-            ("def f(text: str) -> list[str]:\n"
-             "    parts = text.split(\",\")\n"
-             "    return parts\n"
-             "print(len(f(\"a,b\")))\n",
-             "would alias or silently copy"),
             ("text = \"a,b\"\n"
              "parts = text.split(\",\")\n"
              "q = parts\n"
              "print(len(q))\n",
              "would alias or silently copy"),
-            ("text = \"a,b\"\n"
-             "parts = text.split(\",\")\n"
-             "print(parts)\n",
-             "print cannot print a list[str]"),
             ("text = \"a,b\"\n"
              "parts = text.split(\",\")\n"
              "print(parts == parts)\n",

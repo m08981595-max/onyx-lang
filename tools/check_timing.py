@@ -13,6 +13,23 @@ file, <= 2s for the study_tasks project, <= 5s for a generated
 __pycache__) is printed separately and is not hidden inside the
 warm numbers.
 
+Every target prints one raw line --
+``<label>: p50=<ms>ms p95=<ms>ms max=<ms>ms target<=<ms>ms
+OK|OVER TARGET raw=[<20 runs>]`` -- then the cold-cache line,
+then ``ALL TARGETS OK`` or ``SOME TARGETS MISSED``.  The exit
+code is 0 only when every target is met and every check (warm
+and cold) succeeded: an over-target p95 or a failed check exits
+non-zero, never hidden behind printed numbers.  The Windows CI
+hook (tests/test_windows_benchmark.py) republishes these exact
+lines as annotations; keep the format in sync with its strict
+parser, whose unit tests fail loudly if it drifts.
+
+Windows: the launcher is invoked as ``sys.executable onx`` (the
+extensionless script is Python, so no .cmd shim is needed) and
+child output is decoded as UTF-8 with replacement, never the
+locale encoding, so Arabic diagnostics cannot crash the timing
+run on a cp1252 console.
+
 Run: python3 tools/check_timing.py
 """
 import math
@@ -31,6 +48,7 @@ def timed(argv, cwd=ROOT, env=None):
     start = time.perf_counter()
     proc = subprocess.run(argv, cwd=cwd, env=env,
                           capture_output=True, text=True,
+                          encoding="utf-8", errors="replace",
                           timeout=120)
     return (time.perf_counter() - start) * 1000, proc
 
@@ -45,34 +63,78 @@ def stats(times):
 def measure(label, path, target_ms):
     times = []
     for _ in range(RUNS):
-        elapsed, proc = timed(
-            [sys.executable, os.path.join(ROOT, "onx"),
-             "check", path])
+        try:
+            elapsed, proc = timed(
+                [sys.executable, os.path.join(ROOT, "onx"),
+                 "check", path])
+        except subprocess.TimeoutExpired:
+            print(f"{label}: CHECK TIMED OUT after 120s",
+                  flush=True)
+            return False
         if proc.returncode != 0:
             print(f"{label}: CHECK FAILED rc={proc.returncode}\n"
-                  f"{proc.stderr}")
+                  f"{proc.stdout}{proc.stderr}", flush=True)
             return False
         times.append(elapsed)
     p50, p95, worst = stats(times)
     verdict = "OK" if p95 <= target_ms else "OVER TARGET"
     print(f"{label}: p50={p50:.0f}ms p95={p95:.0f}ms "
           f"max={worst:.0f}ms target<={target_ms}ms {verdict} "
-          f"raw={[round(t) for t in times]}")
+          f"raw={[round(t) for t in times]}", flush=True)
     return p95 <= target_ms
 
 
 def main():
+    # Failure output can carry Arabic diagnostics; never crash
+    # printing it on a cp1252 Windows console.  The CI hook also
+    # defaults PYTHONUTF8=1 for its children.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+    try:
+        return _main()
+    except OSError as exc:
+        # Missing corpus/tool files etc.: a printed failure with
+        # the verdict line the CI hook parses, never a bare
+        # traceback with no verdict.
+        print(f"check timing FAILED rc=1: {exc}", flush=True)
+        print("SOME TARGETS MISSED", flush=True)
+        return 1
+
+
+def _main():
     # Warm the bytecode cache as any non-check command does.
-    subprocess.run([sys.executable, os.path.join(ROOT, "onx"),
-                    "--version"], capture_output=True, timeout=60)
+    try:
+        warm = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "onx"),
+             "--version"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=60)
+    except subprocess.TimeoutExpired:
+        print("warm-up `onx --version` TIMED OUT after 60s",
+              flush=True)
+        print("SOME TARGETS MISSED", flush=True)
+        return 1
+    if warm.returncode != 0:
+        print(f"warm-up `onx --version` FAILED "
+              f"rc={warm.returncode}\n{warm.stdout}{warm.stderr}",
+              flush=True)
+        print("SOME TARGETS MISSED", flush=True)
+        return 1
     ok = True
     corpus = []
     for folder in ("examples", "stdlib"):
         for name in sorted(os.listdir(os.path.join(ROOT, folder))):
             if name.endswith(".onx"):
-                corpus.append(os.path.join(folder, name))
-    for rel in corpus:
-        ok = measure(rel, os.path.join(ROOT, rel), 300) and ok
+                # Forward slash in the label on every platform,
+                # so published lines are identical in shape on
+                # Windows and Linux.
+                corpus.append((f"{folder}/{name}",
+                               os.path.join(ROOT, folder, name)))
+    for label, path in corpus:
+        ok = measure(label, path, 300) and ok
     ok = measure("examples/study_tasks (project)",
                  os.path.join(ROOT, "examples", "study_tasks"),
                  2000) and ok
@@ -85,23 +147,38 @@ def main():
             f.write("print(f0(1))\n")
         ok = measure("generated 10001-line file", big, 5000) and ok
         # Cold cache: fresh tool copy, no __pycache__ anywhere.
+        # Every module onyx.py imports at startup must be in the
+        # copy (formatter.py included) or the cold run measures
+        # an import failure, not a cold check.
         tool = os.path.join(tmp, "tool")
         os.makedirs(tool)
         for name in ("onx", "onyx.py", "frontend.py",
                      "verifier.py", "diagnostics.py",
+                     "formatter.py",
                      "diagnostics_registry.json"):
             shutil.copy(os.path.join(ROOT, name),
                         os.path.join(tool, name))
         shutil.copytree(os.path.join(ROOT, "stdlib"),
                         os.path.join(tool, "stdlib"))
-        elapsed, proc = timed(
-            [sys.executable, os.path.join(tool, "onx"), "check",
-             os.path.join(ROOT, "examples", "hello.onx")])
-        print(f"cold-cache single run (hello.onx, no bytecode "
-              f"cache): {elapsed:.0f}ms rc={proc.returncode} "
-              f"(check writes no cache, so a fresh clone stays "
-              f"cold until a non-check command runs)")
-    print("ALL TARGETS OK" if ok else "SOME TARGETS MISSED")
+        try:
+            elapsed, proc = timed(
+                [sys.executable, os.path.join(tool, "onx"), "check",
+                 os.path.join(ROOT, "examples", "hello.onx")])
+        except subprocess.TimeoutExpired:
+            print("cold-cache single run (hello.onx, no bytecode "
+                  "cache): TIMED OUT after 120s", flush=True)
+            ok = False
+        else:
+            print(f"cold-cache single run (hello.onx, no bytecode "
+                  f"cache): {elapsed:.0f}ms rc={proc.returncode} "
+                  f"(check writes no cache, so a fresh clone stays "
+                  f"cold until a non-check command runs)",
+                  flush=True)
+            if proc.returncode != 0:
+                print(f"{proc.stdout}{proc.stderr}", flush=True)
+                ok = False
+    print("ALL TARGETS OK" if ok else "SOME TARGETS MISSED",
+          flush=True)
     return 0 if ok else 1
 
 

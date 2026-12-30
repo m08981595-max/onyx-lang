@@ -39,6 +39,7 @@ exactly: that error diagnostic gone, no new error diagnostic;
 warnings may remain or appear, and ``ok``/exit code follow the
 command's own rules for warnings.
 """
+import functools
 import hashlib
 import json
 import os
@@ -88,7 +89,8 @@ _RULES = [
     # error (E1006 below), never dressed as a result error; the
     # bracket in result[...] keeps a user struct named Result
     # (printed as plain "Result") out of this family too.
-    ("ONX-E4004", r"result inside a container|cannot be stored|"
+    ("ONX-E4004", r"error propagation with \?|"
+                  r"result inside a container|cannot be stored|"
                   r"puts a result inside|result cannot be compared|"
                   r"print cannot print a result\[|"
                   r"cannot put a result\[.*\] in an f-string|"
@@ -202,7 +204,8 @@ _RULES = [
     ("ONX-E1006", r"arithmetic (?:needs numbers|on bool)|"
                   r"needs numbers|cannot compare|comparing a|"
                   r"condition must be bool|needs a bool|not needs a bool|"
-                  r"unary|bitwise|needs int operands|index must be int|"
+                  r"unary|bitwise|needs int operands|needs int arguments|"
+                  r"index must be int|"
                   r"cannot index|indexing a string|in works on|"
                   r"in on a .* is not supported|chained comparisons|"
                   r"is/is not are not supported|range arguments must be int|"
@@ -307,13 +310,40 @@ def _ident_class(text, extra=""):
     ``_family_has`` boundaries, so all three agree on where a
     name ends.
     """
+    # Mn/Mc/Pc and U+2118/U+212E are all non-ASCII, so an
+    # ASCII text (the common diagnostic message) has no marks
+    # to add: isascii() decides that in C instead of a
+    # per-character category() scan.  That scan ran ~100 times
+    # per collected error (every _family_has boundary), which
+    # made a file with thousands of errors take seconds in
+    # check/LSP before the 50-diagnostic cap could apply.
+    # Non-ASCII text only pays category() for its non-ASCII
+    # characters, found by a C regex scan.
+    if text.isascii():
+        return r"[\w" + extra + "]"
     marks = "".join(sorted({
-        ch for ch in text
+        ch for ch in re.findall(r"[^\x00-\x7f]", text)
         if unicodedata.category(ch) in ("Mn", "Mc", "Pc")
         or ch in "\u2118\u212e"}))
     return r"[\w" + re.escape(marks) + extra + "]"
 
 
+def _quoted_emptied(message):
+    """Message with quoted spans emptied: the template key.
+
+    Classification and fix-family selection both start by
+    emptying quoted user names (see _classify_text), so two
+    messages differing only inside quotes -- undefined_1,
+    undefined_2, ... in a file with thousands of errors --
+    are the same template and share one classification/fix.
+    The key is exactly those first two substitutions, so a
+    shared key provably shares the classified text.
+    """
+    text = re.sub(r'"(?:\\.|[^"\\])*"', '""', message or "")
+    return re.sub(r"'(?:\\.|[^'\\])*'", "''", text)
+
+
+@functools.lru_cache(maxsize=512)
 def _classify_text(message):
     """Message text with user names removed, for classification.
 
@@ -339,9 +369,7 @@ def _classify_text(message):
     so a name like ``q\\u0301discarded`` is stripped whole
     instead of leaving ``discarded`` behind as prose.
     """
-    text = message or ""
-    text = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
-    text = re.sub(r"'(?:\\.|[^'\\])*'", "''", text)
+    text = _quoted_emptied(message)
     text = re.split(r"; its (?:fields|variants) are:|; it defines:|"
                     r"counterexample:", text)[0]
     # Compound type spellings, innermost first, to head[X]: the
@@ -444,8 +472,19 @@ def _classify_text(message):
 
 
 def classify(message, hint=None):
-    """The stable registry code for one compiler message."""
-    text = _classify_text(message)
+    """The stable registry code for one compiler message.
+
+    Cached by template (quoted names emptied): a file with
+    thousands of same-template errors classifies once, not
+    once per error.  _classify_text starts from exactly that
+    emptied text, so the shared key shares the result.
+    """
+    return _classify_template(_quoted_emptied(message), hint)
+
+
+@functools.lru_cache(maxsize=512)
+def _classify_template(template, hint):
+    text = _classify_text(template)
     for code, pattern in _COMPILED:
         if pattern.search(text):
             # A ui-raised message that only matched a generic

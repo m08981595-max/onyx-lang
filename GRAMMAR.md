@@ -103,7 +103,8 @@ arith         := term {("+" | "-") term}
 term          := factor {("*" | "/" | "//" | "%") factor}
 factor        := ("+" | "-" | "~") factor | power
 power         := postfix ["**" factor]   (* يمينية الترابط: -2**2 = -(2**2) *)
-postfix       := atom { "(" [args] ")" | "[" expression "]" | "." NAME }
+postfix       := atom { "(" [args] ")" | "[" expression "]" | "." NAME
+                      | "?" }   (* "?" نشر خطأ: انظر أخطاء قيم *)
 args          := expression {"," expression} [","]
 atom          := NUMBER | STRING | fstring | "True" | "False" | "None"
                | NAME | "(" expression ")" | list_literal
@@ -117,7 +118,15 @@ fstring       := "f" STRING_WITH_FIELDS   (* {expr} فقط؛ بلا format spec 
   العمليات الحسابية والمقارنات.
 - طرق مدعومة: `xs.append(v)`، `xs.copy()`، `s.upper()/lower()/strip()`.
   مدمجات: `print, len, abs, min, max, int, float, str, bool, range`
-  (`range` في `for` فقط، خطوة موجبة حرفية).
+  (`range` في `for` فقط، خطوة موجبة حرفية) و
+  `checked_add/sub/mul/div(a, b) -> result[int]`.
+- `print`/`str(...)`/f-string: list/dict بصيغة `repr` بتاعة
+  CPython بترتيب إدراج dict، وstruct بصيغة معلنة
+  `Name(field=value, ...)` بقيم repr، وenum باسم الـvariant؛
+  الـresult لا يُطبع (عالِجه بـmatch الأول).
+- أسماء JavaScript المحجوزة (`top, location, parent, history`
+  وأخواتها) محجوزة في سياق UI فقط؛ الكود العادي يقبلها متغيرات
+  ودوال ووسائط وحقول/variants.
 - نصوص: اقتباس مفرد/مزدوج/ثلاثي، escapes بمعنى Python
   (`\n \x41 \u0042`...)، لصق ضمني للنصوص المتجاورة، f-strings بحقول
   `{expr}` و`{{`/`}}` حرفية. أرقام: عشرية و`0x/0o/0b` وشرطة سفلية
@@ -205,11 +214,25 @@ assignment    := NAME "=" expression
   معلنًا (توقيع أو متغير) ليعرف نوع ok. مفردات العقود فقط:
   `is_ok(r)`/`is_err(r)`/`ok_or(r, fallback)` في
   `requires`/`ensures`، ومرفوضة في الكود العادي.
+  **نشر الخطأ `expr?`** (postfix): داخل دالة ترجع `result[...]`
+  فقط، يعطي قيمة ok أو يرجع err فورًا من الدالة الحالية
+  (و`ensures` تعمل على مسار err)؛ مرفوض في دالة لا ترجع result
+  وtop-level و`main` واختبار مدمج وعقد وملف UI وعلى غير result،
+  وresult معلّق آخر عند نقطة النشر مرفوض — بما فيه تمريره
+  وسيطًا قبل `?` في نفس الاستدعاء (`g(r, parse_int(s)?)`،
+  وسيطًا كان أو محليًا أو في رأس `match`) لأن الاستدعاء لا
+  يتنفذ على مسار err. **حساب مُتحقق:**
+  `checked_add/sub/mul/div` ترجع `result[int]`، الفيض/القسمة
+  على صفر err برسالة معلنة يجب معالجته (`checked_div` قسمة
+  أرضية زي `//`)؛ العمليات العادية تفضل فشلًا صريحًا بسطر.
 - **struct:** حقول بأنواع إجبارية، إنشاء بكل الحقول
   (`Task(title="x", done=False)` أو بالترتيب)، وصول `t.title`،
   تعديل `t.done = True`. دلالات قيمة: `u = t` مرفوض والنسخ صريح
   `t.copy()` (روح قراري القوائم)، وإرجاع متغير struct/result
-  ينقله بلا `.copy()` (`return t`)، ووسيط struct للقراءة فقط إلا
+  ينقله بلا `.copy()` (`return t`)، وإرجاع list/dict محلية
+  نقل آمن بلا `.copy()` (`return xs`؛ وسيط/ربط/قائمة يجري
+  التكرار عليها تحتاج `.copy()`، و`ys = xs` مرفوض)، ووسيط
+  struct للقراءة فقط إلا
   بـ`mut` فيبان التعديل للمستدعي. قيم الحقول بالإنشاء بالاسم
   تُقيَّم بترتيب الكتابة زي Python لا بترتيب التعريف. struct
   يحتوي نفسه مباشرة مرفوض (حجم لا نهائي)؛ عبر `list[...]`

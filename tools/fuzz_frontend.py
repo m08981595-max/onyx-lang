@@ -34,7 +34,7 @@ import differential  # noqa: E402
 # state values):
 # mutated inputs containing them must be accepted or explicitly
 # rejected, never crash.
-_CHARS = (list("abcxyz01_ \t\n()[]{}:;,.=+-*/%<>!&|^~'\"#@$\\")
+_CHARS = (list("abcxyz01_ \t\n()[]{}:;,.=+-*/%<>!&|^~?'\"#@$\\")
           + list("²①١٢٣·℘ｘﬁµª") + ["\ufeff", "\x00", "\u064e", "\u0651"])
 _TOKENS = ["def ", "if ", "else:", "return ", "requires ", "ensures ",
            "test \"t\":", "mut ", "ui App:", "column:", "print(", "for ",
@@ -51,7 +51,11 @@ _TOKENS = ["def ", "if ", "else:", "return ", "requires ", "ensures ",
            "on_click=ز\u064eو\u0651د", "action ز\u064eو\u0651د:",
            'state msg = """hello\n\nworld"""',
            "state msg = '''hello\nworld'''",
-           'state msg = """</script>\n"""']
+           'state msg = """</script>\n"""',
+           # Claude fixes: error propagation, checked arithmetic,
+           # container printing, JS names in ordinary code.
+           "parse_int('1')?", "checked_mul(2, 3)", "print([1, 'a'])",
+           "def top(location: int) -> int:"]
 
 
 def _seeds():

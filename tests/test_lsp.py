@@ -48,7 +48,34 @@ section 6:
   ｉｎｃ), diagnostic ranges on one 300k-character Arabic
   line without re-counting the prefix per diagnostic, and a
   non-string rootPath ignored instead of poisoning every
-  later path join.
+  later path join;
+* the five breaks of the third adversarial review
+  (ThirdReviewBreaksTest): hover/definition inside a ui
+  action (and on_click/action declarations), match/lambda
+  binding contexts and a shadowed parameter in a file with
+  a later syntax error answering null instead of an
+  invented location, a malformed URI (%00, lone surrogate)
+  and a deleted server cwd keeping the document's
+  diagnostics, workspaceFolders root selection past a
+  non-file rootUri or malformed folder entries, and a
+  2000-error file publishing its capped diagnostics with
+  shutdown inside 2s (template-cached classification,
+  bounded collection with an at-least truncation count);
+* the three breaks of the fourth adversarial review
+  (FourthReviewBreaksTest): an import-cycle diagnostic
+  published on the opened cycle member's own import (not
+  only on the canonical closing sibling), hover/definition
+  in a document containing a raw NUL answering a resolution
+  or null instead of -32603, and a diagnostic's structured
+  `data` (ONX-W8003 shown/dropped/at_least) reaching the
+  LSP client;
+* the two breaks of the fifth adversarial review
+  (FifthReviewBreaksTest): a raw NUL in an imported module
+  published on that module (not on the importer at the
+  module's position), and a lone surrogate in an open
+  helper's unsaved text reported as the helper's own
+  diagnostic (or ignored in a comment), never as internal
+  ONX-E9001 on the importer.
 
 NOT covered here, by design: acceptance criterion 4, a real
 editor on Windows and Linux with recorded evidence.  That is
@@ -1579,6 +1606,699 @@ class SecondReviewBreaksTest(LspTestCase):
         server._initialize(1, {"capabilities": {},
                                "rootPath": self.tmp.name})
         self.assertEqual(server.root_path, self.tmp.name)
+
+
+class ThirdReviewBreaksTest(LspTestCase):
+    """Permanent cases for the third independent adversarial
+    review of the 5.3 preparation: five breaks, each pinned
+    with the reviewer's reproduction."""
+
+    def test_hover_definition_inside_ui_action(self):
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        # The reviewer's exact file: next_count(count) inside
+        # action increment used to answer null for both,
+        # because lexing the ui-extracted source blanked the
+        # whole ui block.
+        counter = os.path.join(ROOT, "examples", "counter.onx")
+        with open(counter, encoding="utf-8") as f:
+            source = f.read()
+        uri = pathlib.Path(counter).as_uri()
+        client.open(uri, source, version=1)
+        client.diagnostics(uri)
+        lines = source.splitlines()
+
+        def at(line, needle):
+            return line, lines[line].index(needle) + 1
+
+        hover = client.hover(uri, *at(29, "next_count"))["result"]
+        self.assertIsNotNone(hover)
+        self.assertIn("def next_count(n: int) -> int",
+                      hover["contents"]["value"])
+        self.assertIn("requires n >= 0", hover["contents"]["value"])
+        definition = client.definition(
+            uri, *at(29, "next_count"))["result"]
+        self.assertEqual(definition["uri"], uri)
+        self.assertEqual(
+            (definition["range"]["start"]["line"],
+             definition["range"]["start"]["character"],
+             definition["range"]["end"]["character"]),
+            (9, 4, 14))
+        # on_click=increment and the action declaration itself
+        # resolve to the action, never to a function.
+        for line, char in (at(25, "increment"),
+                           at(28, "increment")):
+            hover = client.hover(uri, line, char)["result"]
+            self.assertIsNotNone(hover, (line, char))
+            self.assertIn("action increment:",
+                          hover["contents"]["value"])
+            definition = client.definition(
+                uri, line, char)["result"]
+            self.assertEqual(definition["uri"], uri)
+            self.assertEqual(
+                (definition["range"]["start"]["line"],
+                 definition["range"]["start"]["character"]),
+                (28, 11), (line, char))
+        # The state variable is a variable: null, as declared
+        # for locals, in both its assignment and its use.
+        for line, char in (at(29, "count ="),
+                           at(29, "count)")):
+            self.assertIsNone(
+                client.hover(uri, line, char)["result"],
+                (line, char))
+            self.assertIsNone(
+                client.definition(uri, line, char)["result"],
+                (line, char))
+        self.finish()
+
+    def test_match_lambda_and_broken_file_binding_contexts(self):
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        _hp, helper_uri = self.write(
+            "helper.onx",
+            "def inc(n: int) -> int:\n    return n + 1\n")
+        source = (
+            "import helper\n"                              # 0
+            "def inc(n: int) -> int:\n"                    # 1
+            "    return n + 1\n"                           # 2
+            "\n"                                           # 3
+            "enum Color:\n"                                # 4
+            "    red\n"                                   # 5
+            "    blue\n"                                  # 6
+            "\n"                                           # 7
+            "def first_token(inc: int) -> int:\n"          # 8
+            "    inc + 1\n"                               # 9
+            "    return inc\n"                            # 10
+            "\n"                                           # 11
+            "def main() -> None:\n"                        # 12
+            "    x = 1\n"                                 # 13
+            "    match x:\n"                              # 14
+            "        case inc:\n"                         # 15
+            "            print(inc)\n"                     # 16
+            "        case helper:\n"                      # 17
+            "            print(helper)\n"                  # 18
+            "        case ok(inc):\n"                     # 19
+            "            print(inc)\n"                     # 20
+            "        case Color.red:\n"                   # 21
+            "            print(Color.red)\n"               # 22
+            "    f = lambda inc: inc + 1\n"               # 23
+            "    g = lambda inc: (inc + 1)\n"             # 24
+            "    h = lambda inc: inc(1)\n"                # 25
+            "    print((lambda inc: inc)(1) + inc(2))\n"  # 26
+            "    print(helper.inc(1))\n")                  # 27
+        _mp, main_uri = self.write("main.onx", source)
+        client.open(main_uri, source, version=1)
+        client.diagnostics(main_uri)
+        lines = source.splitlines()
+
+        def at(line, needle, start=0):
+            return line, lines[line].index(needle, start) + 1
+
+        # Binding declarations and their uses: null, never the
+        # unrelated definition/module sharing the spelling.
+        for label, (line, char) in {
+                "first token shadowed by parameter": at(9, "inc"),
+                "match binding inc": at(15, "inc"),
+                "match-bound use inc": at(16, "inc"),
+                "match binding helper": at(17, "helper"),
+                "match-bound use helper": at(18, "helper"),
+                "ok() binding inc": at(19, "inc"),
+                "ok-bound use inc": at(20, "inc"),
+                "lambda body inc": at(23, "inc +"),
+                "lambda parenthesized inc": at(24, "inc +"),
+                "lambda call inc": at(25, "inc("),
+                "lambda parameter inc": at(23, "inc:"),
+        }.items():
+            self.assertIsNone(
+                client.hover(main_uri, line, char)["result"], label)
+            self.assertIsNone(
+                client.definition(main_uri, line, char)["result"],
+                label)
+        # Genuine references around them still resolve: the
+        # enum pattern, the name after the lambda on the same
+        # line, and the module call.
+        positives = [
+            (at(21, "Color"), "enum Color:", main_uri),
+            (at(21, "red"), "Color.red", main_uri),
+            (at(26, "inc(2)"), "def inc(n: int) -> int", main_uri),
+            (at(27, "inc"), "def inc(n: int) -> int", helper_uri),
+        ]
+        for (line, char), needle, uri in positives:
+            hover = client.hover(main_uri, line, char)["result"]
+            self.assertIsNotNone(hover, (line, char))
+            self.assertIn(needle, hover["contents"]["value"])
+            definition = client.definition(
+                main_uri, line, char)["result"]
+            self.assertEqual(definition["uri"], uri, (line, char))
+
+        # A syntax error later in the file does not resurrect
+        # the shadowed module: helper is a parameter here.
+        broken = (
+            "import helper\n"                              # 0
+            "def inc(n: int) -> int:\n"                    # 1
+            "    return n + 1\n"                           # 2
+            "\n"                                           # 3
+            "def f(helper: int) -> int:\n"                 # 4
+            "    return helper.inc(1)\n"                   # 5
+            "\n"                                           # 6
+            "def main() -> None:\n"                        # 7
+            "    print(inc(1))\n"                         # 8
+            "\n"                                           # 9
+            "def broken(:\n")                              # 10
+        _bp, broken_uri = self.write("broken.onx", broken)
+        client.open(broken_uri, broken, version=1)
+        params, _index = client.diagnostics(broken_uri)
+        self.assertTrue(params["diagnostics"])
+        blines = broken.splitlines()
+        for needle in ("helper.inc", "inc(1)"):
+            char = blines[5].index(needle) + 1
+            self.assertIsNone(
+                client.hover(broken_uri, 5, char)["result"], needle)
+            self.assertIsNone(
+                client.definition(broken_uri, 5, char)["result"],
+                needle)
+        # A genuine reference in the same broken file resolves.
+        char = blines[8].index("inc(1)") + 1
+        hover = client.hover(broken_uri, 8, char)["result"]
+        self.assertIsNotNone(hover)
+        self.assertIn("def inc(n: int) -> int",
+                      hover["contents"]["value"])
+        self.finish()
+
+    def test_malformed_uri_keeps_diagnostics(self):
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        source = ("def inc(n: int) -> int:\n"      # 0
+                  "    return n + 1\n"             # 1
+                  "\n"                             # 2
+                  "def main() -> None:\n"          # 3
+                  "    print(inc(1))\n"           # 4
+                  "    print(nope)\n")             # 5
+        # %00 and a lone surrogate in the URI used to lose the
+        # document's diagnostics entirely (embedded null byte /
+        # UnicodeEncodeError) and answer hover -32603.  The
+        # document is pathless, like untitled:, and everything
+        # publishes and resolves under the client's own URI.
+        for uri in ("file://" + self.tmp.name + "/a%00b.onx",
+                    "file://" + self.tmp.name + "/\ud800.onx"):
+            client.open(uri, source, version=1)
+            params, _index = client.diagnostics(uri)
+            self.assertEqual(
+                [d["code"] for d in params["diagnostics"]],
+                ["ONX-E2001"], repr(uri))
+            hover = client.hover(uri, 4, 11)
+            self.assertNotIn("error", hover, repr(uri))
+            self.assertIn("def inc(n: int) -> int",
+                          hover["result"]["contents"]["value"])
+            definition = client.definition(uri, 4, 11)["result"]
+            self.assertEqual(definition["uri"], uri)
+            self.assertEqual(
+                definition["range"]["start"],
+                {"line": 0, "character": 4})
+            client.notify("textDocument/didClose",
+                          {"textDocument": {"uri": uri}})
+            client.diagnostics(uri)
+        self.finish()
+
+    def test_deleted_server_cwd_keeps_diagnostics(self):
+        # The server's working directory deleted under it:
+        # os.getcwd() used to raise inside analysis, losing an
+        # untitled document's diagnostics and answering hover
+        # -32603.  It publishes the explicit missing-module
+        # diagnostic instead.
+        sub = os.path.join(self.tmp.name, "gone")
+        os.makedirs(sub)
+        client = LspClient(cwd=sub)
+        self.addCleanup(client.close)
+        os.rmdir(sub)
+        client.initialize()
+        uri = "untitled:Untitled-1"
+        source = ("import helper\n"
+                  "def main() -> None:\n"
+                  "    print(helper.inc(1))\n")
+        client.open(uri, source, version=1)
+        params, _index = client.diagnostics(uri)
+        self.assertEqual([d["code"] for d in params["diagnostics"]],
+                         ["ONX-E5001"])
+        hover = client.hover(uri, 2, 18)
+        self.assertNotIn("error", hover)
+        self.assertIsNone(hover["result"])
+        _response, code, elapsed = client.shutdown_and_exit()
+        self.assertEqual(code, 0)
+        self.assertLess(elapsed, 2)
+
+    def test_workspace_folders_root_selection(self):
+        # A non-file rootUri must not shadow valid
+        # workspaceFolders, and a malformed first folder must
+        # not hide a valid one after it.  The workspace is a
+        # subdirectory, so the server cwd cannot resolve the
+        # import by accident.
+        workspace = os.path.join(self.tmp.name, "ws")
+        os.makedirs(workspace)
+        with open(os.path.join(workspace, "helper.onx"), "w",
+                  encoding="utf-8") as f:
+            f.write("def inc(n: int) -> int:\n    return n + 1\n")
+        workspace_uri = pathlib.Path(workspace).as_uri()
+        source = ("import helper\n"
+                  "def main() -> None:\n"
+                  "    print(helper.inc(1))\n")
+        cases = [
+            {"rootUri": "untitled:x",
+             "workspaceFolders": [{"uri": workspace_uri,
+                                   "name": "ws"}]},
+            {"rootUri": None,
+             "workspaceFolders": [None, {"uri": 123, "name": "bad"},
+                                  {"uri": workspace_uri,
+                                   "name": "ws"}]},
+            {"rootUri": "file://" + self.tmp.name + "/a%00b",
+             "workspaceFolders": [{"uri": workspace_uri,
+                                   "name": "ws"}]},
+        ]
+        for extra in cases:
+            client = LspClient(cwd=self.tmp.name)
+            self.addCleanup(client.close)
+            params = {"capabilities": {}}
+            params.update(extra)
+            response = client.request("initialize", params)
+            self.assertIn("capabilities", response["result"], extra)
+            client.notify("initialized", {})
+            uri = "untitled:Untitled-1"
+            client.open(uri, source, version=1)
+            diag_params, _index = client.diagnostics(uri)
+            self.assertEqual(diag_params["diagnostics"], [], extra)
+            definition = client.definition(uri, 2, 18)["result"]
+            self.assertIsNotNone(definition, extra)
+            self.assertTrue(
+                definition["uri"].endswith("ws/helper.onx"), extra)
+            _response, code, _elapsed = client.shutdown_and_exit()
+            self.assertEqual(code, 0, extra)
+
+    def test_many_errors_shutdown_within_two_seconds(self):
+        # 2000 lines, every one an unknown name: publishing
+        # used to take seconds (per-error fix-family
+        # classification, then collecting all 2000), and a
+        # shutdown queued behind the open took 3.83s, over
+        # the 2s acceptance bound.  Classification is cached
+        # by template and collection is bounded, with the
+        # truncation count declared a lower bound.
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        source = "def main() -> None:\n" + "".join(
+            f"    print(undefined_{i})\n" for i in range(2000))
+        _path, uri = self.write("main.onx", source)
+        started = time.monotonic()
+        client.open(uri, source, version=1)
+        _response, code, _elapsed = client.shutdown_and_exit(
+            timeout=10)
+        elapsed = time.monotonic() - started
+        self.assertEqual(code, 0)
+        self.assertLess(
+            elapsed, 2,
+            f"open+shutdown behind 2000 errors took {elapsed:.2f}s")
+        published = [
+            m["params"] for m in client.notifications
+            if m["method"] == "textDocument/publishDiagnostics"
+            and m["params"]["uri"] == uri]
+        self.assertTrue(published)
+        diagnostics = published[-1]["diagnostics"]
+        self.assertEqual(len(diagnostics), 50)
+        self.assertEqual(diagnostics[0]["code"], "ONX-E2001")
+        self.assertEqual(diagnostics[-1]["code"], "ONX-W8003")
+        self.assertIn("at least", diagnostics[-1]["message"])
+
+
+class FourthReviewBreaksTest(LspTestCase):
+    """Permanent cases for the fourth independent adversarial
+    review of the 5.3 preparation: three breaks, each pinned
+    with the reviewer's reproduction."""
+
+    def write_in(self, subdir, name, text):
+        directory = os.path.join(self.tmp.name, subdir)
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path, pathlib.Path(path).as_uri()
+
+    def latest(self, uri):
+        """Diagnostics of the newest publish for `uri`."""
+        published = [
+            m["params"]["diagnostics"]
+            for m in self.client.notifications
+            if m["method"] == "textDocument/publishDiagnostics"
+            and m["params"]["uri"] == uri]
+        self.assertTrue(published, uri)
+        return published[-1]
+
+    def test_import_cycle_published_on_opened_member(self):
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        # a <-> b, opening a: the cycle diagnostic is
+        # attributed to b's closing import, and a used to get
+        # an empty publishDiagnostics -- the cycle looked
+        # lost from the file the user opened.  It now also
+        # publishes on a's own import; b's copy stays.
+        a_source = ("import b\n"
+                    "def main() -> None:\n"
+                    "    print(unknown_name)\n")
+        _ap, a_uri = self.write_in("pair", "a.onx", a_source)
+        _bp, b_uri = self.write_in("pair", "b.onx", "import a\n")
+        client.open(a_uri, a_source, version=1)
+        client.barrier()
+        for uri in (a_uri, b_uri):
+            diagnostics = self.latest(uri)
+            self.assertEqual([d["code"] for d in diagnostics],
+                             ["ONX-E5002"], uri)
+            self.assertEqual(diagnostics[0]["range"]["start"],
+                             {"line": 0, "character": 0}, uri)
+            self.assertIn("a.onx -> b.onx -> a.onx",
+                          diagnostics[0]["message"], uri)
+        # Opening b after a keeps the diagnostic on both, and
+        # breaking the cycle in a clears both copies instead
+        # of leaving the member copy orphaned.
+        client.open(b_uri, "import a\n", version=1)
+        client.barrier()
+        self.assertEqual([d["code"] for d in self.latest(b_uri)],
+                         ["ONX-E5002"])
+        client.change(a_uri,
+                      "def main() -> None:\n    print(1)\n",
+                      version=2)
+        client.barrier()
+        self.assertEqual(self.latest(a_uri), [])
+        self.assertEqual(self.latest(b_uri), [])
+
+        # A three-file cycle entered at the middle member:
+        # q -> r -> p -> q publishes on q (opened) and on r
+        # (the canonical closing import), never empty on q.
+        self.write_in("triple", "p.onx", "import q\n")
+        q_source = "import r\n"
+        _qp, q_uri = self.write_in("triple", "q.onx", q_source)
+        _rp, r_uri = self.write_in("triple", "r.onx", "import p\n")
+        client.open(q_uri, q_source, version=1)
+        client.barrier()
+        for uri in (q_uri, r_uri):
+            self.assertEqual(
+                [d["code"] for d in self.latest(uri)],
+                ["ONX-E5002"], uri)
+
+        # A from-import cycle entered at f likewise shows on f.
+        f_source = ("from g import fg\n"
+                    "def ff() -> int:\n"
+                    "    return 1\n"
+                    "def main() -> None:\n"
+                    "    print(fg())\n")
+        _fp, f_uri = self.write_in("fromcycle", "f.onx", f_source)
+        self.write_in("fromcycle", "g.onx",
+                      "from f import ff\n"
+                      "def fg() -> int:\n"
+                      "    return ff()\n")
+        client.open(f_uri, f_source, version=1)
+        client.barrier()
+        self.assertIn("ONX-E5002",
+                      [d["code"] for d in self.latest(f_uri)])
+
+        # An importer outside the cycle is not a member: it
+        # stays empty and the diagnostic stays on the
+        # canonical closing sibling, exactly as before.
+        main_source = ("import m\n"
+                       "def main() -> None:\n"
+                       "    print(1)\n")
+        _mp, main_uri = self.write_in("outside", "main.onx",
+                                      main_source)
+        self.write_in("outside", "m.onx", "import n\n")
+        _np, n_uri = self.write_in("outside", "n.onx",
+                                   "import m\n")
+        client.open(main_uri, main_source, version=1)
+        client.barrier()
+        self.assertEqual(self.latest(main_uri), [])
+        self.assertEqual([d["code"] for d in self.latest(n_uri)],
+                         ["ONX-E5002"])
+        self.finish()
+
+    def test_raw_nul_hover_definition_not_protocol_error(self):
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        # A raw NUL anywhere -- comment, code, string literal,
+        # before everything -- used to answer every hover and
+        # definition in the document with -32603, even on a
+        # genuine call far from the NUL (the frontend Lexer
+        # rejects NUL in its constructor, outside the partial-
+        # token try).  The diagnostic publishes, and the call
+        # resolves like any other broken file.
+        body = ("def inc(n: int) -> int:\n"          # 0
+                "    return n + 1\n"                 # 1
+                "def main() -> None:\n"              # 2
+                "    print(inc(1))\n")               # 3
+        variants = {
+            "nul_comment.onx": body + "# \x00 comment\n",
+            "nul_code.onx": body + "\x00\n",
+            "nul_string.onx": body + '    print("a\x00b")\n',
+            "nul_first.onx": "\x00\n" + body,
+        }
+        for name, source in variants.items():
+            _path, uri = self.write(name, source)
+            client.open(uri, source, version=1)
+            params, _index = client.diagnostics(uri)
+            self.assertEqual(
+                [d["code"] for d in params["diagnostics"]],
+                ["ONX-E0004"], name)
+            line = source.splitlines().index(
+                "    print(inc(1))")
+            hover = client.hover(uri, line, 11)
+            self.assertNotIn("error", hover, name)
+            self.assertIn("def inc(n: int) -> int",
+                          hover["result"]["contents"]["value"],
+                          name)
+            definition = client.definition(uri, line, 11)
+            self.assertNotIn("error", definition, name)
+            self.assertEqual(definition["result"]["uri"], uri,
+                             name)
+            self.assertEqual(
+                definition["result"]["range"]["start"],
+                {"line": line - 3, "character": 4}, name)
+            # A builtin in the same document: null, no error.
+            builtin = client.hover(uri, line, 5)
+            self.assertNotIn("error", builtin, name)
+            self.assertIsNone(builtin["result"], name)
+
+        # The NUL in an imported sibling does not poison
+        # hover/definition from the importer either.
+        _hp, helper_uri = self.write(
+            "helper.onx",
+            "def inc(n: int) -> int:\n"
+            "    return n + 1\n"
+            "# \x00\n")
+        main_source = ("import helper\n"
+                       "def main() -> None:\n"
+                       "    print(helper.inc(1))\n")
+        _mp, main_uri = self.write("main.onx", main_source)
+        client.open(main_uri, main_source, version=1)
+        client.barrier()
+        hover = client.hover(main_uri, 2, 18)
+        self.assertNotIn("error", hover)
+        self.assertIn("def inc(n: int) -> int",
+                      hover["result"]["contents"]["value"])
+        definition = client.definition(main_uri, 2, 18)
+        self.assertNotIn("error", definition)
+        self.assertEqual(definition["result"]["uri"], helper_uri)
+        self.finish()
+
+    def test_truncation_data_reaches_lsp_client(self):
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        # Ordinary truncation (51 errors): the ONX-W8003
+        # message was right but its structured data never
+        # reached the client -- the LSP conversion dropped
+        # diag.data for every diagnostic.
+        source = "def main() -> None:\n" + "".join(
+            f"    print(undefined_{i})\n" for i in range(51))
+        _path, uri = self.write("many.onx", source)
+        client.open(uri, source, version=1)
+        params, index = client.diagnostics(uri)
+        diagnostics = params["diagnostics"]
+        self.assertEqual(len(diagnostics), 50)
+        self.assertEqual(diagnostics[-1]["code"], "ONX-W8003")
+        self.assertEqual(diagnostics[-1]["data"]["shown"], 49)
+        self.assertEqual(diagnostics[-1]["data"]["dropped"], 2)
+        self.assertNotIn("at_least", diagnostics[-1]["data"])
+        # An ordinary diagnostic's declared data rides along
+        # too, exactly as `onx check --format json` shows it.
+        self.assertEqual(diagnostics[0]["data"]["name"],
+                         "undefined_0")
+
+        # Past the collection bound the at-least count is in
+        # the data as well as in the message.
+        source = "def main() -> None:\n" + "".join(
+            f"    print(undefined_{i})\n" for i in range(1001))
+        client.change(uri, source, version=2)
+        params, index = client.diagnostics(uri, start=index)
+        diagnostics = params["diagnostics"]
+        self.assertEqual(len(diagnostics), 50)
+        self.assertEqual(diagnostics[-1]["code"], "ONX-W8003")
+        self.assertIn("at least", diagnostics[-1]["message"])
+        self.assertEqual(diagnostics[-1]["data"]["shown"], 49)
+        self.assertEqual(diagnostics[-1]["data"]["dropped"], 951)
+        self.assertIs(diagnostics[-1]["data"]["at_least"], True)
+        self.finish()
+
+
+class FifthReviewBreaksTest(LspTestCase):
+    """Permanent cases for the fifth independent adversarial
+    review of the 5.3 preparation: two breaks, each pinned
+    with the reviewer's reproduction."""
+
+    def write_in(self, subdir, name, text):
+        directory = os.path.join(self.tmp.name, subdir)
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path, pathlib.Path(path).as_uri()
+
+    def latest(self, uri):
+        """Diagnostics of the newest publish for `uri`."""
+        published = [
+            m["params"]["diagnostics"]
+            for m in self.client.notifications
+            if m["method"] == "textDocument/publishDiagnostics"
+            and m["params"]["uri"] == uri]
+        self.assertTrue(published, uri)
+        return published[-1]
+
+    def test_nul_in_imported_module_published_on_module(self):
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        # helper.onx has a raw NUL in a comment on its first
+        # line; opening only the importer used to publish
+        # ONX-E0004 on main.onx itself at helper's position
+        # (line 0, character 7) and nothing on helper.onx:
+        # extract_ui rejects NUL before the lexer runs, and
+        # that error carried no file, which downstream means
+        # "the entry file".  It now publishes on the module.
+        _hp, helper_uri = self.write_in(
+            "direct", "helper.onx",
+            "# docs \x00 here\n"
+            "def inc(x: int) -> int:\n"
+            "    return x + 1\n")
+        main_source = ("import helper\n"
+                       "def main() -> None:\n"
+                       "    print(helper.inc(1))\n")
+        _mp, main_uri = self.write_in("direct", "main.onx",
+                                      main_source)
+        client.open(main_uri, main_source, version=1)
+        client.barrier()
+        self.assertEqual(self.latest(main_uri), [])
+        diagnostics = self.latest(helper_uri)
+        self.assertEqual([d["code"] for d in diagnostics],
+                         ["ONX-E0004"])
+        self.assertEqual(diagnostics[0]["range"]["start"],
+                         {"line": 0, "character": 7})
+
+        # A NUL deep in the helper (past the importer's own
+        # end) and a nested chain main -> a -> b with the
+        # NUL in b: the diagnostic stays on b at b's own
+        # line, never clamped onto main.
+        self.write_in("nested", "b.onx",
+                      "\n" * 20 + "# \x00\n"
+                      "def inc(x: int) -> int:\n"
+                      "    return x + 1\n")
+        self.write_in("nested", "a.onx",
+                      "import b\n"
+                      "def inc(x: int) -> int:\n"
+                      "    return b.inc(x)\n")
+        nested_main = ("import a\n"
+                       "def main() -> None:\n"
+                       "    print(a.inc(1))\n")
+        _mp, nested_uri = self.write_in("nested", "main.onx",
+                                        nested_main)
+        b_uri = pathlib.Path(os.path.join(
+            self.tmp.name, "nested", "b.onx")).as_uri()
+        client.open(nested_uri, nested_main, version=1)
+        client.barrier()
+        self.assertEqual(self.latest(nested_uri), [])
+        diagnostics = self.latest(b_uri)
+        self.assertEqual([d["code"] for d in diagnostics],
+                         ["ONX-E0004"])
+        self.assertEqual(diagnostics[0]["range"]["start"],
+                         {"line": 20, "character": 2})
+
+        # The helper open with unsaved NUL text: exactly one
+        # copy on the helper (its own analysis and the
+        # importer's agree), none on the importer.
+        clean_helper = ("def inc(x: int) -> int:\n"
+                        "    return x + 1\n")
+        _hp, open_helper_uri = self.write_in(
+            "open", "helper.onx", clean_helper)
+        _mp, open_main_uri = self.write_in(
+            "open", "main.onx", main_source)
+        client.open(open_helper_uri,
+                    "# docs \x00 here\n" + clean_helper,
+                    version=1)
+        client.open(open_main_uri, main_source, version=1)
+        client.barrier()
+        self.assertEqual(self.latest(open_main_uri), [])
+        diagnostics = self.latest(open_helper_uri)
+        self.assertEqual([d["code"] for d in diagnostics],
+                         ["ONX-E0004"])
+        self.assertEqual(diagnostics[0]["range"]["start"],
+                         {"line": 0, "character": 7})
+        self.finish()
+
+    def test_lone_surrogate_in_open_helper_not_internal(self):
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        # A lone surrogate in the open helper's unsaved text
+        # (a paste from a mangled source, JSON \ud800) used
+        # to make the importer publish ONX-E9001 "internal
+        # compiler error: UnicodeEncodeError" -- hashing the
+        # module source encoded it as strict UTF-8 before
+        # the lexer could report it.  The helper now gets
+        # exactly the entry document's treatment: ignored in
+        # a comment, ONX-E0004 in a string or as a stray
+        # character, on the helper; the importer stays clean.
+        clean_helper = ("def inc(x: int) -> int:\n"
+                        "    return x + 1\n")
+        main_source = ("import helper\n"
+                       "def main() -> None:\n"
+                       "    print(helper.inc(1))\n")
+        variants = {
+            "comment": (clean_helper + "# \ud800\n", []),
+            "string": ("def inc(x: int) -> int:\n"
+                       "    s = \"\ud800\"\n"
+                       "    return x + 1\n",
+                       [("ONX-E0004", 1)]),
+            "stray": (clean_helper + "\ud800\n",
+                      [("ONX-E0004", 2)]),
+        }
+        for name, (helper_text, expected) in variants.items():
+            with self.subTest(variant=name):
+                _hp, helper_uri = self.write_in(
+                    name, "helper.onx", clean_helper)
+                _mp, main_uri = self.write_in(
+                    name, "main.onx", main_source)
+                client.open(helper_uri, helper_text, version=1)
+                client.open(main_uri, main_source, version=1)
+                client.barrier()
+                self.assertEqual(self.latest(main_uri), [],
+                                 name)
+                diagnostics = self.latest(helper_uri)
+                self.assertEqual(
+                    [(d["code"], d["range"]["start"]["line"])
+                     for d in diagnostics], expected, name)
+                for uri in (main_uri, helper_uri):
+                    self.assertNotIn(
+                        "ONX-E9001",
+                        [d["code"] for d in self.latest(uri)],
+                        name)
+                # Hover from the importer still resolves the
+                # helper's function; no protocol/internal
+                # error rides along with the surrogate.
+                hover = client.hover(main_uri, 2, 18)
+                self.assertNotIn("error", hover, name)
+                self.assertIn(
+                    "def inc(x: int) -> int",
+                    hover["result"]["contents"]["value"], name)
+        self.finish()
 
 
 class CliTest(unittest.TestCase):

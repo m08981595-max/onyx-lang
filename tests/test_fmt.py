@@ -9,8 +9,12 @@ and 5.1 reach VERIFIED_SUCCESS:
 
 1. Idempotent on the corpus + 100 generated mangled programs.
 2. No semantics change: token/comment signature identical,
-   `onx run` program output identical before/after on every
-   runnable corpus file, comments preserved in count and text.
+   `onx run --quiet` output (exit code, stdout, stderr)
+   identical before/after formatting on every runnable corpus
+   file (explicit definition and the one declared exclusion at
+   RUNNABLE_EXCLUSIONS below), the differential comparison on
+   formatted copies of all its cases stays silent_diff=0, and
+   comments are preserved in count and text.
 3. >=40 golden cases covering every section-5 rule, Arabic/RTL
    names, strings and comments included.
 4. A syntactically broken file is refused with its 5.0
@@ -18,6 +22,7 @@ and 5.1 reach VERIFIED_SUCCESS:
 5. --check exits 0 on the formatted corpus; one changed space
    makes it exit 1 with a diff naming the line.
 """
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import os
 import random
@@ -29,6 +34,8 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import differential as differential_tool  # noqa: E402
 import formatter  # noqa: E402
 import onyx  # noqa: E402
 
@@ -36,6 +43,30 @@ CORPUS = sorted(
     glob.glob(os.path.join(ROOT, "examples", "**", "*.onx"),
               recursive=True)
     + glob.glob(os.path.join(ROOT, "stdlib", "*.onx")))
+
+# "Runnable" for acceptance item 2, explicitly: a corpus file
+# `onx run` accepts as a program and that runs deterministically
+# with the fixed argv/stdin/cwd the test gives it.  That includes
+# module-only files (stdlib, the study_tasks siblings): running
+# one executes its embedded tests and any top-level code, so its
+# exit code/output must survive formatting too.  The single
+# declared exclusion is the ui example: `onx run` refuses ui
+# files by design (ONX-E6005, build-only), which the test
+# re-proves instead of trusting this table.  Runnable plus
+# exclusions must partition the corpus exactly: a new corpus
+# file is runnable until declared here, never silently skipped.
+RUNNABLE_EXCLUSIONS = {
+    "examples/counter.onx": "ui block: build-only, onx run "
+                            "refuses it (ONX-E6005)",
+}
+
+
+def _corpus_rel(path):
+    return os.path.relpath(path, ROOT).replace(os.sep, "/")
+
+
+RUNNABLE = [path for path in CORPUS
+            if _corpus_rel(path) not in RUNNABLE_EXCLUSIONS]
 
 
 def fmt(source):
@@ -46,6 +77,53 @@ def validate(source):
     blanked, _ui = onyx.extract_ui(
         source.replace("\r\n", "\n").replace("\r", "\n"))
     onyx.ir.parse_module(blanked)
+
+
+def _parallel_map(fn, items):
+    # The corpus/differential sweeps are subprocess-bound (one
+    # rustc build per run); four workers keep the literal
+    # all-files/all-cases proof rerunnable in minutes.  Order
+    # and classification are unchanged: pool.map preserves both.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(fn, items))
+
+
+def _run_corpus_file(job):
+    """Run one corpus variant in a fresh copy of the corpus tree
+    (sibling and stdlib imports resolve exactly as in the repo),
+    with an empty cwd, empty stdin and fixed argv.  Returns
+    (rel, exit code, stdout, stderr, data-file bytes or None).
+    --quiet makes stdout exactly the program's output; the tool
+    lines it suppresses carry temp paths/binary sizes and source
+    line numbers, which no two runs share literally."""
+    rel, text, originals = job
+    with tempfile.TemporaryDirectory() as tmp:
+        for other_rel, source in originals.items():
+            path = os.path.join(tmp, *other_rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text if other_rel == rel else source)
+        work = os.path.join(tmp, "work")
+        os.makedirs(work)
+        args = [sys.executable, os.path.join(ROOT, "onyx.py"),
+                "run", "--quiet",
+                os.path.join(tmp, *rel.split("/"))]
+        data_path = os.path.join(work, "data.txt")
+        if rel == "examples/study_tasks/main.onx":
+            # Fixed real scenario: add one task to a fresh data
+            # file; the file's bytes are compared too, so the
+            # proof is not just the one printed line.
+            args += ["--", "--file", data_path, "add", "Arabic",
+                     "5", "90", "2026-12-30", "Arabic", "mission",
+                     "3"]
+        proc = subprocess.run(args, capture_output=True, text=True,
+                              encoding="utf-8", input="",
+                              timeout=180, cwd=work)
+        data = None
+        if os.path.exists(data_path):
+            with open(data_path, "rb") as f:
+                data = f.read()
+        return rel, proc.returncode, proc.stdout, proc.stderr, data
 
 
 GOLDEN = [
@@ -231,40 +309,98 @@ class CorpusTest(unittest.TestCase):
                 self.assertEqual(out, source)
 
     def test_corpus_run_output_identical(self):
-        runnable = ["hello.onx", "fib.onx", "lists.onx",
-                    "contracts.onx", "milestone3.onx"]
-        for name in runnable:
-            path = os.path.join(ROOT, "examples", name)
+        originals = {}
+        for path in CORPUS:
             with open(path, encoding="utf-8") as f:
-                source = f.read()
-            # Mangle whitespace so before/after really differ in
-            # layout (blank lines removed, trailing spaces, CRLF)
-            # while staying the same program.
+                originals[_corpus_rel(path)] = f.read()
+        runnable_rels = [_corpus_rel(path) for path in RUNNABLE]
+        # Runnable + declared exclusions partition the corpus:
+        # nothing is skipped without a declaration above.
+        self.assertEqual(set(runnable_rels)
+                         | set(RUNNABLE_EXCLUSIONS),
+                         set(originals))
+        self.assertFalse(set(runnable_rels)
+                         & set(RUNNABLE_EXCLUSIONS))
+        self.assertIn("examples/study_tasks/main.onx",
+                      runnable_rels)
+        # 13 corpus files - the 1 declared ui exclusion.
+        self.assertEqual(len(runnable_rels), 12)
+        jobs = []
+        for rel in runnable_rels:
+            source = originals[rel]
+            # Layout-only mangle so before/after really differ
+            # (trailing spaces, CRLF; blank lines kept, since
+            # removing one is an author-layout choice the
+            # formatter does not undo).  The signature assertion
+            # proves the mangle changed no token or comment.
             mangled = "\r\n".join(
-                line + "   " for line in source.splitlines()
-                if line.strip()) + "\r\n"
-            outputs = []
-            for text in (mangled, fmt(mangled)):
-                with tempfile.TemporaryDirectory() as tmp:
-                    prog = os.path.join(tmp, name)
-                    with open(prog, "w", encoding="utf-8",
-                              newline="") as f:
-                        f.write(text)
-                    proc = subprocess.run(
-                        [sys.executable,
-                         os.path.join(ROOT, "onyx.py"),
-                         "run", prog],
-                        capture_output=True, text=True, timeout=180,
-                        cwd=ROOT)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                # Program output only: tool lines above the
-                # "built ..." line carry source line numbers,
-                # which formatting legitimately moves.
-                lines = proc.stdout.splitlines()
-                built = next(i for i, line in enumerate(lines)
-                             if line.startswith("built "))
-                outputs.append(lines[built + 1:])
-            self.assertEqual(outputs[0], outputs[1], name)
+                line + "   " if line.strip() else line
+                for line in source.splitlines()) + "\r\n"
+            self.assertNotEqual(mangled, source, rel)
+            self.assertEqual(formatter._signature(mangled),
+                             formatter._signature(source), rel)
+            formatted = fmt(mangled)
+            # The corpus is formatted, so formatting the mangled
+            # copy lands back on the corpus bytes exactly.
+            self.assertEqual(formatted, source, rel)
+            jobs.append((rel, mangled, originals))
+            jobs.append((rel, formatted, originals))
+        # The declared exclusion really is refused by `onx run`,
+        # so the table cannot hide a runnable file.
+        jobs.append(("examples/counter.onx",
+                     originals["examples/counter.onx"], originals))
+        by_rel = {}
+        for rel, rc, out, err, data in _parallel_map(
+                _run_corpus_file, jobs):
+            by_rel.setdefault(rel, []).append((rc, out, err, data))
+        for rel in runnable_rels:
+            with self.subTest(path=rel):
+                before, after = by_rel[rel]
+                self.assertEqual(before[0], 0, before)
+                # Exit code, stdout, stderr (and, for
+                # study_tasks/main.onx, the data file it wrote)
+                # are identical before and after formatting.
+                self.assertEqual(before, after)
+        # The main.onx scenario really wrote its data file.
+        self.assertIsNotNone(
+            by_rel["examples/study_tasks/main.onx"][0][3])
+        counter = by_rel["examples/counter.onx"][0]
+        self.assertEqual(counter[0], 1, counter)
+        self.assertIn("ui block", counter[2])
+
+
+class FormattedDifferentialTest(unittest.TestCase):
+    """Acceptance item 2, second half: the milestone-0
+    differential comparison (tools/differential.py, used as-is:
+    same cases, same CPython transform, same classification) on
+    formatted copies of every case stays at silent_diff=0, with
+    compiler_bug=0 as in the tool's own gate."""
+
+    def test_formatted_cases_silent_diff_zero(self):
+        cases = differential_tool.CASES
+        self.assertGreaterEqual(len(cases), 100)
+
+        def run(case):
+            name, source = case
+            try:
+                formatted = fmt(source.strip("\n") + "\n")
+            except Exception as exc:
+                raise AssertionError(
+                    f"formatter refused differential case "
+                    f"{name}: {exc}") from exc
+            return differential_tool.run_case(name, formatted)
+
+        results = _parallel_map(run, cases)
+        self.assertEqual(len(results), len(cases))
+        counts = {}
+        for result in results:
+            counts[result["kind"]] = \
+                counts.get(result["kind"], 0) + 1
+        bad = [result for result in results
+               if result["kind"] in ("silent_diff",
+                                     "compiler_bug")]
+        self.assertEqual(counts.get("silent_diff", 0), 0, bad)
+        self.assertEqual(counts.get("compiler_bug", 0), 0, bad)
 
 
 def generated_programs(count=100, seed=52):

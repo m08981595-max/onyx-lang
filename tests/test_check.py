@@ -62,6 +62,11 @@ section 4:
   function/test/ui), while a truly undefined or
   uninferable poisoned name's call stays suppressed as
   cascade with no phantom diagnostic.
+* fifth adversarial review of the 5.3 preparation: a raw
+  NUL in an imported helper is one ONX-E0004 whose JSON
+  span names the helper at the NUL's own line/column (the
+  pre-lexer rejection used to carry no file, so the span
+  named the entry file), counted once in a directory.
 
 Run: python3 tests/test_check.py
 """
@@ -267,6 +272,32 @@ class MultiErrorTest(unittest.TestCase):
                                               "warning: "))]
             self.assertEqual(len(diag_lines), 50)
             self.assertIn("truncated", diag_lines[-1])
+
+    def test_collect_bound_declares_at_least_count(self):
+        # Third 5.3 review, break 5: a file with thousands of
+        # errors took seconds to collect all of them before
+        # the 50-diagnostic cap applied.  Collection is now
+        # bounded per entry (1000) and classification is
+        # cached by template; past the bound the truncation
+        # count is declared a lower bound, never exact.
+        with tempfile.TemporaryDirectory() as tmp:
+            source = "def main() -> None:\n" + "".join(
+                f"    print(undefined_{i})\n" for i in range(2000))
+            write(tmp, "many.onx", source)
+            started = time.monotonic()
+            proc, doc = check_json("many.onx", cwd=tmp)
+            elapsed = time.monotonic() - started
+            self.assertEqual(proc.returncode, 1)
+            self.assertLess(elapsed, 10,
+                            f"2000-error check took {elapsed:.2f}s")
+            self.assertEqual(len(doc["diagnostics"]), 50)
+            truncation = doc["diagnostics"][-1]
+            self.assertEqual(truncation["code"], "ONX-W8003")
+            self.assertEqual(truncation["data"]["shown"], 49)
+            self.assertEqual(truncation["data"]["dropped"], 951)
+            self.assertTrue(truncation["data"]["at_least"])
+            self.assertIn("at least", truncation["message"]["en"])
+            self.assertIn("على الأقل", truncation["message"]["ar"])
 
     def test_multiple_broken_contracts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -845,6 +876,11 @@ class Review51SecondBreaksTest(unittest.TestCase):
                           "def f() -> int:\n    return 2\n"),
             "structure": "struct S:\n    x: int\n    x: int\n",
             "signature": "def f(x) -> int:\n    return 1\n",
+            # Raw NUL: rejected before the lexer runs; the
+            # span must still name the helper (5.3 fifth
+            # review), counted once like the others.
+            "nul": "# docs \x00 here\ndef f() -> int:\n"
+                   "    return 1\n",
         }
         arrangements = {
             "main": {"main.onx": "import helper\n"
@@ -877,6 +913,44 @@ class Review51SecondBreaksTest(unittest.TestCase):
                             "proj/helper.onx")
                         self.assertEqual(
                             doc["summary"]["errors"], 1)
+
+    def test_nul_in_imported_helper_span_names_helper(self):
+        # 5.3 fifth review: the pre-lexer NUL rejection in an
+        # imported module carried no file, so `onx check
+        # --format json` named the entry file at the helper's
+        # line/column.  The span names the helper, at the
+        # NUL's own position, however deep it sits.
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "main.onx",
+                  "import helper\nprint(helper.inc(1))\n")
+            write(tmp, "helper.onx",
+                  "# docs \x00 here\n"
+                  "def inc(x: int) -> int:\n"
+                  "    return x + 1\n")
+            proc, doc = check_json("main.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(len(doc["diagnostics"]), 1,
+                             doc["diagnostics"])
+            diag = doc["diagnostics"][0]
+            self.assertEqual(diag["code"], "ONX-E0004")
+            self.assertEqual(diag["span"]["file"], "helper.onx")
+            self.assertEqual(diag["span"]["start"]["line"], 1)
+            self.assertEqual(diag["span"]["start"]["column"], 8)
+            # Deep in the helper, past the importer's end:
+            # still the helper's line, not clamped to main.
+            write(tmp, "helper.onx",
+                  "\n" * 20 + "# \x00\n"
+                  "def inc(x: int) -> int:\n"
+                  "    return x + 1\n")
+            proc, doc = check_json("main.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(len(doc["diagnostics"]), 1,
+                             doc["diagnostics"])
+            diag = doc["diagnostics"][0]
+            self.assertEqual(diag["code"], "ONX-E0004")
+            self.assertEqual(diag["span"]["file"], "helper.onx")
+            self.assertEqual(diag["span"]["start"]["line"], 21)
+            self.assertEqual(diag["span"]["start"]["column"], 3)
 
     def test_unreadable_helper_counted_once(self):
         # Permission failure simulated at os.open (the suite

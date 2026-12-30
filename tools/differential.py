@@ -375,6 +375,58 @@ CASES += [
      "x = True\nmatch x:\n    case True:\n        print(1)\n"
      "    case False:\n        print(0)\n"
      "    case y:\n        print(2)\n"),
+    # Claude fix 1: JavaScript-reserved names are ordinary names
+    # outside UI (CPython agrees; UI-only reservation is tested
+    # in tests/test_claude_fixes.py).
+    ("js_names_ordinary_code",
+     "def top(location: int) -> int:\n"
+     "    history = location + 1\n"
+     "    return history\n"
+     "parent = top(41)\nprint(parent)\n"),
+    # Claude fix 3: returning a local list/dict moves it; the
+    # caller-visible values match CPython exactly.
+    ("return_local_list_move",
+     "def build() -> list[int]:\n"
+     "    xs = [1, 2]\n"
+     "    xs.append(3)\n"
+     "    return xs\n"
+     "ys = build()\nys.append(4)\nprint(len(ys))\n"
+     "print(ys[3])\n"),
+    ("return_local_dict_move",
+     "def build() -> dict[str, int]:\n"
+     "    d = {'a': 1}\n"
+     "    d['b'] = 2\n"
+     "    return d\n"
+     "e = build()\nprint(len(e))\n"),
+    # Claude fix 4: print/str/f-string of list/dict in CPython
+    # repr form, insertion order, recursive.
+    ("print_list_repr",
+     "print([1, 2, 3])\n"
+     "print(['a', \"b'c\", 'd\"e', 'x\\ny', ''])\n"
+     "print([True, False])\n"
+     "print([1.0, -0.0])\n"
+     "print([[1, 2], [3]])\n"),
+    ("print_dict_repr",
+     "d = {'a': [1], 'b': [2, 3]}\n"
+     "d['a'] = [10]\n"
+     "d['c'] = [4]\n"
+     "print(d)\n"
+     "print({1: 'x', 2: 'y'})\n"
+     "xs = [1, 2]\n"
+     "print(f'xs={xs}')\n"
+     "print(str(d))\n"),
+    # Claude fix 2 review break: a pending result passed before
+    # a ? in the same call must reject at compile time -- the
+    # call never runs on the ? err path, so r's err would be
+    # dropped silently.  ONYX-only syntax (result/?), so the
+    # gate class is explicit_reject; the local/match-head forms
+    # are permanent cases in tests/test_claude_fixes.py.
+    ("reject_pass_pending_result_before_propagate",
+     "def g(r: result[int], x: int) -> result[int]:\n"
+     "    return ok(r? + x)\n"
+     "def f(r: result[int]) -> result[int]:\n"
+     "    return g(r, parse_int('x')?)\n"
+     "print(1)\n"),
 ]
 
 

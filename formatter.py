@@ -313,7 +313,7 @@ def _is_unary(tokens, i):
     if isinstance(prev, _Item):
         return True
     if prev.kind == "OP":
-        return prev.raw not in (")", "]", "}", "...")
+        return prev.raw not in (")", "]", "}", "...", "?")
     if prev.kind == "NAME":
         return prev.raw in _UNARY_PREV_NAMES
     return False
@@ -348,7 +348,7 @@ def _space_before(tokens, i, stack):
     if isinstance(prev, _Item) or isinstance(cur, _Item):
         return False
     p, c = prev.raw, cur.raw
-    if c in (",", ")", "]", "}", ";"):
+    if c in (",", ")", "]", "}", ";", "?"):
         return False
     if p in ("(", "[", "{"):
         return False

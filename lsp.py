@@ -17,9 +17,31 @@ nothing else is advertised in the initialize result:
   budget): stable ONX- code in the `code` field, English/Arabic
   message and fix, related information, unproven contracts as
   warnings, the same 50-diagnostic cap with ONX-W8003 last.
+  Collection itself is bounded per entry (1000 diagnostics,
+  far above the display cap); past that bound the truncation
+  count is declared a lower bound ("at least", data.at_least)
+  instead of collecting thousands of errors before the cap.
+  A document URI whose path cannot be a filesystem path
+  (%00, a lone surrogate) is pathless, like untitled:: its
+  diagnostics publish under the client's own URI and imports
+  resolve against the workspace root.  That root is the first
+  usable file path among rootUri, workspaceFolders (malformed
+  entries skipped) and rootPath; a non-file rootUri does not
+  shadow valid workspace folders, and a deleted server working
+  directory falls back instead of losing diagnostics.
   Diagnostics are grouped by file, so an error in an imported
   sibling is published on that sibling's URI, and editing an
   open helper re-checks the open documents that import it.
+  An import-cycle diagnostic (ONX-E5002) is attributed to the
+  cycle's canonical closing import; when the opened document
+  is itself a member of the cycle, the same diagnostic is
+  also published on the opened member's own import statement,
+  so opening a file inside a cycle never shows it an empty
+  list while the only copy sits on an unopened sibling.  The
+  structured `data` of a diagnostic (the truncation counts
+  shown/dropped/at_least of ONX-W8003 included) is carried
+  into the LSP diagnostic's `data` field, exactly as
+  `onx check --format json` declares it.
   Ownership of a URI's diagnostics is reference-counted by
   contribution: what is published is the union over every open
   entry reporting on it, so one importer dropping a broken
@@ -30,15 +52,27 @@ nothing else is advertised in the initialize result:
 * textDocument/hover: signature with types, contracts (with
   their check status when known) and the attached comment
   documentation for a function/struct/enum defined locally or
-  in an imported module; null for builtins and unknown names;
+  in an imported module, including calls inside a `ui action`
+  body; an `action name:` declaration and an
+  `on_click=name` reference hover as that action; null for
+  builtins and unknown names;
 * textDocument/definition: the definition name range, locally
   and in an imported sibling module (qualified `mod.name`,
-  `from mod import name`, aliases, enum variants); null for
-  builtins and unknown names -- never an invented location.
+  `from mod import name`, aliases, enum variants, ui actions
+  from their declaration or `on_click`); null for builtins
+  and unknown names -- never an invented location.
   Resolution follows the syntactic context of the occurrence,
   not the bare name: keyword-argument names, struct field and
   enum variant declarations, parameters and locals shadowing
-  a definition or module all answer null.
+  a definition or module, match-pattern bindings and lambda
+  parameters (including the first name of the lambda body)
+  all answer null, as does a shadowed name in a file with a
+  later syntax error; a genuine reference in that same broken
+  file still resolves when its context is recoverable.  A raw
+  NUL character in the document is a published diagnostic
+  (ONX-E0004), never a protocol error: hover/definition on a
+  genuine reference away from the NUL still resolve, and on
+  anything else answer null.
 
 A malformed message (bad JSON however deeply nested, a bad
 header block with a known Content-Length within the size
@@ -61,7 +95,8 @@ Out of scope for 1.0, and not advertised: completion, rename,
 code actions, references, formatting over LSP, workspace
 symbols, watched-files registration.  Hover/definition work on
 plain and module-qualified names, not on names inside strings,
-comments or f-string fields, and not on local variables.
+comments or f-string fields, not on names in ui element text,
+and not on local or ui state variables.
 
 This slice is local preparation: it is tested by an automated
 LSP client in tests/test_lsp.py.  A real-editor run on Windows
@@ -71,6 +106,7 @@ no editor support is claimed until that evidence exists.
 import bisect
 import codecs
 import contextlib
+import copy
 import json
 import os
 import re
@@ -264,11 +300,28 @@ def scalar_to_position(lines, line_index, scalar_index, encoding):
 # URI <-> path.
 # ---------------------------------------------------------------------------
 
+def _valid_path_text(path):
+    """A path string the filesystem calls can actually take.
+
+    An embedded NUL (a URI carrying %00) makes realpath/abspath
+    raise ValueError and a lone surrogate (\\ud800 in JSON)
+    makes them raise UnicodeEncodeError; storing either as a
+    document path lost the document's diagnostics entirely
+    and answered hover with -32603.  Such a URI is treated as
+    pathless, like untitled:: diagnostics publish under the
+    client's URI and imports resolve against the workspace
+    root, instead of the document vanishing.
+    """
+    return isinstance(path, str) and bool(path) \
+        and "\x00" not in path \
+        and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in path)
+
+
 def uri_to_path(uri):
     """Filesystem path for a file:// URI, else None (untitled:,
     in-memory schemes and the like have no path; imports from
     such a document resolve against the workspace root)."""
-    if not isinstance(uri, str):
+    if not _valid_path_text(uri):
         return None
     try:
         parts = urllib.parse.urlsplit(uri)
@@ -283,11 +336,14 @@ def uri_to_path(uri):
         # stay "a%20b", never become "a b" (a different file).
         path = urllib.parse.unquote(parts.path)
         if os.name == "nt":
-            return "\\\\" + parts.netloc + path.replace("/", "\\")
-        return "//" + parts.netloc + path
+            path = "\\\\" + parts.netloc + path.replace("/", "\\")
+        else:
+            path = "//" + parts.netloc + path
+        return path if _valid_path_text(path) else None
     # url2pathname percent-decodes itself; unquoting before it
     # decoded twice and resolved a%2520b to the wrong directory.
-    return urllib.request.url2pathname(parts.path)
+    path = urllib.request.url2pathname(parts.path)
+    return path if _valid_path_text(path) else None
 
 
 def path_to_uri(path):
@@ -296,13 +352,26 @@ def path_to_uri(path):
         rest = absolute[2:].replace("\\", "/")
         return "file://" + "/".join(
             urllib.parse.quote(part) for part in rest.split("/"))
-    return "file://" + urllib.request.pathname2url(absolute)
+    try:
+        return "file://" + urllib.request.pathname2url(absolute)
+    except UnicodeEncodeError:
+        # A sibling filename with bytes that are not valid
+        # UTF-8 arrives surrogateescape-encoded; quote the
+        # raw bytes instead of raising into the session.
+        return "file://" + urllib.parse.quote_from_bytes(
+            os.fsencode(absolute))
 
 
 def _path_key(path):
     if not path:
         return ""
-    return os.path.normcase(os.path.realpath(path))
+    try:
+        return os.path.normcase(os.path.realpath(path))
+    except (ValueError, UnicodeEncodeError):
+        # A path with an embedded NUL or lone surrogate can
+        # still be a dictionary key; it must never raise into
+        # analysis or hover.
+        return os.path.normcase(path)
 
 
 # ---------------------------------------------------------------------------
@@ -334,6 +403,11 @@ class ModuleRecord:
         self.module_words = {}    # module name as written -> record
         self.tree = None
         self.parse_error = None
+        self.ui = None            # ui spec (actions/states), if any
+        # Binding names found by token scan when the entry did
+        # not parse: a shadowed name in a broken file answers
+        # null, never an invented location (see _resolve).
+        self.fallback_bound = set()
         # True when `text` is the client's open-document text
         # (a leading BOM is then a real character in the
         # editor); False for bytes read from disk, where the
@@ -762,21 +836,33 @@ class LspServer:
                     f"{offered!r}; this server speaks utf-16, "
                     "utf-8 and utf-32")
                 return
-        root_uri = params.get("rootUri")
+        # Workspace root, in order: a usable file rootUri,
+        # else the first usable workspaceFolders entry, else a
+        # usable rootPath.  A non-file rootUri (untitled:x)
+        # must not shadow valid workspace folders, and one
+        # malformed folder entry (null, a non-string uri) must
+        # not hide a valid folder after it -- either used to
+        # leave the root unset, so an untitled document
+        # importing a sibling got ONX-E5001 and definition
+        # null despite the client declaring a workspace.
+        self.root_path = uri_to_path(params.get("rootUri"))
         folders = params.get("workspaceFolders")
-        if not root_uri and isinstance(folders, list) and folders:
-            first = folders[0]
-            if isinstance(first, dict):
-                root_uri = first.get("uri")
+        if self.root_path is None and isinstance(folders, list):
+            for folder in folders:
+                if isinstance(folder, dict):
+                    self.root_path = uri_to_path(folder.get("uri"))
+                    if self.root_path is not None:
+                        break
         # rootPath is a deprecated string path; a non-string
         # value (123, a list) is ignored, never stored: storing
         # it poisoned every later path join, so an untitled
         # document importing a sibling lost its diagnostics to
-        # a TypeError instead of publishing them.
+        # a TypeError instead of publishing them.  A string
+        # with an embedded NUL or lone surrogate is ignored
+        # the same way.
         root_path = params.get("rootPath")
-        self.root_path = uri_to_path(root_uri) or (
-            root_path if isinstance(root_path, str) and root_path
-            else None)
+        if self.root_path is None and _valid_path_text(root_path):
+            self.root_path = root_path
         self.state = "running"
         self.send_result(request_id, {
             "capabilities": {
@@ -996,6 +1082,21 @@ class LspServer:
                     batch.append(other)
         self._analyze_batch(batch)
 
+    def _safe_base_dir(self):
+        """Directory imports of a pathless document resolve
+        against: the workspace root, else the server cwd, else
+        the filesystem root.  os.getcwd() raises when the
+        server's working directory was deleted under it; that
+        used to lose an untitled document's diagnostics and
+        answer hover -32603 instead of publishing the explicit
+        missing-module diagnostic."""
+        if self.root_path:
+            return self.root_path
+        try:
+            return os.getcwd()
+        except OSError:
+            return os.path.abspath(os.sep)
+
     # -- analysis: the check core over in-memory text ------------------
 
     def _open_overrides(self):
@@ -1059,9 +1160,20 @@ class LspServer:
         diagnostics = []
         seen = set()
         for owner in ordered:
-            for diag in owners[owner]:
-                key = json.dumps(diag, ensure_ascii=False,
-                                 sort_keys=True)
+            for cause_key, diag in owners[owner]:
+                # One cause reported by two owners counts
+                # once, by the check core's cause identity
+                # (which strips the import-route decoration:
+                # a helper syntax error is "syntax error: ..."
+                # from its own analysis and 'syntax error in
+                # module "helper" (...): ...' from its
+                # importer's, and full-JSON dedup published
+                # both copies on the helper).  Diagnostics
+                # without a cause key (warnings, truncation,
+                # cycle member copies) dedup by their exact
+                # published form, as before.
+                key = cause_key or json.dumps(
+                    diag, ensure_ascii=False, sort_keys=True)
                 if key not in seen:
                     seen.add(key)
                     diagnostics.append(diag)
@@ -1079,7 +1191,8 @@ class LspServer:
         self.notify("textDocument/publishDiagnostics", params)
 
     def _analyze(self, document):
-        """({uri: [LSP diagnostic]}, reached path keys).
+        """({uri: [(cause key or None, LSP diagnostic)]},
+        reached path keys).
 
         Runs the same compiler configuration as `onx check`:
         collect mode, check mode, the declared 0.2s prover
@@ -1090,7 +1203,7 @@ class LspServer:
         onyx = self.onyx
         entry_path = document["path"]
         base_dir = os.path.dirname(os.path.abspath(entry_path)) \
-            if entry_path else (self.root_path or os.getcwd())
+            if entry_path else self._safe_base_dir()
         errors = []
         warnings = []
         compiler = None
@@ -1162,10 +1275,45 @@ class LspServer:
             if key not in seen:
                 seen.add(key)
                 unique_errors.append(error)
-        error_diags = [error.diagnostic for error in unique_errors]
+        error_diags = []
+        for error in unique_errors:
+            diag = error.diagnostic
+            error_diags.append(diag)
+            # An import cycle is attributed to its canonical
+            # closing import, which is some other member's
+            # file whenever the opened document is a different
+            # member of the cycle: opening a.onx (a -> b -> a)
+            # published an empty list on a.onx and the only
+            # ONX-E5002 on b.onx, which the user may not have
+            # open, so the cycle looked lost.  Publish the same
+            # diagnostic on the opened member's own import
+            # statement too (the sibling copy stays).  The
+            # copy counts toward the same 50-diagnostic cap
+            # below, so the truncation count stays honest.
+            if diag.code != "ONX-E5002" or not entry_path \
+                    or not diag.file \
+                    or _path_key(diag.file) == _path_key(entry_path):
+                continue
+            for node, (line, col) in getattr(
+                    error, "_check_cycle_imports", {}).items():
+                if _path_key(node) == _path_key(entry_path):
+                    member = copy.copy(diag)
+                    member.file = entry_path
+                    member.line = line
+                    member.col = col
+                    error_diags.append(member)
+                    break
         for diag in error_diags + warnings:
             if diag.file is None:
                 diag.file = entry_path
+        # Cause identity for the cross-owner union dedup in
+        # _publish_union, computed only now that a file-less
+        # diagnostic has been attributed to the entry file:
+        # the same helper failure reached as its own entry
+        # and through an importer must key identically.
+        for error in unique_errors:
+            error.diagnostic._lsp_cause_key = repr(
+                onyx._check_dedup_key(error))
         def order(diag):
             return (diag.file or "", diag.line or 0, diag.col or 0,
                     diag.code, diag.message_en)
@@ -1175,14 +1323,40 @@ class LspServer:
         if len(priority) > DIAGNOSTIC_LIMIT:
             shown = priority[:DIAGNOSTIC_LIMIT - 1]
             dropped = len(priority) - len(shown)
-            en = (f"diagnostic list truncated: showing "
-                  f"{len(shown)} of {len(priority)} diagnostics; "
-                  f"{dropped} dropped")
-            ar = (f"قائمة التشخيصات اتقصّت: معروض {len(shown)} من "
-                  f"{len(priority)} تشخيص؛ {dropped} اتحذف من العرض")
+            # Collection is bounded per entry (and import-cycle
+            # enumeration is bounded too): past either bound the
+            # total is a lower bound and says so, exactly as
+            # onx check declares it, instead of an exact count
+            # it is not.
+            at_least = bool(
+                compiler is not None
+                and getattr(compiler, "_collect_bound_reached",
+                            False)) or any(
+                getattr(error,
+                        "_check_cycle_enumeration_truncated",
+                        False)
+                for error in unique_errors)
+            if at_least:
+                en = (f"diagnostic list truncated: showing "
+                      f"{len(shown)} of at least {len(priority)} "
+                      f"diagnostics; at least {dropped} dropped "
+                      f"(diagnostic collection bound reached)")
+                ar = (f"قائمة التشخيصات اتقصّت: معروض {len(shown)} "
+                      f"من {len(priority)} تشخيص على الأقل؛ "
+                      f"{dropped} على الأقل اتحذف من العرض "
+                      f"(حد جمع التشخيصات اتوصل له)")
+                data = {"shown": len(shown), "dropped": dropped,
+                        "at_least": True}
+            else:
+                en = (f"diagnostic list truncated: showing "
+                      f"{len(shown)} of {len(priority)} "
+                      f"diagnostics; {dropped} dropped")
+                ar = (f"قائمة التشخيصات اتقصّت: معروض {len(shown)} "
+                      f"من {len(priority)} تشخيص؛ {dropped} اتحذف "
+                      f"من العرض")
+                data = {"shown": len(shown), "dropped": dropped}
             truncation = self.onyx.diagnostics.make_diagnostic(
-                en, code="ONX-W8003",
-                data={"shown": len(shown), "dropped": dropped},
+                en, code="ONX-W8003", data=data,
                 message_en=en, message_ar=ar)
             truncation.file = entry_path
         else:
@@ -1200,7 +1374,8 @@ class LspServer:
         for diag in shown:
             uri, lsp_diag = self._to_lsp_diagnostic(
                 document, diag, source_cache)
-            grouped.setdefault(uri, []).append(lsp_diag)
+            grouped.setdefault(uri, []).append(
+                (getattr(diag, "_lsp_cause_key", None), lsp_diag))
         # A syntax error can keep the compiler from reaching an
         # imported helper at all; a cheap line scan for import
         # statements still names it, so dependent re-checks
@@ -1209,8 +1384,8 @@ class LspServer:
         # the document a second time on every keystroke doubled
         # the check cost on a 10k-line file.)
         importer_dir = os.path.dirname(
-            os.path.abspath(entry_path)) if entry_path else (
-                self.root_path or os.getcwd())
+            os.path.abspath(entry_path)) if entry_path else \
+            self._safe_base_dir()
         for line in split_lines(document["text"]):
             match = re.match(
                 r"\s*(?:from\s+([^\s#]+)\s+import\b"
@@ -1380,6 +1555,14 @@ class LspServer:
             "source": "onx",
             "message": message,
         }
+        if diag.data:
+            # The structured data is part of the declared
+            # diagnostic contract (ONX-W8003's shown/dropped/
+            # at_least counts, a name/detail where the registry
+            # declares one): `onx check --format json` carries
+            # it, and dropping it here left LSP clients with
+            # only the human message.
+            result["data"] = dict(diag.data)
         related = []
         for entry in diag.related or []:
             r_line, r_col, label_en, label_ar = entry[:4]
@@ -1441,6 +1624,246 @@ class LspServer:
             return os.path.realpath(stdlib)
         return None
 
+    def _salvage_parse(self, source):
+        """Best-effort tree for a source with syntax errors.
+
+        The error line is replaced by `pass` at its own indent
+        (line count and every other position preserved) and
+        parsing retried, bounded: hover/definition then know
+        the definitions and scopes around the error instead of
+        resolving by bare name.  The original parse error is
+        kept on the record, and _fallback_bound covers the
+        bindings a replaced line may have carried.  None when
+        no salvage parses.
+        """
+        ir = self.onyx.ir
+        lines = source.split("\n")
+        attempts = 16 if len(source) < 50000 else 4
+        for _attempt in range(attempts):
+            try:
+                tree, _tests = ir.parse_module("\n".join(lines))
+                return tree
+            except ir.FrontendSyntaxError as e:
+                if not 1 <= e.line <= len(lines):
+                    return None
+                raw = lines[e.line - 1]
+                indent = raw[:len(raw) - len(raw.lstrip())]
+                replacement = indent + "pass"
+                lines[e.line - 1] = "" if raw == replacement \
+                    else replacement
+            except Exception:  # noqa: BLE001
+                return None
+        try:
+            tree, _tests = ir.parse_module("\n".join(lines))
+            return tree
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _partial_tokens(self, source):
+        """(tokens, lexed_to_the_end) for `source`; never
+        raises.
+
+        The frontend Lexer rejects a raw NUL in its
+        constructor, before tokenize() -- constructing it
+        outside the try used to escape hover/definition as a
+        -32603 protocol error for any document containing a
+        raw NUL, even on a genuine call far from it.  A NUL
+        is blanked to a space first (same length, so every
+        line/column is preserved): the NUL itself is already
+        a published ONX-E0004 diagnostic, and the names
+        around it keep resolving like any other broken file.
+        """
+        lexer = None
+        try:
+            lexer = self.onyx.ir.Lexer(
+                source.replace("\x00", " "))
+            return lexer.tokenize(), True
+        except Exception:  # noqa: BLE001 - partial tokens scan
+            return (list(lexer.tokens)
+                    if lexer is not None else []), False
+
+    def _fallback_bound(self, source):
+        """Binding names by token scan, for a broken entry.
+
+        When the entry does not parse, the tree scopes are
+        salvaged at best and a replaced line can lose the very
+        parameter that shadows a module: `def f(helper: int)`
+        with a syntax error later used to hover helper.inc as
+        the module.  This scan collects the names bound
+        anywhere in the file (parameters, lambda parameters,
+        match/for/comprehension targets, with/except aliases,
+        assignment and annotation targets, enum variants);
+        _resolve treats them as bound everywhere in the broken
+        file.  That can answer null for a genuine reference in
+        another scope of a file that does not compile -- the
+        accepted loss, never an invented location.
+        """
+        ir = self.onyx.ir
+        tokens, _complete = self._partial_tokens(source)
+        bound = set()
+        # Significant tokens with statement markers kept, so
+        # line-start assignment targets are visible.
+        toks = [t for t in tokens if t.kind != "END"]
+
+        def value(index):
+            if 0 <= index < len(toks):
+                token = toks[index]
+                return token.value if token.kind in (
+                    "NAME", "OP") else token.kind
+            return None
+
+        def params_bound(start, end_op):
+            """Parameter names from token index start (just
+            after '(' or 'lambda') to the matching end_op."""
+            depth = 0
+            segment_start = True
+            index = start
+            while index < len(toks):
+                token = toks[index]
+                val = value(index)
+                if depth == 0 and val == end_op:
+                    return index
+                if val in ("(", "[", "{"):
+                    depth += 1
+                    segment_start = False
+                elif val in (")", "]", "}"):
+                    if depth == 0:
+                        return index
+                    depth -= 1
+                    segment_start = False
+                elif depth == 0 and val == ",":
+                    segment_start = True
+                elif depth == 0 and segment_start \
+                        and token.kind == "NAME":
+                    if val == "mut":
+                        pass    # the parameter name follows
+                    else:
+                        bound.add(val)
+                        segment_start = False
+                elif depth == 0 and val in ("*", "**"):
+                    segment_start = True
+                elif depth == 0:
+                    segment_start = False
+                index += 1
+            return index
+
+        index = 0
+        while index < len(toks):
+            token = toks[index]
+            val = value(index)
+            if token.kind == "NAME" and val == "def":
+                # def NAME ( params ): NAME itself is a
+                # definition, not a binding shadow.
+                probe = index + 1
+                if probe < len(toks) \
+                        and toks[probe].kind == "NAME":
+                    probe += 1
+                if value(probe) == "(":
+                    index = params_bound(probe + 1, ")")
+                    continue
+            elif token.kind == "NAME" and val == "lambda":
+                index = params_bound(index + 1, ":")
+                continue
+            elif token.kind == "NAME" and val == "for":
+                probe = index + 1
+                depth = 0
+                while probe < len(toks):
+                    pval = value(probe)
+                    if depth == 0 and pval == "in":
+                        break
+                    if pval in ("(", "[", "{"):
+                        depth += 1
+                    elif pval in (")", "]", "}"):
+                        depth -= 1
+                    elif toks[probe].kind == "NAME":
+                        bound.add(pval)
+                    probe += 1
+                index = probe
+                continue
+            elif token.kind == "NAME" and val == "case":
+                probe = index + 1
+                depth = 0
+                segment_start = True
+                while probe < len(toks):
+                    pval = value(probe)
+                    if depth == 0 and pval == ":":
+                        break
+                    if pval in ("(", "[", "{"):
+                        # ok(v) / err(e): the inner name binds.
+                        if depth == 0 and probe + 1 < len(toks) \
+                                and toks[probe + 1].kind == "NAME" \
+                                and value(probe - 1) in (
+                                    "ok", "err"):
+                            bound.add(value(probe + 1))
+                        depth += 1
+                        segment_start = False
+                    elif pval in (")", "]", "}"):
+                        depth -= 1
+                        segment_start = False
+                    elif depth == 0 and pval == "|":
+                        segment_start = True
+                    elif depth == 0 and segment_start \
+                            and toks[probe].kind == "NAME" \
+                            and value(probe + 1) != ".":
+                        bound.add(pval)
+                        segment_start = False
+                    elif depth == 0:
+                        segment_start = False
+                    probe += 1
+                index = probe
+                continue
+            elif token.kind == "NAME" and val == "as":
+                # with/except alias binds; import/from alias is
+                # a module name and must keep resolving.
+                probe = index - 1
+                line_start = None
+                while probe >= 0 and toks[probe].kind not in (
+                        "NEWLINE", "INDENT", "DEDENT"):
+                    if toks[probe].kind == "NAME":
+                        line_start = value(probe)
+                    probe -= 1
+                if line_start not in ("import", "from") \
+                        and index + 1 < len(toks) \
+                        and toks[index + 1].kind == "NAME":
+                    bound.add(value(index + 1))
+            elif val == ":=" and index > 0 \
+                    and toks[index - 1].kind == "NAME":
+                bound.add(value(index - 1))
+            elif token.kind == "NAME" and (
+                    index == 0 or toks[index - 1].kind in (
+                        "NEWLINE", "INDENT", "DEDENT")
+                    or value(index - 1) in (";", ":")):
+                # Assignment / annotation target(s) at a
+                # statement start: NAME (, NAME)* (=|+=|...|:)
+                names = [val]
+                probe = index + 1
+                while value(probe) == "," \
+                        and probe + 1 < len(toks) \
+                        and toks[probe + 1].kind == "NAME":
+                    names.append(value(probe + 1))
+                    probe += 2
+                if value(probe) in ("=", "+=", "-=", "*=", "/=",
+                                    "//=", "%=", ":"):
+                    bound.update(names)
+            index += 1
+        # Enum variant lines (single name under an enum header).
+        enum_indent = None
+        for raw in split_lines(source):
+            stripped = raw.strip()
+            indent = len(raw) - len(raw.lstrip())
+            if re.match(r"enum\s+", stripped):
+                enum_indent = indent
+                continue
+            if enum_indent is not None:
+                if stripped and indent <= enum_indent:
+                    enum_indent = None
+                elif stripped and not stripped.startswith("#"):
+                    end = ir.scan_name(stripped, 0)
+                    if end and not stripped[end:].strip():
+                        bound.add(unicodedata.normalize(
+                            "NFKC", stripped[:end]))
+        return bound
+
     def _build_index(self, document):
         """{'entry': record, 'records': [record, ...]} for a doc."""
         onyx = self.onyx
@@ -1454,17 +1877,36 @@ class LspServer:
             records.append(record)
             if path:
                 by_key[_path_key(path)] = record
-            # Parse for definitions/imports.  A syntax error
-            # leaves the record with no definitions (diagnostics
-            # already say why); imports are still scanned by line
+            # Parse for definitions/imports, keeping the ui
+            # spec: action bodies are real code with original
+            # line/column, so hover/definition inside an action
+            # resolve like anywhere else.  A syntax error does
+            # not leave the record empty either: a salvaged
+            # parse (error lines replaced by pass, positions
+            # preserved) still knows the definitions and scopes
+            # around the error, and a token scan of binding
+            # names (fallback_bound) keeps a shadowed name in
+            # the broken file answering null instead of jumping
+            # to the unrelated definition it shadows.  Imports
+            # are still scanned by line when no tree survives,
             # so dependent tracking and module words survive.
+            source = text
             try:
-                source, _ui = onyx.extract_ui(text,
-                                              collect_errors=True)
-                tree, _tests = ir.parse_module(source)
-                record.tree = tree
+                source, record.ui = onyx.extract_ui(
+                    text, collect_errors=True)
             except Exception as e:  # noqa: BLE001
                 record.parse_error = e
+            tree = None
+            try:
+                tree, _tests = ir.parse_module(source)
+            except Exception as e:  # noqa: BLE001
+                if record.parse_error is None:
+                    record.parse_error = e
+                tree = self._salvage_parse(source)
+                record.fallback_bound = \
+                    self._fallback_bound(source)
+            record.tree = tree
+            if tree is None:
                 return record
             for stmt in tree.body:
                 if isinstance(stmt, (ir.FunctionDef,
@@ -1492,7 +1934,7 @@ class LspServer:
             if depth > 64:
                 return record
             importer_dir = os.path.dirname(os.path.abspath(path)) \
-                if path else (self.root_path or os.getcwd())
+                if path else self._safe_base_dir()
             imports = []   # (modname, [(orig, local)], alias or None)
             if record.tree is not None:
                 for stmt in record.tree.body:
@@ -1561,7 +2003,8 @@ class LspServer:
         entry.lines = split_lines(document["text"])
         entry.from_open_document = True
         if entry.tree is not None and entry.context is None:
-            entry.context = self._build_context(entry.tree)
+            entry.context = self._build_context(
+                entry.tree, entry.ui, entry.lines)
         return {"entry": entry, "records": records}
 
     def _index_for(self, document):
@@ -1622,7 +2065,7 @@ class LspServer:
                 continue
             stack.extend(ir.iter_child_nodes(node))
 
-    def _build_context(self, tree):
+    def _build_context(self, tree, ui=None, lines=None):
         ir = self.onyx.ir
         context = {
             "names": {},       # (line, col) -> (id, ctx, variant?)
@@ -1634,14 +2077,25 @@ class LspServer:
             "except_names": set(),   # (line, name)
             "global_names": set(),   # (line, name)
             "module_bound": set(),
-            "scopes": [],      # (start_line, start_col, end_line,
-                               #  bound set, scope kind)
+            # (start_line, start_col, end_line, end_col, bound
+            # set, scope kind); the end is exclusive, so a name
+            # after a lambda/comprehension on the same line is
+            # outside its scope again.
+            "scopes": [],
             # (start_line, start_col, end_line) of struct field
             # annotations: an annotation is evaluated in the
             # module scope, not the field scope, so a field
             # named helper does not shadow the module in
             # `item: helper.Item` on the next line.
             "struct_annotations": [],
+            # Match pattern binding occurrences (case inc:,
+            # case ok(inc):): declarations, never references
+            # to a definition or module sharing the spelling.
+            "pattern_bindings": set(),
+            # ui action declarations and on_click references:
+            # (line, col) -> (name, decl_line, decl_col).
+            "ui_action_decls": {},
+            "ui_action_refs": {},
         }
         self._collect_bound(ir, tree.body,
                             context["module_bound"],
@@ -1666,11 +2120,163 @@ class LspServer:
             return names
 
         def max_line(node):
-            return max((child.lineno for child in ir.walk(node)),
+            return max((child.lineno for child in ir.walk(node)
+                        if not isinstance(child, ir._Op)),
                        default=node.lineno)
+
+        def span_len(node):
+            if isinstance(node, ir.Name):
+                return len(node.id)
+            if isinstance(node, ir.Attribute):
+                return 1 + len(node.attr)
+            if isinstance(node, ir.keyword):
+                return len(node.arg or "")
+            if isinstance(node, ir.arg):
+                return len(node.arg)
+            if isinstance(node, ir.alias):
+                return len(node.name)
+            return 1
+
+        def min_pos(node):
+            """First (line, col) any descendant starts at.
+
+            A compound node's own col_offset points at its
+            operator, not its first name (lambda inc: inc + 1
+            reports the +, lambda inc: (inc + 1) the operator
+            after the parenthesis), so a lambda scope starting
+            at body.col_offset let the body's first name escape
+            the parameter's shadow and hover the unrelated
+            top-level definition.  The earliest descendant
+            position is where the body actually starts; lambda
+            defaults sit before it and keep resolving outward.
+            """
+            return min(
+                ((child.lineno, child.col_offset)
+                 for child in ir.walk(node)
+                 if not isinstance(child, ir._Op)),
+                default=(node.lineno, node.col_offset))
+
+        def max_pos(node):
+            """Exclusive end (line, col) of a node's span."""
+            return max(
+                ((child.lineno,
+                  child.col_offset + span_len(child))
+                 for child in ir.walk(node)
+                 if not isinstance(child, ir._Op)),
+                default=(node.lineno, node.col_offset + 1))
+
+        def walrus_names(node):
+            names = set()
+            stack = [node]
+            while stack:
+                current = stack.pop()
+                if current is not node and isinstance(
+                        current,
+                        (ir.FunctionDef, ir.AsyncFunctionDef,
+                         ir.ClassDef, ir.StructDef, ir.EnumDef,
+                         ir.Lambda, ir.ListComp, ir.SetComp,
+                         ir.DictComp, ir.GeneratorExp)):
+                    continue
+                if isinstance(current, ir.Name) \
+                        and isinstance(current.ctx, ir.Store):
+                    names.add(current.id)
+                stack.extend(ir.iter_child_nodes(current))
+            return names
+
+        def pattern_bindings(pattern):
+            """[(name, node)] a match pattern binds."""
+            if isinstance(pattern, ir.Tuple):
+                out = []
+                for part in pattern.elts or []:
+                    out.extend(pattern_bindings(part))
+                return out
+            if isinstance(pattern, ir.Name) and pattern.id != "_":
+                return [(pattern.id, pattern)]
+            if isinstance(pattern, ir.Call) and pattern.args \
+                    and isinstance(pattern.args[0], ir.Name) \
+                    and pattern.args[0].id != "_":
+                return [(pattern.args[0].id, pattern.args[0])]
+            return []
+
+        # ui actions: bodies are walked like function bodies
+        # (their nodes carry original line/column), with the
+        # state names bound in the action scope.  Element
+        # expressions are not walked: a name in an f-string
+        # field or a text state reference stays null, as
+        # declared.  on_click=<action> and the action
+        # declaration itself resolve to the action.
+        action_roots = []
+        if ui:
+            states = set(ui.get("states", {}))
+            first_decl = {}
+
+            def decl_col(line, name):
+                if not lines or not 1 <= line <= len(lines):
+                    return 0
+                text = lines[line - 1]
+                bom = 1 if line == 1 \
+                    and text.startswith("\ufeff") else 0
+                cursor = bom
+                seen_action = False
+                while cursor < len(text):
+                    end = ir.scan_name(text, cursor)
+                    if end > cursor:
+                        raw = text[cursor:end]
+                        if seen_action and unicodedata.normalize(
+                                "NFKC", raw) == name:
+                            return cursor - bom
+                        if unicodedata.normalize(
+                                "NFKC", raw) == "action":
+                            seen_action = True
+                        cursor = end
+                    else:
+                        cursor += 1
+                return 0
+
+            actions = list(ui.get("actions", {}).items()) \
+                + list(ui.get("extra_actions", []))
+            for name, action in actions:
+                line = action.get("line") or 1
+                col = decl_col(line, name)
+                context["ui_action_decls"][(line, col)] = (
+                    name, line, col)
+                first_decl.setdefault(name, (line, col))
+                stmts = action.get("stmts") or []
+                action_roots.extend(stmts)
+                if stmts:
+                    bound = set(states)
+                    self._collect_bound(
+                        ir, stmts, bound, add_def_names=True,
+                        add_imports=True)
+                    start = min_pos(stmts[0])
+                    end = max(max_pos(stmt) for stmt in stmts)
+                    context["scopes"].append(
+                        (start[0], start[1], end[0], end[1],
+                         bound, "ui_action"))
+
+            def visit_elements(elements):
+                for element in elements or []:
+                    if element.get("kind") == "button":
+                        name = element.get("props", {}).get(
+                            "on_click")
+                        positions = element.get(
+                            "prop_positions", {})
+                        if name in first_decl \
+                                and "on_click" in positions:
+                            _key_col, value_col, _raw = \
+                                positions["on_click"]
+                            decl_line, decl_at = first_decl[name]
+                            context["ui_action_refs"][(
+                                element["line"],
+                                value_col - 1)] = (
+                                name, decl_line, decl_at)
+                    visit_elements(element.get("children"))
+
+            visit_elements(ui.get("elements"))
 
         # Iterative walk with parents (deep trees must not crash).
         stack = [(tree, None, None)]
+        stack.extend((stmt, None, None) for stmt in action_roots)
         while stack:
             node, parent, grandparent = stack.pop()
             if isinstance(node, ir.Name):
@@ -1707,10 +2313,10 @@ class LspServer:
                                     add_def_names=True,
                                     add_imports=True)
                 if node.body:
-                    start = node.body[0]
+                    start = min_pos(node.body[0])
                     context["scopes"].append(
-                        (start.lineno, start.col_offset,
-                         max_line(node), bound, "function"))
+                        (start[0], start[1],
+                         *max_pos(node), bound, "function"))
             elif isinstance(node, ir.StructDef):
                 context["defs"].setdefault(node.lineno, []).append(
                     ("struct", node.name, node))
@@ -1733,10 +2339,10 @@ class LspServer:
                             stmt.target.col_offset + 1,
                             max_line(stmt.annotation)))
                 if node.body:
-                    start = node.body[0]
+                    start = min_pos(node.body[0])
                     context["scopes"].append(
-                        (start.lineno, start.col_offset,
-                         max_line(node), bound, "struct"))
+                        (start[0], start[1],
+                         *max_pos(node), bound, "struct"))
             elif isinstance(node, ir.EnumDef):
                 context["defs"].setdefault(node.lineno, []).append(
                     ("enum", node.name, node))
@@ -1744,25 +2350,41 @@ class LspServer:
                          if isinstance(stmt, ir.Expr)
                          and isinstance(stmt.value, ir.Name)}
                 if node.body:
-                    start = node.body[0]
+                    start = min_pos(node.body[0])
                     context["scopes"].append(
-                        (start.lineno, start.col_offset,
-                         max_line(node), bound, "enum"))
+                        (start[0], start[1],
+                         *max_pos(node), bound, "enum"))
             elif isinstance(node, ir.Lambda):
+                bound = param_names(node.args) \
+                    | walrus_names(node.body)
+                start = min_pos(node.body)
+                end = max_pos(node.body)
                 context["scopes"].append(
-                    (node.body.lineno, node.body.col_offset,
-                     max_line(node), param_names(node.args),
+                    (start[0], start[1], end[0], end[1], bound,
                      "lambda"))
             elif isinstance(node, (ir.ListComp, ir.SetComp,
                                    ir.DictComp, ir.GeneratorExp)):
-                bound = set()
+                bound = walrus_names(node)
                 for generator in node.generators or []:
                     self._collect_bound(ir, [generator.target],
                                         bound, add_def_names=False,
                                         add_imports=False)
+                end = max_pos(node)
                 context["scopes"].append(
                     (node.lineno, node.col_offset,
-                     max_line(node), bound, "comprehension"))
+                     end[0], end[1], bound, "comprehension"))
+            elif isinstance(node, ir.MatchCase):
+                bindings = pattern_bindings(node.pattern)
+                for _name, binding_node in bindings:
+                    context["pattern_bindings"].add(
+                        (binding_node.lineno,
+                         binding_node.col_offset))
+                if bindings and node.body:
+                    start = min_pos(node.body[0])
+                    context["scopes"].append(
+                        (start[0], start[1], *max_pos(node),
+                         {name for name, _n in bindings},
+                         "match"))
             elif isinstance(node, ir.ExceptHandler) and node.name:
                 context["except_names"].add((node.lineno, node.name))
             elif isinstance(node, (ir.Global, ir.Nonlocal)):
@@ -1779,12 +2401,12 @@ class LspServer:
         annotation is evaluated in the enclosing (module)
         scope, so field names do not shadow it."""
         bound = set(context["module_bound"])
-        for start_line, start_col, end_line, names, kind \
+        for start_line, start_col, end_line, end_col, names, kind \
                 in context["scopes"]:
             if skip_struct and kind == "struct":
                 continue
-            if (line, col) >= (start_line, start_col) \
-                    and line <= end_line:
+            if (start_line, start_col) <= (line, col) \
+                    < (end_line, end_col):
                 bound |= names
         return bound
 
@@ -1800,8 +2422,15 @@ class LspServer:
         """(word, range, previous_words, occurrence) at a position.
 
         The name token comes from the frontend lexer over the
-        ui-extracted source, so a name inside a string or comment
-        is not a word here.  `previous_words` is the dotted chain
+        original source, so a name inside a string or comment
+        is not a word here and a call inside a ui action body
+        is one (lexing the ui-extracted source blanked the
+        whole ui block, so hover/definition inside an action
+        answered null for a plain function call).  If the
+        original does not lex to the end (a ui line the lexer
+        rejects), the partial tokens are merged with the
+        ui-extracted source's tokens, so code outside the ui
+        block keeps answering.  `previous_words` is the dotted chain
         before it (['helper'] for helper.inc, ['helper', 'Color']
         for helper.Color.red), from adjacent lexer tokens.
         `occurrence` carries the compiler line/column of the
@@ -1820,17 +2449,26 @@ class LspServer:
             if scalar_index == 0:
                 return None
             scalar_index -= 1
-        try:
-            source, _ui = onyx.extract_ui(document["text"],
-                                          collect_errors=True)
-        except Exception:  # noqa: BLE001
-            source = document["text"]
-        lexer = ir.Lexer(source)
-        try:
-            tokens = lexer.tokenize()
-        except Exception:  # noqa: BLE001 - partial tokens still map
-            tokens = lexer.tokens
-        extracted_lines = split_lines(source)
+        # _partial_tokens blanks a raw NUL (the Lexer rejects
+        # it in its constructor, which used to escape here as
+        # a -32603 protocol error) and never raises.
+        tokens, complete = self._partial_tokens(document["text"])
+        if not complete:
+            try:
+                extracted, _ui = onyx.extract_ui(
+                    document["text"], collect_errors=True)
+            except Exception:  # noqa: BLE001
+                extracted = None
+            if extracted is not None:
+                seen = {(t.kind, t.line, t.col, t.value)
+                        for t in tokens}
+                extra, _done = self._partial_tokens(extracted)
+                tokens.extend(
+                    t for t in extra
+                    if (t.kind, t.line, t.col, t.value)
+                    not in seen)
+                tokens.sort(key=lambda t: (t.line, t.col))
+        extracted_lines = lines
         for index, token in enumerate(tokens):
             if token.kind != "NAME" or token.line != line_index + 1:
                 continue
@@ -1901,6 +2539,20 @@ class LspServer:
         """
         line, col = occurrence["line"], occurrence["col"]
         prev = occurrence["prev"]
+        ui_action = context["ui_action_decls"].get((line, col)) \
+            or context["ui_action_refs"].get((line, col))
+        if ui_action is not None and ui_action[0] == word:
+            # action increment: / on_click=increment resolves
+            # to that action declaration, never to a function
+            # that happens to share the spelling.
+            name, decl_line, decl_col = ui_action
+            return ("decided",
+                    ("ui_action", entry, name, decl_line, decl_col))
+        if (line, col) in context["pattern_bindings"]:
+            # case inc: / case ok(inc): binds a match variable;
+            # it is a declaration, not the definition/module
+            # of the same spelling.
+            return ("decided", None)
         if prev in ("def", "struct", "enum", "class"):
             # The definition name itself resolves to that very
             # definition (a duplicate definition hovers itself,
@@ -1952,7 +2604,7 @@ class LspServer:
             # for either): resolve by name.
             return None
         # No node and no import context: the occurrence is in
-        # extracted ui text or another non-reference position.
+        # ui element text or another non-reference position.
         # Answering by bare name here is how invented locations
         # happened, so it is null.
         return ("decided", None)
@@ -1978,6 +2630,14 @@ class LspServer:
             skip_struct=context is not None
             and self._in_struct_annotation(context, line, col)) \
             if context is not None else set()
+        if entry.parse_error is not None:
+            # Broken entry: salvaged scopes may have lost the
+            # binding that shadows this name (its line was the
+            # syntax error), so every token-scanned binding
+            # name counts as bound.  A genuine reference in
+            # another scope of a file that does not compile
+            # answering null is the accepted loss.
+            bound |= entry.fallback_bound
         if previous:
             if previous[0] in bound:
                 # The chain base is a local/parameter/module
@@ -1987,12 +2647,14 @@ class LspServer:
                     and occurrence["chain_prev"] != ":") \
                     or (occurrence["next"] == ":"
                         and occurrence["chain_prev"]
-                        not in ("[", "{", ",")) \
+                        not in ("[", "{", ",", "case")) \
                     or occurrence["chain_prev"] == "del":
                 # Attribute store / annotated store / delete:
                 # not a reference to the definition.  (After an
                 # annotation colon, `x: helper.Item = ...`, the
-                # attribute is the type reference, not a store.)
+                # attribute is the type reference, not a store;
+                # in `case Color.red:` the colon ends the
+                # pattern, and the variant is a reference.)
                 return None
             record = entry.alias_map.get(previous[0])
             if record is None:
@@ -2031,6 +2693,13 @@ class LspServer:
             if occurrence["next"] in ("=", ":") \
                     and occurrence["prev"] not in (
                         "def", "struct", "enum"):
+                return None
+            if word in bound and occurrence["prev"] not in (
+                    "def", "struct", "enum", "class",
+                    "import", "from", "as", ","):
+                # A binding name (parameter, match/for target,
+                # local) in a file with no tree at all: null,
+                # never the shadowed definition/module.
                 return None
         else:
             verdict = self._occurrence_verdict(
@@ -2143,6 +2812,14 @@ class LspServer:
                 "range": self._name_range(
                     symbol.record, node.lineno,
                     node.col_offset + 1, variant),
+            })
+            return
+        if resolved[0] == "ui_action":
+            _kind, record, name, decl_line, decl_col = resolved
+            self.send_result(request_id, {
+                "uri": record.uri,
+                "range": self._name_range(
+                    record, decl_line, decl_col + 1, name),
             })
             return
         symbol = resolved[1]
@@ -2331,6 +3008,16 @@ class LspServer:
             names = ", ".join(sorted(record.own)) or "(no definitions)"
             return (f"```onyx\nmodule {name}\n```\n\n"
                     f"defines: {names}")
+        if resolved[0] == "ui_action":
+            _kind, record, name, decl_line, decl_col = resolved
+            index = max(0, min(decl_line - 1,
+                               len(record.lines) - 1))
+            text = record.lines[index]
+            bom = 1 if index == 0 \
+                and text.startswith("\ufeff") else 0
+            raw, _end = self._raw_name_span(
+                record, index, decl_col + bom, name)
+            return f"```onyx\naction {raw}:\n```"
         if resolved[0] == "variant":
             _kind, symbol, variant, node = resolved
             record = symbol.record

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Windows benchmark raw numbers via the existing CI test steps.
+"""Windows CI bridge: milestone-4, 5.x slice tests, check
+timing, and benchmark raw numbers via the existing CI test steps.
 
 Why this exists: the GitHub identity used for pushes cannot modify
 .github/workflows/* (403, the Workflows privilege is separate from
-Contents), so the workflow on GitHub has no benchmark step yet.  The
-steps it does run end with `python tests/test_ui_js.py`, so that file
-calls maybe_run() below after its own tests pass.  This hook is the
-actual Windows CI path today -- there is no benchmark step and no
-milestone-4 step in the workflow on GitHub.  It is a temporary,
+Contents), so the workflow on GitHub has no milestone-4 step, no
+5.x slice steps, no check-timing step, and no benchmark step yet.
+The steps it does run end with `python tests/test_ui_js.py`, so
+that file calls maybe_run() below after its own tests pass.  This
+hook is the actual Windows CI path today.  It is a temporary,
 explicit bridge, not a hidden side effect:
 
   * It runs ONLY on a Windows GitHub Actions runner
@@ -16,35 +17,49 @@ explicit bridge, not a hidden side effect:
     unaffected apart from one printed skip line.
   * ONYX_WINDOWS_BENCH=1 forces it anywhere (local verification);
     ONYX_WINDOWS_BENCH=0 disables it even in Windows CI.
-  * Before measuring, it runs tests/test_milestone4.py (the
-    milestone-4 copy-report / borrowed-split tests the remote
-    workflow also has no step for); a milestone-4 failure fails
-    this step and the benchmark does not run, so numbers are
-    never printed for a build whose milestone-4 tests failed.
-  * It then runs the full suite exactly as the intended workflow
-    step would: benchmarks/run_suite.py with its defaults
-    7 timed runs per variant, Python variant included).  The only
-    difference is --out points at a temp file whose contents are then
-    printed to stdout between the BEGIN/END markers below, because a
-    file written in the runner workspace is discarded with the runner
-    while stdout is the CI log.  Nothing is uploaded or committed.
-  * A milestone-4 or benchmark failure (output mismatch, build
-    failure, ...) makes the calling test file exit non-zero: the
-    CI step goes red.  The failure is never swallowed to keep CI
-    green.
-  * The full report stays between the BEGIN/END markers, and one
-    GitHub Actions annotation line per workload is printed after
-    it: `::notice title=ONYX Windows benchmark::<workload>: ONYX
-    median <s>s, Rust median <s>s, Python median <s>s, ONYX/Rust
-    <ratio>`, extracted from the report's Summary table.  Windows
-    CI run 52656645873 went green but its step log -- the only
-    place the numbers were -- needs admin permission to read, so
-    a green run carried no readable numbers; annotations are
-    readable through the public annotations API without admin.
-    Extraction is strict (exact Summary header, every data row
-    must parse, at least one workload): if the summary cannot be
-    extracted the step fails after printing the full report,
-    rather than going green with numbers nobody can read.
+  * Stages, in order: (1) tests/test_milestone4.py, (2) the
+    milestone 5.x slice tests -- test_diagnostics.py,
+    test_ai_repair_corpus.py, test_check.py, test_fmt.py,
+    test_claude_fixes.py, and test_lsp.py when present (a missing
+    required slice fails the step; a missing test_lsp.py is an
+    explicit printed skip, never silent), (3) tools/check_timing.py
+    publishing raw p50/p95/max per target, (4) the full benchmark
+    suite (benchmarks/run_suite.py, defaults: 7 timed runs per
+    variant, Python variant included; only --out points at a temp
+    file whose contents are printed to stdout between BEGIN/END
+    markers, because a file in the runner workspace is discarded
+    with the runner while stdout is the CI log; nothing is
+    uploaded or committed).
+  * Every stage runs even when an earlier stage failed, so one
+    Windows CI run reports every stage instead of hiding later
+    results behind the first failure; the step exits non-zero if
+    ANY stage failed.  A failure is never swallowed to keep CI
+    green, and an over-target check-timing p95 fails the step
+    exactly like a test failure.  Numbers printed on a red build
+    are labelled by the FAIL annotations around them.
+  * Annotations are the readable numbers channel: the step log
+    needs admin permission to read (Windows CI run 52656645873
+    went green with its numbers locked in that log), annotations
+    are readable through the public annotations API.  Exactly
+    one aggregated ::notice/::error annotation per stage (slice
+    tests, check timing, benchmark), its message carrying every
+    slice result, every raw p50/p95/max line copied exactly, or
+    every workload median -- aggregated because GitHub keeps at
+    most 10 annotations per type per step and silently drops the
+    rest, and one annotation per line would exceed that before
+    the benchmark numbers were reached.  Extraction is strict:
+    if timing lines or the benchmark Summary cannot be parsed,
+    the step fails after printing the full raw output, rather
+    than going green with numbers nobody can read.
+  * Safety bounds: children are a fixed allowlist of in-tree
+    scripts run with sys.executable, no shell, and this hook does
+    no network access and downloads nothing.  Each child has a
+    timeout (milestone-4 and each slice 1200s, check timing 900s,
+    benchmark 3600s; worst case under the 6h job limit), a timeout
+    is a failure (rc 124) with the partial output printed, and
+    children inherit the environment with PYTHONUTF8 defaulted to
+    1 (as the workflow sets) so Arabic diagnostics cannot crash a
+    child on a cp1252 console.
   * windows-latest is Windows Server, not Windows 11 and not a
     personal device; the numbers are CI proof at that level only.
     Limit of the gate: win32 + GITHUB_ACTIONS=true also fires on
@@ -54,14 +69,13 @@ explicit bridge, not a hidden side effect:
     numbers, and a self-hosted run is not Windows Server proof.
     The closing line therefore claims Windows Server only for
     the unforced CI path, and even there names this limit; a
-    forced local run (ONYX_WINDOWS_BENCH=1, which also runs
-    milestone-4 first) never claims to be Windows Server CI.
+    forced local run never claims to be Windows Server CI.
 
 Removal: once .github/workflows/windows.yml is pushed with its own
-milestone-4 and benchmark steps (owner edit via the GitHub web UI,
-or a Workflows-scoped identity), delete the hook at the end of
-tests/test_ui_js.py and this file in the same change, otherwise
-milestone-4 and the benchmark suite each run twice per CI run.
+milestone-4, 5.x slice, check-timing, and benchmark steps (owner
+edit via the GitHub web UI, or a Workflows-scoped identity),
+delete the hook at the end of tests/test_ui_js.py and this file in
+the same change, otherwise every stage runs twice per CI run.
 
 Optional overrides, printed in the banner and reflected in the report
 itself, so they can never silently change what was measured:
@@ -69,9 +83,9 @@ itself, so they can never silently change what was measured:
   ONYX_WINDOWS_BENCH_ONLY=<name,name>      -> run_suite.py --only
 
 Run directly:  python3 tests/test_windows_benchmark.py
-  (gate unit tests, then the benchmark if the gate is open)
-Force a mini local run (milestone-4 tests run first, then the
-mini benchmark; the closing line does not claim Windows Server):
+  (gate/hook unit tests, then the stages if the gate is open)
+Force a mini local run (all stages; the closing line does not
+claim Windows Server):
   ONYX_WINDOWS_BENCH=1 ONYX_WINDOWS_BENCH_ONLY=compute \
       ONYX_WINDOWS_BENCH_RUNS=1 python3 tests/test_windows_benchmark.py
 """
@@ -79,18 +93,47 @@ import contextlib
 import io
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUN_SUITE = os.path.join(ROOT, "benchmarks", "run_suite.py")
 MILESTONE4 = os.path.join(ROOT, "tests", "test_milestone4.py")
+CHECK_TIMING = os.path.join(ROOT, "tools", "check_timing.py")
+
+# Fixed allowlist, in run order.  Only these basenames under
+# tests/ are ever executed by the slice stage; test_lsp.py is
+# optional (explicit skip when absent), the rest are required
+# (missing = failure, never a silent shrink of coverage).
+SLICE_TESTS = (
+    "test_diagnostics.py",
+    "test_ai_repair_corpus.py",
+    "test_check.py",
+    "test_fmt.py",
+    "test_claude_fixes.py",
+    "test_lsp.py",
+)
+OPTIONAL_SLICE_TESTS = frozenset({"test_lsp.py"})
+
+# Per-child timeouts (seconds).  Linux reference times for the
+# slices are tens of seconds each; 1200s leaves wide headroom
+# for a slower Windows runner while still bounding a hang.
+# Worst case total (1200 + 6*1200 + 900 + 3600) stays under the
+# default 6h GitHub job limit.
+MILESTONE4_TIMEOUT_S = 1200
+SLICE_TIMEOUT_S = 1200
+CHECK_TIMING_TIMEOUT_S = 900
+BENCHMARK_TIMEOUT_S = 3600
 
 BEGIN_MARKER = "===== ONYX WINDOWS BENCHMARK RAW RESULTS BEGIN ====="
 END_MARKER = "===== ONYX WINDOWS BENCHMARK RAW RESULTS END ====="
+TIMING_BEGIN_MARKER = "===== ONYX WINDOWS CHECK TIMING RAW BEGIN ====="
+TIMING_END_MARKER = "===== ONYX WINDOWS CHECK TIMING RAW END ====="
 
 _TRUE = ("1", "on", "yes", "true")
 _FALSE = ("0", "off", "no", "false")
@@ -167,9 +210,13 @@ def _table_cells(line):
 
 
 def annotation_lines(report):
-    """One ::notice line per workload, from the report's Summary
-    table (median ONYX / Rust / Python seconds and the ONYX/Rust
-    ratio, copied as printed -- never reformatted).
+    """One aggregated ::notice annotation for all workloads, from
+    the report's Summary table (median ONYX / Rust / Python
+    seconds and the ONYX/Rust ratio, copied as printed -- never
+    reformatted), one workload per message line.  Aggregated
+    into a single annotation because GitHub keeps at most 10
+    annotations per type per step and silently drops the rest;
+    the slice and timing stages already use their share.
 
     Strict on purpose: the exact Summary header run_suite.py
     renders (with or without the Python column), a separator row,
@@ -210,7 +257,7 @@ def annotation_lines(report):
             or not all(_SEPARATOR_RE.match(cell) for cell in separator)):
         raise ValueError(
             f"unexpected Summary separator row: {separator!r}")
-    notices = []
+    messages = []
     for line in lines[header_at + 2:]:
         if not line.startswith("|"):
             break
@@ -234,16 +281,50 @@ def annotation_lines(report):
         if python is not None:
             message += f"Python median {python}s, "
         message += f"ONYX/Rust {ratio}"
-        notices.append("::notice title=ONYX Windows benchmark::"
-                       + _annotation_escape(message))
-    if not notices:
+        messages.append(message)
+    if not messages:
         raise ValueError("Summary table has no workload rows")
-    return notices
+    return ["::notice title=ONYX Windows benchmark::"
+            + _annotation_escape("\n".join(messages))]
 
 
-def _run_child(cmd, label, out=None):
-    """Run a child, capture both streams, and replay them in
-    full to the CI log; return the exit code.
+def _child_env():
+    """Environment for hook children: inherited, with PYTHONUTF8
+    defaulted to 1 exactly as the workflow sets it, so a forced
+    local run matches CI and Arabic diagnostics cannot crash a
+    child on a cp1252 Windows console.  Nothing else is added;
+    the hook itself does no network access or downloads."""
+    env = dict(os.environ)
+    env.setdefault("PYTHONUTF8", "1")
+    return env
+
+
+def _replay_child(label, rc, stdout, stderr, out, timed_out=False):
+    if rc != 0:
+        reason = (f"timed out; killed, partial output follows"
+                  if timed_out else
+                  f"exited {rc}; full child output follows")
+        out.write(
+            f"[windows-benchmark] FAILED: {label} {reason}.\n"
+            f"===== {label} STDOUT BEGIN =====\n".encode())
+        out.write(stdout)
+        if stdout and not stdout.endswith(b"\n"):
+            out.write(b"\n")
+        out.write(f"===== {label} STDERR BEGIN =====\n".encode())
+        out.write(stderr)
+        if stderr and not stderr.endswith(b"\n"):
+            out.write(b"\n")
+        out.write(f"===== {label} OUTPUT END =====\n".encode())
+    else:
+        out.write(stdout)
+        out.write(stderr)
+    out.flush()
+
+
+def _run_child_captured(cmd, label, out=None, timeout=None):
+    """Run a child, capture both streams, replay them in full to
+    the CI log, and return (exit code, stdout bytes, stderr
+    bytes).
 
     Captured-and-replayed, not inherited: when Windows CI run
     52655087920 went red, the step log available afterwards
@@ -255,43 +336,273 @@ def _run_child(cmd, label, out=None):
     would have appeared.  Bytes are written through
     unchanged (Arabic diagnostics included), never decoded
     with a locale encoding.  The cost is live progress: a
-    child's output appears when it exits, not line by line."""
+    child's output appears when it exits, not line by line.
+
+    A timeout kills the child's whole process tree, replays its
+    partial output, and returns rc 124: a hang is a red step,
+    never a silent one, and a grandchild (rustc, node, a spawned
+    onx) holding the captured pipes cannot keep this step
+    blocked past the timeout after its parent is dead.  No
+    shell is involved; cmd is an argv list naming an in-tree
+    script run by sys.executable."""
     if out is None:
         out = sys.stdout.buffer
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True)
-    if proc.returncode != 0:
-        out.write(
-            f"[windows-benchmark] FAILED: {label} exited "
-            f"{proc.returncode}; full child output follows.\n"
-            f"===== {label} STDOUT BEGIN =====\n".encode())
-        out.write(proc.stdout)
-        if proc.stdout and not proc.stdout.endswith(b"\n"):
-            out.write(b"\n")
-        out.write(f"===== {label} STDERR BEGIN =====\n".encode())
-        out.write(proc.stderr)
-        if proc.stderr and not proc.stderr.endswith(b"\n"):
-            out.write(b"\n")
-        out.write(f"===== {label} OUTPUT END =====\n".encode())
-    else:
-        out.write(proc.stdout)
-        out.write(proc.stderr)
-    out.flush()
-    return proc.returncode
+    kwargs = {}
+    if os.name == "posix":
+        # Own session/process group, so the timeout kill below
+        # reaches grandchildren, not just the direct child.
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, cwd=ROOT,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            env=_child_env(), **kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        stdout, stderr = proc.communicate()
+        _replay_child(label, 124, stdout, stderr, out,
+                      timed_out=True)
+        return 124, stdout, stderr
+    _replay_child(label, proc.returncode, stdout, stderr, out)
+    return proc.returncode, stdout, stderr
+
+
+def _kill_tree(proc):
+    """Kill proc and its descendants.  POSIX: the process group
+    _run_child_captured started.  Windows: taskkill /T (argv
+    list, no shell); proc.kill() alone would orphan
+    grandchildren still holding the output pipes."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    elif os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True, timeout=30)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    proc.kill()
+
+
+def _run_child(cmd, label, out=None, timeout=None):
+    """_run_child_captured for callers that need only the code."""
+    rc, _stdout, _stderr = _run_child_captured(
+        cmd, label, out=out, timeout=timeout)
+    return rc
 
 
 def run_milestone4():
     """Run tests/test_milestone4.py exactly as its own CI step
     would; return its exit code.  Its full output reaches the
-    CI log either way (see _run_child)."""
+    CI log either way (see _run_child_captured)."""
     cmd = [sys.executable, MILESTONE4]
     print(f"[windows-benchmark] milestone-4 first: "
           f"{' '.join(cmd)}", flush=True)
-    rc = _run_child(cmd, "test_milestone4.py")
+    rc = _run_child(cmd, "test_milestone4.py",
+                    timeout=MILESTONE4_TIMEOUT_S)
     if rc != 0:
         print(f"[windows-benchmark] FAILED: test_milestone4.py "
-              f"exited {rc}; failing this step and "
-              "not running the benchmark.", flush=True)
+              f"exited {rc}; this step will fail, and the "
+              "remaining stages still run so one CI run reports "
+              "every stage.", flush=True)
     return rc
+
+
+def _slice_path(name):
+    """Absolute path for an allowlisted slice, or None if the
+    name is not on the allowlist or would escape tests/.  The
+    allowlist is fixed in this file; this is defence in depth
+    so no future edit can turn the hook into an arbitrary-code
+    runner."""
+    if name not in SLICE_TESTS:
+        return None
+    tests_dir = os.path.join(ROOT, "tests")
+    path = os.path.abspath(os.path.join(tests_dir, name))
+    if os.path.dirname(path) != tests_dir:
+        return None
+    return path
+
+
+def run_slice_tests():
+    """Run every milestone 5.x slice test in allowlist order;
+    return 0 only if all present required slices passed.
+
+    All slices run even when one fails, so a single Windows CI
+    run shows every slice result.  The results are also one
+    aggregated ::notice/::error annotation (PASS/FAIL + seconds
+    per slice, readable without admin access to the step log;
+    aggregated because GitHub keeps at most 10 annotations per
+    type per step).  A missing required slice is a failure; a
+    missing optional slice (test_lsp.py) is an explicit printed
+    + annotated skip."""
+    failures = []
+    results = []
+    for name in SLICE_TESTS:
+        path = _slice_path(name)
+        if path is None:
+            print(f"[windows-benchmark] ERROR: {name} is not an "
+                  "allowlisted in-tree slice test; refusing to "
+                  "run it.", flush=True)
+            failures.append(name)
+            results.append(f"{name}: REFUSED (not allowlisted)")
+            continue
+        if not os.path.isfile(path):
+            if name in OPTIONAL_SLICE_TESTS:
+                print(f"[windows-benchmark] slice {name}: not "
+                      "present, skipped explicitly.", flush=True)
+                results.append(f"{name}: SKIPPED (not present)")
+            else:
+                print(f"[windows-benchmark] ERROR: required "
+                      f"slice tests/{name} is missing; failing "
+                      "rather than silently shrinking coverage.",
+                      flush=True)
+                results.append(f"{name}: MISSING (required)")
+                failures.append(name)
+            continue
+        cmd = [sys.executable, path]
+        print(f"[windows-benchmark] slice: {' '.join(cmd)}",
+              flush=True)
+        start = time.monotonic()
+        rc = _run_child(cmd, name, timeout=SLICE_TIMEOUT_S)
+        elapsed = time.monotonic() - start
+        if rc == 0:
+            results.append(f"{name}: PASS in {elapsed:.0f}s")
+        else:
+            print(f"[windows-benchmark] FAILED: {name} exited "
+                  f"{rc} after {elapsed:.0f}s.", flush=True)
+            results.append(
+                f"{name}: FAIL rc={rc} in {elapsed:.0f}s")
+            failures.append(name)
+    kind = "::error" if failures else "::notice"
+    print(f"{kind} title=ONYX Windows 5.x tests::"
+          + _annotation_escape("\n".join(results)), flush=True)
+    if failures:
+        print(f"[windows-benchmark] slice stage FAILED: "
+              f"{', '.join(failures)}.", flush=True)
+        return 1
+    print("[windows-benchmark] slice stage: all 5.x slice "
+          "tests passed.", flush=True)
+    return 0
+
+
+_TIMING_LINE_RE = re.compile(
+    r"^(?P<label>.+): p50=(?P<p50>\d+)ms p95=(?P<p95>\d+)ms "
+    r"max=(?P<max>\d+)ms target<=(?P<target>\d+)ms "
+    r"(?P<verdict>OK|OVER TARGET) raw=\[(?P<raw>[\d, ]+)\]$")
+_COLD_LINE_RE = re.compile(
+    r"^cold-cache single run \(hello\.onx, no bytecode "
+    r"cache\): (?P<ms>\d+)ms rc=(?P<rc>-?\d+) \(.*\)$")
+_TIMING_FAILURE_MARKERS = ("CHECK FAILED", "CHECK TIMED OUT",
+                           "FAILED rc=", "TIMED OUT after")
+
+
+def timing_annotation_lines(output):
+    """One aggregated annotation carrying every check-timing
+    result line copied exactly from tools/check_timing.py
+    output: ::notice when every target was met, ::error for
+    any OVER TARGET / failed check / missed verdict, so raw
+    p50/p95/max are readable without admin and an over-target
+    failure is visible, never hidden.  Aggregated because
+    GitHub keeps at most 10 annotations per type per step and
+    this stage alone has more result lines than that.
+
+    Strict on purpose, like annotation_lines() for the
+    benchmark: a line carrying p50= that does not match the
+    exact format, a missing verdict line, an ALL TARGETS OK
+    verdict next to an OVER TARGET or failed line, or output
+    with no target/failure lines at all raises ValueError, so
+    a format change fails loudly instead of publishing
+    nothing."""
+    messages = []
+    verdict = None
+    saw_result = False
+    saw_failure = False
+    for line in output.splitlines():
+        line = line.strip()
+        if line in ("ALL TARGETS OK", "SOME TARGETS MISSED"):
+            verdict = line
+            continue
+        match = _TIMING_LINE_RE.match(line)
+        if match:
+            saw_result = True
+            over = match.group("verdict") == "OVER TARGET"
+            saw_failure = saw_failure or over
+            messages.append(line)
+            continue
+        if "p50=" in line:
+            raise ValueError(
+                f"unparseable check-timing line: {line!r}")
+        cold = _COLD_LINE_RE.match(line)
+        if cold:
+            failed = cold.group("rc") != "0"
+            saw_failure = saw_failure or failed
+            messages.append(line)
+            continue
+        if any(marker in line
+               for marker in _TIMING_FAILURE_MARKERS):
+            saw_result = True
+            saw_failure = True
+            messages.append(line)
+    if verdict is None:
+        raise ValueError(
+            "check-timing output has no ALL TARGETS OK / "
+            "SOME TARGETS MISSED verdict line")
+    if not saw_result:
+        raise ValueError(
+            "check-timing output has no target or failure lines")
+    if verdict == "ALL TARGETS OK" and saw_failure:
+        raise ValueError(
+            "check-timing verdict says ALL TARGETS OK but a "
+            "target was OVER TARGET or a check failed")
+    messages.append(verdict)
+    kind = ("::notice" if verdict == "ALL TARGETS OK"
+            and not saw_failure else "::error")
+    return [f"{kind} title=ONYX Windows check timing::"
+            + _annotation_escape("\n".join(messages))]
+
+
+def run_check_timing():
+    """Run tools/check_timing.py, print its raw output between
+    markers, republish p50/p95/max as annotations, and return
+    its exit code (non-zero on over-target or failed check).
+    Unparseable output fails the step even on rc 0, rather
+    than going green with numbers nobody can read."""
+    cmd = [sys.executable, CHECK_TIMING]
+    print(f"[windows-benchmark] check timing: {' '.join(cmd)}",
+          flush=True)
+    print(TIMING_BEGIN_MARKER, flush=True)
+    rc, stdout, _stderr = _run_child_captured(
+        cmd, "check_timing.py", timeout=CHECK_TIMING_TIMEOUT_S)
+    print(TIMING_END_MARKER, flush=True)
+    try:
+        annotations = timing_annotation_lines(
+            stdout.decode("utf-8", errors="replace"))
+    except ValueError as exc:
+        print(f"[windows-benchmark] ERROR: raw check-timing "
+              f"output printed above, but it could not be "
+              f"extracted into annotations ({exc}); failing "
+              "this step rather than going green with numbers "
+              "nobody can read without admin.", flush=True)
+        return 1
+    for annotation in annotations:
+        print(annotation, flush=True)
+    if rc != 0:
+        print(f"[windows-benchmark] FAILED: check_timing.py "
+              f"exited {rc} (over-target p95 or failed check); "
+              "raw numbers and ::error annotations above, "
+              "failing this step so the miss is not hidden.",
+              flush=True)
+        return rc
+    print("[windows-benchmark] check timing: all targets met, "
+          f"{len(annotations)} annotation line(s) above.",
+          flush=True)
+    return 0
 
 
 def run_benchmark(env, forced=False):
@@ -316,7 +627,8 @@ def run_benchmark(env, forced=False):
         # failure the suite's complete stdout/stderr -- the
         # OUTPUT MISMATCH detail, the rustc diagnostics --
         # is printed between markers in this log.
-        rc = _run_child(cmd, "run_suite.py")
+        rc = _run_child(cmd, "run_suite.py",
+                        timeout=BENCHMARK_TIMEOUT_S)
         if rc != 0:
             print(f"[windows-benchmark] FAILED: run_suite.py exited "
                   f"{rc}; failing this step so the "
@@ -361,28 +673,64 @@ def run_benchmark(env, forced=False):
 
 
 def maybe_run(env=None, platform=None):
-    """Entry point for the test_ui_js.py hook.  Always prints one line
-    stating whether the milestone-4 tests and benchmark ran and
-    why, so its state is never a silent difference between runs.
-    On Windows CI (or when forced) milestone-4 runs first and its
-    failure fails the step before any measuring happens."""
+    """Entry point for the test_ui_js.py hook.  Always prints one
+    line stating whether the stages ran and why, so its state is
+    never a silent difference between runs.  On Windows CI (or
+    when forced) every stage runs in order -- milestone-4, the
+    5.x slice tests, check timing, then the benchmark -- even
+    when an earlier stage failed, and the return code is
+    non-zero if any stage failed."""
     env = os.environ if env is None else env
     platform = sys.platform if platform is None else platform
+    # The benchmark report and annotations carry non-ASCII
+    # (em dashes, Arabic paths); never let a cp1252 console
+    # crash the step while printing numbers.  CI already sets
+    # PYTHONUTF8=1; this covers a forced local Windows run.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
     enabled, reason = benchmark_gate(env, platform)
     if not enabled:
         print(f"[windows-benchmark] skipped: {reason}.", flush=True)
         return 0
     forced = env.get("ONYX_WINDOWS_BENCH", "").strip().lower() \
         in _TRUE
-    print(f"[windows-benchmark] running tests/test_milestone4.py, "
-          f"then the benchmark suite ({reason}); full raw report "
-          "will be printed to this log. See "
+    print(f"[windows-benchmark] running milestone-4, the 5.x "
+          f"slice tests, check timing, then the benchmark suite "
+          f"({reason}); full raw output and annotations will be "
+          "printed to this log. See "
           "tests/test_windows_benchmark.py for why this rides on a "
           "test step and when to remove it.", flush=True)
-    rc = run_milestone4()
-    if rc != 0:
-        return rc
-    return run_benchmark(env, forced=forced)
+    stages = (
+        ("test_milestone4.py", run_milestone4),
+        ("5.x slice tests", run_slice_tests),
+        ("check_timing.py", run_check_timing),
+        ("benchmark suite",
+         lambda: run_benchmark(env, forced=forced)),
+    )
+    failures = []
+    for label, stage in stages:
+        rc = stage()
+        if rc != 0:
+            failures.append(f"{label} (rc={rc})")
+    if failures:
+        print("[windows-benchmark] FAILED stages: "
+              + ", ".join(failures)
+              + "; failing this step. Every stage ran, so the "
+              "annotations above carry each stage's result.",
+              flush=True)
+        print("::error title=ONYX Windows CI bridge::"
+              + _annotation_escape(
+                  "failed stages: " + ", ".join(failures)),
+              flush=True)
+        return 1
+    print("[windows-benchmark] all stages passed: milestone-4, "
+          "5.x slice tests, check timing, benchmark.",
+          flush=True)
+    return 0
 
 
 class BenchmarkGateTest(unittest.TestCase):
@@ -445,44 +793,58 @@ class BenchmarkGateTest(unittest.TestCase):
 
 class Milestone4HookTest(unittest.TestCase):
     """The hook is the actual Windows CI path (the remote workflow
-    has no milestone-4 or benchmark step, 403): milestone-4 runs
-    first, its failure fails the step before measuring, and the
-    closing line never claims Windows Server for a forced run."""
+    has no 5.x slice or check-timing step, 403): every stage
+    runs in order even when an earlier stage failed, any failure
+    fails the step, and the closing line never claims Windows
+    Server for a forced run."""
 
-    def test_milestone4_runs_before_benchmark(self):
+    def _run_with_stages(self, codes):
         order = []
-        with mock.patch.object(
-                sys.modules[__name__], "run_milestone4",
-                lambda: order.append("m4") or 0), \
-                mock.patch.object(
-                    sys.modules[__name__], "run_benchmark",
-                    lambda env, forced=False:
-                        order.append("bench") or 0):
+
+        def stage(name):
+            def run(*args, **kwargs):
+                order.append(name)
+                return codes.get(name, 0)
+            return run
+
+        module = sys.modules[__name__]
+        with mock.patch.object(module, "run_milestone4",
+                               stage("m4")), \
+                mock.patch.object(module, "run_slice_tests",
+                                  stage("slices")), \
+                mock.patch.object(module, "run_check_timing",
+                                  stage("timing")), \
+                mock.patch.object(module, "run_benchmark",
+                                  stage("bench")), \
+                contextlib.redirect_stdout(io.StringIO()):
             rc = maybe_run({"GITHUB_ACTIONS": "true"}, "win32")
+        return rc, order
+
+    def test_all_stages_run_in_order(self):
+        rc, order = self._run_with_stages({})
         self.assertEqual(rc, 0)
-        self.assertEqual(order, ["m4", "bench"])
+        self.assertEqual(order, ["m4", "slices", "timing", "bench"])
 
-    def test_milestone4_failure_fails_step_without_benchmark(self):
-        order = []
-        with mock.patch.object(
-                sys.modules[__name__], "run_milestone4",
-                lambda: order.append("m4") or 3), \
-                mock.patch.object(
-                    sys.modules[__name__], "run_benchmark",
-                    lambda env, forced=False:
-                        order.append("bench") or 0):
-            rc = maybe_run({"GITHUB_ACTIONS": "true"}, "win32")
-        self.assertEqual(rc, 3)
-        self.assertEqual(order, ["m4"])
+    def test_early_failure_still_runs_every_stage_and_fails(self):
+        rc, order = self._run_with_stages({"m4": 3, "timing": 1})
+        self.assertEqual(rc, 1)
+        self.assertEqual(order, ["m4", "slices", "timing", "bench"])
 
-    def test_gate_closed_runs_neither(self):
-        with mock.patch.object(
-                sys.modules[__name__], "run_milestone4",
-                side_effect=AssertionError("must not run")), \
-                mock.patch.object(
-                    sys.modules[__name__], "run_benchmark",
-                    side_effect=AssertionError("must not run")):
+    def test_gate_closed_runs_no_stage(self):
+        module = sys.modules[__name__]
+        boom = AssertionError("must not run")
+        with mock.patch.object(module, "run_milestone4",
+                               side_effect=boom), \
+                mock.patch.object(module, "run_slice_tests",
+                                  side_effect=boom), \
+                mock.patch.object(module, "run_check_timing",
+                                  side_effect=boom), \
+                mock.patch.object(module, "run_benchmark",
+                                  side_effect=boom), \
+                contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(maybe_run({}, "linux"), 0)
+            self.assertEqual(
+                maybe_run({"GITHUB_ACTIONS": "true"}, "linux"), 0)
 
     def test_closing_note_forced_never_claims_windows_server(self):
         note = _closing_note(forced=True)
@@ -492,6 +854,139 @@ class Milestone4HookTest(unittest.TestCase):
         note = _closing_note(forced=False)
         self.assertIn("self-hosted Windows runner", note)
         self.assertIn("windows-latest is Windows Server", note)
+
+
+class SliceTestsStageTest(unittest.TestCase):
+    """The 5.x slice stage: fixed allowlist, every slice runs,
+    one aggregated annotation, missing required = failure,
+    missing test_lsp.py = explicit skip."""
+
+    def _run(self, codes=None, missing=()):
+        codes = codes or {}
+        ran = []
+
+        def fake_child(cmd, label, out=None, timeout=None):
+            ran.append(label)
+            self.assertEqual(timeout, SLICE_TIMEOUT_S)
+            return codes.get(label, 0)
+
+        real_isfile = os.path.isfile
+
+        def fake_isfile(path):
+            if os.path.basename(path) in missing:
+                return False
+            return real_isfile(path)
+
+        stdout = io.StringIO()
+        with mock.patch.object(sys.modules[__name__], "_run_child",
+                               fake_child), \
+                mock.patch("os.path.isfile", fake_isfile), \
+                contextlib.redirect_stdout(stdout):
+            rc = run_slice_tests()
+        return rc, ran, stdout.getvalue()
+
+    def test_all_pass_one_notice_annotation(self):
+        rc, ran, text = self._run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(ran, list(SLICE_TESTS))
+        self.assertEqual(text.count("::notice"), 1)
+        self.assertNotIn("::error", text)
+        for name in SLICE_TESTS:
+            self.assertIn(f"{name}: PASS", text)
+
+    def test_one_failure_runs_all_and_fails_with_one_error(self):
+        rc, ran, text = self._run({"test_check.py": 2})
+        self.assertEqual(rc, 1)
+        self.assertEqual(ran, list(SLICE_TESTS))
+        self.assertEqual(text.count("::error"), 1)
+        self.assertIn("test_check.py: FAIL rc=2", text)
+        self.assertIn("test_lsp.py: PASS", text)
+
+    def test_missing_required_slice_fails(self):
+        rc, ran, text = self._run(missing={"test_fmt.py"})
+        self.assertEqual(rc, 1)
+        self.assertNotIn("test_fmt.py", ran)
+        self.assertIn("test_fmt.py: MISSING (required)", text)
+
+    def test_missing_optional_lsp_is_explicit_skip(self):
+        rc, ran, text = self._run(missing={"test_lsp.py"})
+        self.assertEqual(rc, 0)
+        self.assertNotIn("test_lsp.py", ran)
+        self.assertIn("test_lsp.py: SKIPPED (not present)", text)
+
+
+_SAMPLE_TIMING_OK = """\
+examples/hello.onx: p50=120ms p95=180ms max=210ms target<=300ms OK raw=[110, 120, 180]
+generated 10001-line file: p50=900ms p95=1200ms max=1300ms target<=5000ms OK raw=[900, 1200]
+cold-cache single run (hello.onx, no bytecode cache): 450ms rc=0 (check writes no cache)
+ALL TARGETS OK
+"""
+
+
+class TimingAnnotationTest(unittest.TestCase):
+    """Check-timing annotations: raw p50/p95/max copied exactly
+    into one aggregated annotation; OVER TARGET is ::error;
+    format drift raises instead of publishing nothing."""
+
+    def test_ok_is_one_notice_with_raw_lines(self):
+        lines = timing_annotation_lines(_SAMPLE_TIMING_OK)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith(
+            "::notice title=ONYX Windows check timing::"))
+        self.assertIn("p50=120ms p95=180ms max=210ms", lines[0])
+        self.assertIn("p50=900ms p95=1200ms max=1300ms", lines[0])
+        self.assertIn("ALL TARGETS OK", lines[0])
+
+    def test_over_target_is_one_error(self):
+        output = _SAMPLE_TIMING_OK.replace(
+            "p95=180ms max=210ms target<=300ms OK",
+            "p95=420ms max=500ms target<=300ms OVER TARGET",
+        ).replace("ALL TARGETS OK", "SOME TARGETS MISSED")
+        lines = timing_annotation_lines(output)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("::error"))
+        self.assertIn("OVER TARGET", lines[0])
+
+    def test_failed_check_line_is_error(self):
+        output = ("examples/hello.onx: CHECK FAILED rc=1\n"
+                  "SOME TARGETS MISSED\n")
+        lines = timing_annotation_lines(output)
+        self.assertTrue(lines[0].startswith("::error"))
+        self.assertIn("CHECK FAILED rc=1", lines[0])
+
+    def test_unparseable_or_inconsistent_output_raises(self):
+        for bad in (
+                "x: p50=fast p95=1ms\nALL TARGETS OK\n",
+                "examples/hello.onx: p50=1ms p95=2ms max=3ms "
+                "target<=300ms OK raw=[1]\n",  # no verdict
+                _SAMPLE_TIMING_OK.replace(
+                    "target<=300ms OK", "target<=300ms OVER TARGET"),
+                "ALL TARGETS OK\n"):  # verdict but no results
+            with self.subTest(bad=bad), \
+                    self.assertRaises(ValueError):
+                timing_annotation_lines(bad)
+
+    def _run_check_timing(self, rc, output):
+        stdout = io.StringIO()
+        with mock.patch.object(
+                sys.modules[__name__], "_run_child_captured",
+                lambda cmd, label, out=None, timeout=None:
+                    (rc, output.encode(), b"")), \
+                contextlib.redirect_stdout(stdout):
+            result = run_check_timing()
+        return result, stdout.getvalue()
+
+    def test_run_check_timing_propagates_over_target_failure(self):
+        output = _SAMPLE_TIMING_OK.replace(
+            "ALL TARGETS OK", "SOME TARGETS MISSED")
+        rc, text = self._run_check_timing(1, output)
+        self.assertEqual(rc, 1)
+        self.assertIn(TIMING_BEGIN_MARKER, text)
+        self.assertIn("::error", text)
+
+    def test_run_check_timing_unparseable_output_fails(self):
+        rc, _text = self._run_check_timing(0, "no numbers here\n")
+        self.assertEqual(rc, 1)
 
 
 _SAMPLE_REPORT = """\
@@ -517,23 +1012,27 @@ _SAMPLE_REPORT = """\
 class AnnotationLinesTest(unittest.TestCase):
     """Annotations are the numbers channel readable without
     admin (run 52656645873: green, numbers locked in the step
-    log): one ::notice per workload from the Summary table,
-    values copied as printed, extraction strict so a format
-    change fails loudly instead of dropping a workload."""
+    log): one aggregated ::notice for all workloads from the
+    Summary table (GitHub drops annotations past 10 per type
+    per step), values copied as printed, extraction strict so
+    a format change fails loudly instead of dropping a
+    workload."""
 
-    def test_one_notice_per_workload_exact_format(self):
+    def test_one_aggregated_notice_exact_format(self):
         self.assertEqual(annotation_lines(_SAMPLE_REPORT), [
             "::notice title=ONYX Windows benchmark::compute: "
             "ONYX median 0.330s, Rust median 0.325s, "
-            "Python median 5.239s, ONYX/Rust 1.02x",
-            "::notice title=ONYX Windows benchmark::allocation: "
-            "ONYX median 0.062s, Rust median 0.118s, "
-            "Python median 0.974s, ONYX/Rust 0.53x",
+            "Python median 5.239s, ONYX/Rust 1.02x%0A"
+            "allocation: ONYX median 0.062s, "
+            "Rust median 0.118s, Python median 0.974s, "
+            "ONYX/Rust 0.53x",
         ])
 
     def test_variant_tables_after_summary_are_not_read(self):
-        # The per-workload variant table must not add lines.
-        self.assertEqual(len(annotation_lines(_SAMPLE_REPORT)), 2)
+        # The per-workload variant table must not add workloads.
+        lines = annotation_lines(_SAMPLE_REPORT)
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("Variant", lines[0])
 
     def test_without_python_column_omits_python(self):
         report = _SAMPLE_REPORT.replace(
@@ -549,9 +1048,9 @@ class AnnotationLinesTest(unittest.TestCase):
             "| allocation | 0.062 | 0.118 | 0.53x |")
         self.assertEqual(annotation_lines(report), [
             "::notice title=ONYX Windows benchmark::compute: "
-            "ONYX median 0.330s, Rust median 0.325s, ONYX/Rust 1.02x",
-            "::notice title=ONYX Windows benchmark::allocation: "
-            "ONYX median 0.062s, Rust median 0.118s, ONYX/Rust 0.53x",
+            "ONYX median 0.330s, Rust median 0.325s, "
+            "ONYX/Rust 1.02x%0Aallocation: ONYX median 0.062s, "
+            "Rust median 0.118s, ONYX/Rust 0.53x",
         ])
 
     def test_missing_summary_is_an_error(self):
@@ -585,7 +1084,7 @@ class AnnotationLinesTest(unittest.TestCase):
                          "100%25%0D%0Anext")
 
     def _run_benchmark_with_report(self, report):
-        def fake_child(cmd, label, out=None):
+        def fake_child(cmd, label, out=None, timeout=None):
             with open(cmd[cmd.index("--out") + 1], "w",
                       encoding="utf-8") as f:
                 f.write(report)
@@ -647,6 +1146,26 @@ class ChildOutputTest(unittest.TestCase):
                         text.index("err-سبب"))
         self.assertLess(text.index("err-سبب"),
                         text.index("OUTPUT END"))
+
+    def test_timeout_kills_tree_and_returns_124(self):
+        # The child spawns a grandchild holding the pipes and
+        # both sleep: the timeout must bound the whole tree,
+        # not just kill the parent and block on pipe EOF.
+        out = io.BytesIO()
+        cmd = [sys.executable, "-c",
+               "import subprocess, sys, time;"
+               " print('before-hang', flush=True);"
+               " subprocess.Popen([sys.executable, '-c',"
+               " 'import time; time.sleep(30)']);"
+               " time.sleep(30)"]
+        start = time.monotonic()
+        rc = _run_child(cmd, "child.py", out=out, timeout=1)
+        elapsed = time.monotonic() - start
+        self.assertEqual(rc, 124)
+        self.assertLess(elapsed, 10)
+        text = out.getvalue().decode("utf-8")
+        self.assertIn("timed out", text)
+        self.assertIn("before-hang", text)
 
     def test_success_echoes_output_without_failure_markers(self):
         out = io.BytesIO()

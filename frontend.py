@@ -137,6 +137,9 @@ Constant = _node("Constant", ["value"])
 Attribute = _node("Attribute", ["value", "attr", "ctx"])
 Subscript = _node("Subscript", ["value", "slice", "ctx"])
 Starred = _node("Starred", ["value", "ctx"])
+# ONYX error propagation: expr? unwraps ok(v) to v and returns
+# err(e) from the current function (decision 5; see SPEC.md).
+Propagate = _node("Propagate", ["value"])
 Name = _node("Name", ["id", "ctx"])
 List = _node("List", ["elts", "ctx"])
 Tuple = _node("Tuple", ["elts", "ctx"])
@@ -249,6 +252,8 @@ def unparse(node):
         return 'f"' + "".join(parts) + '"'
     if isinstance(node, Starred):
         return "*" + unparse(node.value)
+    if isinstance(node, Propagate):
+        return f"({unparse(node.value)})?"
     if isinstance(node, Slice):
         lo = unparse(node.lower) if node.lower else ""
         hi = unparse(node.upper) if node.upper else ""
@@ -270,7 +275,7 @@ _OPERATORS = [
     "**=", "//=", "<<=", ">>=", "...", "->", ":=", "==", "!=", "<=", ">=",
     "+=", "-=", "*=", "/=", "%=", "@=", "&=", "|=", "^=", "**", "//",
     "<<", ">>", "+", "-", "*", "/", "%", "@", "&", "|", "^", "~", "<",
-    ">", "=", "(", ")", "[", "]", "{", "}", ",", ":", ";", ".",
+    ">", "=", "(", ")", "[", "]", "{", "}", ",", ":", ";", ".", "?",
 ]
 _STRING_PREFIXES = {"", "f", "r", "b", "u", "fr", "rf", "br", "rb"}
 
@@ -2016,6 +2021,13 @@ class Parser:
             self.expect_op("]")
             return self._node(List, tok, elts=elts, ctx=Store())
         expr = self._parse_postfix(self._parse_atom())
+        if isinstance(expr, Propagate):
+            self.error("cannot assign to expr? (error propagation "
+                       "is a value, not a target)", tok,
+                       "assign to a plain variable, field or index; "
+                       "use expr? on the right-hand side",
+                       "اسند لمتغير أو حقل أو فهرس بسيط؛ "
+                       "واستعمل expr? في الطرف اليمين")
         return expr
 
     def _parse_value_list(self, allow_tuple=False):
@@ -2215,6 +2227,14 @@ class Parser:
                 node = self._parse_call(node, tok)
             elif self.at_op("["):
                 node = self._parse_subscript(node, tok)
+            elif self.at_op("?"):
+                # Error propagation binds as tightly as a call or
+                # index: a + f()? is a + (f()?), and d[k]? / r?
+                # propagate the result those produce.  Whether the
+                # current function may propagate is a type-checker
+                # question (its return type must be a result).
+                self.advance()
+                node = self._node(Propagate, tok, value=node)
             else:
                 return node
 

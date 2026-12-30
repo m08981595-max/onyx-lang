@@ -163,6 +163,7 @@ import diagnostics
 import formatter
 import frontend as ir
 import verifier
+import functools
 import hashlib
 import json
 import os
@@ -182,32 +183,59 @@ BUILTINS = {"print", "len", "abs", "min", "max", "int", "float", "str",
             "ok", "err", "input", "args", "read_file", "write_file",
             "append_file", "file_exists", "parse_int", "parse_float",
             "exit",
+            # Checked arithmetic (Claude fix 5): overflow/div-zero
+            # as a handled result value, never a wrap.
+            "checked_add", "checked_sub", "checked_mul",
+            "checked_div",
             # Contract-only result predicates (requires/ensures):
             # is_ok(r) / is_err(r) / ok_or(r, fallback).  Outside a
             # contract they are rejected -- match the result instead.
             "is_ok", "is_err", "ok_or"}
 RESERVED_NAMES = BUILTINS | {"result", "requires", "ensures", "test",
     # Rust keywords / generated-code names: rejected explicitly instead of
-    # letting rustc reject generated code.
+    # letting rustc reject generated code.  Only names reserved for a
+    # reason that applies to ordinary (Rust) code live here.
     "match", "case", "type", "ref", "move", "box", "loop", "fn", "let", "mut",
     "crate", "where", "impl", "trait", "struct", "enum", "const", "static",
     "dyn", "pub", "self", "super", "macro", "override", "priv", "typeof",
     "unsized", "virtual", "async", "await", "abstract", "become", "do",
     "final", "gen", "try", "unsafe", "use", "mod", "in", "for", "while",
     "if", "else", "return", "break", "continue", "as", "extern", "true",
-    "false", "render", "new", "delete", "function", "var", "class",
-    "extends", "instanceof", "void", "yield", "this", "default", "switch",
-    "case", "throw", "catch", "finally", "debugger", "export", "import",
-    "_", "Self", "state", "console", "document", "window", "globalThis",
+    "false", "class", "yield", "catch", "finally", "import",
+    "_", "Self",
+    "Some", "Ok", "Err", "None", "Option", "Result", "Vec", "String_"}
+# JavaScript-only reserved names (Claude fix 1, PLAN.md): JS keywords,
+# strict-mode/future words, built-in globals the generated script uses,
+# the script's own top-level bindings (state/render), and the browser
+# window accessors that are LegacyUnforgeable or would silently read /
+# assign the wrong thing as a generated global (top/location/parent/
+# history/length/...).  These are reserved in UI context only -- a
+# state/action name, a ui-reachable function or its parameters, and
+# locals in ui actions/functions.  Ordinary code compiles to Rust,
+# where every one of these is a plain identifier, so `def top(...)`
+# and `location = 1` are accepted there.
+JS_RESERVED_NAMES = {
+    "render", "new", "delete", "function", "var",
+    "extends", "instanceof", "void", "this", "default", "switch",
+    "throw", "debugger", "export",
+    "state", "console", "document", "window", "globalThis",
     "eval", "arguments", "implements", "interface", "package", "private",
     "protected", "public", "__proto__", "constructor", "prototype",
     "Math", "String", "Number", "BigInt", "Error", "Object", "parseInt",
     "parseFloat", "NaN", "Infinity", "undefined", "Array", "Boolean",
     "Symbol", "Promise", "JSON", "Reflect", "Proxy", "alert",
-    "Some", "Ok", "Err", "None", "Option", "Result", "Vec", "String_",
-    "location", "top", "self", "parent", "frames", "opener", "closed",
+    "location", "top", "parent", "frames", "opener", "closed",
     "history", "navigator", "screen", "innerWidth", "innerHeight",
     "length"}
+# Extra window properties that only break as a generated *global
+# function* declaration (assigning window.name/status coerces to a
+# string, the bars are LegacyUnforgeable, ...).  As a state property
+# (state.name) or a ui local they are harmless and stay allowed,
+# exactly as before this split.
+JS_GLOBAL_FUNCTION_NAMES = {
+    "name", "status", "customElements", "locationbar", "menubar",
+    "personalbar", "scrollbars", "statusbar", "toolbar",
+    "frameElement"}
 
 
 def _is_reserved(name):
@@ -217,6 +245,18 @@ def _is_reserved(name):
     return (name in RESERVED_NAMES or norm in RESERVED_NAMES
             or low.startswith("_onyx")
             or low.startswith("__onyx") or low.startswith("__action"))
+
+
+def _is_reserved_ui(name):
+    """Reserved in UI context: everything _is_reserved covers, plus
+    the JavaScript-only names above (NFKC-normalized, like the
+    ordinary check, so a fullwidth ｔｏｐ cannot slip into the
+    generated script as top)."""
+    import unicodedata
+    if _is_reserved(name):
+        return True
+    norm = unicodedata.normalize("NFKC", name)
+    return name in JS_RESERVED_NAMES or norm in JS_RESERVED_NAMES
 RUST_TYPES = {
     "int": "i64", "float": "f64", "bool": "bool", "str": "String",
     "str_ref": "&str", "list_int": "Vec<i64>", "list_float": "Vec<f64>",
@@ -629,6 +669,7 @@ def _write_restored_bytes(path, data):
         os.close(fd)
 
 
+@functools.lru_cache(maxsize=512)
 def _fix_family_text(message):
     """Message text for fix-family matching, user names removed.
 
@@ -797,7 +838,7 @@ def _fix_family_text(message):
     return text.lower()
 
 
-def _family_has(text, needle):
+def _family_has(text, needle, boundary=None):
     """Whole-phrase family match: ``match`` must not match the
     ``match`` inside ``mismatch``, nor ``import`` the head of a
     longer word; the needle's own punctuation still counts.
@@ -805,20 +846,35 @@ def _family_has(text, needle):
     included), so the ``dict`` in ``q<mark>dict`` /
     ``x<connector>dict`` -- or a name
     starting ``dict<mark>`` -- is inside a name, not a word."""
-    boundary = diagnostics._ident_class(text)
+    if boundary is None:
+        boundary = diagnostics._ident_class(text)
     return re.search(rf"(?<!{boundary})" + re.escape(needle) +
                      rf"(?!{boundary})", text) is not None
 
 
 def _fix_for_ui_message(message):
-    """A concrete suggested fix for a ui error, by message family."""
+    """A concrete suggested fix for a ui error, by message family.
+
+    Cached by template (quoted names emptied, see
+    diagnostics._quoted_emptied): thousands of same-template
+    errors select their fix once, not once per error.
+    """
+    return _fix_for_ui_template(diagnostics._quoted_emptied(message))
+
+
+@functools.lru_cache(maxsize=512)
+def _fix_for_ui_template(template):
     # User names must not select the fix family.
-    m = _fix_family_text(message)
-    if _family_has(m, "duplicate"):
+    m = _fix_family_text(template)
+    boundary = diagnostics._ident_class(m)
+
+    def has(needle):
+        return _family_has(m, needle, boundary)
+    if has("duplicate"):
         return ("remove one of them or rename it",
                 "شيل واحد منهم أو غيّر اسمه")
-    if _family_has(m, "reserved") or _family_has(m, "shadows") \
-            or _family_has(m, "same name"):
+    if has("reserved") or has("shadows") \
+            or has("same name"):
         return ("rename it to a name that is not reserved",
                 "غيّر الاسم لاسم مش محجوز")
     if "nested too deeply" in m:
@@ -827,30 +883,30 @@ def _fix_for_ui_message(message):
     if "surrogate" in m:
         return ("remove the surrogate escape (\\ud800-\\udfff)",
                 "شيل هروب الـsurrogate")
-    if _family_has(m, "undefined") or _family_has(m, "unknown action"):
+    if has("undefined") or has("unknown action"):
         return ("declare it with state first, or fix the name",
                 "عرّفه بـstate الأول أو صلّح الاسم")
-    if _family_has(m, "no silent int-to-float"):
+    if has("no silent int-to-float"):
         return ("write a float literal like 2.0 or convert with float(...)",
                 "اكتب رقم عشري زي 2.0 أو حوّل بـfloat(...)")
-    if _family_has(m, "indentation") or _family_has(m, "tabs"):
+    if has("indentation") or has("tabs"):
         return ("align it with spaces under the block it belongs to",
                 "ظبط محاذاته بمسافات تحت البلوك اللي هو فيه")
-    if _family_has(m, "empty") or _family_has(m, "no elements") \
-            or _family_has(m, "no children") or _family_has(m, "no body"):
+    if has("empty") or has("no elements") \
+            or has("no children") or has("no body"):
         return ("add the missing element or statement",
                 "ضيف العنصر أو الجملة الناقصة")
-    if _family_has(m, "only one"):
+    if has("only one"):
         return ("keep one and remove or restyle the other",
                 "سيب واحد وشيل التاني أو غيّر شكله")
-    if _family_has(m, "on_click") or _family_has(m, "dead button"):
+    if has("on_click") or has("dead button"):
         return ("add on_click=<action> naming an action in the ui block",
                 "ضيف on_click=<action> باسم أكشن في بلوك الواجهة")
-    if _family_has(m, "literal"):
+    if has("literal"):
         return ("write a plain literal: a number, True/False or a "
                 "quoted string",
                 "اكتب قيمة ثابتة: رقم أو True/False أو نص بين علامات")
-    if _family_has(m, "unknown"):
+    if has("unknown"):
         return ("use one of the supported ui elements/properties",
                 "استعمل عنصر أو خاصية من المدعومين في الواجهة")
     return ("check the ui block syntax here, e.g. window title=\"...\", "
@@ -876,12 +932,12 @@ _RESULT_FIX = (
     "عالِج الـresult على كل مسار: match بـcase ok(v) / "
     "case err(e)، أو ارجعه، أو مرّره لدالة تعالج وسيطها")
 _PRINTABLE_FIX = (
-    "use a printable value instead: a field of a struct, an "
-    "element or len(...) of a list, len(...) or a matched "
-    "value from a dict, or an int/float/bool/str/enum value",
-    "استعمل قيمة قابلة للطباعة: حقل من struct، أو عنصر أو "
-    "len(...) من list، أو len(...) أو قيمة معالجة من dict، "
-    "أو قيمة int/float/bool/str/enum")
+    "use a printable value instead: int/float/bool/str/enum, "
+    "or a list/dict/struct of printable values; a result must "
+    "be matched first",
+    "استعمل قيمة قابلة للطباعة: int/float/bool/str/enum أو "
+    "list/dict/struct من قيم قابلة للطباعة؛ والـresult يتعاج "
+    "بـmatch الأول")
 
 
 def _fix_for_m3_message(message):
@@ -894,8 +950,18 @@ def _fix_for_m3_message(message):
     # code instead of whichever family its expected/actual type
     # spelling happens to mention (dict[...], result[...], a
     # struct named Import/Match).
-    m = _fix_family_text(message)
-    if _family_has(m, "type mismatch"):
+    return _fix_for_m3_template(diagnostics._quoted_emptied(message))
+
+
+@functools.lru_cache(maxsize=512)
+def _fix_for_m3_template(template):
+    m = _fix_family_text(template)
+    boundary = diagnostics._ident_class(m)
+
+    def has(needle):
+        return _family_has(m, needle, boundary)
+
+    if has("type mismatch"):
         return None
     # A reserved name is its own family (ONX-E2003), whatever
     # slot it sits in: field "result" / variant "result" used
@@ -906,23 +972,23 @@ def _fix_for_m3_message(message):
     # template's own "reserved name" can match here -- a type
     # or variable merely named reserved is stripped/quoted
     # away and keeps its own family's fix.
-    if _family_has(m, "reserved name"):
+    if has("reserved name"):
         return ("choose a different name", "اختار اسمًا تاني")
     # ONX-E5003 has its own titles: the generic import family
     # below talks about helper.onx/helper.onyx and import
     # cycles, which is the wrong fix for a duplicate, missing
     # or clashing imported name.
-    if _family_has(m, "imported twice"):
+    if has("imported twice"):
         return ("remove the duplicate import (keep one), or "
                 "alias one with as",
                 "شيل الاستيراد المكرر وسيب واحد، أو سمِّ واحد "
                 "بـas")
-    if 'has no ""' in m and _family_has(m, "module"):
+    if 'has no ""' in m and has("module"):
         return ("import a name the module defines (the message "
                 "lists them), or fix the spelling",
                 "استورد اسمًا تعرّفه الوحدة (الرسالة فيها "
                 "القائمة)، أو صلّح الإملاء")
-    if _family_has(m, "imported name") and _family_has(m, "clashes"):
+    if has("imported name") and has("clashes"):
         return ("alias the imported name with as, or rename "
                 "the local definition",
                 "سمِّ الاسم المستورد بـas، أو غيّر اسم "
@@ -934,13 +1000,13 @@ def _fix_for_m3_message(message):
     # Only an actual result[...] gets the result fix -- a user
     # struct named Result is stripped to X by _fix_family_text,
     # so it can never match the result needles here.
-    if _family_has(m, "print cannot print") \
-            or _family_has(m, "in an f-string") \
-            or (_family_has(m, "cannot convert")
-                and _family_has(m, "to str")):
-        if _family_has(m, "cannot print a result") \
-                or _family_has(m, "cannot put a result") \
-                or _family_has(m, "cannot convert result"):
+    if has("print cannot print") \
+            or has("in an f-string") \
+            or (has("cannot convert")
+                and has("to str")):
+        if has("cannot print a result") \
+                or has("cannot put a result") \
+                or has("cannot convert result"):
             return _RESULT_FIX
         return _PRINTABLE_FIX
     families = [
@@ -1067,7 +1133,7 @@ def _fix_for_m3_message(message):
           "صراحة")),
     ]
     for needles, fix in families:
-        if any(_family_has(m, n) for n in needles):
+        if any(has(n) for n in needles):
             return fix
     return None
 
@@ -1624,6 +1690,27 @@ def _elementary_cycles(nodes, adjacency, limit):
     return cycles, False
 
 
+# Collect-mode diagnostic bound (check/LSP): far above the
+# 50-diagnostic display cap, so ordinary projects keep exact
+# dropped counts, while a file with thousands of errors does
+# not make check collect -- or the LSP session wait behind --
+# every one of them.  Past the bound the truncation
+# diagnostic declares its count a lower bound ("at least"),
+# exactly as bounded import-cycle enumeration already does.
+COLLECT_ERROR_LIMIT = 1000
+
+
+class _CollectBoundReached(Exception):
+    """Internal: the collect bound was reached; stop collecting.
+
+    Raised at statement/function boundaries in generation and
+    caught by Compiler.validate, never shown to the user: the
+    collected diagnostics plus the at-least truncation
+    diagnostic are the result.  Build never collects, so it
+    never raises this.
+    """
+
+
 class Compiler:
     def __init__(self, source, overflow_checks=True, base_dir=None,
                  source_overrides=None, contract_budget=None,
@@ -1647,6 +1734,7 @@ class Compiler:
         self.check_mode = check_mode
         self.collected_errors = []
         self._collected_keys = set()
+        self._collect_bound_reached = False
         # Import-cycle diagnostics by canonical cause (check
         # collect mode): every elementary cycle is its own
         # diagnostic, including cycles sharing a module,
@@ -1780,12 +1868,22 @@ class Compiler:
             self._check_param_function_names()
             self._check_transitive_calls()
             self._infer_signatures()
+            self._check_propagate_in_contracts()
         except OnyxError as e:
             self._attach_collected(e)
             raise
         # Milestone 2: verify contracts. A contract proven broken
         # fails here, before any output is produced, with a concrete
         # counterexample at the contract's line.
+        if self._collect_bound_reached:
+            # Already past the collect bound: proving contracts
+            # would only delay the diagnostics that will be
+            # shown.  contract_verifier stays None, so check
+            # declares contracts not checked for this entry
+            # instead of claiming a verdict it did not reach.
+            self.contract_report = []
+            self.contract_verifier = None
+            return
         if self.skip_contracts:
             # `onx check --fast`: the verifier does not run at
             # all, and the caller declares the skip in text and
@@ -1902,12 +2000,20 @@ class Compiler:
         diagnostic, never a cascade repeated per pass.  Two
         distinct statements cannot share all five.
         """
+        if self._collect_bound_reached:
+            return
         diag = error.diagnostic
         key = (diag.code, diag.file or "", diag.line, diag.col,
                diag.message_en)
         if key not in self._collected_keys:
             self._collected_keys.add(key)
             self.collected_errors.append(error)
+            if len(self.collected_errors) >= COLLECT_ERROR_LIMIT:
+                self._collect_bound_reached = True
+
+    def _check_collect_bound(self):
+        if self._collect_bound_reached:
+            raise _CollectBoundReached
 
     def _collect_or_raise(self, error):
         """Collect in check mode; raise first-error in build."""
@@ -2074,6 +2180,24 @@ class Compiler:
             code="ONX-E5002",
             file=getattr(importer_node, "_onyx_file_path", None))
         error._check_cycle_cause = self._cycle_cause(nodes)
+        # The cycle's member files and each member's own import
+        # statement that continues the cycle, for the LSP
+        # server: the diagnostic itself is attributed to the
+        # canonical closing import, so opening another member
+        # of the cycle used to show that member an empty
+        # publishDiagnostics while the only copy sat on a
+        # sibling the user may not have open.  The server
+        # republishes the same diagnostic on the opened
+        # member's own import; `onx check` output is unchanged.
+        error._check_cycle_nodes = list(nodes)
+        error._check_cycle_imports = {}
+        for index, node in enumerate(nodes):
+            stmt = self._import_edges.get(
+                (node, nodes[(index + 1) % len(nodes)]))
+            if stmt is not None:
+                error._check_cycle_imports[node] = (
+                    stmt.lineno,
+                    getattr(stmt, "col_offset", 0) + 1)
         return error
 
     @staticmethod
@@ -2217,9 +2341,36 @@ class Compiler:
                     os.path.realpath(path))
                 if source is None:
                     source = read_source(path)
+                # surrogatepass: an open-document override can
+                # carry a lone surrogate (JSON \ud800 from an
+                # editor paste) that strict UTF-8 cannot encode.
+                # The hash is only an identity for the snapshot
+                # check; the lex/parse below reports the
+                # surrogate exactly as it does in the entry
+                # document (ignored in a comment, ONX-E0004 in
+                # a string or as a stray character) instead of
+                # escaping as a UnicodeEncodeError that the LSP
+                # layer had to report as internal ONX-E9001.
                 self._module_files[path] = hashlib.sha256(
-                    source.encode("utf-8")).hexdigest()
-                _src, ui = extract_ui(source)
+                    source.encode("utf-8", "surrogatepass")
+                ).hexdigest()
+                try:
+                    _src, ui = extract_ui(source)
+                except OnyxError as e:
+                    # extract_ui rejects a raw NUL / doubled BOM
+                    # (and reports ui-block syntax) before the
+                    # lexer runs, with no file attached: a
+                    # file-less diagnostic means "the entry
+                    # file" downstream, so a helper's NUL used
+                    # to publish on the importer at the helper's
+                    # line/column.  Tag the module file here,
+                    # before any lexing of its text.  The
+                    # has-a-ui-block rejection below is not
+                    # tagged: it is attributed to the import
+                    # statement in the importer, as before.
+                    if e.diagnostic.file is None:
+                        e.diagnostic.file = path
+                    raise
                 if ui is not None:
                     raise err(importer_node,
                               f'module "{modname}" has a ui block; '
@@ -2240,14 +2391,18 @@ class Compiler:
                     raise OnyxError(
                         f'expression is nested too deeply in '
                         f'module "{modname}"', 1, col=1,
-                        fix_en=fix_en, fix_ar=fix_ar)
-                self._check_tree_shape(tree)
-                # Stamp every imported node with its file so copy
-                # report sites (and only they) can name the file:
-                # a bare line number in an imported/stdlib module
-                # is indistinguishable from the main file's line.
+                        fix_en=fix_en, fix_ar=fix_ar, file=path)
+                # Stamp every imported node with its file before
+                # _check_tree_shape, so its depth / lone-
+                # surrogate errors name this module too (a bare
+                # line number in an imported/stdlib module is
+                # indistinguishable from the main file's line,
+                # and a file-less diagnostic publishes on the
+                # entry file).  Copy report sites read the same
+                # stamp.
                 for _node in ir.walk(tree):
                     _node._onyx_file_path = path
+                self._check_tree_shape(tree)
                 mod_dir = os.path.dirname(path)
                 is_main = False
                 for stmt in tree.body:
@@ -2693,6 +2848,8 @@ class Compiler:
         new_builtins = {"ok", "err", "input", "args", "read_file",
                         "write_file", "append_file", "file_exists",
                         "parse_int", "parse_float", "exit",
+                        "checked_add", "checked_sub", "checked_mul",
+                        "checked_div",
                         "is_ok", "is_err", "ok_or"}
         problem = None
         problem_node = self.tree.body[0] if self.tree.body else self.tree
@@ -2702,6 +2859,10 @@ class Compiler:
             problem = "struct/enum"
         else:
             for node in ir.walk(self.tree):
+                if isinstance(node, ir.Propagate):
+                    problem = "expr?"
+                    problem_node = node
+                    break
                 if isinstance(node, (ir.Match, ir.Dict)):
                     problem = type(node).__name__.lower()
                     problem_node = node
@@ -2891,6 +3052,36 @@ class Compiler:
                         f'فالخروج ده هينهي مشغّل الاختبارات بدري '
                         f'ويتخطى باقي الاختبارات الإجبارية بصمت',
                         fix_en=fix_en, fix_ar=fix_ar)
+
+    def _check_propagate_in_contracts(self):
+        # expr? in a contract must be rejected before the verifier
+        # runs: a contract like `ensures True or r? == 1` could
+        # otherwise be proven without the ? ever being generated,
+        # and the rejection would vanish with the runtime check.
+        # In check mode the diagnostic is collected and the bodies
+        # still check; in build it raises here.
+        for sig in self.functions.values():
+            for stmt in sig.node.body:
+                if self._is_docstring(stmt):
+                    continue
+                if not self._contract_kind(stmt):
+                    break
+                for sub in ir.walk(stmt):
+                    if isinstance(sub, ir.Propagate):
+                        self._collect_or_raise(err(
+                            sub,
+                            "error propagation with ? is not allowed "
+                            "in a contract (requires/ensures); a "
+                            "contract is a bool condition, so use "
+                            "is_ok(r) / is_err(r) / "
+                            "ok_or(r, fallback) there / علامة ? مش "
+                            "مسموحة في العقد؛ استعمل "
+                            "is_ok/is_err/ok_or هناك",
+                            fix_en="use is_ok(r) / is_err(r) / "
+                                   "ok_or(r, fallback) in the contract",
+                            fix_ar="استعمل is_ok/is_err/ok_or "
+                                   "في العقد"))
+                        break
 
     def _check_param_function_names(self):
         for sig in self.functions.values():
@@ -3244,6 +3435,9 @@ class Compiler:
             return "list_str" if t == "list_str_ref" else t
         if isinstance(node, ir.JoinedStr):
             return "str"
+        if isinstance(node, ir.Propagate):
+            t = self.infer(node.value, env)
+            return _result_inner(t) if _is_result(t) else "unknown"
         if isinstance(node, ir.List):
             if not node.elts:
                 return "unknown"
@@ -3353,6 +3547,9 @@ class Compiler:
                     else "unknown"
             if name == "err":
                 return "unknown"  # inner type needs context/annotation
+            if name in ("checked_add", "checked_sub",
+                        "checked_mul", "checked_div"):
+                return "result<int>"
             if name in ("read_file", "input"):
                 return "result<str>"
             if name in ("write_file", "append_file", "parse_int"):
@@ -3723,6 +3920,7 @@ class Compiler:
             self._collect_failed_functions = set()
         for sig in self.functions.values():
             if self.collect_errors:
+                self._check_collect_bound()
                 # Each function body is an independent unit
                 # (and each statement inside it, see gen_block):
                 # signatures were inferred before generation, so
@@ -3741,6 +3939,7 @@ class Compiler:
         if include_tests:
             for i, (name, _line) in enumerate(self.test_names):
                 if self.collect_errors:
+                    self._check_collect_bound()
                     try:
                         parts.append(self._gen_test(i, name))
                     except OnyxError as e:
@@ -3817,6 +4016,7 @@ class Compiler:
         # as the same cascade, not reported undefined again.
         ctx._collect_poisoned = poisoned
         for stmt in self.top_stmts:
+            self._check_collect_bound()
             snap = ctx._collect_snapshot(stmt)
             try:
                 lines.extend(ctx.gen_stmt(stmt, 0))
@@ -3846,14 +4046,21 @@ class Compiler:
         collect_errors is set; otherwise the first raises, as
         in build.
         """
-        rust = self.generate(include_tests=False)
+        try:
+            rust = self.generate(include_tests=False)
+        except _CollectBoundReached:
+            return self.collected_errors
         _assert_no_unsafe(rust)
+        if self._collect_bound_reached:
+            return self.collected_errors
         if self.test_names:
             # Test bodies are type-checked (build would fail on
             # a type error inside a test before running it) but
             # never executed here.
             if self.collect_errors:
                 for i, (name, _line) in enumerate(self.test_names):
+                    if self._collect_bound_reached:
+                        break
                     try:
                         self._gen_test(i, name)
                     except OnyxError as e:
@@ -3861,8 +4068,11 @@ class Compiler:
             else:
                 for i, (name, _line) in enumerate(self.test_names):
                     self._gen_test(i, name)
-        if self.ui is not None:
-            generate_ui_html(self)
+        if self.ui is not None and not self._collect_bound_reached:
+            try:
+                generate_ui_html(self)
+            except _CollectBoundReached:
+                pass
         return self.collected_errors
 
     def _check_result_pass_cycles(self):
@@ -4281,7 +4491,7 @@ class Ctx:
         self.result_pending.pop(name, None)
         if name in self.result_params:
             node_key = (self.fn_name, name)
-            if how in ("match", "return"):
+            if how in ("match", "return", "propagate"):
                 self.c._result_genuine.add(node_key)
             elif how == "pass" and target is not None:
                 self.c._result_pass_edges.setdefault(
@@ -4574,6 +4784,7 @@ class Ctx:
         try:
             for stmt in stmts:
                 if self.c.collect_errors:
+                    self.c._check_collect_bound()
                     snap = self._collect_snapshot(stmt)
                     try:
                         lines.extend(self.gen_stmt(stmt, depth))
@@ -4803,6 +5014,67 @@ class Ctx:
                 for v in self.c.enums[name]["variants"])
             return f"(match {code} {{ {arms} }})"
         return code
+
+    def format_value(self, code, t):
+        """Code producing the declared display form of any printable
+        value (Claude fix 4): scalars/enum as before; a list/dict
+        in CPython repr form ([1, 'a'], {'a': 1}, insertion order,
+        elements in repr form recursively); a struct as
+        Name(field=value, ...) with values in repr form -- ONYX
+        has no Python counterpart for a struct, so this form is
+        declared in SPEC.md, not claimed as Python's.  A result
+        is never printable (decision 5) and void has no value;
+        callers reject those before calling here."""
+        if t in SCALARS or _is_enum(t):
+            return self.format_scalar(code, t)
+        return self._format_repr(f"&({code})", t, 0)
+
+    def _format_repr(self, ref, t, depth):
+        """Rust String expression: repr form of the value behind
+        the reference expression `ref`, of ONYX type t."""
+        if t == "int":
+            return f"({ref}).to_string()"
+        if t == "bool":
+            return f"__onyx_fmt_bool(*({ref})).to_string()"
+        if t == "float":
+            return f"__onyx_fmt_float(*({ref}))"
+        if t in ("str", "str_ref"):
+            return f"__onyx_repr_str(&({ref}))"
+        if _is_enum(t):
+            name = _type_name(t)
+            arms = ", ".join(
+                f'{name}::{v} => {rust_str_literal(v)}'
+                for v in self.c.enums[name]["variants"])
+            return f"(match *({ref}) {{ {arms} }}).to_string()"
+        if _is_list(t):
+            var = f"__onyx_e{depth}"
+            elem = self._format_repr(var, _list_elem(t), depth + 1)
+            return (f'format!("[{{}}]", ({ref}).iter()'
+                    f'.map(|{var}| {elem})'
+                    f'.collect::<Vec<String>>().join(", "))')
+        if _is_dict(t):
+            var = f"__onyx_e{depth}"
+            ktype, vtype = _dict_kv(t)
+            key = self._format_repr(f"&{var}.0", ktype, depth + 1)
+            val = self._format_repr(f"&{var}.1", vtype, depth + 1)
+            return ("format!(\"{{{}}}\", (" + ref + ").iter()"
+                    f'.map(|{var}| format!("{{}}: {{}}", '
+                    f'{key}, {val}))'
+                    f'.collect::<Vec<String>>().join(", "))')
+        if _is_struct(t):
+            name = _type_name(t)
+            display = _type_display(t)
+            fields = self.c.structs[name]["fields"]
+            if not fields:
+                return f"{rust_str_literal(display + '()')}.to_string()"
+            fmt = display + "(" + ", ".join(
+                f"{fname}={{}}" for fname, _ft in fields) + ")"
+            vals = ", ".join(
+                self._format_repr(f"&({ref}).{fname}", ftype,
+                                  depth + 1)
+                for fname, ftype in fields)
+            return f"format!({rust_str_literal(fmt)}, {vals})"
+        raise AssertionError(f"internal: no display form for {t!r}")
 
     # -- statements -------------------------------------------------------------
     def gen_stmt(self, stmt, depth):
@@ -6009,16 +6281,50 @@ class Ctx:
             return [f"{pad}return;"]
         if stmt.value is None:
             raise err(stmt, f'function "{self.fn_display}" must return a {disp_type(self.ret_type)}')
-        code, t = self.gen_typed_value(stmt.value, depth, self.ret_type)
-        # Returning a result/struct variable transfers it to the
-        # caller (value semantics; generated Rust clones), so no
-        # .copy() is needed here: return r / return t.  Returning
-        # a list/dict variable stays rejected -- in Python that
-        # aliases the caller's list, so the copy must be written
-        # (return xs.copy()), exactly as in assignment.
-        if not (isinstance(stmt.value, ir.Name)
-                and (_is_result(t) or _is_struct(t))):
-            self._check_list_value(stmt, stmt.value, t)
+        # Move a local list/dict out (Claude fix 3): `return xs`
+        # where xs is a local variable transfers ownership to the
+        # caller with no .copy() and no generated clone.  This is
+        # safe exactly because return is the last use on this path
+        # and a local has no other live alias: assignment aliasing
+        # (ys = xs) is rejected, storing xs in a container/field
+        # is rejected, and a non-mut parameter receives a clone
+        # while a mut parameter cannot retain it.  A parameter
+        # itself is NOT moved: in Python `return xs` there aliases
+        # the caller's list, so it still needs return xs.copy()
+        # (the differential gate case), and so do match/loop
+        # bindings and a list currently being iterated (the loop
+        # borrows it; return xs.copy() there).
+        move = None
+        if isinstance(stmt.value, ir.Name) \
+                and stmt.value.id in self.env \
+                and stmt.value.id not in self.iterating:
+            entry = self.env[stmt.value.id]
+            kind = entry[3] if len(entry) > 3 else "local"
+            if kind == "local" and (_is_list(entry[0])
+                                    or _is_dict(entry[0])):
+                move = self.check_visible(stmt.value,
+                                          stmt.value.id, depth)
+                if len(move) > 4 and not move[4]:
+                    raise err(stmt.value,
+                              f'variable "{stmt.value.id}" may be '
+                              f'used before it is assigned; assign '
+                              f'it on every path first')
+        if move is not None:
+            self._reads.add(stmt.value.id)
+            code, t = move[2], move[0]
+        else:
+            code, t = self.gen_typed_value(stmt.value, depth,
+                                           self.ret_type)
+            # Returning a result/struct variable transfers it to
+            # the caller (value semantics; generated Rust
+            # clones), so no .copy() is needed here: return r /
+            # return t.  Returning a list/dict parameter (or
+            # binding) stays rejected -- in Python that aliases
+            # the caller's list, so the copy must be written
+            # (return xs.copy()), exactly as in assignment.
+            if not (isinstance(stmt.value, ir.Name)
+                    and (_is_result(t) or _is_struct(t))):
+                self._check_list_value(stmt, stmt.value, t)
         code = self.coerce(stmt.value, code, t, self.ret_type)
         if _is_result(t):
             # Returning the result transfers the obligation to the
@@ -6046,6 +6352,100 @@ class Ctx:
         lines.append(f"{pad}    return __onyx_result;")
         lines.append(f"{pad}}}")
         return lines
+
+    def _gen_propagate(self, node, depth):
+        """expr? -- error propagation (Claude fix 2, decision 5).
+
+        Design (SPEC.md): `expr?` where expr is result[T] evaluates
+        to the ok value T; on err(e) it returns err(e) from the
+        current function immediately, exactly as if the programmer
+        had written the ok/err match and `return err(e)` in the err
+        case.  It is not an exception and not a silent ignore: the
+        err stays a value in the current function's result return
+        type, visible in its signature, and the caller must still
+        handle it.  Therefore the current function must itself
+        return a result[...] (any inner type: err is always str, so
+        result[int] may propagate a result[str]'s err); anywhere
+        else -- a non-result return, main/top-level, an embedded
+        test, a contract -- it is rejected explicitly with the
+        fix, never dropped.  The operand must be a result; a plain
+        value has no err to propagate.  Ensures checks run on the
+        propagated err return exactly as on a written return, and
+        any other result still pending at this point is ignored by
+        the err path, so it is recorded as an exit state and
+        rejected by finish() like at a return."""
+        fix_en = ("annotate the function -> result[...] so the err "
+                  "can propagate to the caller, or match the result "
+                  "here with case ok(v) / case err(e)")
+        fix_ar = ("اعلن إرجاع الدالة -> result[...] عشان الـerr "
+                  "يتنشر للمستدعي، أو عالِج الـresult هنا بـmatch "
+                  "ok/err")
+        if self.in_contract:
+            raise err(node, "error propagation with ? is not allowed "
+                            "in a contract (requires/ensures); a "
+                            "contract is a bool condition, so use "
+                            "is_ok(r) / is_err(r) / ok_or(r, fallback) "
+                            "there / علامة ? مش مسموحة في العقد؛ "
+                            "استعمل is_ok/is_err/ok_or هناك",
+                      fix_en="use is_ok(r) / is_err(r) / "
+                             "ok_or(r, fallback) in the contract",
+                      fix_ar="استعمل is_ok/is_err/ok_or في العقد")
+        if self.in_test:
+            raise err(node, "error propagation with ? cannot leave "
+                            "an embedded test (a test returns no "
+                            "result); match the result and assert on "
+                            "ok/err / علامة ? ما تقدرش تخرج من "
+                            "اختبار مدمج؛ عالِج الـresult بـmatch "
+                            "واعمل assert",
+                      fix_en="match the result with case ok(v) / "
+                             "case err(e) and assert on each case",
+                      fix_ar="عالِج الـresult بـmatch واعمل assert "
+                             "على كل حالة")
+        if self.fn_name == "<main>" or not _is_result(self.ret_type):
+            where = ("top-level code" if self.fn_name == "<main>"
+                     else f'function "{self.fn_display}" returns '
+                          f'{disp_type(self.ret_type)}')
+            raise err(node, f"error propagation with ? needs the "
+                            f"current function to return a result, "
+                            f"but {where}, so there is nowhere for "
+                            f"the err to propagate to / علامة ? "
+                            f"محتاجة الدالة الحالية ترجع result "
+                            f"عشان الـerr يتنشر للمستدعي",
+                      fix_en=fix_en, fix_ar=fix_ar)
+        code, t = self.gen_expr(node.value, depth)
+        if not _is_result(t):
+            raise err(node, f"error propagation with ? needs a "
+                            f"result value, got {disp_type(t)}; "
+                            f"there is no err to propagate / علامة "
+                            f"? محتاجة قيمة result، مش "
+                            f"{disp_type(t)}",
+                      fix_en="remove the ?, or apply it to a "
+                             "result value (a call returning "
+                             "result[...], d[key], parse_int(...))",
+                      fix_ar="شيل علامة ?، أو حطها على قيمة "
+                             "result")
+        # Propagating handles this result genuinely: ok continues
+        # here, err returns to the caller who must handle it.
+        self._discharge_result(self._transfer_name(node.value),
+                               "propagate")
+        if not self._dead:
+            self._exit_states.append(self._pending_snapshot())
+        if not self.ensures:
+            return (f"(match {code} {{ Ok(__onyx_v) => __onyx_v, "
+                    f"Err(__onyx_e) => return Err(__onyx_e) }})",
+                    _result_inner(t))
+        checks = []
+        for cond_code, msg, sites in self.ensures:
+            self.c.copy_sites.extend(sites)
+            checks.append(
+                f"if !({cond_code}) "
+                f"{{ __onyx_fail({rust_str_literal(msg)}); }}")
+        return (f"(match {code} {{ Ok(__onyx_v) => __onyx_v, "
+                f"Err(__onyx_e) => {{ "
+                f"let __onyx_result: {rust_type(self.ret_type)} = "
+                f"Err(__onyx_e); {' '.join(checks)} "
+                f"return __onyx_result; }} }})",
+                _result_inner(t))
 
     def _gen_condition(self, stmt, depth, kind):
         """(cond_code, const_or_None) for an if/while header.
@@ -6493,6 +6893,8 @@ class Ctx:
             return self._gen_index(node, depth)
         if isinstance(node, ir.Call):
             return self._gen_call(node, depth, expected)
+        if isinstance(node, ir.Propagate):
+            return self._gen_propagate(node, depth)
         raise err(node, f"unsupported: {_friendly(node)} "
                         f"(see SPEC.md for the supported subset)")
 
@@ -6911,7 +7313,7 @@ class Ctx:
                     raise err(node, "f-string format specs/conversions are not "
                                     "supported in v0.1; use a plain {expr}")
                 code, t = self.gen_expr(part.value, depth)
-                if t not in SCALARS and not _is_enum(t):
+                if _is_result(t) or t in ("void", "unknown"):
                     advice_en, advice_ar, fix_en, fix_ar = \
                         _unprintable_advice(t)
                     raise err(node, f"cannot put a {disp_type(t)} in an "
@@ -6920,7 +7322,7 @@ class Ctx:
                                     f"{advice_ar}",
                               fix_en=fix_en, fix_ar=fix_ar)
                 fmt_parts.append("{}")
-                args.append(self.format_scalar(code, t))
+                args.append(self.format_value(code, t))
             else:
                 raise err(node, "unsupported f-string part")
         if args:
@@ -7183,6 +7585,9 @@ class Ctx:
             return self._gen_result_construct(node, name, depth, expected)
         if name in ("is_ok", "is_err", "ok_or"):
             return self._gen_result_predicate(node, name, depth)
+        if name in ("checked_add", "checked_sub", "checked_mul",
+                    "checked_div"):
+            return self._gen_checked_arith(node, name, depth)
         if name in ("read_file", "write_file", "append_file",
                     "file_exists", "input", "args", "parse_int",
                     "parse_float", "exit"):
@@ -7191,7 +7596,7 @@ class Ctx:
             codes = []
             for a in node.args:
                 code, t = self.gen_expr(a, depth)
-                if t not in SCALARS and not _is_enum(t):
+                if _is_result(t) or t in ("void", "unknown"):
                     advice_en, advice_ar, fix_en, fix_ar = \
                         _unprintable_advice(t)
                     raise err(node, f"print cannot print a "
@@ -7199,7 +7604,7 @@ class Ctx:
                                     f"print ما يقدرش يطبع "
                                     f"{disp_type(t)}؛ {advice_ar}",
                               fix_en=fix_en, fix_ar=fix_ar)
-                codes.append(self.format_scalar(code, t))
+                codes.append(self.format_value(code, t))
             fmt = " ".join(["{}"] * len(codes))
             if codes:
                 return f'println!({rust_str_literal(fmt)}, {", ".join(codes)})', "void"
@@ -7245,6 +7650,7 @@ class Ctx:
                                     f'is explicit')
             codes = []
             mut_vars = []
+            pass_discharges = []
             for (pname, ptype, is_mut), arg in zip(sig.params, node.args):
                 if is_mut:
                     if not isinstance(arg, ir.Name):
@@ -7288,9 +7694,25 @@ class Ctx:
                         # generation.  Passing it anywhere else
                         # (a non-result parameter) is a type error
                         # above, never a silent ignore.
-                        self._discharge_result(
-                            self._transfer_name(arg), "pass",
-                            target=(name, pname))
+                        #
+                        # The discharge is deferred until every
+                        # argument of this call has been generated:
+                        # the transfer only happens when the call
+                        # actually runs, so a later argument's
+                        # expr? -- which returns from the current
+                        # function before this call is ever entered
+                        # -- must still see the result as pending
+                        # and be rejected (g(r, parse_int(s)?)
+                        # would otherwise drop r's err silently).
+                        # A nested call that completes earlier
+                        # (h(g(r), parse_int(s)?)) discharges at
+                        # its own completion, before the ?, and
+                        # stays accepted.
+                        pass_discharges.append(
+                            (self._transfer_name(arg), pname))
+            for transfer_name, pname in pass_discharges:
+                self._discharge_result(transfer_name, "pass",
+                                       target=(name, pname))
             return f"{sig.rust_name}({', '.join(codes)})", sig.ret
         if name in self.c.enums:
             display = self.c._display_name(name)
@@ -7304,6 +7726,39 @@ class Ctx:
         raise err(node, f'unknown function '
                         f'"{self.c._display_name(name)}"')
 
+
+    def _gen_checked_arith(self, node, name, depth):
+        """checked_add/sub/mul/div(a, b) -> result[int] (fix 5).
+
+        Overflow -- and division by zero in checked_div, which is
+        floor division like // -- is an err value that must be
+        handled (match, return, pass, or expr?), in safe and
+        --unchecked-overflow mode alike.  The ordinary operators
+        are unchanged: they still fail loudly with the ONYX line
+        in safe mode.  No silent wrap anywhere."""
+        if len(node.args) != 2:
+            raise err(node, f"{name}(a, b) takes exactly two int "
+                            f"arguments and returns result[int] / "
+                            f"{name}(a, b) بياخد وسيطين int "
+                            f"وبيرجع result[int]",
+                      fix_en=f"write {name}(a, b) and handle the "
+                             f"result with match ok/err or expr?",
+                      fix_ar=f"اكتب {name}(a, b) وعالِج النتيجة "
+                             f"بـmatch ok/err أو expr?")
+        codes = []
+        for arg in node.args:
+            code, t = self.gen_expr(arg, depth)
+            if t != "int":
+                raise err(node, f"{name}(a, b) needs int "
+                                f"arguments, got {disp_type(t)} / "
+                                f"{name} محتاج وسائط int، مش "
+                                f"{disp_type(t)}",
+                          fix_en="pass int values (convert with "
+                                 "int(...) only where that is the "
+                                 "value you mean)",
+                          fix_ar="مرّر قيم int")
+            codes.append(code)
+        return f"__onyx_{name}({codes[0]}, {codes[1]})", "result<int>"
 
     def _gen_result_predicate(self, node, name, depth):
         """is_ok(r) / is_err(r) / ok_or(r, fallback): contract-only
@@ -7571,8 +8026,8 @@ class Ctx:
                 return f"__onyx_parse_float(&({code}), {node.lineno})", "float"
             raise err(node, f"cannot convert {disp_type(t)} to float")
         if name == "str":
-            if t in SCALARS or _is_enum(t):
-                return f'format!("{{}}", {self.format_scalar(code, t)})', "str"
+            if not _is_result(t) and t not in ("void", "unknown"):
+                return f'format!("{{}}", {self.format_value(code, t)})', "str"
             advice_en, advice_ar, fix_en, fix_ar = \
                 _unprintable_advice(t)
             raise err(node, f"cannot convert {disp_type(t)} to str; "
@@ -7934,6 +8389,182 @@ fn __onyx_fail_line(msg: &str, line: i64) -> ! {
 
 fn __onyx_fmt_bool(v: bool) -> &'static str {
     if v { "True" } else { "False" }
+}
+
+// Python repr(str): single quotes unless the string contains a
+// single quote and no double quote, backslash/quote/newline/tab/
+// carriage-return escapes, and \\xXX / \\uXXXX / \\UXXXXXXXX for
+// characters CPython considers non-printable.  The range table is
+// CPython 3.12 str.isprintable() negated (Unicode 15.0), derived
+// from CPython itself like the case tables below, so print(xs)
+// for a list[str] matches CPython byte for byte.
+fn __onyx_repr_str(s: &str) -> String {
+    const NONPRINTABLE: &[(u32, u32)] = &[
+    (0,31), (127,160), (173,173), (888,889), (896,899), (907,907), (909,909), (930,930), (1328,1328),
+    (1367,1368), (1419,1420), (1424,1424), (1480,1487), (1515,1518), (1525,1541), (1564,1564),
+    (1757,1757), (1806,1807), (1867,1868), (1970,1983), (2043,2044), (2094,2095), (2111,2111),
+    (2140,2141), (2143,2143), (2155,2159), (2191,2199), (2274,2274), (2436,2436), (2445,2446),
+    (2449,2450), (2473,2473), (2481,2481), (2483,2485), (2490,2491), (2501,2502), (2505,2506),
+    (2511,2518), (2520,2523), (2526,2526), (2532,2533), (2559,2560), (2564,2564), (2571,2574),
+    (2577,2578), (2601,2601), (2609,2609), (2612,2612), (2615,2615), (2618,2619), (2621,2621),
+    (2627,2630), (2633,2634), (2638,2640), (2642,2648), (2653,2653), (2655,2661), (2679,2688),
+    (2692,2692), (2702,2702), (2706,2706), (2729,2729), (2737,2737), (2740,2740), (2746,2747),
+    (2758,2758), (2762,2762), (2766,2767), (2769,2783), (2788,2789), (2802,2808), (2816,2816),
+    (2820,2820), (2829,2830), (2833,2834), (2857,2857), (2865,2865), (2868,2868), (2874,2875),
+    (2885,2886), (2889,2890), (2894,2900), (2904,2907), (2910,2910), (2916,2917), (2936,2945),
+    (2948,2948), (2955,2957), (2961,2961), (2966,2968), (2971,2971), (2973,2973), (2976,2978),
+    (2981,2983), (2987,2989), (3002,3005), (3011,3013), (3017,3017), (3022,3023), (3025,3030),
+    (3032,3045), (3067,3071), (3085,3085), (3089,3089), (3113,3113), (3130,3131), (3141,3141),
+    (3145,3145), (3150,3156), (3159,3159), (3163,3164), (3166,3167), (3172,3173), (3184,3190),
+    (3213,3213), (3217,3217), (3241,3241), (3252,3252), (3258,3259), (3269,3269), (3273,3273),
+    (3278,3284), (3287,3292), (3295,3295), (3300,3301), (3312,3312), (3316,3327), (3341,3341),
+    (3345,3345), (3397,3397), (3401,3401), (3408,3411), (3428,3429), (3456,3456), (3460,3460),
+    (3479,3481), (3506,3506), (3516,3516), (3518,3519), (3527,3529), (3531,3534), (3541,3541),
+    (3543,3543), (3552,3557), (3568,3569), (3573,3584), (3643,3646), (3676,3712), (3715,3715),
+    (3717,3717), (3723,3723), (3748,3748), (3750,3750), (3774,3775), (3781,3781), (3783,3783),
+    (3791,3791), (3802,3803), (3808,3839), (3912,3912), (3949,3952), (3992,3992), (4029,4029),
+    (4045,4045), (4059,4095), (4294,4294), (4296,4300), (4302,4303), (4681,4681), (4686,4687),
+    (4695,4695), (4697,4697), (4702,4703), (4745,4745), (4750,4751), (4785,4785), (4790,4791),
+    (4799,4799), (4801,4801), (4806,4807), (4823,4823), (4881,4881), (4886,4887), (4955,4956),
+    (4989,4991), (5018,5023), (5110,5111), (5118,5119), (5760,5760), (5789,5791), (5881,5887),
+    (5910,5918), (5943,5951), (5972,5983), (5997,5997), (6001,6001), (6004,6015), (6110,6111),
+    (6122,6127), (6138,6143), (6158,6158), (6170,6175), (6265,6271), (6315,6319), (6390,6399),
+    (6431,6431), (6444,6447), (6460,6463), (6465,6467), (6510,6511), (6517,6527), (6572,6575),
+    (6602,6607), (6619,6621), (6684,6685), (6751,6751), (6781,6782), (6794,6799), (6810,6815),
+    (6830,6831), (6863,6911), (6989,6991), (7039,7039), (7156,7163), (7224,7226), (7242,7244),
+    (7305,7311), (7355,7356), (7368,7375), (7419,7423), (7958,7959), (7966,7967), (8006,8007),
+    (8014,8015), (8024,8024), (8026,8026), (8028,8028), (8030,8030), (8062,8063), (8117,8117),
+    (8133,8133), (8148,8149), (8156,8156), (8176,8177), (8181,8181), (8191,8207), (8232,8239),
+    (8287,8303), (8306,8307), (8335,8335), (8349,8351), (8385,8399), (8433,8447), (8588,8591),
+    (9255,9279), (9291,9311), (11124,11125), (11158,11158), (11508,11512), (11558,11558),
+    (11560,11564), (11566,11567), (11624,11630), (11633,11646), (11671,11679), (11687,11687),
+    (11695,11695), (11703,11703), (11711,11711), (11719,11719), (11727,11727), (11735,11735),
+    (11743,11743), (11870,11903), (11930,11930), (12020,12031), (12246,12271), (12284,12288),
+    (12352,12352), (12439,12440), (12544,12548), (12592,12592), (12687,12687), (12772,12783),
+    (12831,12831), (42125,42127), (42183,42191), (42540,42559), (42744,42751), (42955,42959),
+    (42962,42962), (42964,42964), (42970,42993), (43053,43055), (43066,43071), (43128,43135),
+    (43206,43213), (43226,43231), (43348,43358), (43389,43391), (43470,43470), (43482,43485),
+    (43519,43519), (43575,43583), (43598,43599), (43610,43611), (43715,43738), (43767,43776),
+    (43783,43784), (43791,43792), (43799,43807), (43815,43815), (43823,43823), (43884,43887),
+    (44014,44015), (44026,44031), (55204,55215), (55239,55242), (55292,63743), (64110,64111),
+    (64218,64255), (64263,64274), (64280,64284), (64311,64311), (64317,64317), (64319,64319),
+    (64322,64322), (64325,64325), (64451,64466), (64912,64913), (64968,64974), (64976,65007),
+    (65050,65055), (65107,65107), (65127,65127), (65132,65135), (65141,65141), (65277,65280),
+    (65471,65473), (65480,65481), (65488,65489), (65496,65497), (65501,65503), (65511,65511),
+    (65519,65531), (65534,65535), (65548,65548), (65575,65575), (65595,65595), (65598,65598),
+    (65614,65615), (65630,65663), (65787,65791), (65795,65798), (65844,65846), (65935,65935),
+    (65949,65951), (65953,65999), (66046,66175), (66205,66207), (66257,66271), (66300,66303),
+    (66340,66348), (66379,66383), (66427,66431), (66462,66462), (66500,66503), (66518,66559),
+    (66718,66719), (66730,66735), (66772,66775), (66812,66815), (66856,66863), (66916,66926),
+    (66939,66939), (66955,66955), (66963,66963), (66966,66966), (66978,66978), (66994,66994),
+    (67002,67002), (67005,67071), (67383,67391), (67414,67423), (67432,67455), (67462,67462),
+    (67505,67505), (67515,67583), (67590,67591), (67593,67593), (67638,67638), (67641,67643),
+    (67645,67646), (67670,67670), (67743,67750), (67760,67807), (67827,67827), (67830,67834),
+    (67868,67870), (67898,67902), (67904,67967), (68024,68027), (68048,68049), (68100,68100),
+    (68103,68107), (68116,68116), (68120,68120), (68150,68151), (68155,68158), (68169,68175),
+    (68185,68191), (68256,68287), (68327,68330), (68343,68351), (68406,68408), (68438,68439),
+    (68467,68471), (68498,68504), (68509,68520), (68528,68607), (68681,68735), (68787,68799),
+    (68851,68857), (68904,68911), (68922,69215), (69247,69247), (69290,69290), (69294,69295),
+    (69298,69372), (69416,69423), (69466,69487), (69514,69551), (69580,69599), (69623,69631),
+    (69710,69713), (69750,69758), (69821,69821), (69827,69839), (69865,69871), (69882,69887),
+    (69941,69941), (69960,69967), (70007,70015), (70112,70112), (70133,70143), (70162,70162),
+    (70210,70271), (70279,70279), (70281,70281), (70286,70286), (70302,70302), (70314,70319),
+    (70379,70383), (70394,70399), (70404,70404), (70413,70414), (70417,70418), (70441,70441),
+    (70449,70449), (70452,70452), (70458,70458), (70469,70470), (70473,70474), (70478,70479),
+    (70481,70486), (70488,70492), (70500,70501), (70509,70511), (70517,70655), (70748,70748),
+    (70754,70783), (70856,70863), (70874,71039), (71094,71095), (71134,71167), (71237,71247),
+    (71258,71263), (71277,71295), (71354,71359), (71370,71423), (71451,71452), (71468,71471),
+    (71495,71679), (71740,71839), (71923,71934), (71943,71944), (71946,71947), (71956,71956),
+    (71959,71959), (71990,71990), (71993,71994), (72007,72015), (72026,72095), (72104,72105),
+    (72152,72153), (72165,72191), (72264,72271), (72355,72367), (72441,72447), (72458,72703),
+    (72713,72713), (72759,72759), (72774,72783), (72813,72815), (72848,72849), (72872,72872),
+    (72887,72959), (72967,72967), (72970,72970), (73015,73017), (73019,73019), (73022,73022),
+    (73032,73039), (73050,73055), (73062,73062), (73065,73065), (73103,73103), (73106,73106),
+    (73113,73119), (73130,73439), (73465,73471), (73489,73489), (73531,73533), (73562,73647),
+    (73649,73663), (73714,73726), (74650,74751), (74863,74863), (74869,74879), (75076,77711),
+    (77811,77823), (78896,78911), (78934,82943), (83527,92159), (92729,92735), (92767,92767),
+    (92778,92781), (92863,92863), (92874,92879), (92910,92911), (92918,92927), (92998,93007),
+    (93018,93018), (93026,93026), (93048,93052), (93072,93759), (93851,93951), (94027,94030),
+    (94088,94094), (94112,94175), (94181,94191), (94194,94207), (100344,100351), (101590,101631),
+    (101641,110575), (110580,110580), (110588,110588), (110591,110591), (110883,110897),
+    (110899,110927), (110931,110932), (110934,110947), (110952,110959), (111356,113663),
+    (113771,113775), (113789,113791), (113801,113807), (113818,113819), (113824,118527),
+    (118574,118575), (118599,118607), (118724,118783), (119030,119039), (119079,119080),
+    (119155,119162), (119275,119295), (119366,119487), (119508,119519), (119540,119551),
+    (119639,119647), (119673,119807), (119893,119893), (119965,119965), (119968,119969),
+    (119971,119972), (119975,119976), (119981,119981), (119994,119994), (119996,119996),
+    (120004,120004), (120070,120070), (120075,120076), (120085,120085), (120093,120093),
+    (120122,120122), (120127,120127), (120133,120133), (120135,120137), (120145,120145),
+    (120486,120487), (120780,120781), (121484,121498), (121504,121504), (121520,122623),
+    (122655,122660), (122667,122879), (122887,122887), (122905,122906), (122914,122914),
+    (122917,122917), (122923,122927), (122990,123022), (123024,123135), (123181,123183),
+    (123198,123199), (123210,123213), (123216,123535), (123567,123583), (123642,123646),
+    (123648,124111), (124154,124895), (124903,124903), (124908,124908), (124911,124911),
+    (124927,124927), (125125,125126), (125143,125183), (125260,125263), (125274,125277),
+    (125280,126064), (126133,126208), (126270,126463), (126468,126468), (126496,126496),
+    (126499,126499), (126501,126502), (126504,126504), (126515,126515), (126520,126520),
+    (126522,126522), (126524,126529), (126531,126534), (126536,126536), (126538,126538),
+    (126540,126540), (126544,126544), (126547,126547), (126549,126550), (126552,126552),
+    (126554,126554), (126556,126556), (126558,126558), (126560,126560), (126563,126563),
+    (126565,126566), (126571,126571), (126579,126579), (126584,126584), (126589,126589),
+    (126591,126591), (126602,126602), (126620,126624), (126628,126628), (126634,126634),
+    (126652,126703), (126706,126975), (127020,127023), (127124,127135), (127151,127152),
+    (127168,127168), (127184,127184), (127222,127231), (127406,127461), (127491,127503),
+    (127548,127551), (127561,127567), (127570,127583), (127590,127743), (128728,128731),
+    (128749,128751), (128765,128767), (128887,128890), (128986,128991), (129004,129007),
+    (129009,129023), (129036,129039), (129096,129103), (129114,129119), (129160,129167),
+    (129198,129199), (129202,129279), (129620,129631), (129646,129647), (129661,129663),
+    (129673,129679), (129726,129726), (129734,129741), (129756,129759), (129769,129775),
+    (129785,129791), (129939,129939), (129995,130031), (130042,131071), (173792,173823),
+    (177978,177983), (178206,178207), (183970,183983), (191457,194559), (195102,196607),
+    (201547,201551), (205744,917759), (918000,1114111)
+    ];
+    fn printable(c: char) -> bool {
+        let cp = c as u32;
+        NONPRINTABLE
+            .binary_search_by(|&(lo, hi)| {
+                if cp < lo {
+                    std::cmp::Ordering::Greater
+                } else if cp > hi {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_err()
+    }
+    let quote = if s.contains('\\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\\''
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for c in s.chars() {
+        match c {
+            '\\\\' => out.push_str("\\\\\\\\"),
+            '\\n' => out.push_str("\\\\n"),
+            '\\r' => out.push_str("\\\\r"),
+            '\\t' => out.push_str("\\\\t"),
+            c if c == quote => {
+                out.push('\\\\');
+                out.push(c);
+            }
+            c if printable(c) => out.push(c),
+            c => {
+                let cp = c as u32;
+                if cp < 0x100 {
+                    out.push_str(&format!("\\\\x{:02x}", cp));
+                } else if cp < 0x10000 {
+                    out.push_str(&format!("\\\\u{:04x}", cp));
+                } else {
+                    out.push_str(&format!("\\\\U{:08x}", cp));
+                }
+            }
+        }
+    }
+    out.push(quote);
+    out
 }
 
 // Append the decimal form of v directly to out, with no
@@ -8434,6 +9065,50 @@ fn __onyx_mul(a: i64, b: i64, line: i64) -> i64 {
         }
     } else {
         a.wrapping_mul(b)
+    }
+}
+
+// Checked arithmetic as handled error values (Claude fix 5):
+// checked_add/sub/mul/div return result[int]; overflow (and
+// division by zero in checked_div, which is floor division like
+// //) is an err value the caller must handle, in safe and
+// --unchecked-overflow mode alike -- that is the point of asking
+// for the checked form.  The ordinary operators keep failing
+// loudly with the ONYX line, exactly as documented.
+fn __onyx_checked_add(a: i64, b: i64) -> Result<i64, String> {
+    match a.checked_add(b) {
+        Some(v) => Ok(v),
+        None => Err("integer overflow in checked_add".to_string()),
+    }
+}
+
+fn __onyx_checked_sub(a: i64, b: i64) -> Result<i64, String> {
+    match a.checked_sub(b) {
+        Some(v) => Ok(v),
+        None => Err("integer overflow in checked_sub".to_string()),
+    }
+}
+
+fn __onyx_checked_mul(a: i64, b: i64) -> Result<i64, String> {
+    match a.checked_mul(b) {
+        Some(v) => Ok(v),
+        None => Err("integer overflow in checked_mul".to_string()),
+    }
+}
+
+fn __onyx_checked_div(a: i64, b: i64) -> Result<i64, String> {
+    if b == 0 {
+        return Err("division by zero in checked_div".to_string());
+    }
+    if a == i64::MIN && b == -1 {
+        return Err("integer overflow in checked_div".to_string());
+    }
+    // Floor division, like // (not Rust's truncating /).
+    if (a >= 0 && b > 0) || (a <= 0 && b < 0) {
+        Ok(a / b)
+    } else {
+        let q = a / b;
+        Ok(if a % b != 0 { q - 1 } else { q })
     }
 }
 
@@ -9519,7 +10194,7 @@ def _ui_recovery_placeholder(spec, entry):
                        entry.col + head.end())
     except OnyxError:
         return
-    if _is_reserved(var):
+    if _is_reserved_ui(var):
         return
     if keyword == "state":
         if var not in spec["states"]:
@@ -9623,7 +10298,7 @@ def _parse_ui_block(name, block, first_line, contexts=None,
                 var_col = entry.col + head.end()
                 var = _ui_name(raw_var, line, var_col)
                 value_col = entry.col + var_end + m.start(1)
-                if _is_reserved(var):
+                if _is_reserved_ui(var):
                     raise _ui_error(f'"{var}" is a reserved name', line,
                                     var_col)
                 duplicate_state = var in spec["states"]
@@ -9702,7 +10377,7 @@ def _parse_ui_block(name, block, first_line, contexts=None,
                                     "اكتب action increment: باسم ونقطتين")
                 name_col = entry.col + head.end()
                 action_name = _ui_name(raw_action, line, name_col)
-                if _is_reserved(action_name):
+                if _is_reserved_ui(action_name):
                     raise _ui_error(f'"{action_name}" is a reserved name',
                                     line, name_col)
                 duplicate_action = action_name in spec["actions"]
@@ -10337,20 +11012,23 @@ class JsGen:
         visit_elements(self.ui["elements"])
         for name in self.reachable:
             try:
-                if (_is_reserved(name) or name in (
-                        "Math", "String", "Number", "BigInt", "Error", "Object",
-                        "parseInt", "parseFloat", "NaN", "Infinity", "undefined",
-                        "Array", "Boolean", "Symbol", "Promise", "JSON", "Reflect",
-                        "Proxy", "globalThis", "window", "alert", "console",
-                        "document", "state", "render", "name", "status",
-                        "customElements", "locationbar", "menubar", "personalbar",
-                        "scrollbars", "statusbar", "toolbar", "frameElement")):
+                if (_is_reserved_ui(name)
+                        or name in JS_GLOBAL_FUNCTION_NAMES):
                     _node = compiler.functions[name].node
                     raise _ui_error(f'"{name}" is a reserved name in ONYX',
                                     _node.lineno,
                                     getattr(_node, "col_offset", 0) + 1)
                 sig = compiler.functions[name]
                 for pname, ptype, is_mut in sig.params:
+                    if _is_reserved_ui(pname):
+                        # A parameter is emitted as a JS binding in
+                        # this function; the ui-context reservation
+                        # covers it exactly like a ui local, so the
+                        # generated script never binds top/location.
+                        raise _ui_error(
+                            f'"{pname}" is a reserved name in ONYX',
+                            sig.node.lineno,
+                            getattr(sig.node, "col_offset", 0) + 1)
                     if is_mut or ptype.startswith("list_"):
                         raise _ui_error(
                             f'function "{name}" uses lists, which ui code '
@@ -10383,7 +11061,7 @@ class JsGen:
         if name in self.c.functions:
             raise self._err(node, offset, f'"{name}" is the name of a function; '
                                           f'use a different name')
-        if (_is_reserved(name)
+        if (_is_reserved_ui(name)
                 or name in ("Math", "String", "Number", "BigInt", "Error",
                             "console", "document", "state", "render")):
             raise self._err(node, offset, f'"{name}" is a reserved name in ONYX')
@@ -10393,6 +11071,7 @@ class JsGen:
         collect = getattr(self.c, "collect_errors", False)
         for name in self.reachable:
             if collect:
+                self.c._check_collect_bound()
                 if name in self._skip_functions or name in \
                         self.c._collect_failed_functions:
                     # Already reported once (JS-unsupported at
@@ -10410,6 +11089,8 @@ class JsGen:
         for action_name, action in (
                 list(self.ui["actions"].items())
                 + list(self.ui.get("extra_actions", []))):
+            if collect:
+                self.c._check_collect_bound()
             self.in_function = False
             self._hoist = []
             try:
@@ -10506,7 +11187,7 @@ class JsGen:
         if intended not in ("int", "float", "bool", "str"):
             return
         if name in locals_ or name in self.states or \
-                name in self.c.functions or _is_reserved(name):
+                name in self.c.functions or _is_reserved_ui(name):
             return
         locals_[name] = [intended, True, "poisoned"]
         if name not in self._hoist:
@@ -10532,6 +11213,7 @@ class JsGen:
                     lines.extend(self._gen_stmt(
                         stmt, locals_, ensures, offset, ret_type))
                     continue
+                self.c._check_collect_bound()
                 snap_locals = {k: list(v)
                                for k, v in locals_.items()}
                 snap_hoist = list(getattr(self, "_hoist", []))
@@ -11093,6 +11775,7 @@ def generate_ui_html(compiler):
         Build raises the first error as before."""
         if not getattr(compiler, "collect_errors", False):
             return render_element(el)
+        compiler._check_collect_bound()
         snap_bound = list(bound)
         snap_buttons = list(buttons)
         try:
@@ -13054,7 +13737,7 @@ def _check_one_entry(path, fast):
     global _diag_sink
     result = {"path": path, "errors": [], "contracts": None,
               "reached": {_file_identity(path)},
-              "verifier_ran": False}
+              "verifier_ran": False, "collect_truncated": False}
     saved_sink, _diag_sink = _diag_sink, None
     try:
         try:
@@ -13085,6 +13768,8 @@ def _check_one_entry(path, fast):
         except OnyxError as e:
             compiler._collect_error(e)
         result["errors"] = list(compiler.collected_errors)
+        result["collect_truncated"] = \
+            compiler._collect_bound_reached
         return result
     except OnyxError as e:
         # Structural rejection (syntax, import, duplicate
@@ -13349,9 +14034,12 @@ def cmd_check(path, fast=False, deny_warnings=False):
     contract_state = {}  # key -> (status, warning diag, entry)
     verifier_ran = False
     verifier_missing = False
+    collect_truncated = False
 
     def absorb(result):
-        nonlocal verifier_ran, verifier_missing
+        nonlocal verifier_ran, verifier_missing, collect_truncated
+        if result.get("collect_truncated"):
+            collect_truncated = True
         for error in result["errors"]:
             if error.diagnostic.file is None:
                 error.diagnostic.file = result["path"]
@@ -13499,11 +14187,13 @@ def cmd_check(path, fast=False, deny_warnings=False):
         shown_items = priority[:CHECK_DIAGNOSTIC_LIMIT - 1]
         dropped = total - len(shown_items)
         # Import-cycle enumeration is bounded (a dense cyclic
-        # graph has exponentially many elementary cycles):
-        # when that bound was hit the total is a lower bound
-        # and the truncation diagnostic says so, in text and
-        # JSON alike, instead of an exact count it is not.
-        at_least = any(
+        # graph has exponentially many elementary cycles) and
+        # diagnostic collection itself is bounded per entry
+        # (COLLECT_ERROR_LIMIT): when either bound was hit the
+        # total is a lower bound and the truncation diagnostic
+        # says so, in text and JSON alike, instead of an exact
+        # count it is not.
+        at_least = collect_truncated or any(
             getattr(error, "_check_cycle_enumeration_truncated",
                     False)
             for error, _entry in unique_errors)
@@ -13511,11 +14201,11 @@ def cmd_check(path, fast=False, deny_warnings=False):
             en = (f"diagnostic list truncated: showing "
                   f"{len(shown_items)} of at least {total} "
                   f"diagnostics; at least {dropped} dropped "
-                  f"(import-cycle enumeration bound reached)")
+                  f"(diagnostic collection bound reached)")
             ar = (f"قائمة التشخيصات اتقصّت: معروض "
                   f"{len(shown_items)} من {total} تشخيص على "
                   f"الأقل؛ {dropped} على الأقل اتحذف من "
-                  f"العرض (حد تعداد دورات الاستيراد اتوصل له)")
+                  f"العرض (حد جمع التشخيصات اتوصل له)")
         else:
             en = (f"diagnostic list truncated: showing "
                   f"{len(shown_items)} of {total} diagnostics; "
@@ -13685,7 +14375,9 @@ usage:
       the name in the same statement still report) and
       reported up to 50 diagnostics in total, warnings
       included, with the truncation diagnostic last naming
-      how many were dropped; syntax/structural errors and a
+      how many were dropped (collection itself is bounded
+      at 1000 diagnostics per entry, past which the count
+      says "at least"); syntax/structural errors and a
       broken for/match header still report first and can
       hide body errors behind them until fixed.  A broken
       contract fails (every broken contract the verifier
@@ -13743,10 +14435,13 @@ usage:
       while typing from the same core as onx check (stable
       ONX- codes, English/Arabic message and fix, unproven
       contracts as warnings, the same 0.2s prover budget and
-      50-diagnostic cap), hover (signature, types, contracts,
-      attached comment documentation) and go-to-definition
-      (local and imported sibling modules; builtins and unknown
-      names answer null, never an invented location).  Full
+      50-diagnostic cap; collection is bounded at 1000 per
+      entry, past which the dropped count says "at least"),
+      hover (signature, types, contracts, attached comment
+      documentation) and go-to-definition (local and imported
+      sibling modules, calls inside ui actions and on_click
+      action references; builtins and unknown names answer
+      null, never an invented location).  Full
       document sync; unsaved text of open documents is what is
       checked, including imported helpers.  Positions use the
       negotiated encoding (utf-16 by default; utf-8/utf-32 when

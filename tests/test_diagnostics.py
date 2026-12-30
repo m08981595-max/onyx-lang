@@ -1422,42 +1422,10 @@ class Review50FourthTest(_DiagnoseMixin, unittest.TestCase):
                       "    return ok(1)\n")
         # (source, code, category, en part, ar part,
         #  fix en part, fix ar part)
+        # list/dict/struct are printable since Claude fix 4
+        # (declared repr form; tests/test_claude_fixes.py);
+        # void and result keep their type/result errors here.
         cases = [
-            ("xs = [1, 2]\nprint(xs)\n", "ONX-E1006", "type",
-             "print cannot print a list[int]; use its length",
-             "print ما يقدرش يطبع list[int]؛ استعمل طولها",
-             "loop over the list", "كرّر على الـlist"),
-            ("xs = [1, 2]\nprint(f\"{xs}\")\n", "ONX-E1006",
-             "type",
-             "cannot put a list[int] in an f-string",
-             "ما ينفعش تحط list[int] في f-string؛ استعمل طولها",
-             "loop over the list", "كرّر على الـlist"),
-            ("d: dict[str, int] = {\"a\": 1}\nprint(d)\n",
-             "ONX-E1006", "type",
-             "print cannot print a dict[str, int]; use its "
-             "length",
-             "print ما يقدرش يطبع dict[str, int]؛ استعمل طوله",
-             "match d[key]", "عالِج d[key]"),
-            ("d: dict[str, int] = {\"a\": 1}\nprint(f\"{d}\")\n",
-             "ONX-E1006", "type",
-             "cannot put a dict[str, int] in an f-string",
-             "ما ينفعش تحط dict[str, int] في f-string",
-             "match d[key]", "عالِج d[key]"),
-            (struct_src + "print(t)\n", "ONX-E1006", "type",
-             "print cannot print a Task; use one of its fields",
-             "print ما يقدرش يطبع Task؛ استعمل حقلًا من حقوله",
-             "use one of its fields", "استعمل حقلًا من حقوله"),
-            (struct_src + "print(f\"{t}\")\n", "ONX-E1006",
-             "type",
-             "cannot put a Task in an f-string; use one of "
-             "its fields",
-             "ما ينفعش تحط Task في f-string؛ استعمل حقلًا",
-             "use one of its fields", "استعمل حقلًا من حقوله"),
-            ("struct محمد:\n    x: int\ns = محمد(x=1)\n"
-             "print(s)\n", "ONX-E1006", "type",
-             "print cannot print a محمد; use one of its fields",
-             "print ما يقدرش يطبع محمد؛ استعمل حقلًا من حقوله",
-             "use one of its fields", "استعمل حقلًا من حقوله"),
             ("def f():\n    print(1)\nprint(f())\n",
              "ONX-E1006", "type",
              "print cannot print a void; the call gives back "
@@ -1471,16 +1439,6 @@ class Review50FourthTest(_DiagnoseMixin, unittest.TestCase):
              "ما ينفعش تحط void في f-string",
              "call the void function as its own statement",
              "نادي الدالة اللي ما بترجعش قيمة كجملة لوحدها"),
-            ("xs = [1]\nprint(str(xs))\n", "ONX-E1006", "type",
-             "cannot convert list[int] to str; use its length",
-             "ما ينفعش تحويل list[int] لـstr؛ استعمل طولها",
-             "loop over the list", "كرّر على الـlist"),
-            (struct_src + "print(str(t))\n", "ONX-E1006",
-             "type",
-             "cannot convert Task to str; use one of its "
-             "fields",
-             "ما ينفعش تحويل Task لـstr؛ استعمل حقلًا",
-             "use one of its fields", "استعمل حقلًا من حقوله"),
             # An actual result value keeps E4004/result, with
             # the match advice and fix in both languages.
             (result_src + "print(f())\n", "ONX-E4004", "result",
@@ -2361,11 +2319,12 @@ class Review50NinthTest(_DiagnoseMixin, unittest.TestCase):
             self.diag("struct S:\n    result: int\n"
                       "print(1)\n")["data"]["name"], "result")
         # Not hijacked by the word itself: a struct named
-        # reserved printed whole keeps the printable fix, and
-        # a duplicate field named reserved keeps the struct
+        # reserved aliased whole keeps the copy fix (printing
+        # it whole is legal since Claude fix 4), and a
+        # duplicate field named reserved keeps the struct
         # family.
         diag = self.diag("struct reserved:\n    x: int\n"
-                         "a = reserved(x=1)\nprint(a)\n")
+                         "a = reserved(x=1)\nb = a\nprint(1)\n")
         self.assertNotEqual(diag["fix"]["title"]["en"],
                             "choose a different name")
         diag = self.diag("struct S:\n    reserved: int\n"

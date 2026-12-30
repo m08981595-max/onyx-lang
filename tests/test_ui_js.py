@@ -284,20 +284,22 @@ if __name__ == "__main__":
         sys.exit(1)
     # Temporary, explicit bridge -- the actual Windows CI path
     # today: the push identity cannot modify .github/workflows/*
-    # (403), so the workflow on GitHub has no milestone-4 step and
-    # no benchmark step, and this file is the last test step it
-    # runs.  maybe_run() runs tests/test_milestone4.py first, then
-    # the full benchmark suite printing the raw report to stdout,
-    # ONLY on a Windows GitHub Actions runner
-    # (ONYX_WINDOWS_BENCH=1 forces both locally, =0 disables
-    # both); everywhere else it prints one skip line and returns
-    # 0, leaving these tests' result and timing unchanged.  A
-    # milestone-4 failure exits non-zero here before any measuring,
-    # and a benchmark failure likewise, so CI goes red instead of
-    # absorbing either.  Remove this hook and
+    # (403), so the workflow on GitHub has no 5.x slice or
+    # check-timing step, and this file is the last test step it
+    # runs.  maybe_run() runs, in order, tests/test_milestone4.py,
+    # the 5.x slice tests (test_diagnostics, test_ai_repair_corpus,
+    # test_check, test_fmt, test_claude_fixes, test_lsp),
+    # tools/check_timing.py with raw p50/p95/max, then the full
+    # benchmark suite, ONLY on a Windows GitHub Actions runner
+    # (ONYX_WINDOWS_BENCH=1 forces all stages locally, =0 disables
+    # them); everywhere else it prints one skip line and returns
+    # 0, leaving these tests' result and timing unchanged.  Every
+    # stage runs even when an earlier one failed, and any stage
+    # failure exits non-zero here, so CI goes red instead of
+    # absorbing it.  Remove this hook and
     # tests/test_windows_benchmark.py in the same change that
-    # pushes a workflow with its own milestone-4 and benchmark
-    # steps, or both would run twice per CI run.
+    # pushes a workflow with its own steps for these stages, or
+    # they would run twice per CI run.
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import test_windows_benchmark  # noqa: E402
     sys.exit(test_windows_benchmark.maybe_run())
