@@ -1835,11 +1835,27 @@ class Path:
 
 
 def _disp_type(t):
-    """Human spelling of an encoded ONYX type (see onyx.py)."""
+    """Human spelling of an encoded ONYX type (see onyx.py).
+    Internal borrowed spellings never leak: str_ref is str and
+    list_str_ref is list[str], here as in onyx.disp_type."""
+    if t == "str_ref":
+        return "str"
+    if t == "list_str_ref":
+        return "list[str]"
     if isinstance(t, str) and t.startswith("list_"):
         return f"list[{_disp_type(t[5:])}]"
     if isinstance(t, str) and t.startswith("dict<"):
-        return "dict[" + t[5:-1].replace(",", ", ") + "]"
+        inner = t[5:-1]
+        depth = 0
+        for i, ch in enumerate(inner):
+            if ch == "<":
+                depth += 1
+            elif ch == ">":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                return (f"dict[{_disp_type(inner[:i])}, "
+                        f"{_disp_type(inner[i + 1:])}]")
+        return "dict[" + inner.replace(",", ", ") + "]"
     if isinstance(t, str) and t.startswith("result<"):
         return f"result[{_disp_type(t[7:-1])}]"
     if isinstance(t, str) and (t.startswith("struct:")
@@ -2923,7 +2939,7 @@ class Verifier:
                 continue
             if ptype not in ("int", "bool"):
                 return ("unproven",
-                        f'parameter "{pname}" of type {ptype} is out of '
+                        f'parameter "{pname}" of type {_disp_type(ptype)} is out of '
                         "proof scope", None)
             try:
                 if ptype == "int":

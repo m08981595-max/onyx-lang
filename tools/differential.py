@@ -312,6 +312,57 @@ CASES += [
      "parts = ' \\x1c\\x85 a \\x0b\\x0c b \\x1f '.split()\n"
      "print(len(parts))\nprint(parts[0])\nprint(parts[1])\n"
      "print(len(''.split()))\nprint(len(' \\x1c\\x85 '.split()))\n"),
+    # Borrowed split (escape analysis): a local source whose
+    # parts only feed len/index/for/join lowers to Vec<&str> in
+    # ONYX; CPython must print exactly the same values.
+    ("string_split_borrowed_pattern",
+     "text = 'a,b,c'\nparts = text.split(',')\n"
+     "print(len(parts))\nprint(parts[0])\nprint(parts[-1])\n"
+     "for p in parts:\n    print(p)\n"
+     "print('-'.join(parts))\nprint(text)\n"),
+    ("string_split_ws_borrowed_pattern",
+     "text = ' a\\x1c\\x85 b '\nparts = text.split()\n"
+     "print(len(parts))\nprint(parts[0])\nprint(parts[1])\n"
+     "for p in parts:\n    print(len(p))\n"),
+    # Separator kinds on the fast split paths (one-byte ASCII
+    # char pattern, multi-byte &str pattern, bounded capacity
+    # estimate, no matches() pre-scan): borrowed and owned
+    # parts must match CPython exactly, including overlapping
+    # multi-char separators and Unicode separators/text.
+    ("string_split_separator_kinds_borrowed",
+     "text = 'a,bb,,c,'\np1 = text.split(',')\n"
+     "print(len(p1))\nprint('-'.join(p1))\n"
+     "multi = 'a::b::::c'\np2 = multi.split('::')\n"
+     "print(len(p2))\nprint(p2[1])\nprint(len(p2[2]))\n"
+     "overlap = 'aaaa'\np3 = overlap.split('aa')\n"
+     "print(len(p3))\n"
+     "uni = 'aébé'\np4 = uni.split('é')\n"
+     "print(len(p4))\nprint(p4[1])\n"
+     "arabic = 'أ،ب،ج'\np5 = arabic.split('،')\n"
+     "print(len(p5))\nprint(p5[1])\n"
+     "emoji = '🦅,x'\np6 = emoji.split(',')\n"
+     "print(len(p6[0]))\n"),
+    ("string_split_separator_kinds_owned",
+     "text = 'a,bb,,c,'\np1 = text.split(',')\n"
+     "p1.append('z')\nprint(len(p1))\nprint('-'.join(p1))\n"
+     "multi = 'aaa'\np2 = multi.split('aa')\n"
+     "p2.append('z')\nprint(len(p2))\nprint(p2[1])\n"
+     "uni = 'aébé'\np3 = uni.split('é')\n"
+     "p3.append('z')\nprint(len(p3))\nprint(p3[1])\n"),
+    ("error_split_empty_separator",
+     "text = 'a,b'\nsep = ''\nparts = text.split(sep)\n"
+     "print(len(parts))\n"),
+    # len(str) character count (ASCII fast path in
+    # __onyx_char_count): ASCII, Arabic, emoji, late
+    # non-ASCII and upper-expansion counts match CPython.
+    ("string_len_char_count_kinds",
+     "text = 'hello'\nprint(len(text))\nprint(len(''))\n"
+     "print(len('مرحبا'))\nprint(len('a🦅b'))\n"
+     "late = 'xxxxé'\nprint(len(late))\n"
+     "print(len('Hello'.upper()))\n"
+     "print(len('straße'.upper()))\n"
+     "pair = 'a,bb'\nparts = pair.split(',')\n"
+     "print(len(parts[1]))\n"),
     ("string_strip_python_ws_all",
      "print(len('\\x1c\\x85\\x0b x \\x0c\\x1f'.strip()))\n"
      "print(len('\\u2003\\u2028x\\u3000'.strip()))\n"),

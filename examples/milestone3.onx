@@ -1,6 +1,6 @@
 # Milestone 3 in one file: error values, struct/enum/match, dict,
 # and the standard library.  The full real program is
-# examples/study_tasks/ (912 lines in 4 files).
+# examples/study_tasks/ (915 lines in 4 .onx files, by wc -l).
 #
 # Errors are values: a function that can fail says so in its type
 # (result[int]) and the caller must match ok/err -- discarding a

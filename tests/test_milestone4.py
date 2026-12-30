@@ -86,6 +86,203 @@ class CopyReportTest(unittest.TestCase):
         compiler.generate(include_tests=False)
         self.assertEqual(first, compiler.copy_report())
 
+    # Review reproduction: the result obligation pending at the
+    # while body's end flows back to its entry, so _gen_loop_body
+    # generates the body twice and keeps only the last pass.  The
+    # copy report must do the same: the three copies inside the
+    # loop (match read + two .copy()) are one site each in the
+    # generated Rust, so the total is the 7 actual .clone()s in
+    # main, not 10 with the first pass's sites left behind.
+    LOOP_COPY_SOURCE = (
+        "def f() -> result[int]:\n"
+        "    return ok(1)\n"
+        "\n"
+        "def main():\n"
+        "    xs = [1, 2]\n"
+        "    a = xs.copy()\n"
+        "    b = xs.copy()\n"
+        "    r = f()\n"
+        "    match r:\n"
+        "        case ok(v):\n"
+        "            print(v)\n"
+        "        case err(e):\n"
+        "            print(len(e))\n"
+        "    i = 0\n"
+        "    while i < 2:\n"
+        "        match r:\n"
+        "            case ok(v):\n"
+        "                print(v)\n"
+        "            case err(e):\n"
+        "                print(len(e))\n"
+        "        r = f()\n"
+        "        p = xs.copy()\n"
+        "        q = xs.copy()\n"
+        "        print(len(p) + len(q))\n"
+        "        i = i + 1\n"
+        "    match r:\n"
+        "        case ok(v):\n"
+        "            print(v)\n"
+        "        case err(e):\n"
+        "            print(len(e))\n"
+        "    print(len(a) + len(b))\n")
+
+    def test_loop_body_regeneration_counts_copies_once(self):
+        lines, rust = report_for(self.LOOP_COPY_SOURCE)
+        self.assertIn("copies: 7 site(s)", lines[0])
+        self.assertEqual(len(lines), 1 + 7)
+        main = rust[rust.index("fn __onyx_user_main"):]
+        self.assertEqual(main.count(".clone()"), 7)
+
+    def test_two_copies_on_one_line_in_regenerated_loop(self):
+        # Rolling the sites back per pass, not deduplicating by
+        # line: two genuine copies sharing a line inside the
+        # regenerated body stay two sites (still 7 in total).
+        source = self.LOOP_COPY_SOURCE.replace(
+            "        p = xs.copy()\n        q = xs.copy()\n",
+            "        p = xs.copy(); q = xs.copy()\n")
+        lines, rust = report_for(source)
+        self.assertIn("copies: 7 site(s)", lines[0])
+        same_line = [line for line in lines
+                     if "line 22: explicit .copy()" in line]
+        self.assertEqual(len(same_line), 2)
+        main = rust[rust.index("fn __onyx_user_main"):]
+        self.assertEqual(main.count(".clone()"), 7)
+
+    # Review reproduction: an ensures condition is generated once
+    # but injected at every return, so a copy inside it exists
+    # once per return in the generated Rust.  The report used to
+    # record it once, at generation: two returns, two textual
+    # clones, report said 1.  Sites are now recorded at each
+    # injection, so the report matches the generated code.
+    def test_ensures_copy_counted_at_each_return(self):
+        lines, rust = report_for(
+            "def f(xs: list[int], flag: bool) -> int:\n"
+            "    ensures result == len(xs.copy())\n"
+            "    if flag:\n"
+            "        return len(xs)\n"
+            "    return len(xs)\n"
+            "\n"
+            "def main():\n"
+            "    print(f([1, 2], True))\n")
+        self.assertIn("copies: 2 site(s)", lines[0])
+        self.assertEqual(
+            lines[1:],
+            ["  line 2: explicit .copy() of list[int]"] * 2)
+        body = rust[rust.index("fn f("):rust.index("fn __onyx_user_main")]
+        self.assertEqual(body.count("contract violated: ensures"), 2)
+        self.assertEqual(body.count(".clone()"), 2)
+
+    def test_ensures_copy_single_return_counted_once(self):
+        # Recording at injection must not double-count the one
+        # injection a single return makes.
+        lines, rust = report_for(
+            "def f(xs: list[int]) -> int:\n"
+            "    ensures result == len(xs.copy())\n"
+            "    return len(xs)\n"
+            "\n"
+            "def main():\n"
+            "    print(f([1]))\n")
+        self.assertEqual(
+            lines,
+            ["copies: 1 site(s) (every copy in generated code, "
+             "none hidden):",
+             "  line 2: explicit .copy() of list[int]"])
+        body = rust[rust.index("fn f("):rust.index("fn __onyx_user_main")]
+        self.assertEqual(body.count(".clone()"), 1)
+
+    def test_ensures_index_read_counted_at_each_return(self):
+        # Variant of the same break without an explicit .copy():
+        # ensures result == xs[0] clones result (implicit read)
+        # and the element (list element read, cloned inside
+        # __onyx_get) at each of the two returns, so line 2
+        # contributes four sites, plus the two return reads.
+        lines, rust = report_for(
+            "def f(xs: list[str], flag: bool) -> str:\n"
+            "    ensures result == xs[0]\n"
+            "    if flag:\n"
+            "        return xs[0]\n"
+            "    return xs[0]\n"
+            "\n"
+            "def main():\n"
+            "    print(f([\"a\"], True))\n")
+        self.assertIn("copies: 6 site(s)", lines[0])
+        self.assertEqual(
+            [line for line in lines if "line 2:" in line],
+            ["  line 2: implicit read of str"] * 2
+            + ["  line 2: list element read of str"] * 2)
+        body = rust[rust.index("fn f("):rust.index("fn __onyx_user_main")]
+        self.assertEqual(body.count("contract violated: ensures"), 2)
+        # Textual clones: the result clone per injection; the
+        # four element reads go through __onyx_get.
+        self.assertEqual(body.count(".clone()"), 2)
+        self.assertEqual(body.count("__onyx_get"), 4)
+
+    def test_requires_copy_counted_once_with_two_returns(self):
+        # requires has no similar pattern: it is emitted once at
+        # function entry, however many returns follow, so its
+        # copy stays one site and one textual clone.
+        lines, rust = report_for(
+            "def f(xs: list[int], flag: bool) -> int:\n"
+            "    requires len(xs.copy()) > 0\n"
+            "    if flag:\n"
+            "        return len(xs)\n"
+            "    return 0\n"
+            "\n"
+            "def main():\n"
+            "    print(f([1], True))\n")
+        self.assertIn("copies: 1 site(s)", lines[0])
+        self.assertEqual(
+            lines[1:], ["  line 2: explicit .copy() of list[int]"])
+        body = rust[rust.index("fn f("):rust.index("fn __onyx_user_main")]
+        self.assertEqual(body.count("contract violated: requires"), 1)
+        self.assertEqual(body.count(".clone()"), 1)
+
+    def test_ensures_copy_in_regenerated_loop_counted_per_return(self):
+        # The return inside the loop is generated in every
+        # fixpoint pass of the loop body; only the last pass is
+        # kept, so its ensures injection counts once, like the
+        # return after the loop: two injections, two sites, and
+        # the report total equals the textual clones in f.
+        lines, rust = report_for(
+            "def g() -> result[int]:\n"
+            "    return ok(1)\n"
+            "\n"
+            "def f(xs: list[int]) -> int:\n"
+            "    ensures result == len(xs.copy())\n"
+            "    r = g()\n"
+            "    i = 0\n"
+            "    while i < 2:\n"
+            "        match r:\n"
+            "            case ok(v):\n"
+            "                print(v)\n"
+            "            case err(e):\n"
+            "                print(len(e))\n"
+            "        r = g()\n"
+            "        if i == 1:\n"
+            "            match r:\n"
+            "                case ok(v):\n"
+            "                    print(v)\n"
+            "                case err(e):\n"
+            "                    print(len(e))\n"
+            "            return len(xs)\n"
+            "        i = i + 1\n"
+            "    match r:\n"
+            "        case ok(v):\n"
+            "            print(v)\n"
+            "        case err(e):\n"
+            "            print(len(e))\n"
+            "    return len(xs)\n"
+            "\n"
+            "def main():\n"
+            "    print(f([1, 2]))\n")
+        self.assertEqual(
+            [line for line in lines if "line 5:" in line],
+            ["  line 5: explicit .copy() of list[int]"] * 2)
+        body = rust[rust.index("fn f("):rust.index("fn __onyx_user_main")]
+        self.assertEqual(body.count("contract violated: ensures"), 2)
+        self.assertIn(f"copies: {body.count('.clone()')} site(s)",
+                      lines[0])
+
 
 
 
@@ -946,6 +1143,974 @@ class StrIntConcatFusionTest(unittest.TestCase):
             'print("x" + str(True))\n'
             'print("x" + str(1.5))\n')
         self.assertEqual(out, "xTrue\nx1.5\n")
+
+
+def run_checked(source):
+    """Compile once, build with rustc, run; return
+    (stdout, report_text, rust).  A borrow the analysis wrongly
+    accepted fails here as a rustc rejection."""
+    rust, compiler = onyx.compile_source(source, include_tests=False)
+    onyx._assert_no_unsafe(rust)
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = os.path.join(tmp, "prog")
+        onyx.rustc_build(rust, exe)
+        proc = subprocess.run([exe], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"program failed rc={proc.returncode}: {proc.stderr}")
+    return proc.stdout, "\n".join(compiler.copy_report()), rust
+
+
+def owned_split_calls(rust):
+    # The prelude always defines both owned helpers; calls are
+    # the occurrences beyond those two definitions.
+    return rust.count("__onyx_split(") \
+        + rust.count("__onyx_split_ws(") - 2
+
+
+class SplitEscapeTest(unittest.TestCase):
+    """Borrowed split (SPLIT-ESCAPE-DESIGN.md option A): a split
+    result proven local lowers to Vec<&str> with no per-part
+    allocation, announced in the copy report; any doubt keeps
+    the owned lowering with identical values and errors; a
+    program rejected today stays rejected with the same error.
+    Case numbers below are the design's permanent-case list."""
+
+    def check_borrowed(self, source, expected, sites=1):
+        out, report, rust = run_checked(source)
+        self.assertEqual(out, expected)
+        self.assertIn(f"borrowed split: {sites} site(s)", report)
+        self.assertEqual(report.count("split lowered to borrowed"),
+                         sites)
+        self.assertNotIn("split parts materialized", report)
+        self.assertNotIn("list_str_ref", report)
+        self.assertNotIn("list_str_ref", rust)
+        self.assertNotIn("str_ref", report)
+        return report, rust
+
+    def check_owned(self, source, expected):
+        out, report, rust = run_checked(source)
+        self.assertEqual(out, expected)
+        self.assertNotIn("borrowed split", report)
+        self.assertGreaterEqual(owned_split_calls(rust), 1)
+        self.assertNotIn("split parts materialized", report)
+        return report, rust
+
+    def check_rejected(self, source, needle):
+        with self.assertRaises(onyx.OnyxError) as ctx:
+            onyx.compile_source(source, include_tests=False)
+        text = str(ctx.exception)
+        self.assertIn(needle, text)
+        self.assertNotIn("list_str_ref", text)
+        self.assertNotIn("str_ref", text)
+
+    def check_runtime_fails(self, source, needle, borrowed):
+        rust, compiler = onyx.compile_source(
+            source, include_tests=False)
+        report = "\n".join(compiler.copy_report())
+        if borrowed:
+            self.assertIn("borrowed split: 1 site(s)", report)
+        else:
+            self.assertNotIn("borrowed split", report)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, "prog")
+            onyx.rustc_build(rust, exe)
+            proc = subprocess.run([exe], capture_output=True,
+                                  text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(needle, proc.stderr)
+
+    # -- 1-16: accepted (borrowed) --------------------------------
+    def test_01_workload_pattern(self):
+        self.check_borrowed(
+            "def work(rounds: int) -> int:\n"
+            "    words: list[str] = []\n"
+            "    i = 0\n"
+            "    while i < 3:\n"
+            "        words.append(f\"word{i}\")\n"
+            "        i += 1\n"
+            "    total = 0\n"
+            "    r = 0\n"
+            "    while r < rounds:\n"
+            "        text = \",\".join(words)\n"
+            "        parts = text.split(\",\")\n"
+            "        total += len(parts) + len(text.upper())\n"
+            "        r += 1\n"
+            "    return total\n"
+            "print(work(2))\n",
+            "40\n")
+
+    def test_02_index_reads(self):
+        report, _rust = self.check_borrowed(
+            "text = \"a,bb,c\"\n"
+            "parts = text.split(\",\")\n"
+            "print(parts[0])\n"
+            "print(len(parts[-1]))\n"
+            "print(parts[len(parts) - 1])\n"
+            "print(parts[0] == \"a\")\n"
+            "print(parts[1] + \"!\")\n"
+            "print(f\"[{parts[2]}]\")\n",
+            "a\n1\nc\nTrue\nbb!\n[c]\n")
+        # Element reads borrow now: no element-read copy site.
+        self.assertNotIn("list element read", report)
+
+    def test_03_store_element_materializes_listed(self):
+        report, _rust = self.check_borrowed(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "first = parts[0]\n"
+            "print(first)\n"
+            "print(len(parts))\n",
+            "a\n2\n")
+        self.assertIn("implicit read of str", report)
+
+    def test_04_return_element_and_len_with_contracts(self):
+        self.check_borrowed(
+            "def first(text: str) -> str:\n"
+            "    requires len(text) > 0\n"
+            "    ensures len(result) >= 0\n"
+            "    parts = text.split(\",\")\n"
+            "    return parts[0]\n"
+            "\n"
+            "def count(text: str) -> int:\n"
+            "    requires len(text) > 0\n"
+            "    ensures result >= 1\n"
+            "    parts = text.split(\",\")\n"
+            "    return len(parts)\n"
+            "\n"
+            "print(first(\"a,b\"))\n"
+            "print(count(\"a,b,c\"))\n",
+            "a\n3\n", sites=2)
+
+    def test_05_for_and_nested_for(self):
+        self.check_borrowed(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "out: list[str] = []\n"
+            "for p in parts:\n"
+            "    print(p)\n"
+            "    out.append(p)\n"
+            "print(out[1])\n"
+            "for p in parts:\n"
+            "    for q in parts:\n"
+            "        print(p + q)\n",
+            "a\nb\nb\naa\nab\nba\nbb\n")
+
+    def test_06_join(self):
+        self.check_borrowed(
+            "text = \"a,b,c\"\n"
+            "parts = text.split(\",\")\n"
+            "print(\"-\".join(parts))\n"
+            "print(\"+\".join(parts))\n"
+            "print(parts[0].join(parts))\n"
+            "print(len(parts))\n",
+            "a-b-c\na+b+c\naabac\n3\n")
+
+    def test_07_param_source_read_after(self):
+        self.check_borrowed(
+            "def f(text: str) -> int:\n"
+            "    parts = text.split(\",\")\n"
+            "    print(text)\n"
+            "    print(parts[1])\n"
+            "    return len(parts)\n"
+            "print(f(\"a,b\"))\n",
+            "a,b\nb\n2\n")
+
+    def test_08_annotated_assign(self):
+        _report, rust = self.check_borrowed(
+            "text = \"a,b\"\n"
+            "parts: list[str] = text.split(\",\")\n"
+            "print(len(parts))\n",
+            "2\n")
+        self.assertIn("let parts: Vec<&str>", rust)
+
+    def test_09_split_ws_python_whitespace(self):
+        self.check_borrowed(
+            "text = \" \\x1c\\x85 a \\x0b\\x0c b \\x1f \"\n"
+            "parts = text.split()\n"
+            "print(len(parts))\n"
+            "print(parts[0])\n"
+            "print(parts[1])\n",
+            "2\na\nb\n")
+
+    def test_10_separator_forms(self):
+        self.check_borrowed(
+            "def sep() -> str:\n"
+            "    return \";\"\n"
+            "text = \"a;b\"\n"
+            "s = \";\"\n"
+            "p1 = text.split(s)\n"
+            "p2 = text.split(sep())\n"
+            "print(len(p1) + len(p2))\n",
+            "4\n", sites=2)
+        self.check_borrowed(
+            "text = \",\"\n"
+            "parts = text.split(text)\n"
+            "print(len(parts))\n",
+            "2\n")
+
+    def test_11_branches_loops_early_exit(self):
+        self.check_borrowed(
+            "text = \"a,b\"\n"
+            "if len(text) > 0:\n"
+            "    parts = text.split(\",\")\n"
+            "    print(len(parts))\n"
+            "q = text.split(\",\")\n"
+            "if len(text) > 0:\n"
+            "    print(len(q))\n"
+            "else:\n"
+            "    print(q[0])\n",
+            "2\n2\n", sites=2)
+        self.check_borrowed(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "i = 0\n"
+            "while i < 3:\n"
+            "    i += 1\n"
+            "    if i == 1:\n"
+            "        continue\n"
+            "    print(len(parts))\n"
+            "    break\n",
+            "2\n")
+
+    def test_12_two_splits_and_element_split(self):
+        self.check_borrowed(
+            "text = \"a,b;c\"\n"
+            "p1 = text.split(\",\")\n"
+            "p2 = text.split(\";\")\n"
+            "print(len(p1) + len(p2))\n",
+            "4\n", sites=2)
+        _report, rust = self.check_borrowed(
+            "text = \"a;b,c\"\n"
+            "parts = text.split(\",\")\n"
+            "sub = parts[0].split(\";\")\n"
+            "print(len(parts) + len(sub))\n"
+            "print(sub[1])\n",
+            "4\nb\n", sites=1)
+        # The element split stays owned beside the borrowed one.
+        self.assertEqual(owned_split_calls(rust), 1)
+
+    def test_13_element_contexts(self):
+        self.check_borrowed(
+            "def show(x: str) -> int:\n"
+            "    return len(x)\n"
+            "text = \"a,bb\"\n"
+            "parts = text.split(\",\")\n"
+            "print(show(parts[1]))\n"
+            "match parts[0]:\n"
+            "    case \"a\":\n"
+            "        print(1)\n"
+            "    case _:\n"
+            "        print(2)\n"
+            "d = {parts[0]: 7}\n"
+            "print(len(d))\n"
+            "xs = [parts[0], parts[1]]\n"
+            "print(xs[1])\n",
+            "2\n1\n1\nbb\n")
+
+    def test_14_source_writes_before_and_dead_code(self):
+        self.check_borrowed(
+            "text = \"x\"\n"
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "print(len(parts))\n",
+            "2\n")
+        self.check_borrowed(
+            "text = \"\"\n"
+            "i = 0\n"
+            "while i < 2:\n"
+            "    text = \"a,b\"\n"
+            "    parts = text.split(\",\")\n"
+            "    print(len(parts))\n"
+            "    i += 1\n",
+            "2\n2\n")
+        self.check_borrowed(
+            "text = \"a,b\"\n"
+            "if False:\n"
+            "    parts = text.split(\",\")\n"
+            "    print(len(parts))\n"
+            "print(1)\n",
+            "1\n")
+
+    def test_15_top_level_test_and_import(self):
+        # Top level is every check above; here the embedded-test
+        # borrow works but stays out of the program report, and
+        # an imported borrow names its file.
+        source = ("def main():\n"
+                  "    print(1)\n"
+                  "\n"
+                  "test \"split\":\n"
+                  "    text = \"a,b\"\n"
+                  "    parts = text.split(\",\")\n"
+                  "    assert len(parts) == 2\n")
+        _rust, compiler = onyx.compile_source(
+            source, include_tests=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            passed = onyx.run_embedded_tests(compiler, source)
+        self.assertTrue(passed)
+        self.assertNotIn("borrowed split",
+                         "\n".join(compiler.copy_report()))
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "helper.onx"), "w",
+                      encoding="utf-8") as f:
+                f.write("def count(text: str) -> int:\n"
+                        "    parts = text.split(\",\")\n"
+                        "    return len(parts)\n")
+            _rust, compiler = onyx.compile_source(
+                "import helper\n"
+                "\n"
+                "def main():\n"
+                "    print(helper.count(\"a,b\"))\n",
+                include_tests=False, base_dir=tmp)
+        self.assertIn("helper.onx line 2: split lowered to "
+                      "borrowed parts",
+                      "\n".join(compiler.copy_report()))
+
+    def test_16_boundaries(self):
+        self.check_borrowed(
+            "empty = \"\"\n"
+            "p1 = empty.split(\",\")\n"
+            "print(len(p1))\n"
+            "print(len(p1[0]))\n"
+            "text = \"abc\"\n"
+            "p2 = text.split(\",\")\n"
+            "print(len(p2))\n"
+            "edges = \",a,\"\n"
+            "p3 = edges.split(\",\")\n"
+            "print(len(p3))\n"
+            "print(len(p3[0]) + len(p3[2]))\n"
+            "arabic = \"أ,ب\"\n"
+            "p4 = arabic.split(\",\")\n"
+            "print(p4[1])\n",
+            "1\n0\n1\n3\n0\nب\n", sites=4)
+        self.check_runtime_fails(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "print(parts[5])\n",
+            "list index out of range (line 3)", borrowed=True)
+
+    # -- 17-25: cancelled (owned, works as today) ------------------
+    def test_17_result_rebound(self):
+        self.check_owned(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "print(len(parts))\n"
+            "parts = [\"x\"]\n"
+            "print(len(parts))\n",
+            "2\n1\n")
+        self.check_owned(
+            "text = \"a,b\"\n"
+            "parts: list[str]\n"
+            "if len(text) > 0:\n"
+            "    parts = text.split(\",\")\n"
+            "    print(len(parts))\n",
+            "2\n")
+        self.check_owned(
+            "def f(parts: list[str], text: str) -> int:\n"
+            "    parts = text.split(\",\")\n"
+            "    return len(parts)\n"
+            "print(f([\"z\"], \"a,b\"))\n",
+            "2\n")
+        # Reusing a loop variable's name is rejected today; the
+        # cancellation keeps that exact rejection.
+        self.check_rejected(
+            "text = \"a,b\"\n"
+            "for parts in [\"x\"]:\n"
+            "    print(parts)\n"
+            "parts = text.split(\",\")\n"
+            "print(len(parts))\n",
+            "is a loop/match variable")
+
+    def test_18_result_escapes(self):
+        self.check_owned(
+            "def show(xs: list[str]) -> int:\n"
+            "    return len(xs)\n"
+            "def zap(mut xs: list[str]) -> int:\n"
+            "    xs.append(\"c\")\n"
+            "    return len(xs)\n"
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "print(show(parts))\n"
+            "print(zap(parts))\n",
+            "2\n3\n")
+        self.check_owned(
+            "struct Box:\n"
+            "    items: list[str]\n"
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "ys = parts.copy()\n"
+            "xs = [parts.copy()]\n"
+            "d = {\"k\": parts.copy()}\n"
+            "bx = Box(items=parts.copy())\n"
+            "print(len(ys) + len(xs) + len(d) + len(bx.items))\n",
+            "6\n")
+        # ok(parts) is rejected today by the alias rule; the
+        # cancellation keeps that exact rejection.
+        self.check_rejected(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "r = ok(parts)\n"
+            "print(1)\n",
+            "would alias or silently copy")
+
+    def test_19_result_mutated(self):
+        self.check_owned(
+            "text = \"b,a\"\n"
+            "parts = text.split(\",\")\n"
+            "parts.append(\"c\")\n"
+            "parts.insert(0, \"z\")\n"
+            "parts.sort()\n"
+            "parts.reverse()\n"
+            "print(parts[0])\n"
+            "r = parts.pop()\n"
+            "match r:\n"
+            "    case ok(v):\n"
+            "        print(v)\n"
+            "    case err(e):\n"
+            "        print(e)\n"
+            "r2 = parts.remove_at(0)\n"
+            "match r2:\n"
+            "    case ok(v):\n"
+            "        print(v)\n"
+            "    case err(e):\n"
+            "        print(e)\n"
+            "parts[0] = \"x\"\n"
+            "print(parts[0])\n"
+            "print(len(parts))\n",
+            "z\na\nz\nx\n2\n")
+        self.check_rejected(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "parts += [\"c\"]\n"
+            "print(len(parts))\n",
+            "arithmetic needs numbers")
+
+    def test_20_source_written_after(self):
+        for source, expected in (
+                ("text = \"a,b\"\n"
+                 "parts = text.split(\",\")\n"
+                 "print(len(parts))\n"
+                 "text = \"x\"\n"
+                 "print(text)\n", "2\nx\n"),
+                ("text = \"a,b\"\n"
+                 "parts = text.split(\",\")\n"
+                 "print(len(parts))\n"
+                 "text += \"x\"\n"
+                 "print(text)\n", "2\na,bx\n"),
+                ("text = \"a,b\"\n"
+                 "parts = text.split(\",\")\n"
+                 "if len(parts) > 0:\n"
+                 "    text = \"x\"\n"
+                 "print(text)\n", "x\n"),
+                # After the last use still cancels: no liveness
+                # analysis in this version, by design.
+                ("text = \"a,b\"\n"
+                 "parts = text.split(\",\")\n"
+                 "print(len(parts))\n"
+                 "text = \"x\"\n"
+                 "print(1)\n", "2\n1\n"),
+                ("text = \"a,b\"\n"
+                 "parts = text.split(\",\")\n"
+                 "i = 0\n"
+                 "while i < 1:\n"
+                 "    print(len(parts))\n"
+                 "    text = \"x\"\n"
+                 "    i += 1\n"
+                 "print(text)\n", "2\nx\n")):
+            self.check_owned(source, expected)
+        # mut/for/match writes to a str source are already
+        # rejected today (mut is list/dict/struct only; loop and
+        # match variables may not shadow); cancelling keeps
+        # those exact errors.
+        self.check_rejected(
+            "def zap(mut s: str) -> int:\n"
+            "    return 1\n"
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "print(zap(text))\n",
+            "mut is only for list, dict or struct")
+        self.check_rejected(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "print(len(parts))\n"
+            "for text in [\"x\"]:\n"
+            "    print(text)\n",
+            "would shadow the existing variable")
+
+    def test_21_source_not_local_str(self):
+        self.check_owned(
+            "struct Box:\n"
+            "    name: str\n"
+            "def make() -> str:\n"
+            "    return \"a,b\"\n"
+            "bx = Box(name=\"a,b\")\n"
+            "names = [\"a,b\"]\n"
+            "words = [\"a\", \"b\"]\n"
+            "text = \"a,b\"\n"
+            "p1 = bx.name.split(\",\")\n"
+            "p2 = names[0].split(\",\")\n"
+            "p3 = make().split(\",\")\n"
+            "p4 = \"a,b\".split(\",\")\n"
+            "p5 = text.upper().split(\",\")\n"
+            "p6 = \",\".join(words).split(\",\")\n"
+            "print(len(p1) + len(p2) + len(p3) + len(p4)\n"
+            "      + len(p5) + len(p6))\n",
+            "12\n")
+        self.check_owned(
+            "names = [\"a,b\"]\n"
+            "for text in names:\n"
+            "    parts = text.split(\",\")\n"
+            "    print(len(parts))\n",
+            "2\n")
+        self.check_owned(
+            "r = ok(\"a,b\")\n"
+            "match r:\n"
+            "    case ok(text):\n"
+            "        parts = text.split(\",\")\n"
+            "        print(len(parts))\n"
+            "    case err(e):\n"
+            "        print(e)\n",
+            "2\n")
+        # A mut str parameter cannot be declared today, so a
+        # param_mut str source cannot arise; the analysis still
+        # guards the kind, and the declaration error is today's.
+        self.check_rejected(
+            "def f(mut text: str) -> int:\n"
+            "    parts = text.split(\",\")\n"
+            "    return len(parts)\n"
+            "print(f(\"a,b\"))\n",
+            "mut is only for list, dict or struct")
+
+    def test_22_separator_mutates_or_mentions(self):
+        # The receiver-snapshot family stays owned and correct.
+        self.check_owned(
+            BOX +
+            "def sep(mut bx: Box) -> str:\n"
+            "    bx.name = \"x;y\"\n"
+            "    return \",\"\n"
+            "\n"
+            "bx = Box(name=\"a,b\", sep=\",\")\n"
+            "parts = bx.name.split(sep(bx))\n"
+            "print(len(parts))\n"
+            "print(parts[0])\n"
+            "print(bx.name)\n",
+            "2\na\nx;y\n")
+        self.check_owned(
+            "parts = [\"z\"]\n"
+            "text = \"a,b\"\n"
+            "parts = text.split(parts[0])\n"
+            "print(len(parts))\n",
+            "1\n")
+
+    def test_23_result_other_contexts(self):
+        self.check_owned(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "print(\"a\" in parts)\n",
+            "True\n")
+        self.check_rejected(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "match parts:\n"
+            "    case _:\n"
+            "        print(1)\n",
+            "match on a list[str] is not supported")
+        self.check_rejected(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "if parts:\n"
+            "    print(1)\n",
+            "must be bool")
+        self.check_rejected(
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "assert parts\n",
+            "assert needs a bool")
+
+    def test_24_use_before_def_and_shadowing(self):
+        self.check_rejected(
+            "text = \"a,b\"\n"
+            "i = 0\n"
+            "while i < 1:\n"
+            "    print(len(parts))\n"
+            "    parts = text.split(\",\")\n"
+            "    i += 1\n",
+            "undefined variable \"parts\"")
+        self.check_owned(
+            "text = \"a,b\"\n"
+            "if len(text) > 0:\n"
+            "    parts = text.split(\",\")\n"
+            "    print(len(parts))\n"
+            "else:\n"
+            "    parts = [\"x\"]\n"
+            "    print(len(parts))\n",
+            "2\n")
+        self.check_owned(
+            "text = \"a,b\"\n"
+            "if len(text) > 0:\n"
+            "    parts = [\"x\"]\n"
+            "    print(len(parts))\n"
+            "else:\n"
+            "    parts = text.split(\",\")\n"
+            "    print(len(parts))\n",
+            "1\n")
+
+    def test_25_empty_separator_both_paths(self):
+        self.check_runtime_fails(
+            "text = \"a,b\"\n"
+            "parts = text.split(\"\")\n"
+            "print(len(parts))\n",
+            "split separator must not be empty (line 2)",
+            borrowed=True)
+        self.check_runtime_fails(
+            "text = \"a,b\"\n"
+            "sep = \"\"\n"
+            "parts = text.split(sep)\n"
+            "print(len(parts))\n",
+            "split separator must not be empty (line 3)",
+            borrowed=True)
+        self.check_runtime_fails(
+            "text = \"a,b\"\n"
+            "parts = text.split(\"\")\n"
+            "parts.append(\"c\")\n"
+            "print(len(parts))\n",
+            "split separator must not be empty (line 2)",
+            borrowed=False)
+
+    # -- 26: today's rejections stay rejections --------------------
+    def test_26_rejections_unchanged(self):
+        cases = (
+            ("def f(text: str) -> list[str]:\n"
+             "    parts = text.split(\",\")\n"
+             "    return parts\n"
+             "print(len(f(\"a,b\")))\n",
+             "would alias or silently copy"),
+            ("text = \"a,b\"\n"
+             "parts = text.split(\",\")\n"
+             "q = parts\n"
+             "print(len(q))\n",
+             "would alias or silently copy"),
+            ("text = \"a,b\"\n"
+             "parts = text.split(\",\")\n"
+             "print(parts)\n",
+             "print cannot print a list[str]"),
+            ("text = \"a,b\"\n"
+             "parts = text.split(\",\")\n"
+             "print(parts == parts)\n",
+             "comparing a list[str] with a list[str]"),
+            ("text = \"a,b\"\n"
+             "parts = text.split(\",\")\n"
+             "q = parts.split(\",\")\n"
+             "print(len(q))\n",
+             "split() needs a string, got list[str]"),
+            ("text = \"a,b\"\n"
+             "if len(text) > 0:\n"
+             "    parts = text.split(\",\")\n"
+             "    print(len(parts))\n"
+             "print(len(parts))\n",
+             "was created inside a block"),
+            ("text = \"a,b\"\n"
+             "parts = text.split(\",\", \";\")\n"
+             "print(len(parts))\n",
+             "split() takes no argument"),
+            ("xs = [1]\n"
+             "parts = xs.split(\",\")\n"
+             "print(len(parts))\n",
+             "split() needs a string, got list[int]"),
+            ("def zap(mut xs: list[str]) -> int:\n"
+             "    return len(xs)\n"
+             "text = \"a,b\"\n"
+             "parts = text.split(\",\")\n"
+             "print(zap(parts[0]))\n",
+             "pass a variable"),
+        )
+        for source, needle in cases:
+            with self.subTest(needle=needle):
+                self.check_rejected(source, needle)
+
+    # -- 27: differential cases exist (run by the tool itself) -----
+    def test_27_differential_borrowed_cases_present(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "tools", "differential.py")
+        spec = importlib.util.spec_from_file_location(
+            "onyx_differential", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        names = [name for name, _src in module.CASES]
+        self.assertIn("string_split_borrowed_pattern", names)
+        self.assertIn("string_split_ws_borrowed_pattern", names)
+
+    # -- 28: separator kinds on the fast split paths --------------
+    # __onyx_split/__onyx_split_ref dispatch at runtime: a
+    # one-byte (ASCII) separator splits on the char pattern, a
+    # multi-byte separator (one Unicode char or several) on the
+    # &str pattern, both into a bounded capacity estimate with
+    # no matches() pre-scan. Every kind must give CPython's
+    # parts on both the borrowed and the owned path, and the
+    # empty separator must still fail on both (test_25 covers
+    # the literal/variable borrowed forms).
+    def test_28_separator_kinds_borrowed_and_owned(self):
+        _report, rust = self.check_borrowed(
+            "text = \"a,bb,,c,\"\n"
+            "p1 = text.split(\",\")\n"
+            "print(len(p1))\n"
+            "print(len(p1[2]))\n"
+            "print(\"-\".join(p1))\n"
+            "multi = \"a::b::::c\"\n"
+            "p2 = multi.split(\"::\")\n"
+            "print(len(p2))\n"
+            "print(p2[1])\n"
+            "print(len(p2[2]))\n"
+            "overlap = \"aaaa\"\n"
+            "p3 = overlap.split(\"aa\")\n"
+            "print(len(p3))\n"
+            "uni = \"aébé\"\n"
+            "p4 = uni.split(\"é\")\n"
+            "print(len(p4))\n"
+            "print(p4[1])\n"
+            "arabic = \"أ،ب،ج\"\n"
+            "p5 = arabic.split(\"،\")\n"
+            "print(len(p5))\n"
+            "print(p5[1])\n"
+            "emoji = \"🦅,x\"\n"
+            "p6 = emoji.split(\",\")\n"
+            "print(len(p6[0]))\n",
+            "5\n0\na-bb--c-\n4\nb\n0\n3\n3\nb\n3\nب\n1\n",
+            sites=6)
+        # The fast paths are really the generated ones: bounded
+        # capacity estimate, one-byte char dispatch, and no
+        # matches() pre-scan anywhere in the prelude.
+        self.assertIn("__onyx_split_capacity", rust)
+        self.assertIn("sep.as_bytes()[0] as char", rust)
+        self.assertNotIn("s.matches(sep)", rust)
+        # Separator kind is a runtime property: variable and
+        # call-result separators of each kind dispatch the same.
+        self.check_borrowed(
+            "def sep() -> str:\n"
+            "    return \"::\"\n"
+            "text = \"a::b,c\"\n"
+            "s = \",\"\n"
+            "p1 = text.split(s)\n"
+            "p2 = text.split(sep())\n"
+            "e = \"é\"\n"
+            "uni = \"aéb\"\n"
+            "p3 = uni.split(e)\n"
+            "print(len(p1) + len(p2) + len(p3))\n",
+            "6\n", sites=3)
+        # Owned path (append forces materialized parts): same
+        # kinds, same parts.
+        self.check_owned(
+            "text = \"a,bb,,c,\"\n"
+            "p1 = text.split(\",\")\n"
+            "p1.append(\"z\")\n"
+            "print(len(p1))\n"
+            "print(\"-\".join(p1))\n"
+            "multi = \"aaa\"\n"
+            "p2 = multi.split(\"aa\")\n"
+            "p2.append(\"z\")\n"
+            "print(len(p2))\n"
+            "print(p2[1])\n"
+            "uni = \"aébé\"\n"
+            "p3 = uni.split(\"é\")\n"
+            "p3.append(\"z\")\n"
+            "print(len(p3))\n"
+            "print(p3[1])\n",
+            "6\na-bb--c--z\n3\na\n4\nb\n")
+        # Empty separator from a variable on the owned path
+        # fails with the same message and line as borrowed.
+        self.check_runtime_fails(
+            "text = \"a,b\"\n"
+            "sep = \"\"\n"
+            "parts = text.split(sep)\n"
+            "parts.append(\"c\")\n"
+            "print(len(parts))\n",
+            "split separator must not be empty (line 3)",
+            borrowed=False)
+
+
+class BorrowedOwnedUnifyTest(unittest.TestCase):
+    """Independent-review break 1: a conditional mixing a borrowed
+    str (split part / loop variable, internal str_ref) with an
+    owned str was rejected as "str and str", although the owned
+    lowering of the same program works.  The borrowed branch now
+    materializes inside its branch, listed in the copy report,
+    in every context: plain ternary, return, join receiver, list
+    literal and for-loop variable.  Same output borrowed or owned.
+    """
+
+    def test_ternary_both_orders_borrowed_equals_owned(self):
+        source = (
+            "text = \"a,b\"\n"
+            "parts = text.split(\",\")\n"
+            "owned = \"z\"\n"
+            "print(parts[0] if True else owned)\n"
+            "print(parts[1] if False else owned)\n"
+            "print(owned if True else parts[0])\n"
+            "print(owned if False else parts[1])\n"
+            "x = parts[0] if len(parts) > 1 else owned\n"
+            "print(x)\n")
+        out, report, _rust = run_checked(source)
+        self.assertEqual(out, "a\nz\nz\nb\na\n")
+        self.assertIn("borrowed split: 1 site(s)", report)
+        # Materializing the borrowed branch is a listed copy.
+        self.assertIn("implicit read of str", report)
+        self.assertNotIn("split parts materialized", report)
+        # Forcing the owned lowering (append escapes the whitelist)
+        # must produce byte-identical output.
+        owned_out, owned_report, _ = run_checked(
+            source + "parts.append(\"q\")\n")
+        self.assertEqual(owned_out, out)
+        self.assertNotIn("borrowed split", owned_report)
+
+    def test_ternary_in_return_join_list_and_for(self):
+        out, report, _rust = run_checked(
+            "def pick(flag: bool) -> str:\n"
+            "    text = \"a,b\"\n"
+            "    parts = text.split(\",\")\n"
+            "    owned = \"z\"\n"
+            "    return parts[0] if flag else owned\n"
+            "\n"
+            "text = \"x-y\"\n"
+            "parts = text.split(\"-\")\n"
+            "owned = \"-\"\n"
+            "flag = True\n"
+            "xs = [\"p\", \"q\"]\n"
+            "print(pick(True))\n"
+            "print(pick(False))\n"
+            "print((parts[0] if flag else owned).join(xs))\n"
+            "print((owned if flag else parts[1]).join(xs))\n"
+            "ys = [parts[1] if flag else owned, \"r\"]\n"
+            "print(ys[0])\n"
+            "r: result[str] = ok(\"m\")\n"
+            "match r:\n"
+            "    case ok(v):\n"
+            "        print(v if flag else owned)\n"
+            "    case err(e):\n"
+            "        print(e)\n"
+            "for w in parts:\n"
+            "    z = w if flag else owned\n"
+            "    print(z)\n")
+        self.assertEqual(out, "a\nz\npxq\np-q\ny\nm\nx\ny\n")
+        self.assertIn("borrowed split: 2 site(s)", report)
+        self.assertIn("implicit read of str", report)
+        self.assertNotIn("split parts materialized", report)
+
+    def test_loop_variable_over_owned_list_mixes(self):
+        out, _compiler = run_program(
+            "words = [\"a\", \"b\"]\n"
+            "owned = \"z\"\n"
+            "flag = False\n"
+            "for w in words:\n"
+            "    print(w if flag else owned)\n"
+            "    print(owned if flag else w)\n")
+        self.assertEqual(out, "z\na\nz\nb\n")
+
+    def test_two_borrowed_splits_on_one_line_count_two(self):
+        # Review break 3: the borrowed-split dedup key was
+        # (file, line), so two splits on one line counted as one
+        # site.  Inside a loop body the same two sites are
+        # regenerated by the fixpoint and must still count two,
+        # not one and not four.
+        out, report, _rust = run_checked(
+            "text = \"a,b;c,d\"\n"
+            "for i in range(2):\n"
+            "    p1 = text.split(\",\"); p2 = text.split(\";\")\n"
+            "    print(len(p1))\n"
+            "    print(len(p2))\n")
+        self.assertEqual(out, "3\n2\n3\n2\n")
+        self.assertIn("borrowed split: 2 site(s)", report)
+        self.assertEqual(report.count("split lowered to borrowed"), 2)
+        self.assertIn('for "p1"', report)
+        self.assertIn('for "p2"', report)
+
+
+class InternalTypeLeakTest(unittest.TestCase):
+    """Independent-review break 2: internal type spellings
+    (str_ref / list_str_ref / list_int / ...) leaked into error
+    messages through raw {t} interpolation.  Every such site now
+    goes through disp_type (verifier._disp_type there)."""
+
+    def check_rejected(self, source, needle):
+        with self.assertRaises(onyx.OnyxError) as ctx:
+            onyx.compile_source(source, include_tests=False)
+        text = str(ctx.exception)
+        self.assertIn(needle, text)
+        for leak in ("str_ref", "list_str", "list_int", "dict<"):
+            self.assertNotIn(leak, text)
+
+    def test_borrowed_part_in_error_messages(self):
+        head = "text = \"a,b\"\nparts = text.split(\",\")\n"
+        cases = [
+            (head + "print(abs(parts[0]))\n",
+             "abs needs a number, got str"),
+            (head + "print(bool(parts[0]))\n",
+             "cannot convert str to bool"),
+            (head + "print(parts[0] - 1)\n",
+             "arithmetic needs numbers, got str and int"),
+            (head + "print(1 - parts[0])\n",
+             "arithmetic needs numbers, got int and str"),
+            (head + "print(parts[0] if True else 1)\n",
+             "conditional branches have different types: "
+             "str and int"),
+            (head + "print(float(parts))\n",
+             "cannot convert list[str] to float"),
+            ("xs = [1]\nprint(int(xs))\n",
+             "cannot convert list[int] to int"),
+            ("def f() -> list[str]:\n    return\nprint(1)\n",
+             "must return a list[str]"),
+            ("def f(flag: bool):\n"
+             "    if flag:\n"
+             "        return [1]\n"
+             "    return \"x\"\n"
+             "print(1)\n",
+             "inconsistent types ['list[int]', 'str']"),
+        ]
+        for source, needle in cases:
+            with self.subTest(needle=needle):
+                self.check_rejected(source, needle)
+
+    def test_verifier_disp_type_never_leaks(self):
+        import verifier
+        self.assertEqual(verifier._disp_type("str_ref"), "str")
+        self.assertEqual(verifier._disp_type("list_str_ref"),
+                         "list[str]")
+        self.assertEqual(
+            verifier._disp_type("dict<list_str,int>"),
+            "dict[list[str], int]")
+        self.assertEqual(
+            verifier._disp_type("list_dict<str,list_int>"),
+            "list[dict[str, list[int]]]")
+
+
+class StringLenCountTest(unittest.TestCase):
+    """len(str) counts characters via __onyx_char_count: exact
+    byte length on ASCII, chars().count() otherwise. ASCII,
+    Arabic, emoji, late-non-ASCII, upper-expansion and every
+    borrow shape (name, field, element, borrowed element,
+    literal, fresh upper result) must keep CPython's count."""
+
+    def test_len_char_count_kinds(self):
+        out, _report, rust = run_checked(
+            BOX +
+            "text = \"hello\"\n"
+            "print(len(text))\n"
+            "print(len(\"\"))\n"
+            "print(len(\"مرحبا\"))\n"
+            "print(len(\"a🦅b\"))\n"
+            "late = \"xxxxé\"\n"
+            "print(len(late))\n"
+            "print(len(\"Hello\".upper()))\n"
+            "print(len(\"straße\".upper()))\n"
+            "bx = Box(name=\"abcd\", sep=\",\")\n"
+            "print(len(bx.name))\n"
+            "names = [\"abc\", \"de\"]\n"
+            "print(len(names[0]))\n"
+            "pair = \"a,bb\"\n"
+            "parts = pair.split(\",\")\n"
+            "print(len(parts[1]))\n")
+        self.assertEqual(out, "5\n0\n5\n3\n5\n5\n7\n4\n3\n2\n")
+        self.assertIn("__onyx_char_count", rust)
 
 
 if __name__ == "__main__":

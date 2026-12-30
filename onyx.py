@@ -79,6 +79,11 @@ RUST_TYPES = {
     "int": "i64", "float": "f64", "bool": "bool", "str": "String",
     "str_ref": "&str", "list_int": "Vec<i64>", "list_float": "Vec<f64>",
     "list_str": "Vec<String>", "list_bool": "Vec<bool>", "void": "()",
+    # Internal only (split escape analysis, SPLIT-ESCAPE-DESIGN.md):
+    # a split result proven never to escape its source text lowers
+    # to borrowed parts.  Never an ONYX type, never in a message
+    # (disp_type spells it list[str]).
+    "list_str_ref": "Vec<&str>",
 }
 SCALARS = {"int", "float", "bool", "str", "str_ref"}
 
@@ -166,11 +171,22 @@ def _result_in_container(t):
 
 
 def _needs_clone(t):
+    # Borrowed split parts are references: reading the variable
+    # must not clone the Vec (that would hide exactly the copy
+    # this lowering removes, and a clone of Vec<&str> would still
+    # borrow the source).  Escaping contexts materialize through
+    # coerce, listed in the report; the escape analysis cancels
+    # the lowering for every such context anyway.
+    if t == "list_str_ref":
+        return False
     return t == "str" or _is_container(t)
 
 
 def disp_type(t):
     """Human spelling of an encoded type, for error messages."""
+    if t in ("str_ref", "list_str_ref"):
+        # Internal borrowed spellings never leak into a message.
+        return "str" if t == "str_ref" else "list[str]"
     if _is_list(t):
         return f"list[{disp_type(_list_elem(t))}]"
     if _is_dict(t):
@@ -837,6 +853,13 @@ class Compiler:
         # not listed; index/dict reads that clone the element are.
         self.copy_sites = []
         self._program_copy_sites = None
+        # Borrowed split sites (file, line), deduplicated: a split
+        # result the escape analysis proved local lowers to
+        # Vec<&str> with no per-part allocation, and the build
+        # report says so instead of silently dropping the copies
+        # the owned lowering used to list.
+        self.borrowed_sites = []
+        self._program_borrowed_sites = None
         source, self.ui = extract_ui(source)
         try:
             self.tree, self.test_names = ir.parse_module(source)
@@ -2005,7 +2028,11 @@ class Compiler:
                 return "str"
             return "unknown"
         if isinstance(node, ir.Name):
-            return env.get(node.id, "unknown")
+            t = env.get(node.id, "unknown")
+            # The internal borrowed-split type is list[str] to
+            # every inference consumer (return-type inference,
+            # string-concat fusion): it must not leak.
+            return "list_str" if t == "list_str_ref" else t
         if isinstance(node, ir.JoinedStr):
             return "str"
         if isinstance(node, ir.List):
@@ -2058,6 +2085,10 @@ class Compiler:
             a, b = self.infer(node.body, env), self.infer(node.orelse, env)
             if a == b:
                 return a
+            if {a, b} == {"str", "str_ref"}:
+                return "str"
+            if {a, b} == {"list_str", "list_str_ref"}:
+                return "list_str"
             return "unknown"
         if isinstance(node, ir.Subscript):
             t = self.infer(node.value, env)
@@ -2158,7 +2189,8 @@ class Compiler:
                 elif len(found) > 1:
                     raise err(sig.node,
                               f'function "{sig.name}" returns inconsistent types '
-                              f'{sorted(found)}; annotate one return type')
+                              f'{sorted(disp_type(t) for t in found)}; '
+                              f'annotate one return type')
                 else:
                     new = None
                 if new != sig.ret:
@@ -2401,6 +2433,21 @@ class Compiler:
         display = self._copy_file_display(path) if path else None
         self.copy_sites.append((display, line, kind, disp_type(t)))
 
+    def note_borrowed(self, node, name=None):
+        # One entry per split site (file, line, column, result
+        # name): loop-body regeneration for the result-obligation
+        # fixpoint may generate the same borrowed split more than
+        # once, and that site is one site -- but two splits on the
+        # same line (p1 = t.split(","); p2 = t.split(";")) are
+        # two sites, and a (file, line) key undercounted them.
+        line = getattr(node, "lineno", node)
+        col = getattr(node, "col_offset", None)
+        path = getattr(node, "_onyx_file_path", None)
+        display = self._copy_file_display(path) if path else None
+        site = (display, line, col, name)
+        if site not in self.borrowed_sites:
+            self.borrowed_sites.append(site)
+
     def copy_report(self):
         # The report describes the final program, never the test
         # runner: generate(include_tests=False) snapshots its sites
@@ -2408,16 +2455,41 @@ class Compiler:
         sites = self._program_copy_sites
         if sites is None:
             sites = self.copy_sites
+        borrowed = self._program_borrowed_sites
+        if borrowed is None:
+            borrowed = self.borrowed_sites
         if not sites:
-            return ["copies: none (no .copy() and no implicit "
-                    "clone in generated code)"]
-        lines = [f"copies: {len(sites)} site(s) "
-                 f"(every copy in generated code, none hidden):"]
-        for display, line, kind, t in sorted(
-                sites, key=lambda s: (s[0] or "", s[1], s[2], s[3])):
-            where = f"{display} line {line}" if display \
-                else f"line {line}"
-            lines.append(f"  {where}: {kind} of {t}")
+            lines = ["copies: none (no .copy() and no implicit "
+                     "clone in generated code)"]
+        else:
+            lines = [f"copies: {len(sites)} site(s) "
+                     f"(every copy in generated code, none hidden):"]
+            for display, line, kind, t in sorted(
+                    sites, key=lambda s: (s[0] or "", s[1], s[2], s[3])):
+                where = f"{display} line {line}" if display \
+                    else f"line {line}"
+                lines.append(f"  {where}: {kind} of {t}")
+        if borrowed:
+            # "No per-part allocation", not "no allocation": the
+            # Vec buffer itself allocates once.  The report does
+            # not overclaim, and this section explains why the
+            # element-read copies the owned lowering listed are
+            # gone for these splits.
+            lines.append(
+                f"borrowed split: {len(borrowed)} site(s) "
+                f"(parts borrow the source text, no per-part "
+                f"allocation):")
+            for display, line, col, name in sorted(
+                    borrowed,
+                    key=lambda s: (s[0] or "", s[1],
+                                   -1 if s[2] is None else s[2],
+                                   s[3] or "")):
+                where = f"{display} line {line}" if display \
+                    else f"line {line}"
+                for_name = f' for "{name}"' if name else ""
+                lines.append(
+                    f"  {where}: split lowered to borrowed parts"
+                    f"{for_name} (no per-part allocation)")
         return lines
 
     def generate(self, include_tests=False, test_token=None):
@@ -2425,6 +2497,7 @@ class Compiler:
         self._result_pass_edges = {}
         self._result_param_nodes = {}
         self.copy_sites = []  # per-generation, see note_copy
+        self.borrowed_sites = []  # per-generation, see note_borrowed
         parts = [prelude(self.overflow_checks)]
         for name, info in self.structs.items():
             fields = ", ".join(f"{fname}: {rust_type(ftype)}"
@@ -2473,13 +2546,15 @@ class Compiler:
             parts.append("fn main() {\n    " + call + "\n}")
         else:
             ctx = Ctx(self, "<main>", "void", [],
-                      var_signs=self.var_signs(self.top_stmts, {}))
+                      var_signs=self.var_signs(self.top_stmts, {}),
+                      body_stmts=self.top_stmts)
             lines = ctx.gen_block(self.top_stmts, 0)
             ctx.finish()
             parts.append("fn main() {\n" + "\n".join(lines) + "\n}")
         self._check_result_pass_cycles()
         if not include_tests:
             self._program_copy_sites = list(self.copy_sites)
+            self._program_borrowed_sites = list(self.borrowed_sites)
         return "\n\n".join(parts) + "\n"
 
     def _check_result_pass_cycles(self):
@@ -2628,7 +2703,8 @@ class Compiler:
                         initial_signs[pname] = (
                             initial_signs.get(pname, SIGN_UNKNOWN) & s)
         ctx = Ctx(self, sig.name, sig.ret, [],
-                  var_signs=self.var_signs(body, initial_signs))
+                  var_signs=self.var_signs(body, initial_signs),
+                  body_stmts=body)
         for pname, ptype, is_mut in sig.params:
             ctx.env[pname] = [ptype, 0, pname,
                               "param_mut" if is_mut else "param"]
@@ -2714,6 +2790,16 @@ class Compiler:
                     raise err(stmt, "ensures needs a return value; this function returns nothing")
                 ctx.env["result"] = [sig.ret, 0, "__onyx_result"]
                 ctx.in_contract = True
+                # The condition is generated once here but its
+                # code is injected at every return, so its copy
+                # sites must not be recorded once here: capture
+                # them, take them back out of the report, and let
+                # _gen_return record them again at each injection,
+                # so the report counts the clones actually in the
+                # generated Rust (two returns, two clones).  A
+                # requires condition needs no such capture: it is
+                # emitted once, at function entry, above.
+                copies_before = len(self.copy_sites)
                 try:
                     code, t = ctx.gen_expr(cond, 0)
                 finally:
@@ -2721,12 +2807,14 @@ class Compiler:
                     del ctx.env["result"]
                 if t != "bool":
                     raise err(stmt, "an ensures condition must be bool (a comparison)")
+                sites = self.copy_sites[copies_before:]
+                del self.copy_sites[copies_before:]
                 msg = (f'contract violated: ensures {text} '
                        f'in function "{sig.name}" (line {stmt.lineno})')
-                ctx.ensures.append((code, msg))
+                ctx.ensures.append((code, msg, sites))
         if sig.ret != "void" and not _ends_with_return(body):
             raise err(sig.node,
-                      f'function "{sig.name}" must return a {sig.ret} on every path')
+                      f'function "{sig.name}" must return a {disp_type(sig.ret)} on every path')
         lines.extend(ctx.gen_block(body, 0))
         ctx.finish()
         if sig.ret != "void":
@@ -2742,10 +2830,11 @@ class Compiler:
 
     def _gen_test(self, index, name):
         node = self.test_nodes[f"__onyx_test_{index}"]
+        body = [s for s in node.body if not self._is_docstring(s)]
         ctx = Ctx(self, f'test "{name}"', "void", [], in_test=True,
-                  var_signs=self.var_signs(node.body, {}))
-        lines = ctx.gen_block(
-            [s for s in node.body if not self._is_docstring(s)], 0)
+                  var_signs=self.var_signs(node.body, {}),
+                  body_stmts=body)
+        lines = ctx.gen_block(body, 0)
         ctx.finish()
         return f"fn __onyx_test_{index}() {{\n" + "\n".join(lines) + "\n}"
 
@@ -2770,13 +2859,18 @@ class Ctx:
     """Generation context for one function / main / test body."""
 
     def __init__(self, compiler, fn_name, ret_type, ensures, in_test=False,
-                 var_signs=None):
+                 var_signs=None, body_stmts=None):
         self.c = compiler
         self.fn_name = fn_name
         self.ret_type = ret_type
         self.ensures = ensures
         self.in_test = in_test
         self.var_signs = var_signs or {}
+        # The whole body being generated (function body after
+        # contracts, test body, or top level): the split escape
+        # analysis scans it syntactically.  Contracts are outside
+        # it and cannot name a local split result.
+        self.body_stmts = body_stmts
         self.env = {}  # name -> [type, block_depth, rust_name, kind?]
         self.iterating = []  # root variables being iterated (borrowed)
         # id() of the one keys()/values() call allowed as a value:
@@ -2961,7 +3055,19 @@ class Ctx:
             return lines
         entry = dict(pending_before)
         lines = []
+        # Only the last pass's lines are kept, so only its
+        # copy/borrowed sites may reach the build report: roll
+        # both lists back before every pass, or a body generated
+        # twice lists each copy twice although the generated Rust
+        # clones once.  Rolling back (rather than deduplicating
+        # by line) keeps two genuine copies on one line as two
+        # sites, and a nested loop's snapshot preserves the
+        # enclosing pass's sites before it.
+        copies_before = len(self.c.copy_sites)
+        borrowed_before = list(self.c.borrowed_sites)
         while True:
+            del self.c.copy_sites[copies_before:]
+            self.c.borrowed_sites[:] = borrowed_before
             self._scope_restore(scope_before)
             self._assigned_restore(before_assigned)
             self.result_pending = dict(entry)
@@ -3068,6 +3174,19 @@ class Ctx:
             # never hidden behind the to_string().
             self.c.note_copy(node, "implicit read", "str")
             return f"({code}).to_string()"
+        if frm == "list_str_ref" and to == "list_str":
+            # Safety net only: the escape analysis cancels the
+            # borrowed lowering for every context that would
+            # materialize the whole list, so no accepted path is
+            # expected to reach here.  If one ever does, it becomes
+            # a listed copy with owned semantics -- never broken
+            # Rust and never a silent difference.  A permanent
+            # test seeing this site is an analysis defect.
+            self.c.note_copy(node, "split parts materialized",
+                             "list_str")
+            return (f"(({code}).iter()"
+                    f".map(|__p| __p.to_string())"
+                    f".collect::<Vec<String>>())")
         if frm == "int" and to == "float":
             if allow_int_float:
                 return f"({code} as f64)"
@@ -3259,6 +3378,261 @@ class Ctx:
                        "نسخة صريحة من القيمة المكرَّر عليها لو "
                        "الحلقة لازم تفضل شايفة القيمة القديمة")
 
+    # -- borrowed split (escape analysis) ------------------------------------
+    def _split_borrow_ok(self, stmt, result_name, call, depth):
+        """True only when `result_name = source.split(...)` may
+        lower to borrowed parts (Vec<&str>) with identical values,
+        errors and evaluation order.  Purely syntactic and
+        conservative (SPLIT-ESCAPE-DESIGN.md): a closed whitelist
+        of result uses, a single binding of the result in the
+        whole body, and no write to the source after the
+        definition anywhere in the body -- branches, loops, match
+        cases and dead code included, because rustc checks dead
+        code too.  Any doubt returns False and the owned lowering
+        runs exactly as before: the analysis never rejects a
+        program and never changes an error."""
+        if not self.body_stmts:
+            return False
+        if not isinstance(call, ir.Call) or call.keywords \
+                or len(call.args) > 1:
+            return False
+        func = call.func
+        if not isinstance(func, ir.Attribute) or func.attr != "split" \
+                or not isinstance(func.value, ir.Name):
+            return False
+        source = func.value.id
+        if source == result_name:
+            return False
+        existing = self.env.get(result_name)
+        if existing is not None and existing[1] <= depth:
+            return False  # not a new variable: reassignment/param/loop
+        entry = self.env.get(source)
+        if entry is None or entry[0] != "str" or entry[1] > depth:
+            return False
+        if len(entry) > 4 and not entry[4]:
+            return False  # may be unassigned: owned path errors
+        kind = entry[3] if len(entry) > 3 else "local"
+        if kind not in ("local", "param"):
+            # param_mut (&mut String) and loop/match str_ref
+            # sources stay owned in this version.
+            return False
+        if call.args:
+            sep = call.args[0]
+            if any(isinstance(n, ir.Name) and n.id == result_name
+                   for n in ir.walk(sep)):
+                return False
+            if source in self._mutated_roots(sep):
+                # The owned path snapshots the receiver before the
+                # separator mutates it; borrowing the mutated text
+                # would change the parts.
+                return False
+        # One preorder scan of the whole body, in source order
+        # (field order: while test before body, for iter before
+        # body, match subject before cases).
+        parent = {}
+        order = {}
+        nodes = []
+        stack = [(s, None) for s in reversed(self.body_stmts)]
+        while stack:
+            node, par = stack.pop()
+            parent[id(node)] = par
+            order[id(node)] = len(nodes)
+            nodes.append(node)
+            for child in reversed(list(ir.iter_child_nodes(node))):
+                stack.append((child, node))
+        if id(stmt) not in order:
+            return False
+        def_pos = order[id(stmt)]
+        target_node = stmt.targets[0] if isinstance(stmt, ir.Assign) \
+            else stmt.target
+
+        def mentions(node):
+            for sub in ir.walk(node):
+                if isinstance(sub, ir.Name) and \
+                        sub.id in (result_name, source):
+                    return True
+                if isinstance(sub, ir.arg) and \
+                        sub.arg in (result_name, source):
+                    return True
+            return False
+
+        # Nested functions/lambdas mentioning either name cancel
+        # (they are rejected at generation today; cancelling keeps
+        # that error byte-identical), as does any other construct
+        # generation rejects when it mentions either name.
+        for node in nodes:
+            if isinstance(node, (ir.FunctionDef, ir.AsyncFunctionDef,
+                                 ir.Lambda, ir.ClassDef, ir.StructDef,
+                                 ir.EnumDef, ir.NamedExpr, ir.Yield,
+                                 ir.YieldFrom, ir.Await, ir.Global,
+                                 ir.Nonlocal, ir.Try, ir.With,
+                                 ir.AsyncFor)):
+                if getattr(node, "name", None) in (result_name, source) \
+                        or mentions(node):
+                    return False
+            if isinstance(node, ir.ExceptHandler) and node.name:
+                if node.name == result_name or (
+                        node.name == source
+                        and order[id(node)] > def_pos):
+                    return False
+            if isinstance(node, ir.alias):
+                bound = node.asname or node.name.split(".")[0]
+                if bound == result_name or (
+                        bound == source and order[id(node)] > def_pos):
+                    return False
+        # Match-pattern bindings: a plain name or ok(v)/err(e).
+        pattern_ids = set()
+        for node in nodes:
+            if not isinstance(node, ir.MatchCase):
+                continue
+            for sub in ir.walk(node.pattern):
+                pattern_ids.add(id(sub))
+            patterns = node.pattern.elts if isinstance(
+                node.pattern, ir.Tuple) else [node.pattern]
+            for pattern in patterns:
+                bound = None
+                if isinstance(pattern, ir.Name) and pattern.id != "_":
+                    bound = pattern.id
+                elif isinstance(pattern, ir.Call) and pattern.args \
+                        and isinstance(pattern.args[0], ir.Name):
+                    bound = pattern.args[0].id
+                if bound == result_name:
+                    return False
+                if bound == source and order[id(pattern)] > def_pos:
+                    return False
+        # Every assignment-like target in the body: the result may
+        # be bound only by the definition itself, and the source
+        # may not be written after the definition.  Writes before
+        # the definition are fine (including at the top of the
+        # loop body the split sits in: the previous iteration's
+        # parts died with its block).
+        for node in nodes:
+            if isinstance(node, ir.Assign):
+                targets = node.targets
+            elif isinstance(node, (ir.AugAssign, ir.AnnAssign,
+                                   ir.For, ir.NamedExpr,
+                                   ir.comprehension)):
+                targets = [node.target]
+            elif isinstance(node, ir.Delete):
+                targets = node.targets
+            elif isinstance(node, ir.withitem):
+                targets = [node.optional_vars] \
+                    if node.optional_vars is not None else []
+            else:
+                continue
+            for target in targets:
+                # Only the written root matters: an index/key in
+                # the target chain is a read (d[text] = 1,
+                # xs[parts[0]] = 1 stay allowed, and result reads
+                # there still face the whitelist below).
+                places = target.elts if isinstance(
+                    target, (ir.Tuple, ir.List)) else [target]
+                for place in places:
+                    if place is target_node:
+                        continue
+                    root = self._root_name(place)
+                    if root == result_name:
+                        return False
+                    if root == source and order[id(place)] > def_pos:
+                        return False
+        # Calls after the definition that may write the source: a
+        # mut argument, or a mutating method on a place rooted at
+        # the source.  A mut call in a loop test / for iter /
+        # match subject that contains the definition in its body
+        # runs before the split on every path that reaches it
+        # (and after the previous iteration's parts died), so its
+        # earlier position correctly allows it.
+        mutating = ("append", "insert", "pop", "remove_at",
+                    "sort", "reverse", "remove")
+        for node in nodes:
+            if not isinstance(node, ir.Call) \
+                    or order[id(node)] <= def_pos:
+                continue
+            if isinstance(node.func, ir.Name) and \
+                    node.func.id in self.c.functions:
+                sig = self.c.functions[node.func.id]
+                for (_pn, _pt, is_mut), arg in zip(sig.params,
+                                                   node.args):
+                    if is_mut and self._root_name(arg) == source:
+                        return False
+                mut_params = {pn for pn, _pt, is_mut in sig.params
+                              if is_mut}
+                for kw in node.keywords:
+                    if kw.arg in mut_params and \
+                            self._root_name(kw.value) == source:
+                        return False
+            elif isinstance(node.func, ir.Attribute) and \
+                    node.func.attr in mutating and \
+                    self._root_name(node.func.value) == source:
+                return False
+        # Every read of the result must be one of four shapes.
+        for node in nodes:
+            if not isinstance(node, ir.Name):
+                continue
+            if node.id == source:
+                if id(node) not in pattern_ids and \
+                        not isinstance(node.ctx, ir.Load) and \
+                        order[id(node)] > def_pos:
+                    return False
+                continue
+            if node.id != result_name or node is target_node:
+                continue
+            if id(node) in pattern_ids:
+                return False
+            if not isinstance(node.ctx, ir.Load):
+                return False
+            if order[id(node)] <= def_pos:
+                return False  # use before the definition
+            ancestor = parent[id(node)]
+            while ancestor is not None:
+                if ancestor is stmt:
+                    return False  # mentioned in its own definition
+                ancestor = parent[id(ancestor)]
+            par = parent[id(node)]
+            if isinstance(par, ir.Call) and not par.keywords \
+                    and len(par.args) == 1 and par.args[0] is node:
+                if isinstance(par.func, ir.Name) \
+                        and par.func.id == "len":
+                    continue
+                if isinstance(par.func, ir.Attribute) \
+                        and par.func.attr == "join":
+                    continue
+                return False
+            if isinstance(par, ir.Subscript) and par.value is node \
+                    and isinstance(par.ctx, ir.Load):
+                continue
+            if isinstance(par, ir.For) and par.iter is node:
+                continue
+            return False
+        return True
+
+    def _gen_borrowed_split(self, stmt, name, call, depth):
+        """Borrowed-split declaration lines, or None to fall back
+        to the owned lowering unchanged."""
+        if not self._split_borrow_ok(stmt, name, call, depth):
+            return None
+        source = call.func.value.id
+        pad = "    " * (depth + 1)
+        if call.args:
+            # The separator evaluates exactly as in the owned
+            # path (same temps, same order, same type error); the
+            # receiver is a plain name with no side effect, and
+            # the analysis already cancelled a separator that
+            # mutates the source, so no snapshot is needed.
+            lets, refs = self._gen_str_operands(
+                [call.args[0]], depth,
+                ["split(sep) needs a string separator"])
+            body = " ".join(lets + [
+                f"__onyx_split_ref({source}.as_str(), {refs[0]}, "
+                f"{call.lineno})"])
+        else:
+            body = f"__onyx_split_ws_ref({source}.as_str())"
+        self.c.note_borrowed(stmt, name)
+        self.env[name] = ["list_str_ref", depth, name, "local", True]
+        # No `mut`: if the whitelist ever missed a mutating use,
+        # rustc fails loudly instead of mutating borrowed slices.
+        return [f"{pad}let {name}: Vec<&str> = ({{ {body} }});"]
+
     def _gen_assign(self, stmt, depth):
         if len(stmt.targets) != 1:
             raise err(stmt, "only assignment to one target is supported")
@@ -3282,6 +3656,11 @@ class Ctx:
                             f'with {name}.copy()')
         self._check_not_iterating(stmt, name, "reassign",
                                   "إعادة إسناد")
+        if isinstance(stmt.value, ir.Call):
+            borrowed = self._gen_borrowed_split(
+                stmt, name, stmt.value, depth)
+            if borrowed is not None:
+                return borrowed
         expected = existing[0] if existing is not None and existing[1] <= depth else None
         code, t = self.gen_typed_value(stmt.value, depth, expected)
         self._check_list_value(stmt, stmt.value, t)
@@ -3330,6 +3709,13 @@ class Ctx:
             existing[4] = True
             self._note_result_assign(stmt, name, declared, depth)
             return [f"{pad}{name} = {self.coerce(stmt.value, code, t, declared)};"]
+        if declared == "list_str" and isinstance(stmt.value, ir.Call):
+            # Declared list[str] in ONYX, Vec<&str> in Rust: the
+            # internal type never appears in the language.
+            borrowed = self._gen_borrowed_split(
+                stmt, name, stmt.value, depth)
+            if borrowed is not None:
+                return borrowed
         self.env[name] = [declared, depth, name, "local", stmt.value is not None]
         if stmt.value is None:
             return [f"{pad}let mut {name}: {rust_type(declared)};"]
@@ -3991,7 +4377,7 @@ class Ctx:
                 self._exit_states.append(self._pending_snapshot())
             return [f"{pad}return;"]
         if stmt.value is None:
-            raise err(stmt, f'function "{self.fn_name}" must return a {self.ret_type}')
+            raise err(stmt, f'function "{self.fn_name}" must return a {disp_type(self.ret_type)}')
         code, t = self.gen_typed_value(stmt.value, depth, self.ret_type)
         # Returning a result/struct variable transfers it to the
         # caller (value semantics; generated Rust clones), so no
@@ -4017,7 +4403,13 @@ class Ctx:
             return [f"{pad}return {code};"]
         lines = [f"{pad}{{",
                  f"{pad}    let __onyx_result: {rust_type(self.ret_type)} = {code};"]
-        for cond_code, msg in self.ensures:
+        for cond_code, msg, sites in self.ensures:
+            # One injection of the condition code, so one more
+            # set of its copy sites in the report (see
+            # _gen_function).  Recording here, inside gen_block,
+            # also means loop-body regeneration rolls a discarded
+            # pass's injections back with the rest of its sites.
+            self.c.copy_sites.extend(sites)
             lines.append(f"{pad}    if !({cond_code}) "
                          f"{{ __onyx_fail({rust_str_literal(msg)}); }}")
         lines.append(f"{pad}    return __onyx_result;")
@@ -4173,6 +4565,14 @@ class Ctx:
                     var_type = "str_ref"
                     lines = [f"{pad}{header}",
                              f"{pad}    let {var}: &str = {var}.as_str();"]
+                elif elem == "str_ref":
+                    # Borrowed split parts: the element already is
+                    # a &str, so iteration copies only the
+                    # reference -- no clone, no report site.
+                    header = f"for {var} in ({code}).iter() {{"
+                    var_type = "str_ref"
+                    lines = [f"{pad}{header}",
+                             f"{pad}    let {var}: &str = *{var};"]
                 elif elem in ("int", "float", "bool") or _is_enum(elem):
                     header = f"for {var} in ({code}).iter() {{"
                     var_type = elem
@@ -4379,6 +4779,39 @@ class Ctx:
                     pending_body, self.result_pending)
             if a_t == b_t:
                 return f"(if {cond} {{ {a_code} }} else {{ {b_code} }})", a_t
+            if {a_t, b_t} == {"str", "str_ref"}:
+                # One branch borrows (a split part, a list[str]
+                # loop variable, a match binding) and the other
+                # owns: the ONYX type of both is str, so this is
+                # not a type error.  Materialize only the borrowed
+                # branch, inside that branch, listed in the copy
+                # report by coerce -- the owned program and the
+                # borrowed program then produce the same value.
+                # (Both branches borrowed stays str_ref above; the
+                # storing context materializes it once.)
+                if a_t == "str_ref":
+                    a_code = self.coerce(node.body, a_code, a_t, "str")
+                else:
+                    b_code = self.coerce(node.orelse, b_code, b_t,
+                                         "str")
+                return (f"(if {cond} {{ {a_code} }} "
+                        f"else {{ {b_code} }})"), "str"
+            if {a_t, b_t} == {"list_str", "list_str_ref"}:
+                # Same unification for the borrowed split list
+                # itself.  The escape whitelist normally cancels
+                # the borrowing before a parts value can reach a
+                # conditional branch, so this is a safety net: if
+                # it ever does, the parts materialize as a listed
+                # copy instead of a spurious "list[str] and
+                # list[str]" rejection.
+                if a_t == "list_str_ref":
+                    a_code = self.coerce(node.body, a_code, a_t,
+                                         "list_str")
+                else:
+                    b_code = self.coerce(node.orelse, b_code, b_t,
+                                         "list_str")
+                return (f"(if {cond} {{ {a_code} }} "
+                        f"else {{ {b_code} }})"), "list_str"
             if {a_t, b_t} == {"int", "float"}:
                 self.coerce(node, a_code, a_t, "float")  # raises fix-it error
                 self.coerce(node, b_code, b_t, "float")
@@ -4643,7 +5076,7 @@ class Ctx:
         if lt == "bool" or rt == "bool":
             raise err(node, "arithmetic on bool is not allowed; convert with int(...)")
         if lt not in ("int", "float") or rt not in ("int", "float"):
-            raise err(node, f"arithmetic needs numbers, got {lt} and {rt}")
+            raise err(node, f"arithmetic needs numbers, got {disp_type(lt)} and {disp_type(rt)}")
         if isinstance(op, (ir.BitAnd, ir.BitOr, ir.BitXor, ir.LShift, ir.RShift)):
             if lt != "int" or rt != "int":
                 raise err(node, "bitwise/shift operators need int operands")
@@ -4879,6 +5312,11 @@ class Ctx:
             t = entry[0]
             if t == "str_ref":
                 return entry[2], t, True
+            if t == "list_str_ref":
+                # Borrow the Vec itself: len/for/join/index read
+                # through the reference and never move the parts
+                # (a second join must still see them).
+                return f"&({entry[2]})", t, True
             if len(entry) > 3 and entry[3] == "param_mut":
                 if _needs_clone(t):
                     return f"&(*{entry[2]})", t, True
@@ -5416,7 +5854,10 @@ class Ctx:
             if _is_list(t) or _is_dict(t):
                 return f"(({code}).len() as i64)", "int"
             if t in ("str", "str_ref"):
-                return f"(({code}).chars().count() as i64)", "int"
+                # &({code}) coerces &String/&&String/&str to &str;
+                # the helper keeps the exact character count with
+                # an ASCII fast path (see __onyx_char_count).
+                return f"__onyx_char_count(&({code}))", "int"
             raise err(node, f"len needs a list, dict or string, got {disp_type(t)}")
         code, t = self.gen_expr(node.args[0], depth)
         if name == "abs":
@@ -5424,7 +5865,7 @@ class Ctx:
                 return f"__onyx_abs({code}, {node.lineno})", t
             if t == "float":
                 return f"({code}).abs()", t
-            raise err(node, f"abs needs a number, got {t}")
+            raise err(node, f"abs needs a number, got {disp_type(t)}")
         if name == "int":
             if t == "int":
                 return code, "int"
@@ -5434,7 +5875,7 @@ class Ctx:
                 return f"(if {code} {{ 1i64 }} else {{ 0i64 }})", "int"
             if t in ("str", "str_ref"):
                 return f"__onyx_parse_int(&({code}), {node.lineno})", "int"
-            raise err(node, f"cannot convert {t} to int")
+            raise err(node, f"cannot convert {disp_type(t)} to int")
         if name == "float":
             if t == "float":
                 return code, "float"
@@ -5442,7 +5883,7 @@ class Ctx:
                 return f"({code} as f64)", "float"
             if t in ("str", "str_ref"):
                 return f"__onyx_parse_float(&({code}), {node.lineno})", "float"
-            raise err(node, f"cannot convert {t} to float")
+            raise err(node, f"cannot convert {disp_type(t)} to float")
         if name == "str":
             if t in SCALARS or _is_enum(t):
                 return f'format!("{{}}", {self.format_scalar(code, t)})', "str"
@@ -5453,7 +5894,7 @@ class Ctx:
                 return code, "bool"
             if t in ("int", "float"):
                 return f"({code} != 0{'i64' if t == 'int' else 'f64'})", "bool"
-            raise err(node, f"cannot convert {t} to bool in v0.1")
+            raise err(node, f"cannot convert {disp_type(t)} to bool in v0.1")
         raise err(node, f"unknown built-in {name}")
 
     def _gen_method_call(self, node, depth):
@@ -5600,7 +6041,7 @@ class Ctx:
                     later_nodes=node.args)
                 acode, at, _aref = self.gen_borrow(
                     node.args[0], depth)
-                if at != "list_str":
+                if at not in ("list_str", "list_str_ref"):
                     raise err(node, f"join(parts) needs list[str], "
                                     f"got {disp_type(at)}")
                 parts = self._fresh_temp()
@@ -6924,12 +7365,37 @@ fn __onyx_parse_float_result(s: &str) -> Result<f64, String> {
         None => Err(format!("cannot parse float from {:?}", s)),
     }
 }
+fn __onyx_split_capacity(s: &str) -> usize {
+    // Bounded first allocation for split parts, instead of a
+    // matches(sep).count() pre-scan: that scan walks the whole
+    // text a second time with per-match iterator cost, which
+    // measured slower than this estimate plus geometric growth
+    // past it (strings workload split: ~75ms -> ~44ms per 20k
+    // splits of the 200-part text, interleaved). The estimate
+    // assumes an average part-plus-separator of at least 4
+    // bytes and is capped at 256 entries, so the waste on a
+    // text with few or no separators is bounded and small;
+    // denser splits simply grow the Vec geometrically. Capacity
+    // is not observable in ONYX, so parts are unchanged.
+    (s.len() / 4 + 1).min(256)
+}
 fn __onyx_split(s: &str, sep: &str, line: i64) -> Vec<String> {
     if sep.is_empty() {
         __onyx_fail_line("split separator must not be empty", line);
     }
-    let mut parts = Vec::with_capacity(s.matches(sep).count() + 1);
-    parts.extend(s.split(sep).map(|part| part.to_string()));
+    let mut parts = Vec::with_capacity(__onyx_split_capacity(s));
+    if sep.len() == 1 {
+        // A one-byte separator in valid UTF-8 is an ASCII char;
+        // the char pattern (memchr) measured faster than the
+        // &str pattern for it, and splits on exactly the same
+        // occurrences. A multi-byte separator (one Unicode
+        // char or several) stays on the &str pattern, which
+        // measured faster than the char pattern there.
+        parts.extend(s.split(sep.as_bytes()[0] as char)
+            .map(|part| part.to_string()));
+    } else {
+        parts.extend(s.split(sep).map(|part| part.to_string()));
+    }
     parts
 }
 fn __onyx_split_ws(s: &str) -> Vec<String> {
@@ -6940,6 +7406,46 @@ fn __onyx_split_ws(s: &str) -> Vec<String> {
     s.split(__onyx_is_python_ws)
         .filter(|part| !part.is_empty())
         .map(|part| part.to_string())
+        .collect()
+}
+fn __onyx_split_ref<'a>(s: &'a str, sep: &str, line: i64)
+    -> Vec<&'a str> {
+    // Borrowed twin of __onyx_split (escape analysis proved the
+    // parts never outlive or escape the source text): same empty
+    // separator failure, same parts, no per-part allocation.
+    if sep.is_empty() {
+        __onyx_fail_line("split separator must not be empty", line);
+    }
+    // Same capacity estimate and one-byte char-pattern dispatch
+    // as __onyx_split (see there); no matches() pre-scan.
+    let mut parts = Vec::with_capacity(__onyx_split_capacity(s));
+    if sep.len() == 1 {
+        parts.extend(s.split(sep.as_bytes()[0] as char));
+    } else {
+        parts.extend(s.split(sep));
+    }
+    parts
+}
+fn __onyx_char_count(s: &str) -> i64 {
+    // ONYX len(str) counts characters (CPython len). An ASCII
+    // string has one character per byte, so the byte length is
+    // exact there and the SIMD is_ascii scan measured ~3x
+    // faster than chars().count() on ASCII text; non-ASCII
+    // text takes the identical chars().count() path (the
+    // is_ascii scan stops at the first non-ASCII byte, so the
+    // only extra cost is on text whose first non-ASCII byte
+    // is late, bounded by that one scan).
+    if s.is_ascii() {
+        s.len() as i64
+    } else {
+        s.chars().count() as i64
+    }
+}
+fn __onyx_split_ws_ref<'a>(s: &'a str) -> Vec<&'a str> {
+    // Borrowed twin of __onyx_split_ws: same CPython whitespace
+    // set, same dropped empty pieces, no per-part allocation.
+    s.split(__onyx_is_python_ws)
+        .filter(|part| !part.is_empty())
         .collect()
 }
 """.replace("__OVERFLOW_CHECKS__", "true" if overflow_checks else "false")
@@ -8064,7 +8570,7 @@ class JsGen:
                                 "write a float literal like 2.0 or float(...) / "
                                 "لا تحويل صامت من int إلى float")
             raise self._err(stmt, offset, f'type mismatch for "{name}": '
-                            f'expected {expected}, got {got}')
+                            f'expected {disp_type(expected)}, got {disp_type(got)}')
 
     def _gen_stmt(self, stmt, locals_, ensures, offset, ret_type):
         if isinstance(stmt, ir.Assign):
@@ -8077,7 +8583,7 @@ class JsGen:
                                 f'be reassigned; use a new variable')
             code, t = self._gen_expr_t(stmt.value, locals_, offset)
             if t == "void" or t.startswith("list_"):
-                raise self._err(stmt, offset, f"cannot assign a {t} in ui code")
+                raise self._err(stmt, offset, f"cannot assign a {disp_type(t)} in ui code")
             if name in self.states and name not in locals_:
                 if getattr(self, "in_function", False):
                     raise self._err(stmt, offset, f'local "{name}" shadows a '
@@ -8103,15 +8609,15 @@ class JsGen:
                                 f'be reassigned; use a new variable')
             if name in locals_ and locals_[name][0] != declared:
                 raise self._err(stmt, offset, f'variable "{name}" is already '
-                                f'{locals_[name][0]}, cannot redeclare as {declared}')
+                                f'{disp_type(locals_[name][0])}, cannot redeclare as {disp_type(declared)}')
             if name in self.states and name not in locals_:
                 if getattr(self, "in_function", False):
                     raise self._err(stmt, offset, f'local "{name}" shadows a '
                                     f'ui state; use a different name')
                 if self.state_types[name] != declared:
                     raise self._err(stmt, offset, f'state "{name}" is '
-                                    f'{self.state_types[name]}, cannot '
-                                    f'redeclare as {declared}')
+                                    f'{disp_type(self.state_types[name])}, cannot '
+                                    f'redeclare as {disp_type(declared)}')
             if stmt.value is None:
                 if name in self.states and name not in locals_:
                     if getattr(self, "in_function", False):
@@ -8311,7 +8817,7 @@ class JsGen:
             if isinstance(node.op, ir.Add) and lt == "str" and rt == "str":
                 return f"({lc} + {rc})", "str"
             if lt == "bool" or rt == "bool" or lt not in ("int", "float") or rt not in ("int", "float"):
-                raise self._err(node, offset, f"arithmetic needs numbers, got {lt} and {rt}")
+                raise self._err(node, offset, f"arithmetic needs numbers, got {disp_type(lt)} and {disp_type(rt)}")
             if isinstance(node.op, (ir.BitAnd, ir.BitOr, ir.BitXor, ir.LShift, ir.RShift)):
                 if lt != "int" or rt != "int":
                     raise self._err(node, offset, "bitwise/shift operators need int")
@@ -8375,7 +8881,7 @@ class JsGen:
             self._no_void(node, offset, lt); self._no_void(node, offset, rt)
             numeric = lt in ("int", "float") and rt in ("int", "float")
             if not (numeric or lt == rt):
-                raise self._err(node, offset, f"cannot compare {lt} with {rt}")
+                raise self._err(node, offset, f"cannot compare {disp_type(lt)} with {disp_type(rt)}")
             sym = {ir.Eq: "===", ir.NotEq: "!==", ir.Lt: "<", ir.LtE: "<=",
                    ir.Gt: ">", ir.GtE: ">="}.get(type(node.ops[0]))
             if sym is None:
@@ -8390,7 +8896,7 @@ class JsGen:
             ac, at = self._gen_expr_t(node.body, locals_, offset)
             bc, bt = self._gen_expr_t(node.orelse, locals_, offset)
             if at != bt:
-                raise self._err(node, offset, f"conditional branches have different types: {at} and {bt}")
+                raise self._err(node, offset, f"conditional branches have different types: {disp_type(at)} and {disp_type(bt)}")
             return f"({cond} ? {ac} : {bc})", at
         if isinstance(node, ir.JoinedStr):
             parts = []

@@ -1,7 +1,12 @@
 // Benchmark workload: strings -- hand-written Rust mirror of strings.onx.
 // Same algorithm, same printed result. Notes on the mirror:
 // - split collects Vec<&str> (no per-part allocation), the natural
-//   hand-written form; ONYX split returns an owned list[str].
+//   hand-written form. ONYX split is semantically list[str], but
+//   its conservative escape analysis lowers this workload's split
+//   (result never escapes, source never rewritten) to borrowed
+//   Vec<&str> parts too, announced as "borrowed split" in the
+//   build report; any pattern outside the whitelist stays owned
+//   Vec<String>. Before that analysis ONYX measured 3.76x here.
 // - len(text.upper()) is mirrored as chars().count() because ONYX
 //   len(str) counts characters; the text is ASCII, so the result is
 //   identical either way.

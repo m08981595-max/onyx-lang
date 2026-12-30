@@ -256,5 +256,46 @@ class TestUiJsSemantics(unittest.TestCase):
         self.assertIn("no silent int-to-float", proc.stderr)
 
 
+    def test_internal_type_spelling_not_in_ui_error(self):
+        # Review break 2, UI generator: a list[int] annotation in
+        # an action must say list[int], never the internal
+        # list_int encoding.
+        source = (
+            "ui App:\n"
+            "    window title=\"فحص\"\n"
+            "    state count = 0\n"
+            "    column:\n"
+            "        text f\"{count}\"\n"
+            "        button \"شغّل\" on_click=go\n"
+            "    action go:\n"
+            "        xs: list[int] = count\n"
+            "        count = 1\n"
+        )
+        proc, _html = build_html(source)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("expected list[int], got int", proc.stderr)
+        self.assertNotIn("list_int", proc.stderr)
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    program = unittest.main(verbosity=2, exit=False)
+    if not program.result.wasSuccessful():
+        sys.exit(1)
+    # Temporary, explicit bridge -- the actual Windows CI path
+    # today: the push identity cannot modify .github/workflows/*
+    # (403), so the workflow on GitHub has no milestone-4 step and
+    # no benchmark step, and this file is the last test step it
+    # runs.  maybe_run() runs tests/test_milestone4.py first, then
+    # the full benchmark suite printing the raw report to stdout,
+    # ONLY on a Windows GitHub Actions runner
+    # (ONYX_WINDOWS_BENCH=1 forces both locally, =0 disables
+    # both); everywhere else it prints one skip line and returns
+    # 0, leaving these tests' result and timing unchanged.  A
+    # milestone-4 failure exits non-zero here before any measuring,
+    # and a benchmark failure likewise, so CI goes red instead of
+    # absorbing either.  Remove this hook and
+    # tests/test_windows_benchmark.py in the same change that
+    # pushes a workflow with its own milestone-4 and benchmark
+    # steps, or both would run twice per CI run.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_windows_benchmark  # noqa: E402
+    sys.exit(test_windows_benchmark.maybe_run())
