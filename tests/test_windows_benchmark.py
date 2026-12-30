@@ -32,6 +32,19 @@ explicit bridge, not a hidden side effect:
     failure, ...) makes the calling test file exit non-zero: the
     CI step goes red.  The failure is never swallowed to keep CI
     green.
+  * The full report stays between the BEGIN/END markers, and one
+    GitHub Actions annotation line per workload is printed after
+    it: `::notice title=ONYX Windows benchmark::<workload>: ONYX
+    median <s>s, Rust median <s>s, Python median <s>s, ONYX/Rust
+    <ratio>`, extracted from the report's Summary table.  Windows
+    CI run 52656645873 went green but its step log -- the only
+    place the numbers were -- needs admin permission to read, so
+    a green run carried no readable numbers; annotations are
+    readable through the public annotations API without admin.
+    Extraction is strict (exact Summary header, every data row
+    must parse, at least one workload): if the summary cannot be
+    extracted the step fails after printing the full report,
+    rather than going green with numbers nobody can read.
   * windows-latest is Windows Server, not Windows 11 and not a
     personal device; the numbers are CI proof at that level only.
     Limit of the gate: win32 + GITHUB_ACTIONS=true also fires on
@@ -62,8 +75,10 @@ mini benchmark; the closing line does not claim Windows Server):
   ONYX_WINDOWS_BENCH=1 ONYX_WINDOWS_BENCH_ONLY=compute \
       ONYX_WINDOWS_BENCH_RUNS=1 python3 tests/test_windows_benchmark.py
 """
+import contextlib
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -128,6 +143,102 @@ def _closing_note(forced):
             "fires on a self-hosted Windows runner, so the runner "
             "label in the CI log decides what machine this was -- "
             "not a personal Windows 11 device proof by itself")
+
+
+_SUMMARY_HEADER = ["Workload", "ONYX", "Rust hand-written",
+                   "ONYX / Rust"]
+_WORKLOAD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+_SECONDS_RE = re.compile(r"\d+\.\d+\Z")
+_RATIO_RE = re.compile(r"(?:\d+\.\d+|inf)x\Z")
+_SEPARATOR_RE = re.compile(r":?-{3,}:?\Z")
+
+
+def _annotation_escape(text):
+    """Escape a workflow-command message body (GitHub's rules:
+    % first, then CR/LF), so a value can never break the
+    one-line ::notice format."""
+    return (text.replace("%", "%25")
+                .replace("\r", "%0D")
+                .replace("\n", "%0A"))
+
+
+def _table_cells(line):
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def annotation_lines(report):
+    """One ::notice line per workload, from the report's Summary
+    table (median ONYX / Rust / Python seconds and the ONYX/Rust
+    ratio, copied as printed -- never reformatted).
+
+    Strict on purpose: the exact Summary header run_suite.py
+    renders (with or without the Python column), a separator row,
+    then data rows that must all parse, at least one of them.
+    Anything else raises ValueError, so a format change fails
+    loudly here (and in the tests below) instead of silently
+    dropping a workload or printing no annotations at all.
+    Tables after the Summary (per-workload variant rows) are
+    never read."""
+    lines = report.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if line.startswith("## Summary"):
+            start = i
+            break
+    if start is None:
+        raise ValueError("report has no '## Summary' section")
+    header_at = None
+    for i in range(start + 1, len(lines)):
+        if lines[i].startswith("## "):
+            break
+        if lines[i].startswith("|"):
+            header_at = i
+            break
+    if header_at is None:
+        raise ValueError("Summary section has no table")
+    header = _table_cells(lines[header_at])
+    if header == _SUMMARY_HEADER:
+        include_python = False
+    elif header == _SUMMARY_HEADER + ["Python"]:
+        include_python = True
+    else:
+        raise ValueError(f"unexpected Summary header: {header!r}")
+    if header_at + 1 >= len(lines) or not lines[header_at + 1].startswith("|"):
+        raise ValueError("Summary table has no separator row")
+    separator = _table_cells(lines[header_at + 1])
+    if (len(separator) != len(header)
+            or not all(_SEPARATOR_RE.match(cell) for cell in separator)):
+        raise ValueError(
+            f"unexpected Summary separator row: {separator!r}")
+    notices = []
+    for line in lines[header_at + 2:]:
+        if not line.startswith("|"):
+            break
+        cells = _table_cells(line)
+        if len(cells) != len(header):
+            raise ValueError(f"Summary row has {len(cells)} cells, "
+                             f"expected {len(header)}: {line!r}")
+        name, onyx, rust, ratio = cells[:4]
+        python = cells[4] if include_python else None
+        if not _WORKLOAD_RE.match(name):
+            raise ValueError(f"bad workload name in Summary row: {line!r}")
+        for label, value in (("ONYX", onyx), ("Rust", rust),
+                             ("Python", python)):
+            if value is not None and not _SECONDS_RE.match(value):
+                raise ValueError(
+                    f"bad {label} median in Summary row: {line!r}")
+        if not _RATIO_RE.match(ratio):
+            raise ValueError(f"bad ONYX/Rust ratio in Summary row: {line!r}")
+        message = (f"{name}: ONYX median {onyx}s, "
+                   f"Rust median {rust}s, ")
+        if python is not None:
+            message += f"Python median {python}s, "
+        message += f"ONYX/Rust {ratio}"
+        notices.append("::notice title=ONYX Windows benchmark::"
+                       + _annotation_escape(message))
+    if not notices:
+        raise ValueError("Summary table has no workload rows")
+    return notices
 
 
 def _run_child(cmd, label, out=None):
@@ -227,8 +338,23 @@ def run_benchmark(env, forced=False):
         print(report, end="" if report.endswith("\n") else "\n",
               flush=True)
         print(END_MARKER, flush=True)
+        # Annotations after the full report: the step log needs
+        # admin to read (run 52656645873 was green with its
+        # numbers locked in that log), annotations do not.
+        try:
+            notices = annotation_lines(report)
+        except ValueError as exc:
+            print(f"[windows-benchmark] ERROR: full report printed "
+                  f"above, but its Summary could not be extracted "
+                  f"into annotations ({exc}); failing this step "
+                  "rather than going green with numbers nobody "
+                  "can read without admin.", flush=True)
+            return 1
+        for notice in notices:
+            print(notice, flush=True)
         print("[windows-benchmark] done: raw report printed above "
-              f"between the BEGIN/END markers "
+              f"between the BEGIN/END markers, plus "
+              f"{len(notices)} ::notice annotation line(s) "
               f"({_closing_note(forced)}).",
               flush=True)
         return 0
@@ -366,6 +492,132 @@ class Milestone4HookTest(unittest.TestCase):
         note = _closing_note(forced=False)
         self.assertIn("self-hosted Windows runner", note)
         self.assertIn("windows-latest is Windows Server", note)
+
+
+_SAMPLE_REPORT = """\
+# ONYX benchmark suite — raw results
+
+## Summary (median seconds per run)
+
+| Workload | ONYX | Rust hand-written | ONYX / Rust | Python |
+|---|---:|---:|---:|---:|
+| compute | 0.330 | 0.325 | 1.02x | 5.239 |
+| allocation | 0.062 | 0.118 | 0.53x | 0.974 |
+
+## compute — data-dependent integer loop, 40M iterations
+
+| Variant | Median (s) | Min (s) | Raw runs (s) | Binary size | Build time (s) |
+|---|---:|---:|---|---:|---:|
+| ONYX (safe) | 0.330 | 0.322 | 0.330 | 342,840 B | 0.73 |
+| Rust (hand-written) | 0.325 | 0.321 | 0.325 | 338,040 B | 0.10 |
+| Python 3.12.3 | 5.239 | 4.886 | 5.239 | — | — |
+"""
+
+
+class AnnotationLinesTest(unittest.TestCase):
+    """Annotations are the numbers channel readable without
+    admin (run 52656645873: green, numbers locked in the step
+    log): one ::notice per workload from the Summary table,
+    values copied as printed, extraction strict so a format
+    change fails loudly instead of dropping a workload."""
+
+    def test_one_notice_per_workload_exact_format(self):
+        self.assertEqual(annotation_lines(_SAMPLE_REPORT), [
+            "::notice title=ONYX Windows benchmark::compute: "
+            "ONYX median 0.330s, Rust median 0.325s, "
+            "Python median 5.239s, ONYX/Rust 1.02x",
+            "::notice title=ONYX Windows benchmark::allocation: "
+            "ONYX median 0.062s, Rust median 0.118s, "
+            "Python median 0.974s, ONYX/Rust 0.53x",
+        ])
+
+    def test_variant_tables_after_summary_are_not_read(self):
+        # The per-workload variant table must not add lines.
+        self.assertEqual(len(annotation_lines(_SAMPLE_REPORT)), 2)
+
+    def test_without_python_column_omits_python(self):
+        report = _SAMPLE_REPORT.replace(
+            "| Workload | ONYX | Rust hand-written | ONYX / Rust | Python |",
+            "| Workload | ONYX | Rust hand-written | ONYX / Rust |",
+        ).replace(
+            "|---|---:|---:|---:|---:|", "|---|---:|---:|---:|",
+        ).replace(
+            "| compute | 0.330 | 0.325 | 1.02x | 5.239 |",
+            "| compute | 0.330 | 0.325 | 1.02x |",
+        ).replace(
+            "| allocation | 0.062 | 0.118 | 0.53x | 0.974 |",
+            "| allocation | 0.062 | 0.118 | 0.53x |")
+        self.assertEqual(annotation_lines(report), [
+            "::notice title=ONYX Windows benchmark::compute: "
+            "ONYX median 0.330s, Rust median 0.325s, ONYX/Rust 1.02x",
+            "::notice title=ONYX Windows benchmark::allocation: "
+            "ONYX median 0.062s, Rust median 0.118s, ONYX/Rust 0.53x",
+        ])
+
+    def test_missing_summary_is_an_error(self):
+        with self.assertRaises(ValueError):
+            annotation_lines("# report\n\nno summary here\n")
+
+    def test_unexpected_header_is_an_error(self):
+        with self.assertRaises(ValueError):
+            annotation_lines(_SAMPLE_REPORT.replace(
+                "Rust hand-written", "Rust"))
+
+    def test_malformed_rows_are_errors_not_dropped(self):
+        for bad in ("| compute | fast | 0.325 | 1.02x | 5.239 |",
+                    "| compute | 0.330 | 0.325 | 1.02 | 5.239 |",
+                    "| compute | 0.330 | 0.325 | 1.02x |",
+                    "| compute | 0.330 | 0.325 | 1.02x | slow |"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                annotation_lines(_SAMPLE_REPORT.replace(
+                    "| compute | 0.330 | 0.325 | 1.02x | 5.239 |", bad))
+
+    def test_summary_without_rows_is_an_error(self):
+        report = _SAMPLE_REPORT.replace(
+            "| compute | 0.330 | 0.325 | 1.02x | 5.239 |\n", ""
+        ).replace(
+            "| allocation | 0.062 | 0.118 | 0.53x | 0.974 |\n", "")
+        with self.assertRaises(ValueError):
+            annotation_lines(report)
+
+    def test_message_escaping(self):
+        self.assertEqual(_annotation_escape("100%\r\nnext"),
+                         "100%25%0D%0Anext")
+
+    def _run_benchmark_with_report(self, report):
+        def fake_child(cmd, label, out=None):
+            with open(cmd[cmd.index("--out") + 1], "w",
+                      encoding="utf-8") as f:
+                f.write(report)
+            return 0
+        stdout = io.StringIO()
+        with mock.patch.object(sys.modules[__name__], "_run_child",
+                               fake_child), \
+                contextlib.redirect_stdout(stdout):
+            rc = run_benchmark({}, forced=True)
+        return rc, stdout.getvalue()
+
+    def test_run_benchmark_prints_report_and_notices(self):
+        rc, text = self._run_benchmark_with_report(_SAMPLE_REPORT)
+        self.assertEqual(rc, 0)
+        # Full report unchanged between the markers...
+        begin = text.index(BEGIN_MARKER)
+        end = text.index(END_MARKER)
+        self.assertIn(_SAMPLE_REPORT, text[begin:end])
+        # ...and the notices after the END marker.
+        for notice in annotation_lines(_SAMPLE_REPORT):
+            self.assertGreater(text.index(notice), end)
+
+    def test_run_benchmark_unparseable_summary_fails(self):
+        rc, text = self._run_benchmark_with_report(
+            "# report\n\nnumbers but no summary table\n")
+        self.assertEqual(rc, 1)
+        # The full report was still printed between the markers.
+        self.assertLess(text.index(BEGIN_MARKER),
+                        text.index("numbers but no summary table"))
+        self.assertLess(text.index("numbers but no summary table"),
+                        text.index(END_MARKER))
+        self.assertNotIn("::notice", text)
 
 
 class ChildOutputTest(unittest.TestCase):
