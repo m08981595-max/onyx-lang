@@ -80,5 +80,22 @@ class TimedRunOutputTest(unittest.TestCase):
         self.assertIn("some-err", str(ctx.exception))
 
 
+class RunCaptureTimeoutTest(unittest.TestCase):
+    """SECURITY-AUDIT.md O3: a hung command stops the suite
+    explicitly at the declared cap instead of hanging it."""
+
+    def test_timeout_is_explicit(self):
+        code = "import time; time.sleep(30)"
+        with self.assertRaises(SystemExit) as ctx:
+            run_suite.run_capture(
+                [sys.executable, "-c", code], timeout=1)
+        self.assertIn("timed out after 1 seconds",
+                      str(ctx.exception))
+
+    def test_declared_default_cap(self):
+        self.assertEqual(run_suite.RUN_CAPTURE_TIMEOUT_SECONDS,
+                         600)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

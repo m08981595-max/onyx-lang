@@ -353,7 +353,13 @@ def path_to_uri(path):
         return "file://" + "/".join(
             urllib.parse.quote(part) for part in rest.split("/"))
     try:
-        return "file://" + urllib.request.pathname2url(absolute)
+        url = urllib.request.pathname2url(absolute)
+        # pathname2url already yields ///C:/... for a Windows
+        # drive path; prefixing file:// made file://///C:/...
+        # (run 68), which no client URI ever equals.
+        if url.startswith("///"):
+            return "file:" + url
+        return "file://" + url
     except UnicodeEncodeError:
         # A sibling filename with bytes that are not valid
         # UTF-8 arrives surrogateescape-encoded; quote the
@@ -1619,9 +1625,16 @@ class LspServer:
         if len(present) > 1:
             return None
         if present:
-            return os.path.realpath(present[0])
+            # Preserve the importer's spelling (a Windows
+            # 8.3 short temp dir stays short): realpath
+            # expanded RUNNER~1 to runneradmin, so the
+            # definition URI never equalled the client's
+            # URI for the same file (run 68).  Identity
+            # comparisons go through _path_key, which
+            # realpaths separately.
+            return present[0]
         if os.path.isfile(stdlib):
-            return os.path.realpath(stdlib)
+            return stdlib
         return None
 
     def _salvage_parse(self, source):

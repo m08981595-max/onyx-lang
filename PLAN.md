@@ -5074,3 +5074,172 @@ CI ويندوز بعد الدفع، ولا دفع في هذه الجولة.
 **74/74**. المجموعة الكاملة وCI ويندوز لم يُشغَّلا
 (لا دفع)، وفروع `win32` في الحالات الجديدة (تخطي معلل
 لأسماء لا توجد على ويندوز) إثباتها CI بعد الدفع.
+
+### إعادة تحقق أهداف Claude الخمسة على الحالة الحالية (2026-12-30، محلي، لا دفع)
+
+إعادة تنفيذ/تحقق بأمر المنسق على الشجرة الحالية: الخمسة كانت
+منفذة أصلًا (أدلة ومراجعتان عدائيتان أعلاه)، فلم يُغيَّر كود
+المترجم في هذه الجولة؛ التحقق أعيد من الصفر بحالات حدودية
+جديدة مشغّلة فعليًا، و`SPEC.md`/`GRAMMAR.md`/`README.md`
+تحمل توثيق الخمسة كما هو. الحالة تبقى
+`COMPLETED_UNVERIFIED` — الإغلاق يحتاج CI ويندوز أخضر على
+نفس الدفعة، ولا دفع هنا.
+
+1. **أسماء JS في UI فقط:** `state window` و`action history`
+   ومتغير محلي `document` في action ودالة واصلة `length`
+   ووسيط `navigator` كلها مرفوضة صراحة؛ واستيراد
+   `helper.top` في ملف UI مرفوض أصلًا بحد «import غير مدعوم
+   مع ui». وفي الكود العادي `for top` و`struct window` و
+   `enum history` وربط `match` باسم `top` مقبولة.
+2. **`expr?`:** يعمل في قائمة حرفية ووسيط dict وشرط `while`
+   (مخرجات مشغّلة صحيحة)، ومعلّق عولج في فرع واحد فقط
+   مرفوض «never handled on every path»، ومعالجته في الفرعين
+   ثم `?` يعمل. حد معلن باقٍ: `xs = make()?` حيث الناتج
+   قائمة مرفوض بطلب `.copy()` (صريح لا صامت).
+3. **نقل محلي عند return:** يعمل بعد تمرير `mut` وreadonly
+   وبعد appends في حلقة ولـdict محلي معدَّل وفي فرعين،
+   بمخرجات مشغّلة صحيحة واستقلالية النسخ كما في المجموعة.
+4. **`print` قائمة:** قائمة/‏dict فارغان بنوع معلن و
+   `[True, False]` و`[1.0, 0.1]` وdict متداخل ووسائط متعددة
+   وf-string و`str()+str()` واقتباسات/عربي — كلها مطابقة
+   حرفيًا لمخرجات CPython على نفس البرنامج؛ وقائمة structs
+   وdict بقيمة struct بالصيغة المعلنة.
+5. **`checked_*`:** حدود جديدة مشغّلة:
+   `checked_sub(i64::MIN, -1)` هي `ok(i64::MIN+1)`، و
+   `checked_mul(-1, i64::MIN)` و`checked_sub(0, i64::MIN)`
+   err فيض معلنة، و`checked_div(i64::MIN, 1)` هي
+   `ok(i64::MIN)`، و`checked_div(0, 0)` err قسمة على صفر،
+   و`checked_div(-7, -2)` هي `ok(3)` أرضية.
+
+**الأدلة:** `tests/test_claude_fixes.py` **50/50 OK** على
+بصمة `onyx.py` ثابتة قبل/بعد التشغيل، والتفاضلية
+`python3 tools/differential.py --json` **197 حالة**
+(match=128، explicit_reject=55، both_error=12،
+runtime_diff=2 المعلنان، **silent_diff=0**، خروج 0) على
+بصمة ثابتة. تنبيه تشغيلي: تشغيلان وسيطان أظهرا
+`silent_diff=1` وفشل `test_fmt` واحدًا لأن `onyx.py` كان
+يُحرَّر من عمل موازٍ أثناء التشغيل (البصمة تغيرت وسط
+التشغيل)؛ على بصمة ثابتة اختفى الاثنان (حالة `test_fmt`
+المفردة أعيدت: OK)، فهما أثر تحرير متزامن لا كسر في
+الخمسة. المجموعات المتأثرة
+(ui_js/fmt/frontend/milestone3): 213 اختبارًا بفشل الأثر
+المتزامن الوحيد ذاك. حُذفت `__pycache__` وملفات التجريب.
+
+### إصلاح نتائج الفحص الأمني المؤكدة F1–F4 (2026-12-30) — محلي، لا دفع
+
+إصلاحات `SECURITY-AUDIT.md` المؤكدة، بحالات دائمة في
+`tests/test_security.py`؛ الحالة الرسمية للإنجازات كما هي
+(5.0 `COMPLETED_UNVERIFIED` و5.1–5.6 `NOT_STARTED`):
+
+1. **F1 البناء تنفيذ:** تحذير صريح في أول `--help` وفي
+   `README.md`/`SPEC.md` أن `build`/`run`/`test`/`emit-ui`
+   تشغّل الاختبارات المدمجة بصلاحيات المستخدم وأن حدود
+   الموارد ليست sandbox، والملف غير الموثوق يُفحص
+   بـ`check`/`emit-rust` أولًا. **لا `--no-tests`** —
+   إلزامية الاختبارات لم تُكسر، وحالة دائمة تثبت رفض
+   العلم وأن `check`/`emit-rust` لا ينفّذان أثرًا جانبيًا
+   بينما `build` ينفّذه.
+2. **F2 حدود موارد مشغّل الاختبارات:** 1 GiB ذاكرة
+   (`RLIMIT_AS` عبر shim يبلّغ ما طبّقه / Job Object
+   بذاكرة عملية+job وعملية نشطة واحدة)، 64 MiB لكل ملف
+   مكتوب (`RLIMIT_FSIZE`؛ على Windows يُعلن غير مطبّق
+   بتحذير لأن Job Objects بلا حد لكل ملف)، 256 MiB
+   إجمالًا في مجلد العمل المؤقت بمراقبة الأب، CPU بحد
+   مهلة 120 ثانية، وقتل شجرة العملية كلها عند أي سقف.
+   أي حد لم تطبّقه المنصة يُعلن بتحذير، لا يُدّعى.
+3. **F3 مهلة rustc:** مهلة معلنة 300 ثانية؛ تجاوزها يقتل
+   شجرة rustc كلها (الأحفاد ضمنًا، بحالة rustc مزيف
+   معلّق يفرّع حفيدًا) ويفشل البناء صراحة بالمهلة.
+4. **F4 حدود حجم/عدد:** ملف مصدر/وحدة أقصاه 16 MiB يُرفض
+   قبل قراءته (والقراءة مسقوفة لو كبر أثناءها)؛ و
+   `check <dir>` أقصاه 1000 ملف `.onx` فريد و10000 مجلد
+   و100000 مدخل، والتجاوز خطأ صريح يسمي الحد بلا فحص
+   جزئي.
+5. **ملاحظات:** O1 (تثبيت CI بـSHA/`permissions`) لم
+   يُنفذ — هوية الدفع لا تعدّل workflows (403) والـSHA
+   تحتاج تحققًا؛ O2 خُفف بتوثيق أن rustc من PATH موثوق؛
+   O3 مهلة معلنة 600 ثانية لكل أمر في
+   `benchmarks/run_suite.py` بحالتين دائمتين.
+
+الأدلة المحلية (لينكس): `tests/test_security.py` **19/19**،
+`tests/test_check.py` **82/82**، `tests/test_milestone3.py`
+**128/128**، `tests/test_onyx.py` **48/48**،
+`tests/test_diagnostics.py` **74/74**، `tests/test_fmt.py`
+**33/33**، `tests/test_packages.py` **24/24**،
+`tests/test_run_suite.py` **9/9** — المجموع **417/417** في
+المجموعات المتأثرة. المجموعة الكاملة وCI ويندوز لم
+يُشغَّلا (لا دفع)؛ فروع Job Objects على Windows لم تُنفَّذ
+محليًا وإثباتها CI بعد الدفع، وحد لكل ملف هناك معلن غير
+مطبّق بتحذير وقت التشغيل.
+
+### نتيجة CI ويندوز run 68 على bd0d343 وإصلاح محلي (2026-12-30) — لا دفع
+
+الدفعة `bd0d343` («Windows CI repair, packages 5.4 hardening,
+5.5/5.6 prep, security audit») شغّلت Windows run **#68**
+(id `52818292500`، job `163497267229`، بدأ 18:57:56Z) و**فشل
+في 14m59s**: 4 errors وwarning وnotice. المراحل الفاشلة من
+annotation الجسر: **5.x slice tests وcheck_timing**؛
+benchmark نجح (compute 1.00x، strings 0.96x، lists 0.99x،
+allocation 0.70x، structs 1.02x) وmilestone4 لم يفشل.
+داخل الشرائح: `test_diagnostics` ‏FAILED (failures=2,
+errors=2, skipped=1)، `test_check` ‏FAILED (failures=21,
+errors=1)، `test_fmt`/`test_claude_fixes`/
+`test_ai_repair_corpus` ناجحة، و`test_lsp` فاشل (ذيل
+annotation مقصوص فعدد فشله غير معروف من الخارج).
+check_timing: كل الأهداف OK لكن cold-cache ‏rc=1 فـSOME
+TARGETS MISSED. مستوى الإثبات Windows Server فقط.
+
+التشخيص من annotations (السجل نفسه يحتاج صلاحية admin):
+(1) cold-cache: نسخة الأداة في `tools/check_timing.py` لم
+تشمل `packages.py` الذي يستورده `onyx.py` عند البدء،
+فماتت بـModuleNotFoundError على كل المنصات — أُعيد إنتاجها
+محليًا حرفيًا. (2) أغلب فشل check (‏18 subTest لعدّ فشل
+helper مرة واحدة + alias وغيرها): مسار مؤقت ويندوز مختصر
+8.3 ‏(`RUNNER~1`) مقابل طويل (`runneradmin`) من realpath،
+فـrelpath هرب من الشجرة وانهارت spans لاسم الملف وحده
+(`helper.onx` بدل `proj/helper.onx`). (3)
+`proj/link/..` مشى `proj` لا أبو هدف الرابط: realpath
+للصيغة كلها يلغي `..` معجميًا قبل حل الرابط على ويندوز،
+والـjunction لم يكن محسوبًا رابطًا. (4) LSP: ‏
+`pathname2url` يعطي `///C:/...` فصارت URI ‏
+`file://///C:/...`، وrealpath وسّع `RUNNER~1` فلم تساوِ
+URI التعريف URI العميل. (5) اختبار diagnostics كتب مسار
+ويندوز خامًا داخل literal فصار `\U` escape غير صالح.
+(6) اختبارات «لا rustc» ضبطت `HOME` فقط وexpanduser على
+ويندوز يقرأ `USERPROFILE` فوجد rustc الحقيقي. (7) خطأ
+check الواحد: `os.mkfifo` غير موجود على ويندوز
+(AttributeError لا OSError). وفجوة تغطية: `test_packages`
+لم يكن في مراحل الجسر أصلًا، فأخضر CI لم يكن ليثبت فروع
+win32 للحزم.
+
+الإصلاح المحلي (بلا دفع؛ الدفع يحتاج موافقة): `TOOL_FILES`
+في check_timing تشمل `packages.py` مع حارس دائم يقارنها
+باستيرادات `onyx.py` عند البدء؛ `_long_path` في `onyx.py`
+يوسّع مكونات 8.3 بـGetLongPathNameW (عبر أقرب جد موجود
+للذيل غير الموجود، هوية على POSIX، لا يرفع أبدًا) ويُستخدم
+في `_display_path`/`_path_display`/متغيرات scrub، مع
+realpath احتياطيًا فقط حين تهرب الصيغة المعطاة من الشجرة
+(سياسة alias كما هي)؛ `_check_dir_path` يحل الرابط/
+junction أولًا ثم يطبق `..` والباقي؛ LSP يصلح شرطات URI
+ويحفظ صيغة المستورد في حل الوحدة (الهوية عبر `_path_key`
+كما هي)؛ إصلاحات الاختبارات الثلاثة (escape الـliteral،
+USERPROFILE، تخطي fifo)؛ `test_packages.py` صار شريحة
+إجبارية في الجسر مع حارس دائم؛ وexcerpt الفشل في
+annotation الجسر صار يسمي كل عناوين FAIL/ERROR أولًا
+(حتى 40 مع إعلان الزيادة) قبل الذيل، فلا يبقى فشل مقصوص
+بلا اسم كما حدث مع lsp هنا. حالات دائمة جديدة:
+`test_packages_slice_is_required_in_ci`،
+`test_cold_copy_covers_startup_imports`،
+`test_failure_excerpt_names_every_failure` (الجسر)،
+`test_display_path_short_long_spelling` (check)،
+`PathToUriTest` (lsp).
+
+الأدلة المحلية (لينكس؛ فروع win32 نفسها إثباتها CI بعد
+الدفع): الجسر **42/42**، diagnostics **74/74**، check
+**83/83**، lsp **58/58**، packages **24/24** (قبل إضافة
+الشريحة)، وcheck_timing كاملًا ALL TARGETS OK وcold
+‏rc=0. الباقي غير المثبت: فشلا diagnostics وخطأاها
+وفشل lsp الكامل لم تُسمَّ كلها من annotation المقصوص؛
+العناوين الكاملة ستظهر في أول CI بعد الدفع إن بقي منها
+شيء. الحالة الرسمية كما هي: 5.0 `COMPLETED_UNVERIFIED`
+و5.1–5.6 `NOT_STARTED` رسميًا، ولا إغلاق بهذه الجولة.

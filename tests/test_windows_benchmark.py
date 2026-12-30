@@ -20,7 +20,8 @@ explicit bridge, not a hidden side effect:
   * Stages, in order: (1) tests/test_milestone4.py, (2) the
     milestone 5.x slice tests -- test_diagnostics.py,
     test_ai_repair_corpus.py, test_check.py, test_fmt.py,
-    test_claude_fixes.py, and test_lsp.py when present (a missing
+    test_claude_fixes.py, test_lsp.py when present, and
+    test_packages.py (a missing
     required slice fails the step; a missing test_lsp.py is an
     explicit printed skip, never silent), (3) tools/check_timing.py
     publishing raw p50/p95/max per target, (4) the full benchmark
@@ -120,13 +121,14 @@ SLICE_TESTS = (
     "test_fmt.py",
     "test_claude_fixes.py",
     "test_lsp.py",
+    "test_packages.py",
 )
 OPTIONAL_SLICE_TESTS = frozenset({"test_lsp.py"})
 
 # Per-child timeouts (seconds).  Linux reference times for the
 # slices are tens of seconds each; 1200s leaves wide headroom
 # for a slower Windows runner while still bounding a hang.
-# Worst case total (1200 + 6*1200 + 900 + 3600) stays under the
+# Worst case total (1200 + 7*1200 + 900 + 3600) stays under the
 # default 6h GitHub job limit.
 MILESTONE4_TIMEOUT_S = 1200
 SLICE_TIMEOUT_S = 1200
@@ -451,9 +453,24 @@ def _failure_excerpt(stdout, stderr):
     text = stderr.decode("utf-8", "replace").strip()
     if not text:
         text = stdout.decode("utf-8", "replace").strip()
+    # Every FAIL:/ERROR: header first (run 68: the tail alone
+    # named only the last failures of 21, so the rest stayed
+    # locked in the admin-only log).  Headers are one line
+    # each; cap the list and say so rather than truncating
+    # silently.
+    headers = [line.strip() for line in text.splitlines()
+               if line.startswith(("FAIL: ", "ERROR: "))]
+    prefix = ""
+    if headers:
+        shown = headers[:40]
+        prefix = "\n".join(shown)
+        if len(headers) > len(shown):
+            prefix += (f"\n... and {len(headers) - len(shown)} "
+                       "more FAIL/ERROR headers")
+        prefix += "\n--- tail ---\n"
     if len(text) > FAILURE_EXCERPT_CHARS:
         text = "...[truncated]...\n" + text[-FAILURE_EXCERPT_CHARS:]
-    return text
+    return prefix + text
 
 
 def run_slice_tests():
@@ -919,6 +936,50 @@ class SliceTestsStageTest(unittest.TestCase):
                 contextlib.redirect_stdout(stdout):
             rc = run_slice_tests()
         return rc, ran, stdout.getvalue()
+
+    def test_packages_slice_is_required_in_ci(self):
+        # Permanent guard (run 68): test_packages.py shipped in
+        # bd0d343 but was absent from SLICE_TESTS, so a green CI
+        # would not have proven its win32 branches at all.  It
+        # must stay a required slice, never optional or dropped.
+        self.assertIn("test_packages.py", SLICE_TESTS)
+        self.assertNotIn("test_packages.py", OPTIONAL_SLICE_TESTS)
+        rc, ran, text = self._run({"test_packages.py": 1})
+        self.assertEqual(rc, 1)
+        self.assertEqual(ran, list(SLICE_TESTS))
+        self.assertIn("test_packages.py: FAIL rc=1", text)
+
+    def test_cold_copy_covers_startup_imports(self):
+        # Permanent guard (run 68): check_timing's cold-cache
+        # copy missed packages.py, which onyx.py imports at
+        # startup, so the cold check died with
+        # ModuleNotFoundError rc=1 on every platform.  Every
+        # local module onyx.py imports at top level must be
+        # in TOOL_FILES.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "check_timing", CHECK_TIMING)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with open(os.path.join(ROOT, "onyx.py"),
+                  encoding="utf-8") as f:
+            source = f.read()
+        imported = set(re.findall(
+            r"^import (\w+)(?: as \w+)?$", source, re.M))
+        local = {name[:-3] for name in os.listdir(ROOT)
+                 if name.endswith(".py")}
+        for name in sorted(imported & local):
+            self.assertIn(name + ".py", module.TOOL_FILES,
+                          f"cold copy misses {name}.py")
+        self.assertIn("packages.py", module.TOOL_FILES)
+
+    def test_failure_excerpt_names_every_failure(self):
+        err = b"\n".join(
+            b"FAIL: test_%d (SomeTest.test_%d)" % (i, i)
+            for i in range(5)) + b"\nFAILED (failures=5)\n"
+        text = _failure_excerpt(b"", err)
+        for i in range(5):
+            self.assertIn(f"FAIL: test_{i}", text)
 
     def test_all_pass_one_notice_annotation(self):
         rc, ran, text = self._run()

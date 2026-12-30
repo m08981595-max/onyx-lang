@@ -288,7 +288,8 @@ if __name__ == "__main__":
     # check-timing step, and this file is the last test step it
     # runs.  maybe_run() runs, in order, tests/test_milestone4.py,
     # the 5.x slice tests (test_diagnostics, test_ai_repair_corpus,
-    # test_check, test_fmt, test_claude_fixes, test_lsp),
+    # test_check, test_fmt, test_claude_fixes, test_lsp,
+    # test_packages),
     # tools/check_timing.py with raw p50/p95/max, then the full
     # benchmark suite, ONLY on a Windows GitHub Actions runner
     # (ONYX_WINDOWS_BENCH=1 forces all stages locally, =0 disables

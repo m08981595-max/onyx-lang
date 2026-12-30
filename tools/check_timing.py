@@ -42,6 +42,15 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNS = 20
+# Every file the cold-cache copy needs: onx plus every module
+# onyx.py imports at startup (packages.py included -- run 68
+# cold rc=1 was its absence) and the diagnostics registry.
+# tests/test_windows_benchmark.py guards this list against
+# onyx.py's startup imports so a new module cannot silently
+# break the cold run again.
+TOOL_FILES = ("onx", "onyx.py", "frontend.py", "verifier.py",
+              "diagnostics.py", "formatter.py", "packages.py",
+              "diagnostics_registry.json")
 
 
 def timed(argv, cwd=ROOT, env=None):
@@ -152,10 +161,7 @@ def _main():
         # an import failure, not a cold check.
         tool = os.path.join(tmp, "tool")
         os.makedirs(tool)
-        for name in ("onx", "onyx.py", "frontend.py",
-                     "verifier.py", "diagnostics.py",
-                     "formatter.py",
-                     "diagnostics_registry.json"):
+        for name in TOOL_FILES:
             shutil.copy(os.path.join(ROOT, name),
                         os.path.join(tool, name))
         shutil.copytree(os.path.join(ROOT, "stdlib"),

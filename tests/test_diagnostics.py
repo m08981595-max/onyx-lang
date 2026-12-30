@@ -48,6 +48,10 @@ def run_golden(code, tmp):
         home = os.path.join(tmp, "home")
         os.makedirs(home)
         env["HOME"] = home
+        # expanduser on Windows reads USERPROFILE, not
+        # HOME: without this the real ~/.cargo/bin/rustc
+        # is found and E7002 never fires (run 68).
+        env["USERPROFILE"] = home
         if code == "ONX-E9001":
             bindir = os.path.join(home, ".cargo", "bin")
             os.makedirs(bindir)
@@ -1338,7 +1342,14 @@ class Review50ThirdTest(_DiagnoseMixin, unittest.TestCase):
                 proj = os.path.join(base, loc)
                 os.makedirs(proj)
                 lit = f"{base}/a proj/secret /etc/passwd end"
-                source = (f'd = {{"{lit}": 1, "{lit}": 2}}\n'
+                # Escape for the ONYX string literal: a
+                # Windows base (C:\\Users\\RUNNER~1) written
+                # raw is an invalid \\U escape, not the
+                # duplicate-key literal under test (run 68).
+                lit_src = lit.replace("\\", "\\\\").replace(
+                    '"', '\\"')
+                source = (f'd = {{"{lit_src}": 1, '
+                          f'"{lit_src}": 2}}\n'
                           "print(d)\n")
                 with open(os.path.join(proj, "main.onx"), "w",
                           encoding="utf-8") as f:

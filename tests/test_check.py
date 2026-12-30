@@ -519,6 +519,7 @@ class NoWriteNoRustcTest(unittest.TestCase):
                   'test "t":\n    assert 1 == 1\nprint(1)\n')
             env = dict(os.environ)
             env["HOME"] = os.path.join(tmp, "home")
+            env["USERPROFILE"] = env["HOME"]
             env["PATH"] = os.path.join(tmp, "no-such-bin")
             os.makedirs(env["HOME"])
             proc = run_onx(["check", "main.onx"], cwd=tmp, env=env)
@@ -1044,7 +1045,10 @@ class Review51SecondBreaksTest(unittest.TestCase):
                             os.symlink(
                                 os.path.join(tmp, "proj",
                                              "nowhere"), helper)
-                    except (OSError, NotImplementedError) as e:
+                    except (OSError, NotImplementedError,
+                            AttributeError) as e:
+                        # os.mkfifo does not exist on Windows
+                        # (AttributeError, run 68's one error).
                         self.skipTest(f"{kind} unavailable: {e}")
                     proc, doc = check_json("proj", cwd=tmp)
                     self.assertEqual(proc.returncode, 1)
@@ -1465,6 +1469,36 @@ class Review51ThirdBreaksTest(unittest.TestCase):
                         doc["diagnostics"][0]["span"]["file"],
                         "proj/orphan.onx")
             self.assertEqual(len(set(outputs)), 1)
+
+    def test_display_path_short_long_spelling(self):
+        # Run 68: on Windows the entry dir spelled with an
+        # 8.3 short component (RUNNER~1) while the diagnostic
+        # file was spelled long (runneradmin), so relpath
+        # escaped the tree and spans collapsed to the
+        # basename (helper.onx, not proj/helper.onx).  Both
+        # sides expand through _long_path first.
+        mapping = {"/short/proj": "/long/proj",
+                   "/short": "/long"}
+        def fake_long(path):
+            for short, long in mapping.items():
+                if path == short or path.startswith(short + "/"):
+                    return long + path[len(short):]
+            return path
+        with mock.patch.object(onyx_module, "_long_path",
+                               fake_long):
+            self.assertEqual(
+                onyx_module._display_path(
+                    "/long/proj/helper.onx", "/short"),
+                "proj/helper.onx")
+            self.assertEqual(
+                onyx_module._display_path(
+                    "/short/proj/helper.onx", "/long"),
+                "proj/helper.onx")
+            # Genuinely outside still reduces to basename.
+            self.assertEqual(
+                onyx_module._display_path(
+                    "/elsewhere/helper.onx", "/short"),
+                "helper.onx")
 
     def test_directory_symlink_dotdot_walks_resolved(self):
         # proj/link/.. is the link target's parent, not

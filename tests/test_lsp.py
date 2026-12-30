@@ -95,6 +95,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -291,6 +292,30 @@ class LspClient:
                 stream.close()
             except Exception:
                 pass
+
+
+class PathToUriTest(unittest.TestCase):
+    def test_windows_drive_uri_has_three_slashes(self):
+        # Run 68: pathname2url yields ///C:/... on Windows;
+        # prefixing file:// gave file://///C:/..., which
+        # never equals a client URI.
+        with mock.patch.object(
+                lsp_module.urllib.request, "pathname2url",
+                return_value="///C:/Users/RUNNER~1/helper.onx"):
+            self.assertEqual(
+                lsp_module.path_to_uri(
+                    "C:\\Users\\RUNNER~1\\helper.onx"),
+                "file:///C:/Users/RUNNER~1/helper.onx")
+        self.assertEqual(
+            lsp_module.path_to_uri("/tmp/x/helper.onx"),
+            "file:///tmp/x/helper.onx")
+        self.assertEqual(
+            lsp_module.uri_to_path(
+                "file:///C:/Users/RUNNER~1/helper.onx")
+            if os.name == "nt" else
+            lsp_module.uri_to_path("file:///tmp/x/helper.onx"),
+            "C:\\Users\\RUNNER~1\\helper.onx"
+            if os.name == "nt" else "/tmp/x/helper.onx")
 
 
 class LspTestCase(unittest.TestCase):

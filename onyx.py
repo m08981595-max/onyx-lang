@@ -178,6 +178,14 @@ import threading
 import time
 
 VERSION = "0.1.0"
+# Declared source-size cap (SECURITY-AUDIT.md F4): one .onx
+# source/module file may be at most 16 MiB.  Reading an
+# unbounded file into memory let a multi-gigabyte "source"
+# exhaust the compiler before any diagnostic; past the cap the
+# read refuses explicitly (read_source names the limit and the
+# fix).  Package files keep their stricter 4 MiB cap in
+# packages.py.  Declared in --help, README.md and SPEC.md.
+SOURCE_FILE_LIMIT_BYTES = 16 * 1024 * 1024
 BUILTINS = {"print", "len", "abs", "min", "max", "int", "float", "str",
             "bool", "range",
             # Milestone 3: error values, files, input, program args.
@@ -560,6 +568,49 @@ def _record_contracts_from(verifier_obj, broken=0):
     _diag_sink["contracts"] = counts
 
 
+def _long_path(path):
+    """Expand Windows 8.3 short components (RUNNER~1) to the
+    long spelling (runneradmin), without resolving symlinks.
+
+    tempfile and the caller's cwd spell the same directory
+    short on Windows CI while realpath spells it long (run
+    68): relpath/prefix comparisons between the spellings
+    escaped the project tree and spans collapsed to the
+    basename.  GetLongPathNameW expands only the short
+    components of an existing path; a nonexistent tail is
+    expanded through its nearest existing ancestor and
+    rejoined unchanged.  Identity on POSIX.  Never raises:
+    any failure returns the path as given."""
+    if os.name != "nt" or not path:
+        return path
+    text = str(path)
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        ancestor, tail = text, []
+        while ancestor and not os.path.lexists(ancestor):
+            parent = os.path.dirname(ancestor)
+            if parent == ancestor:
+                return text
+            tail.append(os.path.basename(ancestor))
+            ancestor = parent
+        if not ancestor:
+            return text
+        size = kernel32.GetLongPathNameW(ancestor, None, 0)
+        if not size:
+            return text
+        buffer = ctypes.create_unicode_buffer(size)
+        if not kernel32.GetLongPathNameW(ancestor, buffer,
+                                         size):
+            return text
+        expanded = buffer.value
+        for part in reversed(tail):
+            expanded = os.path.join(expanded, part)
+        return expanded
+    except Exception:  # noqa: BLE001 - spelling only
+        return text
+
+
 def _canonical_path(path):
     """Comparison/display form of a path: no extended prefix.
 
@@ -604,8 +655,9 @@ def _is_regular_file(path):
         return False
 
 
-def _read_regular_bytes(path):
-    """Bytes of a regular file, or None -- never a hang.
+def _read_regular_bytes(path, max_bytes=SOURCE_FILE_LIMIT_BYTES):
+    """Bytes of a regular file, or None -- never a hang, never
+    unbounded.
 
     A FIFO (named pipe), device, socket, or directory where a
     source/module/snapshot file is expected must fail
@@ -619,6 +671,15 @@ def _read_regular_bytes(path):
     the fstat then rejects it unread.  Symlinks to a regular
     file are followed (building through a link is supported);
     a symlink to a FIFO is rejected the same way.
+
+    The read is also size-capped (``max_bytes``, default the
+    declared SOURCE_FILE_LIMIT_BYTES): the fstat size is
+    checked before any byte is read, and the running total is
+    checked while reading, so a file that grows past the cap
+    mid-read (or a test that overwrote the source with a huge
+    file before the snapshot re-read) returns None instead of
+    inflating the compiler's memory.  Callers that must name
+    the cause (read_source) check the size themselves.
     """
     if not _is_regular_file(path):
         return None
@@ -629,13 +690,23 @@ def _read_regular_bytes(path):
     except OSError:
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        if max_bytes is not None and info.st_size > max_bytes:
             return None
         chunks = []
+        total = 0
         while True:
-            chunk = os.read(fd, 65536)
+            want = 65536
+            if max_bytes is not None:
+                want = min(want, max_bytes - total + 1)
+            chunk = os.read(fd, want)
             if not chunk:
                 break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                return None
             chunks.append(chunk)
         return b"".join(chunks)
     except OSError:
@@ -12130,14 +12201,43 @@ def find_rustc():
 # declared in SPEC.md.
 TEST_RUNNER_OUTPUT_LIMIT_BYTES = 1024 * 1024
 RUSTC_OUTPUT_LIMIT_BYTES = 8 * 1024 * 1024
+# Declared resource caps for the embedded-test runner
+# (SECURITY-AUDIT.md F2), on top of the output cap and the
+# 120-second wall timeout: at most 1 GiB of address space
+# (POSIX RLIMIT_AS / Windows Job Object process+job memory),
+# at most 64 MiB in any one file it writes (POSIX
+# RLIMIT_FSIZE; Windows Job Objects have no per-file size
+# limit, so that one cap is declared unapplied there), at
+# most 256 MiB total inside its temporary working directory
+# (monitored by the parent on every platform; absolute-path
+# writes outside it are bounded per-file on POSIX and by the
+# wall timeout everywhere -- this is a resource cap, not a
+# sandbox, see F1), and CPU time capped at the wall timeout
+# (POSIX RLIMIT_CPU / Job Object user-time).  The runner is
+# also confined to one process on Windows (Job Object active
+# process limit) and killed as a whole tree/group everywhere
+# when a cap or the timeout fires.  Declared in --help,
+# README.md and SPEC.md.
+TEST_RUNNER_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
+TEST_RUNNER_FILE_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+TEST_RUNNER_WORK_DIR_LIMIT_BYTES = 256 * 1024 * 1024
+# Declared rustc wall-clock cap (SECURITY-AUDIT.md F3): a
+# generated file that makes rustc spin must fail the build
+# explicitly instead of hanging it forever.  Generous next to
+# the 120-second test timeout because rustc -O on a large
+# program on a slow machine is legitimate work; the whole
+# rustc process tree (linker included) is killed at the cap.
+RUSTC_TIMEOUT_SECONDS = 300
 
 
 class _CappedResult:
     __slots__ = ("stdout", "stderr", "returncode", "timed_out",
-                 "overflow", "completed", "totals")
+                 "overflow", "completed", "totals",
+                 "limit_exceeded", "limits_applied")
 
     def __init__(self, stdout, stderr, returncode, timed_out,
-                 overflow, completed, totals):
+                 overflow, completed, totals,
+                 limit_exceeded=None, limits_applied=()):
         self.stdout = stdout          # retained bytes, <= cap
         self.stderr = stderr          # retained bytes, <= cap
         self.returncode = returncode
@@ -12145,11 +12245,203 @@ class _CappedResult:
         self.overflow = overflow      # stream names that exceeded
         self.completed = completed    # test marker indexes, in order
         self.totals = totals          # true byte counts per stream
+        # Resource cap that stopped the child, if the parent
+        # can name it: "work_dir" (monitored quota) or
+        # "file_size" (SIGXFSZ).  Memory exhaustion surfaces
+        # as the child's own allocation failure/abort.
+        self.limit_exceeded = limit_exceeded
+        # Names of the requested resource limits the platform
+        # actually applied ("memory", "file_size", "cpu",
+        # "work_dir"); the caller declares any requested limit
+        # missing here instead of claiming it silently.
+        self.limits_applied = tuple(limits_applied)
+
+
+# POSIX resource-limit wrapper: a tiny Python shim that sets
+# rlimits on itself and then execs the real child, so the
+# limits are inherited by the child image.  This avoids
+# preexec_fn, which is unsafe in a threaded parent.  The shim
+# reports which limits it applied ("m"/"f"/"c") on an
+# inherited pipe fd before exec, so a platform that refuses a
+# limit (some POSIX systems do not enforce RLIMIT_AS) is
+# declared by the caller, never silently claimed.
+_RLIMIT_WRAPPER = (
+    "import os, resource, sys\n"
+    "memory, fsize, cpu = (int(sys.argv[1]), int(sys.argv[2]),"
+    " int(sys.argv[3]))\n"
+    "report_fd = int(sys.argv[4])\n"
+    "applied = ''\n"
+    "def cap(what, value, hard_extra=None):\n"
+    "    soft, hard = resource.getrlimit(what)\n"
+    "    new_soft = value if soft == resource.RLIM_INFINITY"
+    " else min(soft, value)\n"
+    "    if hard != resource.RLIM_INFINITY"
+    " and new_soft > hard:\n"
+    "        new_soft = hard\n"
+    "    new_hard = hard\n"
+    "    if hard_extra is not None:\n"
+    "        want = new_soft + hard_extra\n"
+    "        new_hard = want if hard == resource.RLIM_INFINITY"
+    " else min(hard, want)\n"
+    "    resource.setrlimit(what, (new_soft, new_hard))\n"
+    "for letter, what, value, extra in (\n"
+    "        ('m', resource.RLIMIT_AS, memory, None),\n"
+    "        ('f', resource.RLIMIT_FSIZE, fsize, None),\n"
+    "        ('c', resource.RLIMIT_CPU, cpu, 5)):\n"
+    "    if value:\n"
+    "        try:\n"
+    "            cap(what, value, extra)\n"
+    "            applied += letter\n"
+    "        except (ValueError, OSError):\n"
+    "            pass\n"
+    "try:\n"
+    "    cap(resource.RLIMIT_CORE, 0)\n"
+    "except (ValueError, OSError):\n"
+    "    pass\n"
+    "try:\n"
+    "    os.write(report_fd, applied.encode())\n"
+    "except OSError:\n"
+    "    pass\n"
+    "os.close(report_fd)\n"
+    "os.execv(sys.argv[5], sys.argv[5:])\n")
+
+
+def _windows_job(proc, resource_limits):
+    """Assign proc to a Job Object; return (job, applied).
+
+    The job always carries KILL_ON_JOB_CLOSE so terminating
+    or closing it kills the whole tree (rustc's linker
+    included).  With resource_limits it also caps process and
+    job memory, per-process and per-job user time, and the
+    active process count at 1.  There is no per-file size
+    limit in Job Objects: "file_size" is never in applied on
+    Windows and the caller declares that.  Any failure
+    returns (None, ()) and the caller falls back to killing
+    the process alone, declaring the limits unapplied.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_ulonglong) for name in (
+                "ReadOperationCount", "WriteOperationCount",
+                "OtherOperationCount", "ReadTransferCount",
+                "WriteTransferCount", "OtherTransferCount")]
+
+        class BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD)]
+
+        class ExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimit),
+                ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [
+            wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+            wintypes.DWORD]
+        kernel32.AssignProcessToJobObject.argtypes = [
+            wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None, ()
+        try:
+            info = ExtendedLimit()
+            # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            flags = 0x2000
+            applied = []
+            limits = resource_limits or {}
+            memory = limits.get("memory_bytes") or 0
+            cpu = limits.get("cpu_seconds") or 0
+            if memory:
+                # PROCESS_MEMORY | JOB_MEMORY
+                flags |= 0x100 | 0x200
+                info.ProcessMemoryLimit = memory
+                info.JobMemoryLimit = memory
+                applied.append("memory")
+            if cpu:
+                # PROCESS_TIME | JOB_TIME, in 100 ns units
+                flags |= 0x2 | 0x4
+                info.BasicLimitInformation \
+                    .PerProcessUserTimeLimit = cpu * 10_000_000
+                info.BasicLimitInformation \
+                    .PerJobUserTimeLimit = cpu * 10_000_000
+                applied.append("cpu")
+            if limits:
+                # ACTIVE_PROCESS: the test runner spawns
+                # nothing (the language has no spawn), so one
+                # process is the whole allowance.
+                flags |= 0x8
+                info.BasicLimitInformation.ActiveProcessLimit = 1
+            info.BasicLimitInformation.LimitFlags = flags
+            # JobObjectExtendedLimitInformation = 9
+            if not kernel32.SetInformationJobObject(
+                    job, 9, ctypes.byref(info),
+                    ctypes.sizeof(info)):
+                raise OSError("SetInformationJobObject failed")
+            if not kernel32.AssignProcessToJobObject(
+                    job, proc._handle):
+                raise OSError("AssignProcessToJobObject failed")
+            return job, tuple(applied)
+        except Exception:
+            kernel32.CloseHandle(job)
+            return None, ()
+    except Exception:
+        return None, ()
+
+
+def _dir_size_capped(root, cap):
+    """Total regular-file bytes under root, stopping past cap.
+
+    Symlinks are not followed: a link planted in the work
+    directory pointing outside it names bytes the quota does
+    not own (per-file and wall limits still apply).  Races
+    with the child creating/deleting files are ignored --
+    this is a quota monitor, not an audit."""
+    total = 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    total += entry.stat(
+                        follow_symlinks=False).st_size
+                    if total > cap:
+                        return total
+            except OSError:
+                continue
+    return total
 
 
 def _run_capped(argv, cwd=None, stdin=None, timeout=None,
                 output_limit=TEST_RUNNER_OUTPUT_LIMIT_BYTES,
-                marker_prefix=None):
+                marker_prefix=None, resource_limits=None):
     """Run a child, streaming both pipes with a hard output cap.
 
     Parent memory stays bounded by the cap per stream however much
@@ -12162,10 +12454,103 @@ def _run_capped(argv, cwd=None, stdin=None, timeout=None,
     ``<prefix><index>\\n`` has arrived -- so the completed count
     stays exact even when the retained output is truncated.
     Threads (not selectors) keep this working on Windows pipes.
+
+    The child runs in its own process group (POSIX) / Job
+    Object (Windows) and is killed as a whole tree, so a
+    grandchild (rustc's linker) cannot outlive a timeout.
+    ``resource_limits`` optionally caps the child itself:
+    ``memory_bytes``, ``file_size_bytes`` and ``cpu_seconds``
+    via rlimits (POSIX, through an exec shim) or a Job Object
+    (Windows; no per-file size limit exists there), plus
+    ``work_dir_bytes``, a parent-monitored quota on the
+    child's working directory.  Which limits the platform
+    actually applied is reported in the result.
     """
-    proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, stdin=stdin,
-                            cwd=cwd)
+    limits = resource_limits or {}
+    applied = []
+    report_read = None
+    popen_argv = list(argv)
+    popen_kwargs = {}
+    if limits and os.name == "posix" and sys.executable:
+        report_read, report_write = os.pipe()
+        popen_argv = [
+            sys.executable, "-c", _RLIMIT_WRAPPER,
+            str(int(limits.get("memory_bytes") or 0)),
+            str(int(limits.get("file_size_bytes") or 0)),
+            str(int(limits.get("cpu_seconds") or 0)),
+            str(report_write)] + popen_argv
+        popen_kwargs["pass_fds"] = (report_write,)
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    elif sys.platform == "win32":
+        # CREATE_NEW_PROCESS_GROUP
+        popen_kwargs["creationflags"] = 0x00000200
+    try:
+        proc = subprocess.Popen(popen_argv, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, stdin=stdin,
+                                cwd=cwd, **popen_kwargs)
+    except BaseException:
+        if report_read is not None:
+            os.close(report_read)
+        raise
+    finally:
+        if report_read is not None:
+            os.close(report_write)
+    job = None
+    if sys.platform == "win32":
+        job, job_applied = _windows_job(proc, limits)
+        applied.extend(job_applied)
+    if report_read is not None:
+        # The shim reports before exec and closes its end, so
+        # this read ends as soon as the real child starts;
+        # bound the wait anyway so a stuck shim cannot hang
+        # the parent past the child's own timeout handling.
+        import select
+        letters = b""
+        try:
+            while True:
+                ready, _, _ = select.select(
+                    [report_read], [], [], 5)
+                if not ready:
+                    break
+                chunk = os.read(report_read, 16)
+                if not chunk:
+                    break
+                letters += chunk
+        except OSError:
+            pass
+        finally:
+            os.close(report_read)
+        for letter, name in ((b"m", "memory"),
+                             (b"f", "file_size"),
+                             (b"c", "cpu")):
+            if letter in letters:
+                applied.append(name)
+    work_dir_limit = limits.get("work_dir_bytes") or 0
+    if work_dir_limit and cwd:
+        applied.append("work_dir")
+
+    def kill_tree():
+        if job is not None:
+            try:
+                import ctypes
+                ctypes.WinDLL(
+                    "kernel32",
+                    use_last_error=True).TerminateJobObject(job, 1)
+                return
+            except Exception:
+                pass
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, 9)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
     retained = {"stdout": bytearray(), "stderr": bytearray()}
     totals = {"stdout": 0, "stderr": 0}
     overflow = []
@@ -12249,22 +12634,50 @@ def _run_capped(argv, cwd=None, stdin=None, timeout=None,
     deadline = None if timeout is None \
         else time.monotonic() + timeout
     timed_out = False
+    limit_exceeded = None
+    next_scan = time.monotonic() + 0.2
     while proc.poll() is None:
         if overflow_event.is_set():
-            proc.kill()
+            kill_tree()
             break
         if deadline is not None and time.monotonic() >= deadline:
             timed_out = True
-            proc.kill()
+            kill_tree()
             break
+        if work_dir_limit and cwd \
+                and time.monotonic() >= next_scan:
+            next_scan = time.monotonic() + 0.2
+            if _dir_size_capped(cwd, work_dir_limit) \
+                    > work_dir_limit:
+                limit_exceeded = "work_dir"
+                kill_tree()
+                break
         overflow_event.wait(0.01)
     returncode = proc.wait()
+    if job is not None:
+        try:
+            import ctypes
+            ctypes.WinDLL("kernel32",
+                          use_last_error=True).CloseHandle(job)
+        except Exception:
+            pass
     for thread in threads:
         thread.join(timeout=10)
+    if limits and returncode is not None and returncode < 0:
+        # Name the cap that killed the child where the signal
+        # says so: SIGXFSZ is the per-file size cap, SIGXCPU
+        # the CPU cap (reported as the timeout it enforces).
+        import signal as _signal
+        if returncode == -getattr(_signal, "SIGXFSZ", -25):
+            limit_exceeded = limit_exceeded or "file_size"
+        elif returncode == -getattr(_signal, "SIGXCPU", -24):
+            timed_out = True
     return _CappedResult(bytes(retained["stdout"]),
                          bytes(retained["stderr"]), returncode,
                          timed_out, tuple(overflow),
-                         list(completed), dict(totals))
+                         list(completed), dict(totals),
+                         limit_exceeded=limit_exceeded,
+                         limits_applied=tuple(applied))
 
 
 def _linker_companion_paths(rustc_output):
@@ -12418,7 +12831,8 @@ def _install_built_binary(built, output_path):
             scrub_paths=[output_path])
 
 
-def rustc_build(rust_source, output_path, overflow_checks=True):
+def rustc_build(rust_source, output_path, overflow_checks=True,
+                timeout=None):
     if os.path.lexists(output_path) \
             and not _is_regular_file(output_path):
         raise OnyxError(
@@ -12460,10 +12874,22 @@ def rustc_build(rust_source, output_path, overflow_checks=True):
         try:
             # Capped like the test runner: rustc diagnostics
             # for a huge generated file must not inflate the
-            # parent either.
-            proc = _run_capped(cmd,
+            # parent either, and a rustc that spins on a
+            # pathological generated file is stopped at the
+            # declared timeout (whole tree, linker included)
+            # instead of hanging the build forever (F3).
+            limit = RUSTC_TIMEOUT_SECONDS if timeout is None \
+                else timeout
+            proc = _run_capped(cmd, timeout=limit,
                                output_limit=RUSTC_OUTPUT_LIMIT_BYTES)
             stderr = proc.stderr.decode("utf-8", errors="replace")
+            if proc.timed_out:
+                raise OnyxError(
+                    f"rustc timed out after {limit} seconds and "
+                    "was stopped (the declared rustc limit; "
+                    "inspect the generated code with emit-rust "
+                    "or split the program into modules); first "
+                    "output:\n" + stderr.strip())
             if proc.overflow:
                 raise OnyxError(
                     "rustc produced more than "
@@ -12531,7 +12957,14 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     build fails explicitly either way: no artifact that no
     longer matches the disk, and no destroyed module.  This
     is build safety, not a sandbox -- the test is the user's
-    code with the user's permissions (see SPEC.md).
+    code with the user's permissions (see SPEC.md): building
+    a file executes its embedded tests, so an untrusted .onx
+    file must be inspected with check/emit-rust (which never
+    execute) before build/run/test/emit-ui.  The runner is
+    resource-capped (memory, per-file size, work-directory
+    total, CPU -- see TEST_RUNNER_*_LIMIT_BYTES; any cap the
+    platform cannot apply is declared in a warning), but a
+    cap is not isolation.
     """
     if not compiler.test_names:
         print("warning: no embedded tests in this file "
@@ -12575,7 +13008,17 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
                 [exe], cwd=work, stdin=subprocess.DEVNULL,
                 timeout=limit,
                 output_limit=TEST_RUNNER_OUTPUT_LIMIT_BYTES,
-                marker_prefix=marker_prefix)
+                marker_prefix=marker_prefix,
+                resource_limits={
+                    "memory_bytes":
+                        TEST_RUNNER_MEMORY_LIMIT_BYTES,
+                    "file_size_bytes":
+                        TEST_RUNNER_FILE_SIZE_LIMIT_BYTES,
+                    "cpu_seconds":
+                        max(1, int(limit) + (1 if limit % 1
+                                             else 0)),
+                    "work_dir_bytes":
+                        TEST_RUNNER_WORK_DIR_LIMIT_BYTES})
     if stale:
         _report_error(
             "error: embedded tests FAILED — the source changed "
@@ -12614,7 +13057,22 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
                 visible.append(line[:idx])
         else:
             visible.append(line)
+    limit_exceeded = getattr(result, "limit_exceeded", None)
+    # Declare any requested resource cap this platform did
+    # not apply (e.g. the per-file size cap on Windows, where
+    # Job Objects have no such limit) instead of claiming it.
+    unapplied = [name for name in
+                 ("memory", "file_size", "cpu", "work_dir")
+                 if name not in
+                 getattr(result, "limits_applied", ())]
+    if unapplied:
+        print("warning: test-runner resource limit(s) not "
+              "applied on this platform: "
+              + ", ".join(unapplied)
+              + " (the output cap and timeout still apply)",
+              file=sys.stderr)
     passed = (not timed_out and not result.overflow
+              and not limit_exceeded
               and returncode == 0
               and completed == list(range(declared))
               and not changed)
@@ -12646,6 +13104,17 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
                       f"{TEST_RUNNER_OUTPUT_LIMIT_BYTES}-byte "
                       f"{streams} output limit and was stopped "
                       f"(a test is printing without bound)")
+        elif limit_exceeded == "work_dir":
+            reason = (f"the test runner exceeded the declared "
+                      f"{TEST_RUNNER_WORK_DIR_LIMIT_BYTES}-byte "
+                      f"limit on its temporary working directory "
+                      f"and was stopped (a test is writing "
+                      f"without bound)")
+        elif limit_exceeded == "file_size":
+            reason = (f"the test runner exceeded the declared "
+                      f"{TEST_RUNNER_FILE_SIZE_LIMIT_BYTES}-byte "
+                      f"per-file size limit and was stopped "
+                      f"(a test is writing a file without bound)")
         elif timed_out:
             reason = (f"the test runner timed out after {limit} "
                       f"seconds (a test is hanging)")
@@ -13277,6 +13746,25 @@ def read_source(path):
             fix_en="point onx at a regular .onx file",
             fix_ar="وجّه onx لملف .onx عادي", code="ONX-E7001",
             file=path, data={"file": path}, scrub_paths=[path]))
+
+    def too_large():
+        return unreadable(OnyxError(
+            f"the source file {_path_slot(path)} is larger "
+            f"than the declared {SOURCE_FILE_LIMIT_BYTES}-byte "
+            f"(16 MiB) limit for one .onx source/module file; "
+            f"refusing to read it into memory",
+            fix_en="split the file into imported modules, each "
+                   "under the 16 MiB limit",
+            fix_ar="قسّم الملف لوحدات مستوردة، كل واحدة تحت "
+                   "حد 16 MiB",
+            code="ONX-E7001", file=path,
+            data={"file": path}, scrub_paths=[path]))
+
+    try:
+        if os.path.getsize(path) > SOURCE_FILE_LIMIT_BYTES:
+            raise too_large()
+    except OSError:
+        pass
     data = _read_regular_bytes(path)
     if data is None:
         # Missing (the common case) keeps the FileNotFound
@@ -13288,6 +13776,11 @@ def read_source(path):
         if not os.path.lexists(path):
             raise FileNotFoundError(2, "No such file or "
                                     "directory", path)
+        try:
+            if os.path.getsize(path) > SOURCE_FILE_LIMIT_BYTES:
+                raise too_large()
+        except OSError:
+            pass
         if _is_regular_file(path):
             try:
                 fd = os.open(path, os.O_RDONLY
@@ -14229,6 +14722,17 @@ def _check_one_entry(path, fast, package_modules=None):
 # checked as an orphan and the import itself reports the
 # missing exact name instead of silently picking a spelling.
 CHECK_EXCLUDED_DIRS = {".git", "__pycache__", ".venv"}
+# Declared directory-check size caps (SECURITY-AUDIT.md F4):
+# a symlinked directory pointing at a huge tree (a home
+# directory, say) must fail explicitly at a declared bound,
+# not read every .onx file under it.  At most 1000 unique
+# .onx files, 10000 directories and 100000 directory entries
+# per `onx check <dir>`; past any cap the check fails with
+# that limit named and checks nothing partially.  Declared
+# in --help, README.md and SPEC.md.
+CHECK_DIR_FILE_LIMIT = 1000
+CHECK_DIR_DIRECTORY_LIMIT = 10000
+CHECK_DIR_ENTRY_LIMIT = 100000
 
 
 def _file_identity(path):
@@ -14262,15 +14766,45 @@ def _check_dir_files(path, exclude_installed=False):
     """(files, errors) for a directory check, per the policy
     above.  Errors are OnyxError diagnostics; walking
     continues past them so one unreadable corner does not
-    hide the rest of the project, but the check fails."""
+    hide the rest of the project, but the check fails.  The
+    declared size caps (CHECK_DIR_*_LIMIT) are the exception:
+    past one, walking stops and no files are returned, so a
+    huge tree fails explicitly at the bound instead of being
+    partially checked."""
     found, errors = [], []
     visited = {_file_identity(path)}
+    unique_files = set()
+    entries_seen = 0
     stack = [path]
+
+    def limit_error(what_en, what_ar, limit):
+        return _check_walk_error(
+            path,
+            f"directory check stopped: more than {limit} "
+            f"{what_en} under the checked directory (declared "
+            f"limit):",
+            f"فحص المجلد وقف: أكتر من {limit} {what_ar} تحت "
+            f"المجلد المفحوص (حد معلن):",
+            "point onx check at a smaller project directory, "
+            "or split the project so one check stays under "
+            "the declared limit",
+            "وجّه onx check لمجلد مشروع أصغر، أو قسّم المشروع "
+            "عشان فحص واحد يفضل تحت الحد المعلن")
+
     while stack:
         current = stack.pop()
         try:
             with os.scandir(current) as it:
-                entries = sorted(it, key=lambda e: e.name)
+                entries = []
+                for entry in it:
+                    entries_seen += 1
+                    if entries_seen > CHECK_DIR_ENTRY_LIMIT:
+                        errors.append(limit_error(
+                            "directory entries",
+                            "مدخل مجلد", CHECK_DIR_ENTRY_LIMIT))
+                        return [], errors
+                    entries.append(entry)
+                entries.sort(key=lambda e: e.name)
         except OSError as e:
             errors.append(_check_walk_error(
                 current,
@@ -14306,6 +14840,11 @@ def _check_dir_files(path, exclude_installed=False):
                     # already walked: its files are covered.
                     continue
                 visited.add(identity)
+                if len(visited) > CHECK_DIR_DIRECTORY_LIMIT:
+                    errors.append(limit_error(
+                        "directories", "مجلد",
+                        CHECK_DIR_DIRECTORY_LIMIT))
+                    return [], errors
                 subdirs.append(entry.path)
                 continue
             if entry.is_symlink() and not os.path.exists(entry.path):
@@ -14324,6 +14863,12 @@ def _check_dir_files(path, exclude_installed=False):
                 errors.append(walk_error)
                 continue
             if name.lower().endswith((".onx", ".onyx")):
+                unique_files.add(_file_identity(entry.path))
+                if len(unique_files) > CHECK_DIR_FILE_LIMIT:
+                    errors.append(limit_error(
+                        "unique .onx files", "ملف .onx فريد",
+                        CHECK_DIR_FILE_LIMIT))
+                    return [], errors
                 found.append(entry.path)
         stack.extend(reversed(subdirs))
     # Deduplicate by identity; main.* keeps its name so the
@@ -14416,15 +14961,35 @@ def _check_dir_path(path):
     normalized_rest = rest.replace(os.altsep, sep) \
         if os.altsep else rest
     absolute = normalized_rest.startswith(sep)
+    components = normalized_rest.split(sep)
     stack = []  # (component, traversed prefix path)
     prefix = drive + (sep if absolute else "")
-    for component in normalized_rest.split(sep):
+    for index, component in enumerate(components):
         if component in ("", "."):
             continue
         if component == "..":
             if stack and stack[-1][0] != "..":
-                if os.path.islink(stack[-1][1]):
-                    return os.path.realpath(path)
+                traversed = stack[-1][1]
+                is_junction = getattr(
+                    os.path, "isjunction", lambda _p: False)
+                if os.path.islink(traversed) \
+                        or is_junction(traversed):
+                    # proj/link/.. is the target's parent.
+                    # realpath of the whole spelling can
+                    # lexically cancel .. before resolving
+                    # the link on Windows (run 68 walked
+                    # proj, not the target's parent), so
+                    # resolve the link first, then apply ..
+                    # and any remaining components.
+                    resolved = os.path.dirname(
+                        _canonical_path(
+                            os.path.realpath(traversed)))
+                    remaining = [c for c in
+                                 components[index + 1:] if c]
+                    if remaining:
+                        resolved = os.path.join(
+                            resolved, *remaining)
+                    return _check_dir_path(resolved)
                 stack.pop()
                 prefix = stack[-1][1] if stack else \
                     drive + (sep if absolute else "")
@@ -14436,7 +15001,6 @@ def _check_dir_path(path):
         stack.append((component, traversed))
         prefix = traversed
     return os.path.normpath(path)
-
 
 def cmd_check(path, fast=False, deny_warnings=False):
     """`onx check <file.onx|dir> [--fast] [--deny-warnings]`.
@@ -14736,9 +15300,32 @@ def cmd_check(path, fast=False, deny_warnings=False):
 USAGE = """ONYX v0.1 — symbol: silver falcon with a ribbon and orange lightning.
 Source files use the .onx extension (legacy .onyx files still accepted).
 
+WARNING — building is execution: build/run/test/emit-ui (and
+building a ui file) run the file's embedded tests first,
+mandatorily and with no skip flag, as ordinary code with
+your permissions.  A test can read/write absolute paths like
+any program you run; the resource caps below bound memory,
+disk and time, they are not a sandbox.  Never build a .onx
+file you do not trust: inspect it first with check or
+emit-rust, which never execute anything.
+
 usage:
   onx build <file.onx> [-o <output>] [--unchecked-overflow]
       Run embedded tests first (mandatory, no skip flag), then build.
+      One .onx source/module file may be at most 16 MiB
+      (16777216 bytes); larger is refused explicitly before
+      it is read.  The test runner is resource-capped:
+      1 GiB memory, 64 MiB per written file (not applied on
+      Windows, where Job Objects have no per-file limit --
+      declared in a warning when it happens), 256 MiB total
+      in its temporary working directory, CPU time and wall
+      time 120 seconds, output 1 MiB per stream; exceeding
+      a cap stops the runner (whole process tree) and fails
+      the build explicitly.  rustc itself is stopped after
+      a declared 300 seconds.  rustc is taken from
+      ~/.cargo/bin when present, else from PATH -- a rustc
+      found on PATH is a trusted executable, like any tool
+      on your PATH.
       The output path must not be the source file or any imported
       module (symlink/hardlink/Windows-case included); such a build
       is rejected before anything is written, and the check is
@@ -14805,7 +15392,13 @@ usage:
       which the truncation count says "at least".  Body
       errors behind an import cycle wait until it is fixed.
       An existing directory with no .onx files is an
-      explicit "no .onx files found" error.  Extension
+      explicit "no .onx files found" error.  Declared size
+      caps: one source/module file at most 16 MiB, and one
+      directory check at most 1000 unique .onx files, 10000
+      directories and 100000 directory entries; past a cap
+      the check fails explicitly naming the limit and checks
+      nothing partially (a symlinked directory into a huge
+      tree stops at the bound).  Extension
       policy: the walk recognizes .onx/.onyx
       case-insensitively (.ONX is source, MAIN.ONX is the
       entry point, a .ONX file given directly is checked);
@@ -15031,13 +15624,29 @@ def _display_path(path, entry_dir, entry_path=None):
             entry_path and os.path.realpath(path)
             == os.path.realpath(entry_path)):
         return "stdlib/" + os.path.basename(path)
-    absolute = os.path.abspath(path)
+    absolute = _long_path(os.path.abspath(path))
+    base = _long_path(os.path.abspath(entry_dir)) \
+        if entry_dir else entry_dir
     try:
-        rel = os.path.relpath(absolute, entry_dir)
+        rel = os.path.relpath(absolute, base)
     except ValueError:
         rel = os.path.basename(absolute)
     if rel == ".." or rel.startswith(".." + os.sep):
-        rel = os.path.basename(absolute)
+        # Spelling mismatch (8.3 short vs long, a symlinked
+        # entry dir) can make a file inside the tree look
+        # outside it; the resolved spelling decides only
+        # then, so an alias path that already relativizes
+        # keeps its as-given name (alias-span policy).
+        try:
+            resolved = os.path.relpath(
+                _canonical_path(os.path.realpath(absolute)),
+                _canonical_path(os.path.realpath(base)))
+        except ValueError:
+            resolved = rel
+        rel = resolved if not (
+            resolved == ".."
+            or resolved.startswith(".." + os.sep)) \
+            else os.path.basename(absolute)
     return rel.replace(os.sep, "/") or "."
 
 
@@ -15061,12 +15670,14 @@ def _path_display(candidate, roots):
     project produces the same bytes from any directory, on
     any machine, whatever the caller's cwd or home is.
     """
-    normalized = candidate.replace("\\", "/").rstrip("/")
+    normalized = _long_path(candidate).replace(
+        "\\", "/").rstrip("/")
     for root, display in sorted(
             roots, key=lambda r: len(r[0] or ""), reverse=True):
         if not root or root == os.sep:
             continue
-        root_norm = root.replace("\\", "/").rstrip("/")
+        root_norm = _long_path(root).replace(
+            "\\", "/").rstrip("/")
         if normalized == root_norm:
             return display.rstrip("/") or "."
         if normalized.startswith(root_norm + "/"):
@@ -15093,7 +15704,10 @@ def _scrub_unquoted(segment, roots, known):
             known, key=lambda k: len(k[0] or ""), reverse=True):
         if not path:
             continue
-        for variant in {path, path.replace(os.sep, "/")}:
+        long_form = _long_path(path)
+        for variant in {path, path.replace(os.sep, "/"),
+                        long_form,
+                        long_form.replace(os.sep, "/")}:
             # The lookahead also refuses a following space-word
             # containing a separator: ``/tmp/x/proj`` inside
             # ``/tmp/x/proj out/no`` is a sibling directory with

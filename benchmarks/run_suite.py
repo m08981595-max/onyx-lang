@@ -78,8 +78,20 @@ def find_rustc():
     raise SystemExit("rustc not found (looked in ~/.cargo/bin and PATH)")
 
 
-def run_capture(cmd):
-    return subprocess.run(cmd, capture_output=True)
+# Declared per-command wall cap (SECURITY-AUDIT.md O3): a
+# hung workload/build must stop the suite explicitly, not
+# hang it forever.  Generous next to every workload here.
+RUN_CAPTURE_TIMEOUT_SECONDS = 600
+
+
+def run_capture(cmd, timeout=RUN_CAPTURE_TIMEOUT_SECONDS):
+    try:
+        return subprocess.run(cmd, capture_output=True,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(
+            f"command timed out after {timeout} seconds "
+            f"(declared limit): {' '.join(cmd)}")
 
 
 def normalize_output(data):
