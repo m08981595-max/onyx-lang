@@ -486,8 +486,12 @@ _diag_sink = None
 
 
 def _record_diagnostic(diag):
-    if _diag_sink is not None:
-        _diag_sink["diagnostics"].append(diag)
+    if isinstance(_diag_sink, dict):
+        diags = _diag_sink.get("diagnostics")
+        if not isinstance(diags, list):
+            diags = []
+            _diag_sink["diagnostics"] = diags
+        diags.append(diag)
 
 
 def _report_error(text, message=None, code=None, hint=None, file=None,
@@ -6280,8 +6284,29 @@ class Compiler:
         self._package_importer_cache = {}
         self._realpath_cache = {}
         self.collected_errors = []
+        # Imported modules that carried a ui block (recorded
+        # in _load_modules): if a structural escape then
+        # stops the constructor before validate(), semantic
+        # validation of the whole program -- the ui file's
+        # own names and the importer's alike -- never ran,
+        # and _attach_collected declares that skip exactly
+        # as it does for a ui entry file.  Without this the
+        # declaration depended on which file was the entry:
+        # check helper.onx declared semantic_validation
+        # beside its duplicate definition, while check
+        # main.onx (importing it) presented the same hidden
+        # names as an exact, complete total.
+        self._imported_ui_paths = set()
         self._collected_keys = set()
         self._collect_bound_reached = False
+        # Effective collect bound for this compile: the
+        # declared COLLECT_ERROR_LIMIT, plus one when a ui
+        # structural error was seeded outside the attached
+        # bound (see _extract_ui_collect) so semantic
+        # collection gets the same allowance the parse
+        # collection had beside that structural error.
+        self._collect_error_limit = COLLECT_ERROR_LIMIT
+        self.ui_specs = []
         # Import-cycle diagnostics by canonical cause (check
         # collect mode): every elementary cycle is its own
         # diagnostic, including cycles sharing a module,
@@ -6327,12 +6352,27 @@ class Compiler:
         source, self.ui = extract_ui(
             source, collect_errors=self.collect_errors)
         if self.ui is not None:
+            self.ui_specs = [self.ui] + list(
+                self.ui.get("extra_specs", []))
+            if self.ui.get("_collect_recovery"):
+                self._collect_error_limit = \
+                    COLLECT_ERROR_LIMIT + 1
             # Check-mode ui item errors (broken window/state
             # included): recorded once here, then element and
             # action checking still runs in validate(), so a
-            # broken state/window cannot hide them.
+            # broken state/window cannot hide them.  A
+            # recovery spec's errors were already bounded by
+            # _extract_ui_collect (attached bound plus the
+            # structural error outside it), so they are
+            # seeded whole: running them through
+            # _collect_error would shave the honest total
+            # back to the bound and declare an exact count
+            # a lower bound it is not.
             for _ui_error_item in self.ui.get("errors", []):
-                self._collect_error(_ui_error_item)
+                if self.ui.get("_collect_recovery"):
+                    self._seed_collected_error(_ui_error_item)
+                else:
+                    self._collect_error(_ui_error_item)
             if self.ui.get("errors_truncated"):
                 # UI collection stopped at the declared
                 # bound (see _UiErrorList): the count is a
@@ -6612,7 +6652,43 @@ class Compiler:
         # was 1002 -- instead of the lower bound it is.
         error._onyx_collect_truncated = bool(
             getattr(self, "_collect_bound_reached", False))
+        # A structural escape in a file with a ui block --
+        # the entry file, or an imported module whose ui
+        # was recorded on the way in -- stops the
+        # constructor before validate() could
+        # collect the ui elements' semantic errors (and
+        # the bodies beside them): that part cannot be
+        # collected safely without an assembled program,
+        # so it is declared skipped -- check names
+        # semantic_validation in checks_skipped and its
+        # summary, LSP carries the at_least truncation
+        # notice -- instead of the total reading complete
+        # beside errors nobody looked for.
+        error._onyx_semantic_skipped = bool(
+            getattr(self, "collect_errors", False)
+            and (getattr(self, "ui", None) is not None
+                 or getattr(self, "_imported_ui_paths",
+                            None)))
         return error
+
+    def _seed_collected_error(self, error):
+        """Seed an already-bounded diagnostic whole.
+
+        Recovery-spec ui errors were bounded by
+        _extract_ui_collect (the attached bound plus the
+        structural error outside it); seeding keeps that
+        honest total instead of _collect_error shaving it
+        back to COLLECT_ERROR_LIMIT.  Deduplication is the
+        same key _collect_error uses, so a seeded cause
+        generated again later still counts once.
+        """
+        diag = error.diagnostic
+        key = (diag.code, diag.file or "", diag.line, diag.col,
+               diag.message_en)
+        if key in self._collected_keys:
+            return
+        self._collected_keys.add(key)
+        self.collected_errors.append(error)
 
     def _collect_error(self, error):
         """Append one collected diagnostic, deduplicated.
@@ -6630,11 +6706,13 @@ class Compiler:
                diag.message_en)
         if key in self._collected_keys:
             return
-        if len(self.collected_errors) >= COLLECT_ERROR_LIMIT:
+        if len(self.collected_errors) >= \
+                getattr(self, "_collect_error_limit",
+                        COLLECT_ERROR_LIMIT):
             # The bound is reached only when a further
             # distinct diagnostic is actually dropped:
-            # exactly COLLECT_ERROR_LIMIT collected errors
-            # is an exact count, not a lower bound, and
+            # exactly at the bound is an exact count, not
+            # a lower bound, and
             # must not declare "at least" -- nor, when the
             # errors came from the ui block (collected in
             # the constructor, before contract proving),
@@ -7387,7 +7465,24 @@ class Compiler:
                     # out), so the importer's own errors
                     # are still collected in the same run
                     # instead of hiding behind the helper's
-                    # forbidden ui.
+                    # forbidden ui.  The ui file is also
+                    # remembered: if a later structural
+                    # escape (this module's duplicate
+                    # definition, say) stops the constructor
+                    # before validate(), semantic validation
+                    # never ran for the ui names or the
+                    # importer's body, and that skip is
+                    # declared (see _attach_collected)
+                    # instead of the total reading complete
+                    # -- the same declaration checking the
+                    # ui file as its own entry already made.
+                    # When no escape follows, validate() does
+                    # run and nothing is declared skipped:
+                    # the forbidden ui's insides stay
+                    # replaced by the one ONX-E5004, as
+                    # declared, with no completeness claim
+                    # added or removed.
+                    self._imported_ui_paths.add(path)
                     self._collect_error(ui_error)
                     source = _src
                 try:
@@ -9148,10 +9243,27 @@ class Compiler:
                 for i, (name, _line) in enumerate(self.test_names):
                     self._gen_test(i, name)
         if self.ui is not None and not self._collect_bound_reached:
+            # Every attempted block is validated on its own
+            # spec (a recovery spec beside a valid one, two
+            # valid blocks): states/actions never leak from
+            # one block into another's checking, and the
+            # HTML is discarded -- a recovery spec's
+            # placeholder name/title never reaches output
+            # (generate_ui_html refuses it outside this
+            # semantic-collection call).
+            primary = self.ui
             try:
-                generate_ui_html(self)
-            except _CollectBoundReached:
-                pass
+                for spec in getattr(self, "ui_specs", [primary]):
+                    if self._collect_bound_reached:
+                        break
+                    self.ui = spec
+                    try:
+                        generate_ui_html(
+                            self, _collect_semantic=True)
+                    except _CollectBoundReached:
+                        break
+            finally:
+                self.ui = primary
         return self.collected_errors
 
     def _check_result_pass_cycles(self):
@@ -15598,25 +15710,48 @@ def _extract_ui_collect(source):
     ONX-W8003 and no at_least lower bound either -- the
     same loss the syntax/duplicate/import structural
     paths already fixed by attaching collected errors
-    (Compiler._attach_collected).  Here every valid block
-    is parsed for its item errors (bounded in total by
+    (Compiler._attach_collected).  Here every block --
+    valid header or broken header alike -- is parsed for
+    its item errors (bounded in total by
     COLLECT_ERROR_LIMIT attached errors, exactly-at-the-
     bound still exact), every structural error is
-    recorded, and the first structural error raises with
-    the rest -- item errors and further structural
-    errors alike -- attached as _onyx_collected_errors
-    plus _onyx_collect_truncated, so the check envelope
-    counts them honestly in JSON and text.  The declared
-    file-level ordering (BOM/NUL judged before ui
-    internals) decides which error raises, never whether
-    the others count.  For the scan only, leading BOMs
-    are stripped and a raw NUL becomes a space (line and
+    recorded, and -- when a ui block was attempted -- the
+    first structural error is seeded into the returned
+    spec's errors instead of raising, so the compiler can
+    still collect the semantic errors the parse alone
+    cannot see (an undefined name or type error inside
+    the broken block, in a neighbouring valid block, or
+    in a function beside it, and the contract verdict)
+    under the same collection bound.  The structural
+    diagnostic itself is unchanged and the block is
+    never accepted: build/run do not take this path, and
+    generate_ui_html refuses a recovery spec instead of
+    emitting its placeholder name/title.  A file-level
+    structural error with no ui attempt (a raw NUL or
+    doubled BOM alone) still raises with the attached
+    errors and _onyx_collect_truncated, exactly as
+    before.  For the scan only, leading BOMs are
+    stripped and a raw NUL becomes a space (line and
     column preserved), so the block behind the file-level
     error is still found and checked; the structural
     diagnostic itself is the frontend's own, unchanged.
     With no structural error this is exactly the old
     path: the one block's spec, its item errors in
-    spec["errors"], the block blanked out."""
+    spec["errors"], the block blanked out.  A lone broken
+    header (ui 123:, ui App, ui App: junk) used to record
+    its structural error and never parse the block under
+    it, so every element error there vanished -- 60 or
+    1001 unknown properties were one ONX-E6001 with no
+    truncation declaration -- while the same properties
+    in a valid block (or under a name the header scan
+    accepts, ui class:) were all counted.  The broken
+    block is now parsed under a placeholder name (the
+    header error itself is unchanged and still seeded);
+    a broken header with no body adds no second
+    empty-block error on top of the header error.  Two
+    blocks keep two specs (extra_specs): each is
+    validated on its own states/actions, so a state or
+    action in one never satisfies a use in the other."""
     raised = None
     attached = []
     truncated = False
@@ -15664,6 +15799,7 @@ def _extract_ui_collect(source):
 
     starts = [i for i, ln in enumerate(lines)
               if _match_ui_header(ln) and structural(i)]
+    broken_starts = []
     for i, ln in enumerate(lines):
         if structural(i) and re.match(r"^ui\b", ln) \
                 and not _match_ui_header(ln):
@@ -15672,6 +15808,7 @@ def _extract_ui_collect(source):
                 # Past the bound: declared, not manufactured.
                 truncated = True
                 break
+            broken_starts.append(i)
             note_structural(_ui_error(
                 'ui syntax is:  ui App:   (a name, then a colon)',
                 i + 1, 1,
@@ -15686,22 +15823,16 @@ def _extract_ui_collect(source):
             "only one ui block per file in v0.1", extra + 1, 1,
             "remove the second ui block",
             "شيل بلوك الواجهة التاني"))
-    if not starts and raised is None:
+    if not starts and not broken_starts and raised is None:
         return scan, None
-    spec = None
-    end = None
-    for start in starts:
-        if truncated and len(attached) >= COLLECT_ERROR_LIMIT:
-            break
-        raw_name, name_start = _match_ui_header(lines[start])
-        try:
-            name = _ui_name(raw_name, start + 1, name_start + 1)
-        except OnyxError as e:
-            # An invalid ui name is structural, but the
-            # block under it is still checked for its own
-            # item errors instead of hiding them.
-            name = raw_name
-            note_structural(e)
+    # Every attempted block's range, computed before any
+    # parsing stops at the bound: recovery blanks them all
+    # out of the source the compiler then parses, so a
+    # block past the bound cannot reappear as a syntax
+    # error hiding the semantic collection behind it (the
+    # bound itself is declared through truncated/at_least).
+    ranges = {}
+    for start in sorted(starts + broken_starts):
         end = start + 1
         while end < len(lines):
             ln = lines[end]
@@ -15711,8 +15842,38 @@ def _extract_ui_collect(source):
                 end += 1
                 continue
             break
+        ranges[start] = end
+    spec = None
+    specs = []
+    broken_set = set(broken_starts)
+    for start in sorted(starts + broken_starts):
+        if truncated and len(attached) >= COLLECT_ERROR_LIMIT:
+            break
+        broken = start in broken_set
+        invalid_name = False
+        if broken:
+            # Placeholder only: the header error above is
+            # the structural diagnostic and is seeded into
+            # the spec's errors; the name is never shown
+            # (generate_ui_html refuses a recovery spec)
+            # and cannot accept the block.
+            name = "App"
+        else:
+            raw_name, name_start = _match_ui_header(
+                lines[start])
+            try:
+                name = _ui_name(raw_name, start + 1,
+                                name_start + 1)
+            except OnyxError as e:
+                # An invalid ui name is structural, but the
+                # block under it is still checked for its own
+                # item errors instead of hiding them.
+                name = raw_name
+                invalid_name = True
+                note_structural(e)
+        end = ranges[start]
         block = lines[start + 1:end]
-        if raised is None and len(starts) == 1:
+        if not broken and raised is None and len(starts) == 1:
             # The ordinary path: the spec carries its item
             # errors to the constructor, bounded as before.
             try:
@@ -15731,19 +15892,65 @@ def _extract_ui_collect(source):
                 name, block, start + 2, contexts,
                 collect_errors=True, error_limit=remaining)
         except OnyxError as e:
-            note_structural(e)
+            # A broken header with no body is the header
+            # error alone, never a second empty-block
+            # cascade (a stray "ui" after a valid block
+            # counted one structural error before); any
+            # item errors collected on the way (tab
+            # indentation) still count.
+            if not (broken and e.diagnostic.message_en
+                    == "the ui block is empty"):
+                note_structural(e)
             for item in getattr(e, "_onyx_collected_errors", []):
                 add(item)
             continue
+        if broken or invalid_name:
+            block_spec["_structural_broken"] = True
+        specs.append(block_spec)
         for item in block_spec.get("errors", []):
             add(item)
         if block_spec.get("errors_truncated"):
             truncated = True
     if raised is not None:
-        raised._onyx_collected_errors = attached
-        raised._onyx_collect_truncated = truncated
-        raise raised
+        if not starts and not broken_starts:
+            raised._onyx_collected_errors = attached
+            raised._onyx_collect_truncated = truncated
+            raise raised
+        if not specs:
+            # No block parsed into a spec (an empty block,
+            # a broken header with no body): a minimal
+            # recovery spec still lets the compiler collect
+            # the semantic errors around the block instead
+            # of hiding them behind the structural error.
+            first = min(ranges)
+            specs = [{
+                "name": "App", "title": "App", "states": {},
+                "actions": {}, "elements": [],
+                "line": first + 1, "col": 1, "errors": [],
+                "extra_actions": [], "extra_states": [],
+                "extra_titles": [], "_structural_broken": True,
+            }]
+        primary = specs[0]
+        # The first structural error rides outside the
+        # attached bound, exactly as it did when it raised
+        # with the attached errors beside it: seeding it
+        # first keeps the honest total (1000 attached plus
+        # the structural error is 1001, exact or declared
+        # at_least when truncated) instead of the collect
+        # bound dropping it or shaving the count.
+        primary["errors"] = [raised] + attached
+        primary["errors_truncated"] = truncated
+        primary["_collect_recovery"] = True
+        primary["_structural_error"] = raised
+        if len(specs) > 1:
+            primary["extra_specs"] = specs[1:]
+        blanked = list(lines)
+        for start, end in ranges.items():
+            for index in range(start, end):
+                blanked[index] = ""
+        return "\n".join(blanked), primary
     start = starts[0]
+    end = ranges[start]
     blanked = lines[:start] + [""] * (end - start) + lines[end:]
     return "\n".join(blanked), spec
 
@@ -15771,9 +15978,11 @@ def extract_ui(source, collect_errors=False, forbid_ui=False):
     comes first: that is a file-level lex error, not a
     ui-internal one.  In check mode a structural error
     here (second block, broken header, NUL, doubled BOM)
-    carries the ui item errors collected beside it --
-    see _extract_ui_collect -- instead of dropping them
-    behind the one structural diagnostic."""
+    is seeded into a recovery spec with the ui item
+    errors collected beside it -- see
+    _extract_ui_collect -- so semantic collection still
+    runs instead of dropping those errors behind the one
+    structural diagnostic; build still raises it first."""
     if collect_errors and not forbid_ui:
         return _extract_ui_collect(source)
     try:
@@ -17945,8 +18154,22 @@ def _html_escape(s):
              .replace('"', "&quot;"))
 
 
-def generate_ui_html(compiler):
+def generate_ui_html(compiler, _collect_semantic=False):
     ui = compiler.ui
+    if not _collect_semantic and (
+            ui.get("_collect_recovery")
+            or ui.get("_structural_broken")
+            or ui.get("extra_specs")):
+        # A recovery spec exists only so check/LSP can
+        # collect semantic errors beside a structural ui
+        # error; emitting HTML from it would leak the
+        # placeholder name/title and accept a block build
+        # rejects.  The structural error itself raises.
+        raise ui.get("_structural_error") or _ui_error(
+            'ui syntax is:  ui App:   (a name, then a colon)',
+            ui.get("line", 1), 1,
+            "write ui App: with a plain name and a colon",
+            "اكتب ui App: باسم بسيط ونقطتين")
     js = JsGen(compiler)
     bound = []   # (element_id, js_expr)
     buttons = []  # (element_id, action)
@@ -18896,17 +19119,61 @@ def _path_slot_capped(path, limit=DISPLAY_PATH_CHARS_LIMIT):
     return _path_slot(_capped_path_text(path, limit))
 
 
+def _quoted_char_len(ch):
+    """Escaped length of one char in quote_literal."""
+    code = ord(ch)
+    if ch in ('"', "\\", "\n", "\r", "\t"):
+        return 2
+    if code < 0x20 or 0x7f <= code <= 0x9f:
+        return 4
+    if code in (0x200e, 0x200f, 0x202a, 0x202b, 0x202c,
+                0x202d, 0x202e, 0x2066, 0x2067, 0x2068,
+                0x2069, 0xfeff):
+        return 6
+    return 1
+
+
 def _capped_path_text(path, limit=DISPLAY_PATH_CHARS_LIMIT):
-    """The capped inner text _path_slot_capped quotes."""
+    """The capped inner text _path_slot_capped quotes.
+
+    The cap binds the ESCAPED spelling: capping the raw
+    text at ``limit`` first let a path of control
+    characters expand fourfold under quote_literal
+    (50 paths of 10000 ESCs printed 34389 characters
+    through a 200-character cap).  Head and tail are
+    now kept by escaped length, walking only the kept
+    ends, so a huge path costs no huge escape pass.
+    """
     text = str(path)
-    if len(text) <= limit:
+    # Escaped length is at least the raw length, so a
+    # raw text past the limit is certainly capped; at
+    # or under it, only control-heavy text can still
+    # expand past the limit.
+    if len(text) <= limit and sum(
+            _quoted_char_len(ch) for ch in text) <= limit:
         return text
     marker = f"...[truncated, {len(text)} chars]..."
-    keep = max(limit - len(marker), 0)
-    head = keep // 2
-    tail = keep - head
+    budget = max(limit - len(marker), 0)
+    head_budget = budget // 2
+    tail_budget = budget - head_budget
+    head = 0
+    spent = 0
+    while head < len(text):
+        step = _quoted_char_len(text[head])
+        if spent + step > head_budget:
+            break
+        spent += step
+        head += 1
+    tail = 0
+    spent = 0
+    while tail < len(text) - head:
+        step = _quoted_char_len(text[len(text) - 1 - tail])
+        if spent + step > tail_budget:
+            break
+        spent += step
+        tail += 1
     return text[:head] + marker + (
-        text[-tail:] if tail else "")
+        text[len(text) - tail:] if tail else "")
 
 
 def _display_path_list(paths, cap=50):
@@ -18924,7 +19191,7 @@ def _display_path_list(paths, cap=50):
     shown = ", ".join(
         _path_slot_capped(p) for p in paths[:cap])
     truncated = any(
-        len(str(p)) > DISPLAY_PATH_CHARS_LIMIT
+        _capped_path_text(p) != str(p)
         for p in paths[:cap])
     if len(paths) > cap:
         shown += (f", and {len(paths) - cap} more "
@@ -20537,8 +20804,17 @@ def _components_match(components, match_cache=None,
                 prefix = os.path.join(prefix, node.part)
             matched = _link_states_equal(
                 _link_state(prefix), node.state)
-            if matched and (check_identity
-                            or check_metadata):
+            # A component recorded missing and still
+            # missing is intact: it has no identity or
+            # metadata to compare, and lstat'ing it would
+            # fail every legitimately absent ancestor
+            # (zero packages locked but not installed:
+            # .onx/packages' immediate parent .onx is
+            # absent too, and _metadata_indexes names
+            # that absent parent).  A planted component
+            # mismatches the link state above instead.
+            if matched and node.state[0] != "missing" and (
+                    check_identity or check_metadata):
                 try:
                     current_st = os.lstat(prefix)
                 except OSError:
@@ -22219,6 +22495,64 @@ def _register_snapshot_guard(compiler, label, restore=True):
     return _register_success_guard(label, check)
 
 
+def _register_run_guard(compiler):
+    """Envelope guard for run, baselined after execution.
+
+    cmd_build registers no guard for run (the program
+    is about to execute and may legitimately write a
+    protected file, which run warns about and leaves),
+    and run registered none of its own -- so a lock
+    corrupted while the --format json envelope was
+    written left rc=0 and an ok envelope beside junk,
+    unlike every other command.  The baseline is the
+    post-execution state itself, fingerprinted per
+    snapshotted path (real and named spellings,
+    directory listings included) before the warning
+    prints: the program's own write, already warned
+    about, is the baseline and is never restored or
+    re-judged, while anything moving after it --
+    during the warning print or the envelope write --
+    is named and fails the success.  Fingerprints,
+    not a fresh snapshot, because the post-execution
+    state may be junk-shaped (a FIFO where the lock
+    was) and must compare as itself, not as a
+    well-formed snapshot entry that is never intact.
+    """
+    snapshot = getattr(compiler, "_build_snapshot", None)
+    baseline = {}
+    for entry in snapshot or []:
+        if entry.get("snapshot_refused"):
+            continue
+        listing = bool(entry.get("is_directory"))
+        raw_limit = None if listing else (
+            entry.get("max_bytes")
+            or _packages.MAX_LOCK_BYTES)
+        paths = [entry["real"]] + [
+            named["path"] for named in entry.get("named", [])]
+        for path in paths:
+            if path not in baseline:
+                baseline[path] = (
+                    entry["display"], raw_limit, listing,
+                    _packages._path_fingerprint(
+                        path, raw_limit=raw_limit,
+                        listing=listing))
+
+    def check():
+        changed = []
+        for path, (display, raw_limit, listing,
+                   fingerprint) in baseline.items():
+            if _packages._path_fingerprint(
+                    path, raw_limit=raw_limit,
+                    listing=listing) != fingerprint \
+                    and display not in changed:
+                changed.append(display)
+        if not changed:
+            return None
+        return _display_path_list(changed), changed
+
+    return _register_success_guard("run", check)
+
+
 def _rebaseline_output_dir(compiler, output,
                            expected_dir_identity=None):
     """Re-baseline output-directory times after install.
@@ -23194,15 +23528,15 @@ def cmd_pkg(subcommand, root):
     replaced = []
     try:
         if subcommand == "lock":
-            _manifest, pkgs, totals, replaced = \
+            _manifest, pkgs, totals, replaced, bound = \
                 _packages.cmd_lock(root, root,
                                    check_fn=_pkg_check_fn)
         elif subcommand == "install":
-            _manifest, pkgs, totals, replaced = \
+            _manifest, pkgs, totals, replaced, bound = \
                 _packages.cmd_install(root, root,
                                       check_fn=_pkg_check_fn)
         else:
-            _manifest, pkgs, totals, replaced = \
+            _manifest, pkgs, totals, replaced, bound = \
                 _packages.cmd_verify(root, root)
     except _packages.PackageError as e:
         error = _package_error_to_onyx(e)
@@ -23243,55 +23577,75 @@ def cmd_pkg(subcommand, root):
     # while they printed used to leave rc=0 and success
     # printed beside junk, because verify/lock/install
     # had all finished before the printing.  The guard
-    # re-verifies after printing (and main re-runs it
-    # around the JSON envelope): verify/install by a
-    # full cmd_verify, lock by the captured lock/
-    # manifest bytes plus the source fingerprints the
-    # resolve captured (lock alone does not install, so
-    # cmd_verify would refuse a legitimately
-    # not-yet-installed tree).
+    # compares the disk against the bound state the
+    # operation itself proved and carried out -- the
+    # manifest/lock bytes plus the full protected
+    # fingerprints (root, manifest, lock, .onx,
+    # .onx/packages, every source and installed entry:
+    # identity, mode, ownership, times, xattrs and
+    # directory listings) -- after printing, and main
+    # re-runs it around the JSON envelope.  It never
+    # re-verifies whatever coherent state is current:
+    # verify/install used to run a fresh cmd_verify and
+    # compare only locked digests, so swapping onx.toml
+    # for a new root version with its own matching
+    # onx.lock during the success printing (packages
+    # unchanged) still returned rc=0 for a state the
+    # operation never proved, and a chmod 777 of the
+    # lock, manifest, an installed or source file or
+    # .onx, a root swapped for an identical copy, or a
+    # stranger planted in .onx/packages during lock
+    # printing all passed the same way.  Bound truth is
+    # captured inside the operation, never by re-reading
+    # after it returned: corruption in that capture
+    # window used to become the guard's truth.
     lock_path = os.path.join(root, "onx.lock")
     manifest_path = os.path.join(root, "onx.toml")
-    captured_lock = _read_regular_bytes(
-        lock_path, max_bytes=_packages.MAX_LOCK_BYTES)
-    captured_manifest = _read_regular_bytes(
-        manifest_path, max_bytes=_packages.MAX_MANIFEST_BYTES)
-    locked_digests = [
-        (pkg["name"], pkg["version"], pkg["digest"])
-        for pkg in pkgs]
+    bound_lock = bound.get("lock_raw")
+    bound_manifest = bound.get("manifest_raw")
+    bound_fingerprints = bound.get(
+        "protected_fingerprints")
 
     def pkg_guard():
-        try:
-            if subcommand == "lock":
-                if _read_regular_bytes(
-                        lock_path,
-                        max_bytes=_packages.MAX_LOCK_BYTES) \
-                        != captured_lock:
-                    return ("onx.lock changed after it "
-                            "was written", [lock_path])
-                if _read_regular_bytes(
-                        manifest_path,
-                        max_bytes=
-                        _packages.MAX_MANIFEST_BYTES) \
-                        != captured_manifest:
-                    return ("onx.toml changed after "
-                            "locking", [manifest_path])
-                if not _packages.\
-                        _source_fingerprints_unchanged(
-                            root, pkgs):
-                    return ("package sources changed "
-                            "after locking", [lock_path])
-            else:
-                _m2, pkgs2, _t2, _r2 = \
-                    _packages.cmd_verify(root, root)
-                if [(pkg["name"], pkg["version"],
-                     pkg["digest"]) for pkg in pkgs2] \
-                        != locked_digests:
-                    return ("locked packages changed "
-                            "after verification",
-                            [lock_path])
-        except _packages.PackageError as e:
-            return e.message_en, [lock_path]
+        # Two passes, lock bytes last in each, like the
+        # operations' own re-verification: a change
+        # during any step is caught by a later step of
+        # the same or the next pass, and main's runs
+        # around the envelope catch the rest.
+        if not bound_fingerprints:
+            return ("bound package fingerprints missing "
+                    f"after pkg {subcommand}", [lock_path])
+        for _pass in range(2):
+            current = _packages._protected_fingerprints(
+                root, pkgs)
+            if current != bound_fingerprints:
+                changed = [
+                    key for key in bound_fingerprints
+                    if current.get(key)
+                    != bound_fingerprints[key]]
+                changed += [
+                    key for key in current
+                    if key not in bound_fingerprints]
+                return ("protected package content "
+                        "changed after pkg "
+                        f"{subcommand} ("
+                        + _packages._display_changed_keys(
+                            changed)
+                        + ")",
+                        [lock_path, manifest_path, root])
+            if _read_regular_bytes(
+                    manifest_path,
+                    max_bytes=
+                    _packages.MAX_MANIFEST_BYTES) \
+                    != bound_manifest:
+                return ("onx.toml changed after pkg "
+                        f"{subcommand}", [manifest_path])
+            if _read_regular_bytes(
+                    lock_path,
+                    max_bytes=_packages.MAX_LOCK_BYTES) \
+                    != bound_lock:
+                return ("onx.lock changed after pkg "
+                        f"{subcommand}", [lock_path])
         return None
 
     guard = _register_success_guard(
@@ -23303,8 +23657,13 @@ def cmd_pkg(subcommand, root):
         print(f"installed {len(pkgs)} package(s) into "
               f"{_packages.escape_controls(os.path.join(root, '.onx', 'packages'))}")
         if replaced:
+            # Bounded like every name list: at most 50
+            # names, each escaped and capped, the whole
+            # list under a character budget with the
+            # total always named -- 256 replaced packages
+            # used to print one 16820-character line.
             print("replaced previous installed package(s): "
-                  + ", ".join(replaced))
+                  + _packages._display_list(replaced))
     else:
         print(f"packages ok: {len(pkgs)} locked and "
               f"installed, hashes match onx.lock")
@@ -23626,6 +23985,16 @@ def cmd_run(path, overflow_checks=True, quiet=False, program_args=()):
         # it, with verify as the next step.
         snapshot = getattr(compiler, "_build_snapshot",
                            None)
+        # Success guard baselined on the post-execution
+        # state (see _register_run_guard), registered
+        # before the warning prints and run after it:
+        # main re-runs it around the JSON envelope, so
+        # corruption during the envelope write fails
+        # the success instead of leaving an ok envelope
+        # beside junk.  A failed program registers no
+        # success guard, exactly like a failed check.
+        guard = _register_run_guard(compiler) \
+            if proc.returncode == 0 else None
         changed = _snapshot_changed_paths(snapshot)
         if changed:
             print(
@@ -23647,6 +24016,20 @@ def cmd_run(path, overflow_checks=True, quiet=False, program_args=()):
                 f"program exited with code {proc.returncode}",
                 code="ONX-E7301", file=path,
                 data={"exit_code": proc.returncode}))
+            return proc.returncode
+        outcome = _run_success_guard(guard)
+        if outcome:
+            detail, scrub = outcome
+            message = _success_guard_message("run", detail)
+            print(message, file=sys.stderr)
+            if _diag_sink is not None:
+                _record_diagnostic(
+                    diagnostics.make_diagnostic(
+                        message[len("error: "):],
+                        code="ONX-E7402", file=path,
+                        data={"file": path},
+                        scrub_paths=scrub))
+            return 1
         return proc.returncode
 
 
@@ -23778,8 +24161,10 @@ def cmd_emit_rust(path, include_tests=False, overflow_checks=True):
 # Milestone 5.2 formatter preparation (local only until 5.0 and
 # 5.1 close VERIFIED_SUCCESS; see PLAN.md).  Conservative source
 # rewriting in formatter.py: whitespace only, comments preserved,
-# a syntactically broken file refused with its 5.0 diagnostic and
-# nothing written.  Before any mode returns formatted text, an
+# a file the frontend parser cannot parse refused with its 5.0
+# diagnostic and nothing written (fmt does not run check: lambda
+# and check's nesting limits format, declared in --help).  Before
+# any mode returns formatted text, an
 # IR guard proves the formatted file parses (ui block included)
 # to the same IR and ui spec as the original, positions aside:
 # a formatter bug that moved a statement out of an inline suite
@@ -24100,10 +24485,13 @@ def cmd_fmt(path, mode="print"):
         read_source(path)  # raises the coded UTF-8 error
         raise
     normalized = original.replace("\r\n", "\n").replace("\r", "\n")
-    # Syntax validation exactly as build sees the file: the ui
-    # block extracted and checked, the rest parsed.  A broken
-    # file is refused here, before anything is written; type
-    # errors do not block formatting (that is onx check's job).
+    # Syntax validation at frontend level only: the ui
+    # block extracted and checked, the rest parsed.  A file
+    # the parser cannot parse is refused here, before
+    # anything is written; type errors, unsupported
+    # constructs the parser accepts (lambda) and check's
+    # nesting limits do not block formatting -- fmt success
+    # does not mean check passes (declared in --help).
     try:
         before = _fmt_parse(normalized, path)
     except ir.FrontendSyntaxError as e:
@@ -24215,6 +24603,268 @@ MACHINE_FIX_VERIFY_LIMIT = 8
 MACHINE_FIX_VERIFY_SECONDS = 2.0
 
 
+def _truncation_messages(shown, total, at_least):
+    """(en, ar) for the ONX-W8003 truncation diagnostic.
+
+    The wording lives in diagnostics.truncation_messages
+    so check text, the JSON envelope's reconciled notice
+    and LSP declare a bound hit the same way -- including
+    dropped 0 (bound hit, unique total fits the cap):
+    "may be truncated ... more may exist", never the
+    empty "at least 0 dropped".
+    """
+    return diagnostics.truncation_messages(
+        shown, total, at_least)
+
+
+def _make_truncation_diagnostic(shown, total, at_least):
+    en, ar = _truncation_messages(shown, total, at_least)
+    data = {"shown": shown, "dropped": total - shown}
+    if at_least:
+        data["at_least"] = True
+    return diagnostics.make_diagnostic(
+        en, code="ONX-W8003", data=data,
+        message_en=en, message_ar=ar)
+
+
+def _record_check_guard_diagnostic(diag):
+    """Record a check success-guard diagnostic in the sink.
+
+    The 50-diagnostic cap is total, guard diagnostic
+    included: a successful check showing 50 warnings
+    (or 49 plus truncation of 60) whose lock is then
+    corrupted during the "check ok" printing used to
+    emit a 51-diagnostic envelope -- summary errors 1,
+    warnings 50 -- whose truncation message still said
+    "49 of 60" beside a real total of 61.  Recording
+    here keeps the cap and the honesty together: the
+    guard error is kept (errors before warnings, as in
+    the cap selection), the lowest-priority shown
+    warnings give way, a truncation diagnostic is
+    created or updated in place, and its shown/total/
+    dropped always name the new total.  Repeated guard
+    failures fold in the same way, one total step each.
+    The summary's per-severity totals move with it: the
+    guard diagnostic is one more real diagnostic, so a
+    summary read alone still names the true total (a
+    lower bound when at_least already said so).
+    Defensive: a sink carrying ONX-W8003 without a
+    summary_total (cmd_check sets both together, so no
+    CLI path is known to build one) must not leave an
+    envelope whose W8003 has no truncated/total beside
+    it.  The dropped severities are unknowable then, so
+    the synthesized totals are the shown real severities
+    plus the guard's, declared at_least in the summary,
+    never an invented allocation of the dropped count.
+    W8003 keeps its own declaration: its count may stay
+    exact while the per-severity totals are lower
+    bounds, so the summary flag is the stronger one in
+    this fallback (upgrading W8003 would make its
+    message claim a collection bound nobody observed).
+    A corrupt W8003 declaration is different: there is
+    no exact count of its own to keep, so the rewritten
+    notice carries the reconciled lower bound with
+    at_least, never an exact count invented from a
+    corrupt dropped.  Several notices collapse to the
+    one reconciled notice, and a structurally corrupt
+    or shown-contradicting summary_total is repaired to
+    shown lower bounds, never a raw exception.  The
+    same totals move under the cap too: a sink carrying
+    a summary_total without a notice (manufactured --
+    cmd_check sets the total only beside the notice)
+    used to keep the pre-guard total beside the guard
+    diagnostic, so the summary named one diagnostic
+    fewer than the list it summarized.  A structurally
+    corrupt sink (not a dict, diagnostics missing or
+    not a list, non-Diagnostic items, a corrupt
+    diag_entries) degrades the same declared way: the
+    guard diagnostic is still recorded, corrupt items
+    drop, and the totals declare at_least.
+    """
+    global _diag_sink
+    if not isinstance(_diag_sink, dict):
+        _diag_sink = {"diagnostics": []}
+    if not isinstance(diag, diagnostics.Diagnostic):
+        diag = diagnostics.make_diagnostic(
+            "internal compiler error: the check guard "
+            "recorded a corrupt diagnostic (this is a "
+            "compiler bug; please report it with the "
+            "source file)", code="ONX-E9001")
+    diags = _diag_sink.get("diagnostics")
+    if not isinstance(diags, list):
+        diags = []
+        _diag_sink["diagnostics"] = diags
+    if "diag_entries" in _diag_sink and not isinstance(
+            _diag_sink["diag_entries"], dict):
+        _diag_sink["diag_entries"] = {}
+    corrupt_items = any(
+        not isinstance(item, diagnostics.Diagnostic)
+        for item in diags)
+    if corrupt_items:
+        diags[:] = [item for item in diags
+                    if isinstance(
+                        item, diagnostics.Diagnostic)]
+    truncations = [item for item in diags
+                   if item.code == "ONX-W8003"]
+    truncation = truncations[0] if truncations else None
+    if truncation is None and \
+            len(diags) < CHECK_DIAGNOSTIC_LIMIT:
+        summary_total = _diag_sink.get("summary_total")
+        if summary_total is not None or corrupt_items:
+            shown_counts = {"errors": 0, "warnings": 0,
+                            "notes": 0}
+            for item in diags:
+                shown_counts[{"error": "errors",
+                              "warning": "warnings"}.get(
+                                  item.severity,
+                                  "notes")] += 1
+            if summary_total is not None:
+                summary_total = \
+                    diagnostics.normalize_summary_total(
+                        summary_total, shown_counts)
+                if sum(summary_total[key] for key in
+                       ("errors", "warnings", "notes")) \
+                        != len(diags):
+                    # A pre-guard total contradicting the
+                    # shown list never reads as exact
+                    # beside the guard diagnostic.
+                    summary_total["at_least"] = True
+            else:
+                summary_total = dict(
+                    shown_counts, at_least=True)
+            if corrupt_items:
+                summary_total["at_least"] = True
+            severity_key = {"error": "errors",
+                            "warning": "warnings"}.get(
+                                diag.severity, "notes")
+            summary_total[severity_key] += 1
+            _diag_sink["summary_total"] = summary_total
+        diags.append(diag)
+        return
+    real = [item for item in diags
+            if item.code != "ONX-W8003"]
+    shown_counts = {"errors": 0, "warnings": 0, "notes": 0}
+    for item in real:
+        shown_counts[{"error": "errors",
+                      "warning": "warnings"}.get(
+                          item.severity, "notes")] += 1
+    if truncations:
+        # Read the declaration(s) defensively (see
+        # diagnostics.reconcile_truncation): corrupt or
+        # disagreeing notices reconcile to a lower bound
+        # with at_least, identical duplicates to their
+        # one exact declaration.
+        dropped, at_least, declaration_unknown = \
+            diagnostics.reconcile_truncation(
+                truncations, len(real))
+        breakdown_unknown = bool(
+            declaration_unknown or dropped > 0)
+        total = len(real) + dropped
+        # Collapse to the one notice: extra declarations
+        # leave the sink (and its entry map) here, so no
+        # contradictory second declaration survives.
+        entries = _diag_sink.get("diag_entries")
+        for extra in truncations[1:]:
+            diags.remove(extra)
+            if entries is not None:
+                entries.pop(id(extra), None)
+    else:
+        at_least = False
+        breakdown_unknown = False
+        total = len(diags)
+    total += 1
+    severity_key = {"error": "errors",
+                    "warning": "warnings"}.get(
+                        diag.severity, "notes")
+    summary_total = _diag_sink.get("summary_total")
+    if summary_total is not None:
+        summary_total = diagnostics.normalize_summary_total(
+            summary_total, shown_counts)
+        if sum(summary_total[key] for key in
+               ("errors", "warnings", "notes")) != total - 1:
+            # A supplied total contradicting the real
+            # pre-guard total (W8003's shown + dropped, or
+            # the shown list itself) never reads as exact
+            # in the summary; W8003 keeps its own
+            # declaration.
+            summary_total["at_least"] = True
+        summary_total[severity_key] += 1
+        if at_least:
+            summary_total["at_least"] = True
+        _diag_sink["summary_total"] = summary_total
+    else:
+        # No truncation yet: every shown diagnostic is
+        # real, so the totals are exact.  Truncation
+        # without a summary_total (the manufactured sink
+        # above): the shown severities plus the guard's
+        # are lower bounds in the summary, while W8003
+        # keeps its own (possibly exact) count below.
+        summary_total = dict(
+            shown_counts,
+            at_least=bool(at_least or breakdown_unknown))
+        summary_total[severity_key] += 1
+        _diag_sink["summary_total"] = summary_total
+    if corrupt_items:
+        summary_total["at_least"] = True
+    diags.append(diag)
+    if truncation is None:
+        truncation = _make_truncation_diagnostic(
+            CHECK_DIAGNOSTIC_LIMIT - 1, total, at_least)
+        diags.append(truncation)
+
+    def drop_key(item):
+        # Lowest priority gives way first: notes, then
+        # warnings, then errors; later positions before
+        # earlier within a severity -- the mirror of the
+        # cap selection (errors kept before warnings).
+        return ({"error": 0, "warning": 1}.get(
+                    item.severity, 2),
+                item.file if isinstance(item.file, str)
+                else "",
+                item.line if diagnostics._valid_position(
+                    item.line) else 0,
+                item.col if diagnostics._valid_position(
+                    item.col) else 0,
+                item.code if isinstance(item.code, str)
+                else "",
+                item.message_en
+                if isinstance(item.message_en, str) else "")
+
+    while len(diags) > CHECK_DIAGNOSTIC_LIMIT:
+        candidates = [
+            item for item in diags
+            if item is not truncation and item is not diag]
+        if not candidates:
+            break
+        dropped_diag = max(candidates, key=drop_key)
+        diags.remove(dropped_diag)
+        entries = _diag_sink.get("diag_entries")
+        if entries is not None:
+            entries.pop(id(dropped_diag), None)
+    shown = len(diags) - 1
+    en, ar = _truncation_messages(shown, total, at_least)
+    # The rewritten notice is reconciled whole, severity
+    # and category included: a tampered severity must not
+    # survive beside the reconciled counts.
+    truncation.severity = "warning"
+    truncation.category = diagnostics.REGISTRY[
+        "ONX-W8003"]["category"]
+    truncation.line = None
+    truncation.col = None
+    truncation.fix_en = diagnostics.REGISTRY[
+        "ONX-W8003"]["fix"]["en"]
+    truncation.fix_ar = diagnostics.REGISTRY[
+        "ONX-W8003"]["fix"]["ar"]
+    truncation.fix_kind = "manual"
+    truncation.edits = []
+    truncation.message_en = en
+    truncation.message_ar = ar
+    truncation.data = {"shown": shown,
+                       "dropped": total - shown}
+    if at_least:
+        truncation.data["at_least"] = True
+
+
 def _check_contract_entries(compiler, entry_path):
     """[(key, status, warning_diagnostic_or_None)] for check.
 
@@ -24278,7 +24928,7 @@ def _check_one_entry(path, fast, package_modules=None):
     result = {"path": path, "errors": [], "contracts": None,
               "reached": {_file_identity(path)},
               "verifier_ran": False, "collect_truncated": False,
-              "snapshot": None}
+              "semantic_skipped": False, "snapshot": None}
     saved_sink, _diag_sink = _diag_sink, None
     compiler = None
     try:
@@ -24414,6 +25064,11 @@ def _check_one_entry(path, fast, package_modules=None):
         # alike -- never an exact count it is not.
         result["collect_truncated"] = bool(
             getattr(e, "_onyx_collect_truncated", False))
+        # Semantic validation that never ran behind a
+        # structural escape in a ui file is declared, not
+        # silently absent from an exact-looking total.
+        result["semantic_skipped"] = bool(
+            getattr(e, "_onyx_semantic_skipped", False))
         return result
     finally:
         _diag_sink = saved_sink
@@ -24449,8 +25104,12 @@ def _check_one_entry(path, fast, package_modules=None):
 # an excluded or nested directory walks it: the exclusion
 # is for children, not for the named root.  Files
 # are deduplicated by device+inode, so the same file through
-# a symlink or a hardlink is checked once, under its first
-# name (main.onx/main.onyx preferred).  Extension policy,
+# a symlink or a hardlink is checked once, under one
+# deterministic name (main.onx/main.onyx preferred,
+# otherwise the first name in sorted walk order), and every
+# span for that file shows that name, including diagnostics
+# reached through an import under another spelling.
+# Extension policy,
 # declared and consistent: the walk recognizes .onx/.onyx
 # case-insensitively (.ONX, .Onx, .ONYX are project source,
 # never silently ignored, and a root MAIN.ONX is the entry
@@ -24896,18 +25555,25 @@ def cmd_check(path, fast=False, deny_warnings=False):
     directory is given explicitly.
     """
     errors = []          # [(OnyxError, entry_path)]
+    # Directory check: file identity -> the one name the
+    # walk kept for that file (see the remap before dedup).
+    canonical_files = {}
     check_snapshots = []  # per-entry bound snapshots (guard)
     contract_state = {}  # key -> (status, warning diag, entry)
     verifier_ran = False
     verifier_missing = False
     collect_truncated = False
+    semantic_skipped = False
 
     def absorb(result):
         nonlocal verifier_ran, verifier_missing, collect_truncated
+        nonlocal semantic_skipped
         if result.get("snapshot"):
             check_snapshots.append(result["snapshot"])
         if result.get("collect_truncated"):
             collect_truncated = True
+        if result.get("semantic_skipped"):
+            semantic_skipped = True
         for error in result["errors"]:
             if error.diagnostic.file is None:
                 error.diagnostic.file = result["path"]
@@ -24984,6 +25650,8 @@ def cmd_check(path, fast=False, deny_warnings=False):
                 skipped=skipped_nested,
                 invalid_nested=invalid_nested,
                 incomplete=nested_incomplete)
+            canonical_files = {
+                _file_identity(item): item for item in files}
         for walk_error in walk_errors:
             errors.append((walk_error, path))
         if walk_errors:
@@ -25096,6 +25764,73 @@ def cmd_check(path, fast=False, deny_warnings=False):
                 data={"file": path},
                 scrub_paths=list(changed)), path))
 
+    # One file, one name in a directory check: the walk
+    # dedupes symlink/hardlink spellings to the one name it
+    # kept (main.* preferred, otherwise first in sorted
+    # walk order), but a diagnostic reached through an
+    # import still carries the import's spelling -- a.onx
+    # importing helper.onx, with alias.onx linked to it,
+    # published the broken contract under helper.onx and
+    # the unproven warning (from the alias entry) under
+    # alias.onx, splitting one file's diagnostics over two
+    # names against the declared policy that the kept name
+    # is what spans show.  Remap every diagnostic file (and
+    # related/scrubbed path) whose identity the walk kept
+    # to that kept name, before dedup and counting: the
+    # count and the worst-status rank are untouched, no
+    # distinct diagnostic is dropped, and a file the walk
+    # never kept (reached only through an import from
+    # outside the directory) keeps the name it was
+    # reached by.
+    if canonical_files:
+        canonical_by_realpath = {
+            _path_key(os.path.realpath(item)): item
+            for item in canonical_files.values()}
+
+        def canonical_name(candidate):
+            if not candidate or not isinstance(candidate, str):
+                return candidate
+            kept = canonical_files.get(
+                _file_identity(candidate))
+            if kept is None:
+                kept = canonical_by_realpath.get(
+                    _path_key(os.path.realpath(candidate)))
+            return kept if kept is not None else candidate
+
+        def canonical_diag(diag):
+            diag.file = canonical_name(diag.file)
+            related = []
+            for entry_r in diag.related or []:
+                if len(entry_r) > 4:
+                    entry_r = entry_r[:4] + (
+                        canonical_name(entry_r[4]),)
+                related.append(entry_r)
+            diag.related = related
+            diag.scrub_paths = [
+                canonical_name(marked)
+                for marked in getattr(diag, "scrub_paths", [])]
+
+        for error, _entry in errors:
+            canonical_diag(error.diagnostic)
+        for _status, diag, _entry in contract_state.values():
+            if diag is not None:
+                canonical_diag(diag)
+
+    # The cycle-enumeration bound is read BEFORE dedup:
+    # the same cycle reached from two entries is one
+    # diagnostic, and the copy dedup keeps may be the
+    # unmarked one while the marked copy (its entry's
+    # enumeration hit the bound, so more cycles may exist
+    # uncounted) is the one dropped.  Reading the flag
+    # from unique_errors alone made at_least depend on
+    # which copy arrived first / on directory coverage
+    # rescuing it; the bound was hit either way, so the
+    # total is a lower bound either way.
+    cycle_enumeration_truncated = any(
+        getattr(error, "_check_cycle_enumeration_truncated",
+                False)
+        for error, _entry in errors)
+
     # Deduplicate: the same diagnostic reached through two
     # entries (a shared imported module, a hardlink alias) is
     # one diagnostic, never a cascade repeated per entry.
@@ -25144,44 +25879,56 @@ def cmd_check(path, fast=False, deny_warnings=False):
     priority = error_items + warning_items
     total = len(priority)
     truncation = None
-    if total > CHECK_DIAGNOSTIC_LIMIT:
-        shown_items = priority[:CHECK_DIAGNOSTIC_LIMIT - 1]
-        dropped = total - len(shown_items)
-        # Import-cycle enumeration is bounded (a dense cyclic
-        # graph has exponentially many elementary cycles) and
-        # diagnostic collection itself is bounded per entry
-        # (COLLECT_ERROR_LIMIT): when either bound was hit the
-        # total is a lower bound and the truncation diagnostic
-        # says so, in text and JSON alike, instead of an exact
-        # count it is not.
-        at_least = collect_truncated or any(
-            getattr(error, "_check_cycle_enumeration_truncated",
-                    False)
-            for error, _entry in unique_errors)
-        if at_least:
-            en = (f"diagnostic list truncated: showing "
-                  f"{len(shown_items)} of at least {total} "
-                  f"diagnostics; at least {dropped} dropped "
-                  f"(diagnostic collection bound reached)")
-            ar = (f"قائمة التشخيصات اتقصّت: معروض "
-                  f"{len(shown_items)} من {total} تشخيص على "
-                  f"الأقل؛ {dropped} على الأقل اتحذف من "
-                  f"العرض (حد جمع التشخيصات اتوصل له)")
-        else:
-            en = (f"diagnostic list truncated: showing "
-                  f"{len(shown_items)} of {total} diagnostics; "
-                  f"{dropped} dropped")
-            ar = (f"قائمة التشخيصات اتقصّت: معروض "
-                  f"{len(shown_items)} من {total} تشخيص؛ "
-                  f"{dropped} اتحذف من العرض")
-        data = {"shown": len(shown_items), "dropped": dropped}
-        if at_least:
-            data["at_least"] = True
-        truncation = diagnostics.make_diagnostic(
-            en, code="ONX-W8003", data=data,
-            message_en=en, message_ar=ar)
+    # Import-cycle enumeration is bounded (a dense cyclic
+    # graph has exponentially many elementary cycles) and
+    # diagnostic collection itself is bounded per entry
+    # (COLLECT_ERROR_LIMIT): when either bound was hit the
+    # total is a lower bound and the truncation diagnostic
+    # says so, in text and JSON alike, instead of an exact
+    # count it is not.  That holds even when dedup shrinks
+    # the unique total to the cap or below (six hardlink
+    # names of one dense cyclic module enumerate past the
+    # 200-cycle bound yet dedup to six diagnostics): the
+    # bound was hit, more may exist uncounted, and reading
+    # the flag only inside the over-cap branch presented
+    # that list as whole -- exactly what LSP already
+    # declares with ONX-W8003 dropped 0 / at_least.  At
+    # exactly the cap the notice takes a shown slot (49
+    # real + W8003, at least 1 dropped), as in LSP; below
+    # it every real diagnostic stays shown beside the
+    # notice.  Semantic validation skipped behind a
+    # structural escape in a ui file is the same kind of
+    # incompleteness: the total is a lower bound and
+    # checks_skipped names semantic_validation.  The
+    # verdict is untouched: rc below still reads the real
+    # errors/warnings alone.
+    at_least = collect_truncated \
+        or cycle_enumeration_truncated \
+        or semantic_skipped
+    if total > CHECK_DIAGNOSTIC_LIMIT or at_least:
+        shown_items = priority[:CHECK_DIAGNOSTIC_LIMIT - 1] \
+            if total >= CHECK_DIAGNOSTIC_LIMIT else priority
+        truncation = _make_truncation_diagnostic(
+            len(shown_items), total, at_least)
+        # The JSON summary's shown counts alone would read
+        # as the total (49 errors shown of 51, 50 warnings
+        # shown of 60 unproven): carry the real per-severity
+        # totals beside them, lower bounds when at_least.
+        summary_total = {
+            "errors": sum(
+                1 for diag, _e, _o in priority
+                if diag.severity == "error"),
+            "warnings": sum(
+                1 for diag, _e, _o in priority
+                if diag.severity == "warning"),
+            "notes": sum(
+                1 for diag, _e, _o in priority
+                if diag.severity not in ("error", "warning")),
+            "at_least": bool(at_least),
+        }
     else:
         shown_items = priority
+        summary_total = None
     shown_items = sorted(shown_items,
                          key=lambda item: _diag_order(item[0]))
     shown_errors = sum(1 for diag, _e, _o in shown_items
@@ -25197,6 +25944,7 @@ def cmd_check(path, fast=False, deny_warnings=False):
             diag for diag, _entry, _obj in shown_items)
         if truncation is not None:
             _diag_sink["diagnostics"].append(truncation)
+        _diag_sink["summary_total"] = summary_total
         _diag_sink["diag_entries"] = {
             id(diag): entry for diag, entry, _obj in shown_items}
         _diag_sink["check_fast"] = fast
@@ -25210,6 +25958,9 @@ def cmd_check(path, fast=False, deny_warnings=False):
             _diag_sink["checks_skipped"] = (
                 ["contracts", "embedded_tests"]
                 if verifier_missing else ["embedded_tests"])
+        if semantic_skipped:
+            _diag_sink["checks_skipped"].append(
+                "semantic_validation")
         # The nested skip is declared in the envelope
         # exactly as in text: shown paths under the
         # declared announcement caps, the total always
@@ -25249,6 +26000,13 @@ def cmd_check(path, fast=False, deny_warnings=False):
     # rc=0 and success printed beside junk.  Check
     # never restores; the junk is named, left for
     # pkg verify, and the verdict becomes failure.
+    # The guard judges success only: on an already
+    # failed check it used to add a "success printing"
+    # message and a second E7402 diagnostic the
+    # printed "check failed: 1 error(s)" count never
+    # named, so text and envelope disagreed (1 vs 2).
+    # A failed check blesses nothing; the next check's
+    # gate or pkg verify names the junk.
     guard_snapshots = list(check_snapshots)
     if directory_package_modules:
         protected_snapshot = directory_package_modules.get(
@@ -25266,7 +26024,8 @@ def cmd_check(path, fast=False, deny_warnings=False):
             return None
         return _display_path_list(changed), changed
 
-    guard = _register_success_guard("check", check_guard)
+    guard = _register_success_guard("check", check_guard) \
+        if rc == 0 else None
     for diag, _entry, error in shown_items:
         if error is not None:
             print(f"error: {error}", file=sys.stderr)
@@ -25290,6 +26049,9 @@ def cmd_check(path, fast=False, deny_warnings=False):
     else:
         contracts_text = "contracts not checked (see errors)"
     summary = f"{contracts_text}; embedded tests not run"
+    if semantic_skipped:
+        summary += ("; semantic validation not completed "
+                    "(see errors)")
     if skipped_nested or nested_incomplete:
         # Declared in the output, never silent: nested
         # projects were not judged by this manifest.
@@ -25338,16 +26100,23 @@ def cmd_check(path, fast=False, deny_warnings=False):
         print(f"check failed: {shown_errors} error(s), "
               f"{shown_warnings} warning(s){reason} ({summary})",
               file=sys.stderr)
-    outcome = _run_success_guard(guard)
+    outcome = _run_success_guard(guard) \
+        if guard is not None else None
     if outcome:
         detail, scrub = outcome
         message = _success_guard_message("check", detail)
         print(message, file=sys.stderr)
         if _diag_sink is not None:
-            _record_diagnostic(diagnostics.make_diagnostic(
-                message[len("error: "):], code="ONX-E7402",
-                file=path, data={"file": path},
-                scrub_paths=scrub))
+            # Within the 50-diagnostic cap, truncation
+            # total updated (see the helper): appending
+            # raw used to emit 51 diagnostics whose
+            # truncation message named the old total.
+            _record_check_guard_diagnostic(
+                diagnostics.make_diagnostic(
+                    message[len("error: "):],
+                    code="ONX-E7402",
+                    file=path, data={"file": path},
+                    scrub_paths=scrub))
         rc = 1
     return rc
 
@@ -25489,9 +26258,12 @@ usage:
       bound ("at least" in text), never an exact count;
       the same file
       through a symlink/hardlink is
-      checked once under the first name the deterministic
-      walk reaches (that name, alias included, is what spans
-      show), a symlinked main.onx resolves its local imports
+      checked once under one deterministic name (main.*
+      preferred, otherwise the first name in sorted walk
+      order; that name, alias included, is what every span
+      for the file shows, including diagnostics reached
+      through an import under another name), a symlinked
+      main.onx resolves its local imports
       beside the link, not beside its target, while the
       package gate follows the real entry file (a link into
       a project uses its packages, a link out of one does
@@ -25501,7 +26273,10 @@ usage:
       its own diagnostic, even cycles sharing a node (one
       cycle in any rotation is still one diagnostic);
       enumeration is bounded at 200 cycles per entry, past
-      which the truncation count says "at least".  Body
+      which the truncation diagnostic declares the count a
+      lower bound ("at least") even when dedup shrinks the
+      unique total to the 50 cap or below (dropped 0, more
+      may exist).  Body
       errors behind an import cycle wait until it is fixed.
       An existing directory with no .onx files is an
       explicit "no .onx files found" error.  Declared size
@@ -25533,10 +26308,26 @@ usage:
       reported up to 50 diagnostics in total, warnings
       included, with the truncation diagnostic last naming
       how many were dropped (collection itself is bounded
-      at 1000 diagnostics per entry, past which the count
-      says "at least"); syntax/structural errors and a
+      at 1000 diagnostics per entry beside a seeded ui
+      structural error, 1001 with it, past which the count
+      is declared a lower bound, "at least", even when the
+      unique total fits the cap and nothing was dropped
+      from the display); in JSON the summary counts the
+      shown diagnostics and, when truncated, also carries
+      truncated/at_least/total with the real per-severity
+      totals before the cap (lower bounds when at_least),
+      so the shown count never reads as the total;
+      syntax/structural errors and a
       broken for/match header still report first and can
-      hide body errors behind them until fixed.  A broken
+      hide body errors behind them until fixed; a broken
+      ui header or a second ui block instead seeds its
+      structural error and still collects the semantic
+      errors inside and beside it, and semantic validation
+      that cannot run behind another structural escape in
+      a ui file -- the entry file, or an imported module
+      carrying a ui block -- is declared
+      (semantic_validation in checks_skipped, an at_least
+      total) rather than presented as complete.  A broken
       contract fails (every broken contract the verifier
       proves is reported); an unproven contract passes with
       a warning and its count.  The check prover budget is
@@ -25577,9 +26368,13 @@ usage:
       replaced); --check prints a diff (basename header,
       CRLF/no-final-newline marked) and exits 1 when the file
       is not formatted; --diff prints the diff and exits 0.
-      A syntactically broken file is refused with its
-      diagnostic and nothing is written; type errors do not
-      block formatting; the formatted text must parse to the
+      A file the frontend parser (ui block included)
+      cannot parse is refused with its diagnostic and
+      nothing is written.  fmt does not run check: type
+      errors, unsupported constructs the parser accepts
+      (lambda) and check's nesting limits do not block
+      formatting, so fmt success does not mean check
+      passes; the formatted text must parse to the
       same IR/ui spec or nothing is written.  Repeating a
       flag, combining --write/--check/--diff, or an unknown
       fmt flag is a usage error (exit 2).  ``--`` before the
@@ -25600,8 +26395,12 @@ usage:
       action references; builtins and unknown names answer
       null, never an invented location).  Full
       document sync; unsaved text of open documents is what is
-      checked, including imported helpers.  Positions use the
-      negotiated encoding (utf-16 by default; utf-8/utf-32 when
+      checked, including imported helpers.  One file open
+      under two names (a symlink spelling or two hardlink
+      names) shows the full distinct diagnostic set on each
+      open URI, never a share split by open order.  Positions
+      use the negotiated encoding (utf-16 by default;
+      utf-8/utf-32 when
       the client offers only those), so Arabic and astral text
       map correctly.  No completion, rename, code actions,
       references or formatting over LSP in 1.0, and none is
@@ -26071,7 +26870,9 @@ def _verify_machine_fix(diag, real_file, source_text, sink,
     global _diag_sink
     # `onx check <dir>` records the entry each diagnostic came
     # through; the sink path itself is the directory there.
-    entry = sink.get("diag_entries", {}).get(id(diag)) \
+    diag_entries = sink.get("diag_entries")
+    entry = (diag_entries.get(id(diag))
+             if isinstance(diag_entries, dict) else None) \
         or sink.get("path")
     if not entry or not real_file or not _is_regular_file(entry):
         return False
@@ -26313,13 +27114,15 @@ def _emit_json_envelope(command, rc, output=None):
         # scrubs by its capped inner text to the capped
         # display form, so truncating a long path for
         # the message never leaks its absolute head in
-        # the envelope.
+        # the envelope.  Capping binds the escaped
+        # spelling, so a short control-heavy path caps
+        # too and needs the same scrub pair.
         quoted_known += [
             (_capped_path_text(marked),
              _capped_path_text(display_of(marked)))
             for marked in getattr(diag, "scrub_paths", [])
             if marked
-            and len(str(marked)) > DISPLAY_PATH_CHARS_LIMIT
+            and _capped_path_text(marked) != str(marked)
             and display_of(marked)]
         diag.message_en = _scrub_paths(
             diag.message_en, roots, diag_known, quoted_known)
@@ -26329,6 +27132,8 @@ def _emit_json_envelope(command, rc, output=None):
             diag.fix_en, roots, diag_known, quoted_known)
         diag.fix_ar = _scrub_paths(
             diag.fix_ar, roots, diag_known, quoted_known)
+        if not isinstance(diag.data, dict):
+            diag.data = {}
         for key, value in list(diag.data.items()):
             if isinstance(value, str):
                 diag.data[key] = _scrub_paths(
@@ -26361,7 +27166,9 @@ def _emit_json_envelope(command, rc, output=None):
     # checks_skipped below.
     verify_state = {"cache": {}, "count": 0, "deadline": None,
                     "skipped": False, "entry_sources": {}}
-    diag_entries = sink.get("diag_entries", {})
+    diag_entries = sink.get("diag_entries")
+    if not isinstance(diag_entries, dict):
+        diag_entries = {}
 
     def entry_key(diag):
         path = diag_entries.get(id(diag)) or entry
@@ -26428,6 +27235,7 @@ def _emit_json_envelope(command, rc, output=None):
         command, VERSION, sink["diagnostics"], ok=(rc == 0),
         contracts=contracts, checks_skipped=checks_skipped,
         output=output, skipped_nested=skipped_nested,
+        summary_total=sink.get("summary_total"),
         sources={name: text for name, (text, _raw)
                  in sources.items()})
     payload = json.dumps(_json_safe(doc), ensure_ascii=False,
@@ -26590,12 +27398,20 @@ def main(argv):
                     message = _success_guard_message(
                         label, detail)
                     print(message, file=sys.stderr)
-                    _record_diagnostic(
-                        diagnostics.make_diagnostic(
+                    guard_diag = diagnostics.\
+                        make_diagnostic(
                             message[len("error: "):],
                             code="ONX-E7402",
                             file=sink.get("path"),
-                            scrub_paths=scrub))
+                            scrub_paths=scrub)
+                    if sink.get("command") == "check":
+                        # The check cap is total, guard
+                        # diagnostic included, with the
+                        # truncation total updated.
+                        _record_check_guard_diagnostic(
+                            guard_diag)
+                    else:
+                        _record_diagnostic(guard_diag)
                 rc = 1
                 output = None
             _emit_json_envelope(sink.get("command", ""), rc, output)
