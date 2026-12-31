@@ -763,7 +763,14 @@ class TestStdlibContracts(unittest.TestCase):
 
     def test_result_contracts_are_real(self):
         # The four functions that had no contract (plus percent)
-        # now state when they are ok, in ensures.
+        # now state when they are ok, in ensures.  Percent is the
+        # one exception to the exact iff shape: its old ensures
+        # is_ok(result) == (total > 0) was unsatisfiable in int
+        # (percent(i64::MAX, 1) has no int answer) and its body
+        # overflowed forming part * 100 even when the percent
+        # itself was small (percent(i64::MAX, i64::MAX) == 100).
+        # It now states the err side and the guaranteed-ok range,
+        # and returns err for a percent too large for int.
         expected = {
             "lists.onx": [
                 "ensures is_ok(result) == (len(values) > 0)",
@@ -773,7 +780,9 @@ class TestStdlibContracts(unittest.TestCase):
                 "ensures is_ok(result) == (len(needle) > 0)",
             ],
             "nums.onx": [
-                "ensures is_ok(result) == (total > 0)",
+                "ensures total > 0 or is_err(result)",
+                "ensures total <= 0 or part // total "
+                ">= 92233720368547758 or is_ok(result)",
             ],
         }
         for filename, needles in expected.items():
@@ -797,6 +806,122 @@ class TestStdlibContracts(unittest.TestCase):
             '    if len(xs) == 0:\n'
             '        return err("empty")\n'
             '    return ok(xs[0])\nprint(1)\n').generate()
+
+
+    def test_no_tautology_contracts_in_stdlib(self):
+        # Adversarial review regression: sum_ints carried
+        # "ensures len(values) >= 0" and join_ints carried
+        # "ensures len(result) >= 0" -- contracts no wrong
+        # implementation could ever violate.  The strengthened
+        # contracts pin empty/one-element cases exactly where
+        # the contract language has no fold, and state the exact
+        # result where it can (sign, min3/max3 membership,
+        # abs_diff domain, pad width, index_of element).
+        needles = {
+            "lists.onx": [
+                "ensures len(values) != 0 or result == 0",
+                "ensures len(values) != 1 or result == values[0]",
+                "ensures is_err(result) or "
+                "values[ok_or(result, 0)] == needle",
+                "ensures len(values) == 0 or "
+                "result[0] == values[len(values) - 1]",
+            ],
+            "nums.onx": [
+                "ensures result == (1 if value > 0 else "
+                "(-1 if value < 0 else 0))",
+                "requires a < 0 or b >= a - 9223372036854775807",
+                "ensures result == a or result == b or result == c",
+                "ensures result == 0 or "
+                "(a % result == 0 and b % result == 0)",
+            ],
+            "text.onx": [
+                "ensures len(result) == max(len(s), width)",
+                "ensures len(values) != 0 or result == \"\"",
+                "ensures len(values) != 1 or "
+                "result == str(values[0])",
+            ],
+        }
+        for filename, wanted in needles.items():
+            with open(os.path.join(ROOT, "stdlib", filename),
+                      encoding="utf-8") as f:
+                source = f.read()
+            self.assertNotIn("ensures len(values) >= 0", source)
+            self.assertNotIn("ensures len(result) >= 0", source)
+            for needle in wanted:
+                self.assertIn(needle, source, filename)
+
+    def test_stdlib_extremes_run(self):
+        # The embedded stdlib tests run mandatorily on import;
+        # this also exercises the fixed extremes end to end.
+        proc, _ = run_source(
+            "import nums\nimport text\nimport lists\n"
+            "match nums.percent(9223372036854775807, "
+            "9223372036854775807):\n"
+            "    case ok(v):\n        print(v)\n"
+            "    case err(e):\n        print(e)\n"
+            "match nums.percent(9223372036854775807, 1):\n"
+            "    case ok(v):\n        print(v)\n"
+            "    case err(e):\n        print(\"too large\")\n"
+            "print(nums.abs_diff(-1, -9223372036854775808))\n"
+            "print(text.lines(\"a\\r\\nb\")[0], "
+            "text.lines(\"a\\r\\nb\")[1])\n"
+            "match text.count_occurrences(\"aaa\", \"aa\"):\n"
+            "    case ok(v):\n        print(v)\n"
+            "    case err(e):\n        print(e)\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout,
+                         "100\ntoo large\n9223372036854775807\n"
+                         "a b\n1\n")
+
+    def test_every_example_function_has_contract_or_exemption(self):
+        # Every function in examples/ carries a contract, except
+        # the named exemptions: None-returning entry/print
+        # functions (no result to state, no caller precondition;
+        # sort_for_display is also mut, where ensures is refused),
+        # the interactive command and ask (input-driven),
+        # load_tasks (its result depends on the file system), and
+        # add_task (its validation failures are err values, so a
+        # requires would turn a handled error into a contract
+        # failure).  A new example function must join one side
+        # or the other explicitly.
+        import re
+        exempt = {
+            ("examples/study_tasks/main.onx", "print_help"),
+            ("examples/study_tasks/main.onx", "ask"),
+            ("examples/study_tasks/main.onx", "command_interactive"),
+            ("examples/study_tasks/main.onx", "main"),
+            ("examples/study_tasks/report.onx", "print_stats"),
+            ("examples/study_tasks/store.onx", "add_task"),
+            ("examples/study_tasks/store.onx", "sort_for_display"),
+            ("examples/study_tasks/store.onx", "load_tasks"),
+        }
+        checked = 0
+        for base, _dirs, files in os.walk(
+                os.path.join(ROOT, "examples")):
+            for filename in sorted(files):
+                if not filename.endswith(".onx"):
+                    continue
+                path = os.path.join(base, filename)
+                rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
+                with open(path, encoding="utf-8") as f:
+                    source = f.read()
+                code = source.split("\ntest ")[0]
+                defs = list(re.finditer(r"^def (\w+)\(", code,
+                                        re.MULTILINE))
+                for i, match in enumerate(defs):
+                    name = match.group(1)
+                    end = (defs[i + 1].start()
+                           if i + 1 < len(defs) else len(code))
+                    body = code[match.start():end]
+                    checked += 1
+                    if (rel, name) in exempt:
+                        continue
+                    with self.subTest(file=rel, function=name):
+                        self.assertRegex(
+                            body, r"(?m)^\s+(requires|ensures)\b",
+                            f"{rel} {name} has no contract and is "
+                            f"not a named exemption")
+        self.assertGreaterEqual(checked, 40)
 
 
 class TestMilestone3Minors(RejectMixin, unittest.TestCase):
@@ -2460,6 +2585,463 @@ class TestReview5SymlinkSnapshot(unittest.TestCase):
         self.assertFalse(os.path.exists(
             os.path.join(victim, "helper.onx")))
 
+    def windows_capabilities(self):
+        """Windows descriptor limits, simulated on Linux.
+
+        Windows CI (Python 3.12) rejects a numeric fd in
+        os.utime with TypeError, has no os.fchmod/fchown,
+        no listxattr, no dir_fd/O_NOFOLLOW/O_PATH, and
+        os.open cannot open a directory.  On Windows this
+        is a no-op and the real handle forms run; on
+        Linux the same limits are patched in explicitly
+        and only the _windows_* seams are faked with the
+        descriptor-bound Linux equivalents (/proc/self/fd
+        utime, fchmod, O_PATH/O_NOFOLLOW open), so the
+        restore flow itself -- identity checks, verdicts,
+        victim refusal -- is the code under test either
+        way.  This is the regression case for CI run
+        52955559286, where os.utime(fd) crashed the
+        restore and a planted directory link left an
+        empty recreated project directory.
+        """
+        import contextlib
+        import unittest.mock as mock
+        if sys.platform == "win32":
+            return contextlib.nullcontext()
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("no /proc/self/fd to simulate "
+                          "handle-bound repair")
+        real_utime = os.utime
+        real_fchmod = os.fchmod
+        real_open = os.open
+        real_listdir = os.listdir
+        o_path = getattr(os, "O_PATH", 0)
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+        def win_utime(path, *args, **kwargs):
+            if isinstance(path, int):
+                raise TypeError(
+                    "utime: path should be string, bytes "
+                    "or os.PathLike, not int")
+            return real_utime(path, *args, **kwargs)
+
+        def win_open(path, flags, mode=0o777, *,
+                     dir_fd=None):
+            if dir_fd is not None:
+                raise NotImplementedError(
+                    "dir_fd unavailable on this platform")
+            if os.path.isdir(path) \
+                    and not os.path.islink(path):
+                raise PermissionError(
+                    13, "Permission denied", str(path))
+            return real_open(path, flags, mode)
+
+        def win_listdir(path=None):
+            if isinstance(path, int):
+                raise TypeError(
+                    "listdir: path should be string, "
+                    "bytes or os.PathLike, not int")
+            return real_listdir(
+                "." if path is None else path)
+
+        def fake_windows_open(path):
+            # CreateFileW backup-semantics +
+            # open-reparse-point, Linux spelling: a link
+            # opens as itself, anything else no-follow.
+            if os.path.islink(path):
+                return real_open(
+                    path, o_path | o_nofollow)
+            return real_open(
+                path, os.O_RDONLY | o_nofollow)
+
+        def fake_set_file_time(fd, atime_ns, mtime_ns):
+            real_utime(f"/proc/self/fd/{fd}",
+                       ns=(atime_ns, mtime_ns),
+                       follow_symlinks=True)
+
+        stack = contextlib.ExitStack()
+        for target, name, value in (
+                (os, "utime", win_utime),
+                (os, "open", win_open),
+                (os, "listdir", win_listdir),
+                (os, "listxattr", None),
+                (os, "getxattr", None),
+                (os, "setxattr", None),
+                (os, "removexattr", None),
+                (os, "fchmod", None),
+                (os, "fchown", None),
+                (os, "getuid", None),
+                (os, "O_PATH", None),
+                (os, "O_NOFOLLOW", 0),
+                (os, "O_DIRECTORY", 0),
+                (os, "O_NONBLOCK", 0),
+                (os, "supports_dir_fd", set()),
+                (os, "supports_follow_symlinks", set()),
+                (onyx, "_FD_UTIME_SUPPORTED", False),
+                (onyx, "_FD_LISTDIR_SUPPORTED", False),
+                (onyx, "_FCHMOD_SUPPORTED", False),
+                (onyx, "_WINDOWS_METADATA_OPEN", True),
+                (onyx, "_windows_open_for_metadata",
+                 fake_windows_open),
+                (onyx, "_windows_set_file_time",
+                 fake_set_file_time),
+                (onyx, "_windows_fchmod",
+                 lambda fd, mode: real_fchmod(fd, mode))):
+            stack.enter_context(
+                mock.patch.object(target, name, value))
+        return stack
+
+    def test_windows_bound_metadata_primitives(self):
+        # The primitives themselves, under Windows
+        # limits: os.utime(fd) is refused, yet times and
+        # mode land on the checked descriptor for a file
+        # and for a directory os.open cannot open.
+        tmp = self.make_tmp()
+        path = os.path.join(tmp, "main.onx")
+        self.write(path, self.MAIN)
+        with self.windows_capabilities():
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                with self.assertRaises(TypeError):
+                    os.utime(fd, ns=(1000000000,
+                                     1000000000))
+                onyx._utime_bound(fd, 1000000000,
+                                  1000000000)
+                self.assertEqual(
+                    os.fstat(fd).st_mtime_ns, 1000000000)
+                onyx._fchmod_bound(fd, 0o444)
+                self.assertEqual(
+                    os.fstat(fd).st_mode & 0o222, 0)
+                onyx._fchmod_bound(fd, 0o644)
+                self.assertNotEqual(
+                    os.fstat(fd).st_mode & 0o222, 0)
+            finally:
+                os.close(fd)
+            fd = onyx._open_for_metadata(tmp)
+            try:
+                onyx._utime_bound(fd, 1000000000,
+                                  1000000000)
+                self.assertEqual(
+                    os.fstat(fd).st_mtime_ns, 1000000000)
+            finally:
+                os.close(fd)
+
+    def test_windows_planted_dir_symlink_restored(self):
+        # The planted-dir case under Windows limits: the
+        # recreated project directory is bound by handle,
+        # both files are recreated inside it, the victim
+        # directory is never written, and the verdict is
+        # restored -- xattrs/ADS are outside the Windows
+        # identity, not a capture failure blocking it.
+        tmp = self.make_tmp()
+        proj = os.path.join(tmp, "proj")
+        victim = os.path.join(tmp, "victim")
+        self.write(os.path.join(proj, "main.onx"),
+                   self.MAIN)
+        self.write(os.path.join(proj, "helper.onx"),
+                   self.HELPER)
+        self.write(os.path.join(victim, "main.onx"),
+                   self.MAIN)
+        victim_mtime = os.lstat(victim).st_mtime_ns
+        with self.windows_capabilities():
+            compiler = onyx.Compiler(
+                self.MAIN, base_dir=proj)
+            snapshot, stale = onyx._snapshot_sources(
+                compiler, self.MAIN,
+                os.path.join(proj, "main.onx"))
+            self.assertEqual(stale, [])
+            os.rename(proj,
+                      os.path.join(tmp, "proj_saved"))
+            self.link(victim, proj, directory=True)
+            changed, restored, failed = \
+                onyx._restore_snapshot(snapshot)
+            self.assertEqual(
+                sorted(_canon_paths(restored)),
+                sorted(_canon_paths(changed)))
+            self.assertEqual(failed, [])
+            self.assertFalse(os.path.islink(proj))
+            self.assertEqual(
+                self.bytes_of(
+                    os.path.join(proj, "main.onx")),
+                self.MAIN.encode("utf-8"))
+            self.assertEqual(
+                self.bytes_of(
+                    os.path.join(proj, "helper.onx")),
+                self.HELPER.encode("utf-8"))
+            self.assertEqual(
+                self.bytes_of(
+                    os.path.join(victim, "main.onx")),
+                self.MAIN.encode("utf-8"))
+            self.assertFalse(os.path.exists(
+                os.path.join(victim, "helper.onx")))
+            self.assertEqual(
+                os.lstat(victim).st_mtime_ns,
+                victim_mtime)
+
+    def planted_junction(self, path):
+        """A Windows junction simulated at ``path``.
+
+        A real junction's lstat reports a plain
+        directory (S_IFDIR), never S_IFLNK, and only
+        os.path.isjunction names it a link; rmdir
+        removes the link itself, never its target.
+        An empty real directory plus an isjunction
+        patched to that directory's own identity
+        (inode and times, not its path: the project
+        directory restore recreates is a different
+        entry and no junction) reproduces exactly
+        the shape restore judges, on every platform.
+        Returns the patch context; the directory is
+        created here and left for restore to remove
+        (or refuse).
+        """
+        import unittest.mock as mock
+        os.mkdir(path)
+        st = os.lstat(path)
+        planted = (st.st_dev, st.st_ino,
+                   st.st_mtime_ns, st.st_ctime_ns)
+
+        def fake_isjunction(candidate):
+            try:
+                current = os.lstat(candidate)
+            except OSError:
+                return False
+            return (current.st_dev, current.st_ino,
+                    current.st_mtime_ns,
+                    current.st_ctime_ns) == planted
+
+        return mock.patch("os.path.isjunction",
+                          fake_isjunction, create=True)
+
+    def test_windows_planted_junction_over_project(self):
+        # A junction planted where the project
+        # directory was, under Windows limits.  Its
+        # lstat is a plain directory, so the victim
+        # check alone refused it as a directory --
+        # strict and non-strict alike -- and the
+        # files were never restored.  A plain
+        # (non-strict) entry now removes the junction
+        # link itself (rmdir, in _unlink_bound only)
+        # and recreates the directory and files, the
+        # junction's target untouched; a protected
+        # (strict) entry still refuses it exactly
+        # like a planted symlink and leaves it
+        # standing, target untouched.
+        tmp = self.make_tmp()
+        proj = os.path.join(tmp, "proj")
+        victim = os.path.join(tmp, "victim")
+        self.write(os.path.join(proj, "main.onx"),
+                   self.MAIN)
+        self.write(os.path.join(proj, "helper.onx"),
+                   self.HELPER)
+        self.write(os.path.join(victim, "main.onx"),
+                   self.MAIN)
+        victim_mtime = os.lstat(victim).st_mtime_ns
+        with self.windows_capabilities():
+            compiler = onyx.Compiler(
+                self.MAIN, base_dir=proj)
+            snapshot, stale = onyx._snapshot_sources(
+                compiler, self.MAIN,
+                os.path.join(proj, "main.onx"))
+            self.assertEqual(stale, [])
+            saved = os.path.join(tmp, "proj_saved")
+            os.rename(proj, saved)
+            with self.planted_junction(proj):
+                changed, restored, failed = \
+                    onyx._restore_snapshot(snapshot)
+            self.assertEqual(
+                sorted(_canon_paths(changed)),
+                sorted(_canon_paths([
+                    os.path.join(proj, "main.onx"),
+                    os.path.join(proj, "helper.onx")])))
+            self.assertEqual(
+                sorted(_canon_paths(restored)),
+                sorted(_canon_paths(changed)))
+            self.assertEqual(failed, [])
+            self.assertFalse(os.path.islink(proj))
+            self.assertEqual(
+                self.bytes_of(
+                    os.path.join(proj, "main.onx")),
+                self.MAIN.encode("utf-8"))
+            self.assertEqual(
+                self.bytes_of(
+                    os.path.join(proj, "helper.onx")),
+                self.HELPER.encode("utf-8"))
+            self.assertEqual(
+                self.bytes_of(
+                    os.path.join(victim, "main.onx")),
+                self.MAIN.encode("utf-8"))
+            self.assertFalse(os.path.exists(
+                os.path.join(victim, "helper.onx")))
+            self.assertEqual(
+                os.lstat(victim).st_mtime_ns,
+                victim_mtime)
+            # Strict: the same planted junction at a
+            # protected component's place refuses.
+            strict_proj = os.path.join(
+                tmp, "strict_proj")
+            saved_st = os.lstat(saved)
+            recorded_identity = (
+                saved_st.st_dev, saved_st.st_ino,
+                saved_st.st_mode & 0o7777,
+                saved_st.st_ctime_ns,
+                saved_st.st_mtime_ns,
+                saved_st.st_atime_ns,
+                saved_st.st_uid, saved_st.st_gid)
+            tmp_st = os.lstat(tmp)
+            with self.planted_junction(strict_proj):
+                with self.assertRaises(OSError):
+                    onyx._restore_component(
+                        strict_proj, ("plain",), True,
+                        is_final=False,
+                        recorded_identity=
+                        recorded_identity,
+                        parent_identity=(
+                            tmp_st.st_dev,
+                            tmp_st.st_ino),
+                        strict=True)
+                self.assertTrue(
+                    os.path.isdir(strict_proj))
+            self.assertEqual(
+                self.bytes_of(
+                    os.path.join(victim, "main.onx")),
+                self.MAIN.encode("utf-8"))
+            self.assertFalse(os.path.exists(
+                os.path.join(victim, "helper.onx")))
+            self.assertEqual(
+                os.lstat(victim).st_mtime_ns,
+                victim_mtime)
+
+    def test_partial_xattr_absence_blocks_restored(self):
+        # listxattr present, getxattr absent: the
+        # platform has xattrs this capture cannot
+        # read, so they are unobservable and a changed
+        # entry is never claimed restored, however
+        # exact the bytes put back.  _platform_has_
+        # xattrs once required both functions, marking
+        # the component xattrs=None, unobservable=False
+        # while _snapshot_xattrs returned (None, True)
+        # for the same state -- a false restored claim
+        # in partial absence.  (Where listxattr itself
+        # is absent -- Windows -- xattrs/ADS are the
+        # declared outside-identity limit instead; the
+        # fake listxattr here keeps that case out.)
+        import unittest.mock as mock
+        tmp = self.make_tmp()
+        self.plain_project(tmp)
+        main = os.path.join(tmp, "main.onx")
+        listxattr = getattr(os, "listxattr", None)
+        if not callable(listxattr):
+            listxattr = lambda *args, **kwargs: []
+        with mock.patch.object(os, "listxattr",
+                               listxattr, create=True), \
+                mock.patch.object(os, "getxattr", None,
+                                  create=True):
+            self.assertTrue(onyx._platform_has_xattrs())
+            self.assertEqual(
+                onyx._snapshot_xattrs(main), (None, True))
+            snapshot = self.snapshot(tmp)
+            self.write(main, "junk")
+            changed, restored, failed = \
+                onyx._restore_snapshot(snapshot)
+        self.assertEqual(_canon_paths(changed),
+                         _canon_paths([main]))
+        self.assertEqual(restored, [])
+        self.assertEqual(_canon_paths(failed),
+                         _canon_paths([main]))
+        self.assertEqual(self.bytes_of(main),
+                         self.MAIN.encode("utf-8"))
+
+    def test_windows_readonly_junked_source_restored(self):
+        # Mode repair with no os.fchmod: the read-only
+        # retry and the metadata repair both bind to the
+        # recorded inode through the handle form.
+        tmp = self.make_tmp()
+        self.plain_project(tmp)
+        main = os.path.join(tmp, "main.onx")
+        with self.windows_capabilities():
+            snapshot = self.snapshot(tmp)
+            recorded_mtime = os.lstat(main).st_mtime_ns
+            self.write(main, "junk")
+            os.chmod(main, 0o444)
+            try:
+                changed, restored, failed = \
+                    onyx._restore_snapshot(snapshot)
+            finally:
+                os.chmod(main, 0o644)
+            self.assertEqual(
+                (_canon_paths(changed),
+                 _canon_paths(restored), failed),
+                (_canon_paths([main]),
+                 _canon_paths([main]), []))
+            self.assertEqual(self.bytes_of(main),
+                             self.MAIN.encode("utf-8"))
+            self.assertEqual(os.lstat(main).st_mtime_ns,
+                             recorded_mtime)
+
+    def test_windows_metadata_repair_refuses_victim(self):
+        # Identity binding under Windows limits: a hard
+        # link to an outside victim swapped onto the
+        # path before repair is refused untouched, and a
+        # symlink's own times repair through its handle
+        # without touching the target.
+        tmp = self.make_tmp()
+        self.plain_project(tmp)
+        main = os.path.join(tmp, "main.onx")
+        victim = os.path.join(tmp, "victim.txt")
+        self.write(victim, "victim\n")
+        os.chmod(victim, 0o600)
+        victim_stat = os.lstat(victim)
+        link = os.path.join(tmp, "link.onx")
+        self.link(main, link)
+        with self.windows_capabilities():
+            st = os.lstat(main)
+            identity = (st.st_dev, st.st_ino,
+                        st.st_mode & 0o7777,
+                        st.st_ctime_ns, st.st_mtime_ns,
+                        st.st_atime_ns, st.st_uid,
+                        st.st_gid)
+            os.unlink(main)
+            try:
+                os.link(victim, main)
+            except OSError:
+                self.skipTest(
+                    "hardlinks not available here")
+            with self.assertRaises(OSError):
+                onyx._restore_metadata(
+                    main, identity, None)
+            self.assertEqual(self.bytes_of(victim),
+                             b"victim\n")
+            self.assertEqual(
+                os.lstat(victim).st_mtime_ns,
+                victim_stat.st_mtime_ns)
+            self.assertEqual(
+                os.lstat(victim).st_mode & 0o7777,
+                victim_stat.st_mode & 0o7777)
+            # Symlink times: repair the link itself.
+            link_st = os.lstat(link)
+            # Recorded times a second behind the link's
+            # own: repair must move the link, not the
+            # target (os.utime follow_symlinks=False is
+            # itself unavailable on Windows, so the
+            # tamper is spelled as the recorded state).
+            link_identity = (
+                link_st.st_dev, link_st.st_ino,
+                link_st.st_mode & 0o7777,
+                link_st.st_ctime_ns,
+                link_st.st_mtime_ns - 1000000000,
+                link_st.st_atime_ns - 1000000000,
+                link_st.st_uid, link_st.st_gid)
+            target_mtime = os.lstat(victim).st_mtime_ns
+            onyx._restore_metadata(
+                link, link_identity, None)
+            self.assertEqual(
+                os.lstat(link).st_mtime_ns,
+                link_identity[4])
+            self.assertEqual(
+                os.lstat(victim).st_mtime_ns,
+                target_mtime)
+
     def test_restore_message_matches_outcome(self):
         # Through run_embedded_tests with the runner replaced
         # by a tamper: the message claims "restored" only for
@@ -3863,6 +4445,40 @@ class TestStudyTasksProgram(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)
             self.assertIn("dup.txt line 3: duplicate task id 1",
                           proc.stdout)
+            # Extra arguments are refused, never silently
+            # ignored: "done 1 2" must not complete only task 1
+            # while looking like it completed both.
+            for argv in (("done", "1", "2"), ("list", "all", "x"),
+                         ("stats", "x"), ("help", "x"),
+                         ("overdue", "2026-12-29", "x"),
+                         ("remove", "1", "2")):
+                proc = run(*argv)
+                self.assertEqual(proc.returncode, 1, argv)
+                self.assertIn("error:", proc.stdout, argv)
+            proc = run("done", "0")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("no task with id 0", proc.stdout)
+            proc = run("search", "")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("search needs a word", proc.stdout)
+            proc = run("--file")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("--file needs a non-empty path",
+                          proc.stdout)
+            # Minutes are bounded so open-minutes sums cannot
+            # overflow int.
+            proc = run("add", "Arabic", "5", "100001",
+                       "2026-12-30", "too long")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("minutes must be between 1 and 100000",
+                          proc.stdout)
+            # A UTF-8 BOM from a Windows editor loads fine.
+            with open(os.path.join(tmp, "bom.txt"), "wb") as f:
+                f.write(b"\xef\xbb\xbf# study-tasks v1\n"
+                        b"1\tA\tArabic\t5\ttodo\t90\t2026-12-30\n")
+            proc = run("--file", "bom.txt", "list")
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("Arabic", proc.stdout)
             if sys.platform != "win32":
                 # A non-UTF-8 argument is a handled error value
                 # with exit 1, never a Rust panic.

@@ -1,9 +1,14 @@
 # Recursive fibonacci with contracts and embedded tests.
+# The naive recursion makes about 2 * fib(n + 1) calls, so the
+# contract caps n at 30 (about 2.7 million calls): a bound that
+# only kept the result inside int, like n <= 90, would promise
+# an answer the recursion cannot reach in any useful time.
 
 def fib(n: int) -> int:
     requires n >= 0
-    requires n <= 90
+    requires n <= 30
     ensures result >= 0
+    ensures n >= 2 or result == n
     if n < 2:
         return n
     return fib(n - 1) + fib(n - 2)
@@ -13,8 +18,10 @@ test "fib base cases":
     assert fib(1) == 1
 
 test "fib known values":
+    assert fib(2) == 1
     assert fib(10) == 55
     assert fib(20) == 6765
+    assert fib(25) == 75025
 
 print(f"fib(20) = {fib(20)}")
 

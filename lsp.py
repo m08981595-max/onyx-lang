@@ -34,6 +34,80 @@ nothing else is advertised in the initialize result:
   close/reopen and shutdown/exit barriers indexed by queue
   position), never by rescanning the whole queue per
   message, which made a pipelined burst quadratic.
+  Of the analysis notifications ahead of a shutdown,
+  hover, definition or exit -- didOpen, didChange and
+  didSave share one budget, so a mixed burst cannot
+  spend it once per method -- the first
+  MAX_QUEUED_OPENS_BEFORE_PRIORITY (8) analyze in
+  order, diagnostics included, and only the excess
+  beyond them is registered/applied with its analysis
+  deferred, so the priority request never waits for
+  every queued open, edit or save to be checked;
+  notifications queued after the priority request
+  count against the next one, never against it.  Only
+  a well-formed priority request earns that priority:
+  an invalid hover/definition/shutdown (a non-request
+  id, params that answer -32602 without executing) and
+  a request already cancelled in the queue keep their
+  turn like any other message, so repeated invalid
+  hovers cannot defer or starve diagnostics for an
+  error answer.  A
+  superseded didChange spends no budget (it is applied
+  but not analyzed, as above), so the newest queued
+  version of a document still analyzes within it.  A
+  deferred didSave keeps its save semantics in the
+  pending set: when it drains (or hover analyzes its
+  own document) it re-checks whole and its co-owners
+  and stat-dirty documents queue as pending analyses
+  in turn, one document at a time, instead of the
+  whole co-owner batch running before the priority
+  request.  Hover/definition analyze their
+  own document first (its dependents stay pending),
+  pending analyses then run one document at a time
+  while the queue is idle or before the next
+  non-priority message, pausing between documents if
+  a priority request arrives, and shutdown/exit/EOF
+  discard whatever is still pending, declared -- a
+  log message to the client at shutdown and at exit
+  while the session allows it, stderr at EOF, where
+  the client is already gone (diagnostics for a
+  discarded analysis are never published, and a
+  document whose analysis is pending keeps its
+  previous published list under its previous version
+  stamp until the pending analysis publishes: every
+  diagnostic contribution carries the stamp of the
+  target version its analysis read, and a union mixing
+  a stale contribution with a newer target version --
+  a deferred re-open, a rejected oversize open's
+  ONX-E7001, a dependent still pending in the drain --
+  is withheld whole instead of republishing the old
+  diagnostics under the new version's stamp).
+  One document's text is capped at the compiler's
+  declared source limit (16 MiB of UTF-8, the same
+  SOURCE_FILE_LIMIT_BYTES a source file on disk gets):
+  a didOpen or didChange past it is rejected and logged
+  with the size and the limit, never silently accepted
+  or truncated -- a fresh oversize open is not opened
+  and publishes one ONX-E7001 diagnostic instead, an
+  oversize change or duplicate open keeps the previous
+  text and version, and a later in-limit version applies
+  normally.  A didSave carrying oversize text likewise
+  keeps the open text and says so.  The frame limit is
+  sized for the worst-case JSON escaping of an at-cap
+  document (6 frame bytes per UTF-8 byte, plus a 1 MiB
+  envelope for the URI and message metadata), so a
+  document under the cap in an ordinary envelope is
+  never rejected for its encoding -- an escaped Arabic
+  document frames at three times its UTF-8 size -- and
+  an oversize document whose frame fits is judged after
+  decoding and answered with ONX-E7001, not a parse
+  error.  The envelope is bounded, declared: a frame
+  past the limit (an at-cap document under a URI and
+  metadata over 1 MiB, several full texts in one
+  message, or an oversize document escaped past it) is
+  discarded with a parse error naming both limits and
+  ONX-E7001; no diagnostic is published for it, since
+  the URI sits inside the discarded body.
   Cancellation ($/cancelRequest) is honored without a cap:
   integer ids are interval-compressed (in bounded blocks,
   so non-sequential cancellations are not quadratic), string
@@ -208,7 +282,44 @@ nothing else is advertised in the initialize result:
   inferred types or contract statuses.  Lines and lexer
   tokens are cached per document version (no full re-lex
   per hover), and the hover payload is capped with the
-  truncation declared in the payload itself;
+  truncation declared in the payload itself; its build
+  is bounded before that cap (names and item lines
+  sliced as built, compound annotations and contract
+  expressions built iteratively to the cap instead of
+  unparsed whole -- a deep list[list[...]] or a wide
+  dict[str, ...] neither builds an unbounded string
+  nor recurses -- the doc comment collected by
+  reference and sliced to the remaining budget), and
+  a module read from disk for
+  the index obeys the same 16 MiB source cap -- past it
+  the module does not resolve and hover/definition
+  answer null, instead of loading a 32 MiB helper whole
+  and building a 33M-character hover from its doc
+  comment.  The symbol
+  index reuses the last analysis instead of re-parsing
+  the file after every edit when that analysis is valid
+  for the exact current text and its tree is the entry
+  file's own unmerged parse (no imports merged in, no ui
+  block extracted); otherwise it parses as before, and
+  either way the index and token caches are keyed by the
+  exact text and rebuilt when it moves.  Every document
+  hover/definition has been used on that an analysis
+  batch affected -- the edited document, an importer
+  whose index the helper edit invalidated, every
+  document a Save All batch saved or re-checked, a
+  dependent still pending in the drain -- gets its
+  index and token caches rebuilt right after that
+  batch publishes diagnostics (never delaying them),
+  so the hover after an edit answers from cache
+  instead of paying a second full parse.  A
+  shutdown/exit already queued skips the rebuild, and
+  one arriving while it runs cancels it at the next
+  phase boundary (the queue is polled during the
+  build, including inside the token-scan inner loops),
+  so shutdown waits for at most the phase in flight --
+  a single whole-document lex or parse is one such
+  phase and is not interrupted mid-call, a declared
+  bound that grows with document size;
 * textDocument/definition: the definition name range, locally
   and in an imported sibling module (qualified `mod.name`,
   `from mod import name`, aliases, enum variants, ui actions
@@ -243,6 +354,22 @@ declaring an over-limit length -- ends the session cleanly
 after the parse error instead of desyncing silently and
 swallowing the next frame.  Leading zeros in Content-Length
 are ordinary digits: 5000 zeros and a 2 is a 2-byte body.
+
+If stdout breaks on any path -- a request response,
+diagnostics or a window/logMessage published from a
+notification such as didOpen, a parse error answered by
+the reader thread or the main loop -- the client is
+gone and there is nobody left to answer: the server
+ends cleanly with exit code 1 instead of swallowing
+the error as an internal error, staying alive as a
+zombie, and flooding stderr with one log line per
+further message.  Every write/flush failure counts as
+the break it is -- BrokenPipeError and
+ConnectionResetError, any other OSError (ENOSPC on a
+full redirected disk, EIO), and the ValueError of a
+closed stream -- normalized at the one send() write
+site, so an internal error elsewhere keeps its own
+handling and only transport failures end the session.
 
 Positions are converted between the compiler's 1-based Unicode
 scalar columns and the negotiated LSP position encoding
@@ -281,7 +408,6 @@ import unicodedata
 import urllib.parse
 import urllib.request
 
-MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 MAX_HEADER_LINE = 8192
 MAX_HEADERS = 64
 DIAGNOSTIC_LIMIT = 50
@@ -293,6 +419,58 @@ DIAGNOSTIC_LIMIT = 50
 # under a stamp the client never sent, and never accepted,
 # which would leave no later edit able to exceed it).
 MAX_DOCUMENT_VERSION = 2 ** 31 - 1
+# One open document's text, in UTF-8 bytes: the compiler's
+# declared per-source-file limit (onyx.SOURCE_FILE_LIMIT_BYTES,
+# 16 MiB), applied to the text a client sends exactly as to
+# a file read from disk.  Past it a didOpen/didChange is
+# rejected and logged with the size and this limit (a fresh
+# oversize open also publishes ONX-E7001, the same code the
+# compiler gives an oversize source file); the text is
+# never silently accepted, truncated or analyzed.
+MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
+# One framed message, in bytes.  Sized for the worst-case
+# JSON escaping of a document at the cap above, not for
+# its UTF-8 size: a client that escapes non-ASCII (the
+# ensure_ascii default of several JSON encoders) sends an
+# Arabic character as \uXXXX -- 6 frame bytes for 2 UTF-8
+# bytes -- and a control character as 6 frame bytes for 1,
+# so a document under the 16 MiB cap legitimately frames
+# at up to 6x the cap.  The old flat 32 MiB frame limit
+# rejected exactly those under-cap documents with a parse
+# error before the document cap was ever judged, and an
+# oversize escaped document got that parse error instead
+# of its ONX-E7001.  Six times the cap plus 1 MiB of
+# envelope (uri, version, method) admits an at-cap
+# document however escaped under an envelope of at most
+# 1 MiB, and every oversize document whose frame fits
+# is judged after decoding and answered with ONX-E7001
+# / the oversize log, never a parse error for its
+# encoding.  The envelope bound is declared, not
+# absolute: a URI and metadata over 1 MiB around an
+# at-cap document (or several full texts in one frame)
+# frames past the limit and is discarded with a parse
+# error naming both limits and ONX-E7001, with no
+# diagnostic published -- the URI is inside the
+# discarded body, and no finite limit admits an
+# unbounded envelope.
+MAX_MESSAGE_BYTES = 6 * MAX_DOCUMENT_BYTES + 1024 * 1024
+# Requests that must not wait behind a queued burst of
+# document analyses (see serve): shutdown, hover and
+# definition, plus the exit notification and EOF.
+_PRIORITY_REQUEST_METHODS = frozenset((
+    "shutdown", "textDocument/hover",
+    "textDocument/definition"))
+# How many queued analysis notifications (didOpen,
+# didChange and didSave share the one budget) may
+# analyze in order ahead of a priority request before
+# the excess defer: a handful keeps its
+# diagnostics-first ordering, a workspace burst -- of
+# opens, of edits to distinct documents, of saves, or
+# mixed -- does not make shutdown or hover wait for
+# every queued document to be checked.  Counting only
+# didOpen left the same burst spelled as didChange (or
+# didSave) analyzing every document before shutdown.
+MAX_QUEUED_OPENS_BEFORE_PRIORITY = 8
 # Hover payload cap, in characters.  A module with thousands of
 # definitions, a struct with thousands of fields or a huge doc
 # comment used to produce an unbounded hover payload; past this
@@ -341,6 +519,26 @@ _NOOP_NOTIFICATIONS = frozenset((
     "initialized", "$/setTrace",
     "workspace/didChangeConfiguration",
     "workspace/didChangeWatchedFiles"))
+
+
+def _oversize_document(text):
+    """(byte size, exact) when `text` is past
+    MAX_DOCUMENT_BYTES of UTF-8, else None.  A text with
+    more characters than the limit is certainly past it
+    (every character is at least one UTF-8 byte), so its
+    size is declared a lower bound instead of encoding a
+    huge rejected text just to log its exact size; a
+    shorter text is measured exactly (ASCII by length,
+    anything else by encoding, lone surrogates counted
+    as their three-byte surrogatepass form)."""
+    if len(text) > MAX_DOCUMENT_BYTES:
+        return len(text), False
+    if text.isascii():
+        return None
+    size = len(text.encode("utf-8", "surrogatepass"))
+    if size > MAX_DOCUMENT_BYTES:
+        return size, True
+    return None
 
 
 def _short_repr(value):
@@ -4366,6 +4564,32 @@ class _SupersessionIndex:
                 if not barriers:
                     del self._uri_barriers[barrier[1]]
 
+    def remove_barrier(self, item):
+        """Drop a queued item's barrier: a shutdown that a
+        queued $/cancelRequest will answer cancelled never
+        shuts anything down, so it must not stop a didChange
+        queued before it being superseded by one queued
+        after it (the stale version's diagnostics published
+        although the newer text was already queued)."""
+        barrier = item[6]
+        if barrier is None:
+            return
+        item[6] = None
+        if barrier[0] == "global":
+            try:
+                self._global_barriers.remove(item[4])
+            except ValueError:
+                pass
+        else:
+            barriers = self._uri_barriers.get(barrier[1])
+            if barriers:
+                try:
+                    barriers.remove(item[4])
+                except ValueError:
+                    pass
+                if not barriers:
+                    del self._uri_barriers[barrier[1]]
+
     def latest_queued(self, item):
         """Newest full-text version queued behind `item` for
         its URI before the first barrier, or None."""
@@ -4386,6 +4610,13 @@ class _SupersessionIndex:
         if not index:
             del self._queued_changes[identity[0]]
         return latest
+
+
+class _PrebuildCancelled(Exception):
+    """Index prebuilding aborted because a shutdown/exit
+    arrived while it ran: the cache is simply not built
+    (a later hover rebuilds it), and the shutdown answers
+    without waiting for the rest of the build."""
 
 
 class LspServer:
@@ -4435,9 +4666,14 @@ class LspServer:
         # dropping a broken sibling cannot clear diagnostics
         # another importer still reports, and closing the last
         # owner clears them instead of leaving them orphaned.
-        # uri -> {owner uri: (diagnostics, at_least)}; at_least
-        # declares that the owner's collection bound was hit,
-        # so a capped union's dropped count is a lower bound.
+        # uri -> {owner uri: (diagnostics, at_least, stamp)};
+        # at_least declares that the owner's collection bound
+        # was hit, so a capped union's dropped count is a
+        # lower bound, and stamp is the target version the
+        # owner's analysis read, so a union mixing a stale
+        # contribution with a newer target version is
+        # withheld instead of republishing old diagnostics
+        # under the new stamp (see _publish_union).
         self.diag_contributions = {}
         self.cancelled = CancelledIds()
         # Ids already answered (executed or cancelled): a
@@ -4450,6 +4686,14 @@ class LspServer:
         self.completed = CancelledIds()
         self.exit_code = None
         self.framing_fatal = False
+        # Set by send() when stdout breaks, whichever thread
+        # or path was writing: serve() then ends with exit
+        # code 1 at the next loop turn (or at the EOF item
+        # the reader queues), even if the write that broke
+        # happened in the reader thread answering a framing
+        # error, where no handler is on the stack to
+        # propagate through.
+        self.transport_broken = False
         self._send_lock = threading.Lock()
         # Converted-diagnostic cache shared across owners: the
         # same helper diagnostic reached through five importers
@@ -4457,6 +4701,100 @@ class LspServer:
         # keyed by the diagnostic and the exact source texts it
         # ranges into, so a hit can never be stale.
         self._diag_conversion_cache = {}
+        # URIs whose analysis is deferred behind a queued
+        # priority request (shutdown/hover/definition/
+        # exit) -- a didOpen, didChange or didSave past
+        # the segment budget, or a dependent/co-owner a
+        # draining analysis queued in turn -- in queue
+        # order: registered/applied text the server has
+        # not checked yet.  The value is the save flag: a
+        # deferred didSave (True) still owes its whole
+        # re-check, co-owner discovery and stat-dirty
+        # discovery when it runs, which a plain deferred
+        # open/change/dependent (False) does not; deferring
+        # a document again never downgrades the flag.
+        # Hover/definition analyze their own document out
+        # of this set, the serve loop drains it one
+        # document at a time while the queue is idle, and
+        # shutdown/exit discard it declared instead of
+        # answering after every queued document has been
+        # checked.
+        self._pending_analyses = collections.OrderedDict()
+        # URIs analyzed since the last client message, for
+        # the deferred drain: a dependent already analyzed
+        # in this drain is not queued again as another
+        # document's dependent, or two documents importing
+        # each other would ping-pong pending analyses
+        # forever while the queue is idle.  Cleared on
+        # every client message, so a later edit queues its
+        # dependents afresh.
+        self._deferred_epoch = set()
+        # uri -> version of a fresh oversize didOpen that
+        # was rejected (not opened) with an ONX-E7001
+        # diagnostic published under that version stamp;
+        # cleared by a valid open or a didClose.
+        self._oversize_versions = {}
+        # True while serve() knows a shutdown/exit is
+        # already queued: index prebuilding after an
+        # analysis (see _analyze_batch) is skipped then,
+        # so it never delays the shutdown it precedes.
+        self._shutdown_queued = False
+        # serve()'s queue poll, installed while serve()
+        # runs: drains whatever the reader thread has
+        # framed into the pending queue and answers
+        # whether a shutdown/exit/EOF is now queued.
+        # Index prebuilding polls it before and during
+        # the build, so a shutdown that arrives while a
+        # prebuild runs cancels the prebuild instead of
+        # waiting for it; the snapshot above only saw a
+        # shutdown already queued when the analysis
+        # started.  None outside serve() (in-process
+        # handle() calls), where _shutdown_queued alone
+        # decides.
+        self._poll_shutdown = None
+        # The prebuild cancellation check while a prebuild
+        # runs (see _analyze_batch): _check_prebuild_cancel
+        # polls it at phase boundaries inside the token
+        # lex, the symbol-index build and the context
+        # walk.  None at all other times, so a hover's own
+        # index build is never cancelled.
+        self._prebuild_cancel_check = None
+
+    def _defer_analysis(self, uri, saved=False):
+        """Queue `uri`'s analysis in the pending set,
+        keeping its queue position and never downgrading
+        a deferred save to a plain deferred analysis: the
+        save's whole re-check and co-owner/stat discovery
+        are still owed however the document is deferred
+        again (a later edit, a dependent queueing)."""
+        self._pending_analyses[uri] = bool(
+            self._pending_analyses.get(uri)) or saved
+
+    def _queue_stat_dirty(self, exclude=()):
+        """Queue every stat-dirty open document (see
+        _stat_dirty_uris) as a pending saved analysis and
+        return the dirty URIs.  A deferred didSave skips
+        the stat scan when it registers -- scanning every
+        reached path per queued save made registering a
+        burst quadratic before shutdown could answer --
+        so the scan runs when the save drains or is
+        otherwise analyzed, and the documents it finds
+        queue one at a time like every pending analysis.
+        A document already analyzed in this drain epoch
+        is not queued again: its fresh snapshot is what
+        the scan just judged, and re-queueing it would
+        ping-pong the drain.  `exclude` names documents
+        the caller is about to analyze itself; they are
+        returned (so the caller can force them whole)
+        but not queued."""
+        self._refresh_document_paths()
+        dirty = self._stat_dirty_uris()
+        excluded = set(exclude)
+        for uri in dirty:
+            if uri not in excluded \
+                    and uri not in self._deferred_epoch:
+                self._defer_analysis(uri, saved=True)
+        return dirty
 
     # -- transport ---------------------------------------------------
 
@@ -4483,8 +4821,34 @@ class LspServer:
         # main thread sends a response; frames must not
         # interleave on the wire.
         with self._send_lock:
-            self.outstream.write(header + body)
-            self.outstream.flush()
+            try:
+                self.outstream.write(header + body)
+                self.outstream.flush()
+            except (OSError, ValueError) as e:
+                # Stdout is gone or unusable: a broken pipe
+                # or reset connection, any other OSError
+                # (ENOSPC when stdout is redirected to a
+                # full disk, EIO), or the ValueError of
+                # writing a closed stream.  Record it for
+                # serve() (the reader thread has no handler
+                # to propagate through) and normalize it to
+                # BrokenPipeError -- the one transport
+                # failure every caller already propagates
+                # instead of mistaking it for a per-message
+                # internal error.  Catching only
+                # BrokenPipe/ConnectionReset here left the
+                # other failures to the notification
+                # dispatch's internal-error handler: a
+                # zombie server logging one line per further
+                # message.  Normalizing at this single
+                # write site, rather than widening every
+                # caller's except, keeps an internal
+                # OSError/ValueError elsewhere on its own
+                # handling.  serve() ends cleanly with 1.
+                self.transport_broken = True
+                raise BrokenPipeError(
+                    f"stdout write failed: "
+                    f"{type(e).__name__}: {e}") from e
 
     def send_result(self, request_id, result):
         self.send({"jsonrpc": "2.0", "id": request_id,
@@ -4516,6 +4880,12 @@ class LspServer:
             try:
                 self.notify("window/logMessage",
                             {"type": 1, "message": f"onx lsp: {message}"})
+            except (BrokenPipeError, ConnectionResetError):
+                # A broken stdout is not a log failure to
+                # swallow: it ends the server (serve()
+                # returns 1), like a break on any other
+                # send path.
+                raise
             except Exception:
                 pass
 
@@ -4648,11 +5018,25 @@ class LspServer:
                     return None
                 continue
             if length > MAX_MESSAGE_BYTES:
+                # Past even the escape-sized frame limit
+                # (see MAX_MESSAGE_BYTES): no document at
+                # or under the declared 16 MiB cap frames
+                # this large however it is escaped, so a
+                # document text in here is oversize
+                # (ONX-E7001) -- named as such, never a
+                # parse error whose document semantics are
+                # silent.  Oversize documents whose frame
+                # fits are decoded and answered with the
+                # ONX-E7001 diagnostic itself.
                 self.send_error(
                     None, PARSE_ERROR,
                     f"ONX-E9001: message of {length} bytes exceeds "
-                    f"the {MAX_MESSAGE_BYTES}-byte limit; discarded, "
-                    "server continues")
+                    f"the {MAX_MESSAGE_BYTES}-byte limit (sized "
+                    f"for the worst-case JSON escaping of a "
+                    f"{MAX_DOCUMENT_BYTES}-byte document); a "
+                    f"document text this large is past the "
+                    f"declared 16 MiB document limit "
+                    f"(ONX-E7001); discarded, server continues")
                 if not self._discard(length):
                     return None
                 continue
@@ -4700,22 +5084,37 @@ class LspServer:
                     incoming.put(body)
                     if body is None:
                         return
+            except (BrokenPipeError, ConnectionResetError):
+                # read_message answering a framing error on
+                # a broken stdout: not a clean EOF, even
+                # after shutdown -- serve() must end with 1.
+                self.transport_broken = True
+                incoming.put(None)
             except Exception:  # noqa: BLE001 - EOF equivalent
                 incoming.put(None)
 
         threading.Thread(target=reader, daemon=True,
                          name="onx-lsp-reader").start()
         # Pending items are [body, parsed, parse_error,
-        # consumed, seq, identity, barrier]; parsed is filled
-        # when the item is queued (once, cached for
+        # consumed, seq, identity, barrier, priority,
+        # analysis]; parsed
+        # is filled when the item is queued (once, cached for
         # lookahead), consumed marks a $/cancelRequest already
         # honored by lookahead, so it is skipped when its turn
         # comes instead of poisoning the id for a later reuse,
         # seq is the item's queue position, identity is its
         # cached didChange identity (uri, version, full-text)
-        # or None, and barrier is ("global", None) for
+        # or None, barrier is ("global", None) for
         # shutdown/exit/EOF, ("uri", uri) for a didOpen/
-        # didClose of that document, else None.
+        # didClose of that document, else None, priority
+        # marks a shutdown/hover/definition request, an exit
+        # notification or EOF -- what a queued analysis must
+        # not make wait for it -- and analysis marks a
+        # didOpen/didChange/didSave notification, the three
+        # spellings of one queued document analysis sharing
+        # the segment budget below.
+        # Priority items still queued are counted on enqueue
+        # and pop, never rescanned per message.
         pending = collections.deque()
         # id -> deque of queued cancel items for that id, in
         # queue order.  A cancellation the client already sent
@@ -4734,15 +5133,88 @@ class LspServer:
         # burst of N versions O(N^2).
         supersession = _SupersessionIndex()
         next_seq = 0
+        # Priority items (shutdown/hover/definition/exit/
+        # EOF) still in `pending`, shutdown/exit/EOF items
+        # among them, and analysis notifications already
+        # popped in the current segment -- the didOpen/
+        # didChange/didSave notifications since the last
+        # priority item was popped (or the queue last went
+        # idle), sharing one budget.  Only analyses ahead
+        # of a priority item count against it: the first
+        # MAX_QUEUED_OPENS_BEFORE_PRIORITY of the segment
+        # analyze in order, diagnostics included, and only
+        # the excess beyond them registers/applies its
+        # text and defers its analysis, so the priority
+        # request never waits for every queued document.
+        # Counting only didOpen (the old segment_opens)
+        # let the identical burst spelled as didChange to
+        # distinct documents -- or as didSave, merged into
+        # one batch of every document -- analyze all of
+        # them before shutdown, and a mixed burst spend
+        # the budget once per method.  A superseded
+        # didChange spends no budget: it is applied but
+        # not analyzed, so counting it would defer (and
+        # at shutdown discard) the newest queued version
+        # of its document, the one analysis supersession
+        # exists to keep.  Counting every analysis still
+        # queued anywhere (the old opens_queued total)
+        # also counted analyses queued *after* the hover/
+        # shutdown against it, deferring analyses ahead
+        # of it that it was never waiting for, and its
+        # latch deferred a whole 9-open burst instead of
+        # analyzing the first 8 and deferring only the
+        # ninth.  Segment counting on pop also covers
+        # the race where the first analyses of a burst pop
+        # before the reader has queued the priority item
+        # behind them: they are segment analyses 1..n all
+        # the same, so the ninth defers once the priority
+        # item is queued.
+        priority_queued = 0
+        shutdown_queued = 0
+        segment_analyses = 0
+        # id -> deque of queued priority items for that id,
+        # so a $/cancelRequest queued behind its hover/
+        # definition/shutdown can unmark it: a request that
+        # will be answered cancelled without executing must
+        # not defer the analyses ahead of it or block the
+        # deferred drain behind it.
+        queued_priority = {}
+        # id -> deque of every queued request item for that
+        # id, in queue order: a cancellation answers the
+        # first queued request carrying its id and no other,
+        # so only that item loses priority (and, for a
+        # shutdown, its supersession barrier) when the
+        # cancellation queues behind it -- unmarking every
+        # queued item with the id also stripped a later
+        # request reusing the id, or a hover queued behind
+        # an unknown-method request the cancellation
+        # actually targets, of the priority it executes
+        # with.  The same index decides a request queueing
+        # behind a cancellation: it is the cancellation's
+        # target only when no earlier queued request with
+        # its id will consume the cancellation first, and
+        # never when the id already completed a request --
+        # that cancellation is late for the finished
+        # request (see _cancel) and must not poison the
+        # legal reuse queueing behind it, which the old
+        # "id in queued_cancels" test did whenever the
+        # reader had framed the whole burst while the main
+        # thread was busy, so the reused hover waited for
+        # every queued analysis instead of the budget.
+        queued_requests = {}
 
         def enqueue(body):
-            nonlocal next_seq
+            nonlocal next_seq, priority_queued, \
+                shutdown_queued
             item = [body, None, None, False, next_seq, None,
-                    None]
+                    None, False, False]
             next_seq += 1
             pending.append(item)
             if body is None:
                 item[6] = ("global", None)
+                item[7] = True
+                priority_queued += 1
+                shutdown_queued += 1
                 supersession.add(item)
                 return
             message, parse_error = self._parse_body(item)
@@ -4753,36 +5225,271 @@ class LspServer:
                 queued_cancels.setdefault(
                     cancel_id,
                     collections.deque()).append(item)
+                # The cancelled request will not execute, so
+                # it stops being a priority item now, not
+                # when its turn comes: keeping it counted
+                # deferred the analyses ahead of it and
+                # blocked their drain for an answer that is
+                # already decided.  Only the first queued
+                # request with the id is its target, and a
+                # cancelled shutdown also stops bounding
+                # supersession (see remove_barrier).
+                targets = queued_requests.get(cancel_id)
+                if targets:
+                    target = targets[0]
+                    if target[7]:
+                        target[7] = False
+                        priority_queued -= 1
+                        if target[1].get("method") \
+                                == "shutdown":
+                            shutdown_queued -= 1
+                    supersession.remove_barrier(target)
             item[5] = self._did_change_identity(message)
             item[6] = self._queue_barrier(message)
+            is_request, request_id = \
+                self._request_id_of(message)
+            # This request is a queued cancellation's target
+            # only when no earlier queued request with its
+            # id consumes that cancellation first, and the
+            # id has not already completed a request (then
+            # the cancellation is late for that one and the
+            # reuse executes; see queued_requests above).
+            cancel_target = is_request \
+                and not queued_requests.get(request_id) \
+                and request_id not in self.completed \
+                and (request_id in queued_cancels
+                     or request_id in self.cancelled)
+            if cancel_target:
+                # A shutdown answered cancelled bounds no
+                # supersession, exactly as when the
+                # cancellation queues behind it.
+                item[6] = None
+            if isinstance(message, dict):
+                method = message.get("method")
+                if self._is_priority_request(message) \
+                        and not cancel_target:
+                    # Only a well-formed priority request
+                    # defers analyses: an invalid hover
+                    # (bad id, params that will answer
+                    # -32600/-32602 without executing) used
+                    # to count exactly like a real one, so
+                    # a pipelined burst of opens ahead of it
+                    # deferred past the budget and repeated
+                    # invalid hovers starved the deferred
+                    # diagnostics until shutdown discarded
+                    # them declared.  A request already
+                    # cancelled before it queued is answered
+                    # cancelled the same way and earns no
+                    # priority either.
+                    item[7] = True
+                    priority_queued += 1
+                    queued_priority.setdefault(
+                        message["id"],
+                        collections.deque()).append(item)
+                    if method == "shutdown":
+                        shutdown_queued += 1
+                elif "id" not in message and method == "exit":
+                    item[7] = True
+                    priority_queued += 1
+                    shutdown_queued += 1
+                elif "id" not in message and method in (
+                        "textDocument/didOpen",
+                        "textDocument/didChange",
+                        "textDocument/didSave"):
+                    item[8] = True
+            if is_request:
+                queued_requests.setdefault(
+                    request_id,
+                    collections.deque()).append(item)
             supersession.add(item)
 
+        def pop_pending():
+            nonlocal priority_queued, shutdown_queued
+            item = pending.popleft()
+            is_request, request_id = \
+                self._request_id_of(item[1])
+            if is_request:
+                entries = queued_requests.get(request_id)
+                if entries:
+                    if entries[0] is item:
+                        entries.popleft()
+                    else:
+                        for entry in list(entries):
+                            if entry is item:
+                                entries.remove(entry)
+                                break
+                    if not entries:
+                        del queued_requests[request_id]
+            if item[7] and isinstance(item[1], dict) \
+                    and "id" in item[1]:
+                entries = queued_priority.get(item[1]["id"])
+                if entries:
+                    if entries[0] is item:
+                        entries.popleft()
+                    else:
+                        for entry in list(entries):
+                            if entry is item:
+                                entries.remove(entry)
+                                break
+                    if not entries:
+                        del queued_priority[item[1]["id"]]
+            if item[7]:
+                priority_queued -= 1
+                message = item[1]
+                if item[0] is None or (
+                        isinstance(message, dict) and (
+                            ("id" in message
+                             and message.get("method")
+                             == "shutdown")
+                            or ("id" not in message
+                                and message.get("method")
+                                == "exit"))):
+                    shutdown_queued -= 1
+            return item
+
+        def poll_shutdown():
+            # Drain whatever the reader has framed since
+            # the main loop last looked, and answer whether
+            # a shutdown/exit/EOF is queued now.  Index
+            # prebuilding polls this before and during the
+            # build (see _analyze_batch): a shutdown that
+            # arrives mid-prebuild cancels it instead of
+            # waiting for a build whose only purpose was a
+            # hover that will never come.  Enqueueing here,
+            # inside handle(), only appends to `pending`
+            # and the counters the loop re-reads next turn.
+            while True:
+                try:
+                    enqueue(incoming.get_nowait())
+                except queue.Empty:
+                    break
+            self._shutdown_queued = shutdown_queued > 0
+            return self._shutdown_queued
+
+        self._poll_shutdown = poll_shutdown
         while self.exit_code is None:
-            if not pending:
+            if self.transport_broken:
+                # Stdout broke (possibly in the reader
+                # thread, while queued messages were still
+                # pending): the client is gone, end cleanly
+                # instead of working through the queue
+                # logging one internal error per message.
+                return 1
+            if not pending and not self._pending_analyses:
+                # The queue went idle: analyses in an
+                # earlier burst are not ahead of any future
+                # priority request, so the segment resets
+                # instead of deferring a lone later
+                # analysis for a burst long since answered.
+                segment_analyses = 0
                 enqueue(incoming.get())
             while True:
                 try:
                     enqueue(incoming.get_nowait())
                 except queue.Empty:
                     break
-            item = pending.popleft()
+            self._shutdown_queued = shutdown_queued > 0
+            if self._pending_analyses \
+                    and priority_queued == 0 \
+                    and (not pending or not pending[0][7]):
+                # Deferred analyses are waiting and no
+                # priority request is queued: run exactly
+                # one document, then loop back to drain
+                # whatever arrived meanwhile, so a shutdown
+                # or hover sent during the drain waits for
+                # at most this one analysis, never the whole
+                # burst.  Draining before the next
+                # non-priority message (a save, a change)
+                # also means that message's dependent and
+                # co-owner discovery sees the reached sets
+                # the deferred analyses build, exactly as
+                # if they had analyzed in order.  Its
+                # dependents (and, for a deferred save, its
+                # co-owners and the stat-dirty documents
+                # its scan finds) queue as pending in turn
+                # instead of joining this batch.
+                uri, saved = next(
+                    iter(self._pending_analyses.items()))
+                del self._pending_analyses[uri]
+                if uri in self.documents:
+                    try:
+                        if saved:
+                            self._queue_stat_dirty(
+                                exclude={uri})
+                        self._analyze_documents(
+                            [uri], changed_uri=uri,
+                            saved=saved,
+                            defer_dependents=True)
+                    except (BrokenPipeError,
+                            ConnectionResetError):
+                        return 1
+                    except Exception as e:  # noqa: BLE001
+                        try:
+                            self.log_message(
+                                f"internal error analyzing "
+                                f"{uri}: {type(e).__name__}: "
+                                f"{e} (ONX-E9001)")
+                        except (BrokenPipeError,
+                                ConnectionResetError):
+                            return 1
+                continue
+            item = pop_pending()
             supersession.discard(item)
             if item[3]:
                 continue    # cancel honored by lookahead below
+            # Decided at pop, before the segment count: a
+            # superseded didChange is applied but not
+            # analyzed, so it spends no budget and is
+            # never deferred -- the newest queued version
+            # behind it is the analysis that counts.
+            superseded = self._is_superseded(item, supersession)
+            if item[7]:
+                # A priority item ends the segment:
+                # analyses queued after it count against
+                # the next priority item, never against
+                # this one it already answered ahead of.
+                segment_analyses = 0
+            elif item[8] and not superseded:
+                segment_analyses += 1
             body = item[0]
             if body is None:
                 # EOF: clean only if shutdown was received; a
-                # framing-fatal header block is never clean.
-                if self.framing_fatal:
+                # framing-fatal header block or a broken
+                # stdout is never clean.  Whatever analysis
+                # is still pending is discarded with the
+                # session, declared on stderr -- the client
+                # is gone, so there is nobody to send a
+                # window/logMessage to, and discarding it
+                # silently left no trace of why those
+                # diagnostics never published.
+                if self._pending_analyses:
+                    self.log(
+                        f"EOF: discarding "
+                        f"{len(self._pending_analyses)} "
+                        f"pending document analyses; their "
+                        f"diagnostics were not published")
+                    self._pending_analyses.clear()
+                if self.framing_fatal or self.transport_broken:
+                    self.log(
+                        "EOF after a fatal framing error or "
+                        "broken stdout; exiting with code 1")
                     return 1
-                return 0 if self.state == "shutdown" else 1
+                if self.state != "shutdown":
+                    self.log(
+                        f"EOF without shutdown (state "
+                        f"{self.state}); exiting with code 1")
+                    return 1
+                return 0
             message, parse_error = self._parse_body(item)
             if parse_error is not None:
-                self.send_error(
-                    None, PARSE_ERROR,
-                    f"ONX-E9001: message is not valid JSON "
-                    f"({parse_error}); discarded, server "
-                    f"continues")
+                try:
+                    self.send_error(
+                        None, PARSE_ERROR,
+                        f"ONX-E9001: message is not valid JSON "
+                        f"({parse_error}); discarded, server "
+                        f"continues")
+                except (BrokenPipeError, ConnectionResetError):
+                    return 1
                 continue
             is_cancel, cancel_id = self._cancel_id_of(message)
             if is_cancel:
@@ -4845,7 +5552,18 @@ class LspServer:
             # between two saves -- a request, an edit, a
             # malformed save -- is a barrier: the saves on
             # either side keep their order relative to it and
-            # merge only with their own run.
+            # merge only with their own run.  The merge
+            # itself spends the segment budget, one per
+            # save: merging a whole Save All run ahead of a
+            # queued shutdown into one batch of every
+            # document was the didOpen burst spelled as
+            # didSave, so past the budget the run stops
+            # merging and each excess save defers on its
+            # own turn below, exactly like an excess open
+            # or change.  With no priority item queued the
+            # whole run still merges (and counts, so a
+            # priority item the reader queues behind it
+            # finds the segment already spent).
             if self.state == "running" \
                     and self._did_save_identity(message) \
                     is not None:
@@ -4855,7 +5573,7 @@ class LspServer:
                     if following[0] is None:
                         break
                     if following[3]:
-                        pending.popleft()
+                        pop_pending()
                         supersession.discard(following)
                         continue
                     following_message, following_error = \
@@ -4864,32 +5582,68 @@ class LspServer:
                         break
                     if self._did_save_identity(
                             following_message) is not None:
-                        pending.popleft()
+                        if priority_queued > 0 \
+                                and segment_analyses \
+                                >= MAX_QUEUED_OPENS_BEFORE_PRIORITY:
+                            # Past the segment budget with a
+                            # priority item queued behind
+                            # the run: leave this save (and
+                            # the rest of the run) queued;
+                            # each defers on its own turn.
+                            break
+                        pop_pending()
                         supersession.discard(following)
+                        segment_analyses += 1
                         save_params.append(
                             following_message.get("params"))
                         continue
                     if self._is_known_noop(following_message):
-                        pending.popleft()
+                        pop_pending()
                         supersession.discard(following)
                         continue
                     break
                 if len(save_params) > 1:
+                    self._deferred_epoch.clear()
                     try:
                         self._did_save_batch(save_params)
                     except (BrokenPipeError,
                             ConnectionResetError):
                         return 1
                     except Exception as e:  # noqa: BLE001
-                        self.log_message(
-                            f"internal error in "
-                            f"textDocument/didSave: "
-                            f"{type(e).__name__}: {e} "
-                            f"(ONX-E9001)")
+                        try:
+                            self.log_message(
+                                f"internal error in "
+                                f"textDocument/didSave: "
+                                f"{type(e).__name__}: {e} "
+                                f"(ONX-E9001)")
+                        except (BrokenPipeError,
+                                ConnectionResetError):
+                            return 1
                     continue
-            superseded = self._is_superseded(item, supersession)
+            # A priority request still queued behind this
+            # analysis notification: the first
+            # MAX_QUEUED_OPENS_BEFORE_PRIORITY analyses of
+            # the segment ahead of it analyze in order,
+            # diagnostics included, and only the excess
+            # beyond them registers/applies its text and
+            # defers its analysis (see _did_open,
+            # _did_change, _did_save), so shutdown/hover
+            # never waits for every queued document in the
+            # burst, however the burst is spelled.
+            # Analyses queued after the priority request
+            # are in the next segment and never count
+            # against it, and a superseded didChange is
+            # never deferred (it spent no budget above).
+            defer_analysis = item[8] \
+                and not superseded \
+                and priority_queued > 0 \
+                and segment_analyses \
+                > MAX_QUEUED_OPENS_BEFORE_PRIORITY
+            self._shutdown_queued = shutdown_queued > 0
             try:
-                self.handle(message, superseded=superseded)
+                self.handle(
+                    message, superseded=superseded,
+                    defer_analysis=defer_analysis)
             except (BrokenPipeError, ConnectionResetError):
                 return 1
             except Exception as e:  # noqa: BLE001 - server must live
@@ -4953,6 +5707,46 @@ class LspServer:
             return False, None
         return True, message["id"]
 
+    @classmethod
+    def _is_priority_request(cls, message):
+        """True for a shutdown/hover/definition request
+        well-formed enough to execute: a real request id
+        (string or integer, never bool/float/null/list --
+        those answer -32600 without executing) and, for
+        hover/definition, params _position_params accepts
+        (an object naming a document URI and a position
+        with non-negative integer line/character -- the
+        rest answers -32602).  Only such a request earns
+        priority over queued analyses (see serve); an
+        invalid one keeps its turn like any other message
+        instead of deferring diagnostics for an error
+        answer.  Whether the document is open is not
+        judged here: opens queued ahead of the request
+        may open it before its turn comes."""
+        if not isinstance(message, dict) \
+                or message.get("method") not in \
+                _PRIORITY_REQUEST_METHODS \
+                or not cls._valid_request_id(
+                    message.get("id")):
+            return False
+        if message["method"] == "shutdown":
+            return True
+        params = message.get("params")
+        if not isinstance(params, dict):
+            return False
+        text_document = params.get("textDocument")
+        position = params.get("position")
+        if not isinstance(text_document, dict) \
+                or not isinstance(
+                    text_document.get("uri"), str) \
+                or not isinstance(position, dict):
+            return False
+        return all(
+            isinstance(position.get(key), int)
+            and not isinstance(position.get(key), bool)
+            and position[key] >= 0
+            for key in ("line", "character"))
+
     @staticmethod
     def _did_change_identity(message):
         """(uri, version, full_text) for a well-formed
@@ -4964,7 +5758,11 @@ class LspServer:
         0..MAX_DOCUMENT_VERSION range has no identity: it
         will be rejected when its turn comes, so it must not
         supersede (and thereby silence) the newest valid
-        version queued before it."""
+        version queued before it.  A full-text change past
+        the declared document size cap has no identity for
+        the same reason; a ranged change is judged when it
+        applies, and never supersedes a queued version
+        either (full_text is False for it)."""
         if not isinstance(message, dict) or "id" in message \
                 or message.get("method") \
                 != "textDocument/didChange":
@@ -4989,6 +5787,9 @@ class LspServer:
             and isinstance(change.get("text"), str)
             and change.get("range") is None
             for change in changes)
+        if full_text and _oversize_document(
+                changes[-1]["text"]) is not None:
+            return None
         return text_document["uri"], version, full_text
 
     @staticmethod
@@ -5032,26 +5833,51 @@ class LspServer:
             method not in _REQUEST_METHODS
             and method not in _NOTIFICATION_METHODS)
 
-    @staticmethod
-    def _queue_barrier(message):
-        """("global", None) for shutdown/exit, ("uri", uri)
-        for a didOpen/didClose of that document, else None:
-        the queued messages a supersession query must not
-        look past, classified once when the message queues."""
+    @classmethod
+    def _queue_barrier(cls, message):
+        """("global", None) for a shutdown request or an exit
+        notification, ("uri", uri) for a well-formed didOpen
+        or a didClose of that document, else None: the queued
+        messages a supersession query must not look past,
+        classified once when the message queues.  Only a
+        barrier that will actually take effect counts: a
+        shutdown sent as a notification or with an invalid
+        id and an exit sent as a request are answered or
+        logged and ignored, and a didOpen with a malformed
+        or out-of-range version, a non-string text or an
+        oversize text is rejected keeping the open document
+        -- each used to bound supersession anyway, so the
+        version queued before it published its diagnostics
+        although the newer version queued after it had
+        already superseded it."""
         if not isinstance(message, dict):
             return None
         method = message.get("method")
-        if method in ("shutdown", "exit"):
+        if method == "shutdown" \
+                and cls._valid_request_id(message.get("id")):
+            return "global", None
+        if method == "exit" and "id" not in message:
             return "global", None
         if method in ("textDocument/didOpen",
                       "textDocument/didClose"):
             params = message.get("params")
             text_document = params.get("textDocument") \
                 if isinstance(params, dict) else None
-            if isinstance(text_document, dict) \
-                    and isinstance(text_document.get("uri"),
-                                   str):
-                return "uri", text_document["uri"]
+            if not isinstance(text_document, dict) \
+                    or not isinstance(text_document.get("uri"),
+                                      str):
+                return None
+            if method == "textDocument/didOpen":
+                version = text_document.get("version")
+                text = text_document.get("text")
+                if not isinstance(version, int) \
+                        or isinstance(version, bool) \
+                        or not 0 <= version \
+                        <= MAX_DOCUMENT_VERSION \
+                        or not isinstance(text, str) \
+                        or _oversize_document(text) is not None:
+                    return None
+            return "uri", text_document["uri"]
         return None
 
     def _is_superseded(self, item, supersession):
@@ -5076,9 +5902,18 @@ class LspServer:
 
     # -- dispatch ------------------------------------------------------
 
-    def handle(self, message, superseded=False):
+    def handle(self, message, superseded=False,
+               defer_analysis=False):
+        # A new client message starts a new deferred
+        # drain epoch (see _deferred_epoch): dependents
+        # of an edit in this message queue afresh, while
+        # one idle drain never re-queues a document it
+        # already analyzed.
+        self._deferred_epoch.clear()
         try:
-            self._handle_message(message, superseded=superseded)
+            self._handle_message(
+                message, superseded=superseded,
+                defer_analysis=defer_analysis)
         finally:
             # Every answered request completes its id, however
             # it was answered (result, lifecycle error,
@@ -5088,11 +5923,30 @@ class LspServer:
             # later reuse of the id, and a pre-cancellation
             # recorded for it is spent either way.
             if isinstance(message, dict) and "id" in message \
+                    and isinstance(message.get("method"), str) \
                     and self._valid_request_id(message["id"]):
                 self.cancelled.discard(message["id"])
                 self.completed.add(message["id"])
 
-    def _handle_message(self, message, superseded=False):
+    def _handle_message(self, message, superseded=False,
+                        defer_analysis=False):
+        if isinstance(message, dict) \
+                and "method" not in message \
+                and "id" in message \
+                and ("result" in message
+                     or "error" in message):
+            # A response, not a request: this server sends
+            # no requests of its own, so there is nothing
+            # it can answer -- and JSON-RPC forbids
+            # replying to a response.  Answering it with
+            # -32600 under its id (as before) put a second,
+            # bogus response for that id on the wire.
+            # Ignore it, declared on stderr.
+            self.log(
+                "ignoring a client response message "
+                f"(id {_short_repr(message.get('id'))}); "
+                "this server sends no requests")
+            return
         if not isinstance(message, dict) \
                 or not isinstance(message.get("method"), str):
             request_id = message.get("id") \
@@ -5108,14 +5962,34 @@ class LspServer:
         params = message.get("params")
         is_request = "id" in message
         request_id = message.get("id")
-        if is_request and (isinstance(request_id, bool)
-                           or not isinstance(request_id,
-                                             (str, int, type(None)))):
+        if is_request and not self._valid_request_id(
+                request_id):
+            # LSP request ids are integers or strings; a
+            # null/bool/float/list id is not a request this
+            # server can answer, cancel or complete (null
+            # used to execute and answer under id null,
+            # untracked by cancellation and completion).
             self.send_error(None, INVALID_REQUEST,
-                            "ONX-E9001: request id must be a string, "
-                            "number or null")
+                            "ONX-E9001: request id must be a "
+                            "string or integer")
             return
         if method == "exit" and not is_request:
+            if self._pending_analyses:
+                # Declared discard, as at shutdown: exit
+                # never waits for deferred analyses,
+                # and their diagnostics are never published.
+                # Declared to the client before exiting
+                # where the session still allows it
+                # (log_message notifies while running, and
+                # always writes stderr): stderr alone left
+                # the client with diagnostics that simply
+                # never arrived and no reason why.
+                self.log_message(
+                    f"exit: discarding "
+                    f"{len(self._pending_analyses)} pending "
+                    f"document analyses; their diagnostics "
+                    f"were not published")
+                self._pending_analyses.clear()
             self.exit_code = 0 if self.state == "shutdown" else 1
             return
         if self.state == "uninitialized":
@@ -5157,11 +6031,17 @@ class LspServer:
             return
         notification = {
             "initialized": lambda p: None,
-            "textDocument/didOpen": self._did_open,
+            "textDocument/didOpen": lambda p: self._did_open(
+                p, analyze=not defer_analysis,
+                defer_analysis=defer_analysis),
             "textDocument/didChange": lambda p: self._did_change(
-                p, analyze=not superseded),
+                p, analyze=not superseded
+                and not defer_analysis,
+                defer_analysis=defer_analysis
+                and not superseded),
             "textDocument/didClose": self._did_close,
-            "textDocument/didSave": self._did_save,
+            "textDocument/didSave": lambda p: self._did_save(
+                p, defer_analysis=defer_analysis),
             "$/cancelRequest": self._cancel,
             "$/setTrace": lambda p: None,
             "workspace/didChangeConfiguration": lambda p: None,
@@ -5176,6 +6056,18 @@ class LspServer:
                 return
             try:
                 notification(params)
+            except (BrokenPipeError, ConnectionResetError):
+                # Publishing diagnostics (or a logMessage)
+                # from a notification hit a broken stdout.
+                # That is not an internal error to log and
+                # live through -- the client is gone, and
+                # swallowing it left a zombie server
+                # flooding stderr with one internal-error
+                # line per further notification while the
+                # request path exited.  Propagate: serve()
+                # ends cleanly with exit code 1, exactly
+                # as for a broken request response.
+                raise
             except Exception as e:  # noqa: BLE001
                 self.log_message(
                     f"internal error in {method}: "
@@ -5218,13 +6110,38 @@ class LspServer:
     # -- lifecycle -----------------------------------------------------
 
     def _initialize(self, request_id, params):
+        # Malformed params refuse initialize (state stays
+        # uninitialized, so the client can retry) instead
+        # of silently initializing with defaults: params
+        # as a string, capabilities/general as non-objects
+        # or positionEncodings as a bare string used to
+        # drop the client's encoding offer and workspace
+        # root on the floor and agree utf-16 anyway,
+        # desyncing every later position.
         if not isinstance(params, dict):
-            params = {}
-        general = params.get("capabilities", {})
-        if isinstance(general, dict):
-            general = general.get("general", {})
-        offered = general.get("positionEncodings") \
-            if isinstance(general, dict) else None
+            self.send_error(
+                request_id, INVALID_PARAMS,
+                "ONX-E9001: initialize params must be an "
+                "object")
+            return
+        capabilities = params.get("capabilities", {})
+        general = capabilities.get("general", {}) \
+            if isinstance(capabilities, dict) else None
+        if not isinstance(capabilities, dict) \
+                or not isinstance(general, dict):
+            self.send_error(
+                request_id, INVALID_PARAMS,
+                "ONX-E9001: initialize capabilities and "
+                "capabilities.general must be objects")
+            return
+        offered = general.get("positionEncodings")
+        if offered is not None \
+                and not isinstance(offered, list):
+            self.send_error(
+                request_id, INVALID_PARAMS,
+                "ONX-E9001: positionEncodings must be a "
+                "list of encoding names")
+            return
         if isinstance(offered, list) and offered:
             for candidate in ("utf-16", "utf-8", "utf-32"):
                 if candidate in offered:
@@ -5292,6 +6209,19 @@ class LspServer:
                         "one initialize per session")
 
     def _shutdown(self, request_id, params):
+        if self._pending_analyses:
+            # Shutdown answers without checking every
+            # queued analysis first: the deferred ones
+            # are discarded, declared here, and their
+            # diagnostics are never published -- the client
+            # is ending the session, so no stale list is
+            # presented as current either.
+            self.log_message(
+                f"shutdown: discarding "
+                f"{len(self._pending_analyses)} pending "
+                f"document analyses queued behind it; their "
+                f"diagnostics were not published")
+            self._pending_analyses.clear()
         self.state = "shutdown"
         self.send_result(request_id, None)
 
@@ -5311,7 +6241,52 @@ class LspServer:
             return None, None
         return text_document["uri"], text_document
 
-    def _did_open(self, params):
+    def _oversize_log(self, method, uri, oversize, kept):
+        size, exact = oversize
+        size_text = (f"{size} bytes" if exact
+                     else f"at least {size} bytes")
+        self.log_message(
+            f"{method} with oversize document text for "
+            f"{uri}: {size_text} of UTF-8 exceeds the "
+            f"declared {MAX_DOCUMENT_BYTES}-byte (16 MiB) "
+            f"limit for one document; rejected{kept} "
+            f"(ONX-E7001)")
+
+    def _publish_oversize(self, uri, version, oversize):
+        """One ONX-E7001 diagnostic for a fresh oversize
+        didOpen that was not opened, through the same
+        contribution union as every other diagnostic on
+        the URI (an importer's diagnostics there survive
+        beside it), stamped with the rejected version.
+        A valid open replaces it; didClose clears it."""
+        size, exact = oversize
+        size_text = (f"{size} bytes" if exact
+                     else f"at least {size} bytes")
+        zero = {"line": 0, "character": 0}
+        diag = {
+            "range": {"start": dict(zero), "end": dict(zero)},
+            "severity": 1,
+            "code": "ONX-E7001",
+            "source": "onx",
+            "message": (
+                f"document is {size_text} of UTF-8, larger "
+                f"than the declared {MAX_DOCUMENT_BYTES}-byte "
+                f"(16 MiB) limit for one .onx source/module "
+                f"file; it was not opened or checked / "
+                f"المستند حجمه {size_text}، أكبر من الحد "
+                f"المعلن {MAX_DOCUMENT_BYTES} بايت (16 MiB) "
+                f"لملف مصدر واحد؛ ما اتفتحش وما اتفحصش\n"
+                f"fix: split the file into imported modules, "
+                f"each under the 16 MiB limit / قسّم الملف "
+                f"لوحدات مستوردة، كل واحدة تحت حد 16 MiB"),
+        }
+        self._oversize_versions[uri] = version
+        self.diag_contributions.setdefault(uri, {})[uri] = (
+            [(None, diag)], False, version)
+        self._publish_union(uri, force=True)
+
+    def _did_open(self, params, analyze=True,
+                  defer_analysis=False):
         uri, text_document = self._document_params(params, "didOpen")
         if uri is None:
             return
@@ -5373,12 +6348,41 @@ class LspServer:
                 f"duplicate open ignored, text kept as version "
                 f"{_short_repr(document['version'])}")
             return
+        oversize = _oversize_document(text)
+        if oversize is not None:
+            # The declared 16 MiB document cap, enforced
+            # on the text the client sent exactly as on a
+            # source file read from disk: never silently
+            # accepted and analyzed (a 17 MiB document used
+            # to check clean in seconds), never truncated.
+            # A fresh open is not opened and publishes one
+            # ONX-E7001; a duplicate open keeps the
+            # previous text, version and diagnostics.
+            if document is not None:
+                self._oversize_log(
+                    "didOpen", uri, oversize,
+                    f", text kept as version "
+                    f"{_short_repr(document['version'])}")
+            else:
+                self._oversize_log(
+                    "didOpen", uri, oversize,
+                    ", document not opened")
+                self._publish_oversize(uri, version, oversize)
+            return
         # A symlink an open document was opened through may
         # have been retargeted since: refresh the cached
         # real paths before this document joins the index,
         # so the winner for one file spelled two ways is
-        # decided on where the spellings point now.
-        self._refresh_document_paths()
+        # decided on where the spellings point now.  A
+        # deferred open (a priority request is queued
+        # behind the burst) skips the refresh: it is one
+        # realpath and stat per open document, so refreshing
+        # on every queued open made registering a burst
+        # quadratic before shutdown could answer, and the
+        # analysis/hover entry point that eventually runs
+        # refreshes before anything is checked or resolved.
+        if analyze:
+            self._refresh_document_paths()
         if uri not in self.documents:
             self._document_position[uri] = \
                 len(self.document_order)
@@ -5461,6 +6465,16 @@ class LspServer:
             # lexing the whole document per hover made hover on
             # a large file pay a full lex every time.
             "token_cache": None,
+            # Hover/definition has been used on this
+            # document: its next analysis rebuilds the
+            # symbol index and token caches right after
+            # publishing diagnostics, so hover after an
+            # edit answers from cache instead of re-parsing
+            # the edited file (see _analyze_batch).  Carried
+            # over a duplicate re-open of the same document.
+            "index_wanted": bool(
+                previous.get("index_wanted"))
+            if previous is not None else False,
         }
         if previous is not None:
             # The replaced object may sit in an identity
@@ -5471,9 +6485,37 @@ class LspServer:
             self._unindex_document(previous)
         self._index_document(self.documents[uri])
         self._overrides_cache = None
-        self._analyze_with_dependents(uri)
+        self._oversize_versions.pop(uri, None)
+        if uri in self.diag_contributions.get(uri, {}):
+            # A rejected oversize open's ONX-E7001 (or this
+            # document's own previous contribution) sits
+            # under this URI as its owner: name it a
+            # contribution target so the fresh analysis --
+            # or a close before a deferred analysis runs --
+            # replaces/clears it instead of leaving it
+            # published over the new text.
+            self.documents[uri]["contribution_targets"] \
+                .add(uri)
+        if analyze:
+            # A pending deferred save for this URI keeps
+            # its marker into the batch, which upgrades
+            # to save semantics (see _analyze_batch)
+            # instead of the re-open silently dropping
+            # the co-owner/stat discovery it owed.
+            self._analyze_with_dependents(uri)
+        elif defer_analysis:
+            # A shutdown/hover/definition/exit is already
+            # queued behind this open: register the text
+            # and defer the analysis (see serve).  Hover/
+            # definition analyze their own document first,
+            # pending analyses drain one at a time while
+            # the queue is idle, and shutdown/exit discard
+            # them declared -- the priority request never
+            # waits for every queued open to be checked.
+            self._defer_analysis(uri)
 
-    def _did_change(self, params, analyze=True):
+    def _did_change(self, params, analyze=True,
+                    defer_analysis=False):
         uri, text_document = self._document_params(params, "didChange")
         if uri is None:
             return
@@ -5546,6 +6588,20 @@ class LspServer:
                         "kept as it was")
                     return
                 text = applied
+        oversize = _oversize_document(text)
+        if oversize is not None:
+            # Same declared 16 MiB cap as didOpen, judged
+            # on the text the whole change would leave
+            # (full or ranged): reject the whole change,
+            # keep the previous text, version and
+            # diagnostics, and say so -- never accept or
+            # truncate silently.  A later in-limit version
+            # applies normally.
+            self._oversize_log(
+                "didChange", uri, oversize,
+                f", text kept as version "
+                f"{_short_repr(document['version'])}")
+            return
         document["text"] = text
         document["version"] = version
         self._overrides_cache = None
@@ -5558,9 +6614,27 @@ class LspServer:
         # burst waited seconds for diagnostics nobody would
         # read.  The newest queued version analyzes and
         # publishes; versions publish monotonically, never
-        # stale-after-newer.
+        # stale-after-newer.  A deferred version (past the
+        # segment budget ahead of a priority request, see
+        # serve) is likewise applied now -- hover and a
+        # later ranged change see its text, and its
+        # previous diagnostics stay published under their
+        # previous version stamp -- with its analysis
+        # queued pending instead of blocking the priority
+        # request: it drains one document at a time while
+        # the queue is idle, hover analyzes its own
+        # document first, and shutdown/exit discard it
+        # declared, exactly as a deferred open.  The two
+        # never combine: a superseded version registers
+        # nothing, since the newer version behind it is
+        # the pending/analyzed one.  A rejected change
+        # above registers nothing either, and leaves any
+        # earlier pending analysis of the kept text in
+        # place.
         if analyze:
             self._analyze_with_dependents(uri)
+        elif defer_analysis:
+            self._defer_analysis(uri)
 
     def _apply_ranged_change(self, text, change_range, replacement):
         if not isinstance(change_range, dict):
@@ -5611,7 +6685,27 @@ class LspServer:
             del self.document_order[position]
             for later in self.document_order[position:]:
                 self._document_position[later] -= 1
+        # A deferred analysis of a closed document never
+        # runs, and a rejected oversize open's ONX-E7001
+        # clears with the close that ends its story.  A
+        # deferred *save* of it still owes its co-owner
+        # and stat-dirty discovery to the documents that
+        # stay open, so its flag is carried into the
+        # batch below instead of dropping with the close.
+        pending_saved = bool(
+            self._pending_analyses.pop(uri, None))
+        oversize_version = self._oversize_versions.pop(
+            uri, None)
         if document is None:
+            if pending_saved:
+                self._queue_stat_dirty()
+            if oversize_version is not None:
+                owners = self.diag_contributions.get(uri)
+                if owners is not None and uri in owners:
+                    del owners[uri]
+                    if not owners:
+                        del self.diag_contributions[uri]
+                self._publish_union(uri, force=True)
             return
         self._unindex_document(document)
         self._overrides_cache = None
@@ -5652,14 +6746,23 @@ class LspServer:
                 if other is not None and not keys.isdisjoint(
                         other["reached"]):
                     dependents.append(other)
-        self._analyze_batch(dependents,
-                            extra_affected=set(affected) | {uri},
-                            force_uris={uri})
+        if pending_saved:
+            # Queue the stat-dirty documents the deferred
+            # save owed; ones in the batch below keep
+            # their marker into it and re-check whole.
+            self._queue_stat_dirty()
+        self._analyze_batch(
+            dependents,
+            extra_affected=set(affected) | {uri},
+            force_uris={uri},
+            recheck_co_owners=pending_saved)
 
-    def _did_save(self, params):
-        self._did_save_batch([params])
+    def _did_save(self, params, defer_analysis=False):
+        self._did_save_batch(
+            [params], defer_analysis=defer_analysis)
 
-    def _did_save_batch(self, params_list):
+    def _did_save_batch(self, params_list,
+                        defer_analysis=False):
         """One save, or a queued run of saves merged by
         serve() (Save All).  Every saved text applies in
         order -- a document saved twice in the run keeps its
@@ -5710,17 +6813,36 @@ class LspServer:
         ignoring it left a helper created and saved outside
         the editor's open set clearing nobody.  The seed is
         by path, not by stat comparison, so it holds even
-        when the write preserved size and mtime."""
-        # A symlink retargeted since a document opened
-        # moves it to a different file: refresh the cached
-        # real paths (poisoning the stat snapshots of
-        # documents that reached either target, so they
-        # seed below) before any seed or stat comparison
-        # judges the old target.
-        self._refresh_document_paths()
+        when the write preserved size and mtime.
+
+        With `defer_analysis` (past the segment budget
+        ahead of a priority request, see serve) the saved
+        texts still apply in order, but no analysis,
+        refresh or stat scan runs now -- each of those is
+        per-open-document work, and running it per queued
+        save made registering a burst quadratic before
+        shutdown could answer.  Each saved open document
+        queues as a pending saved analysis, and an
+        unopened save queues the open owners that reached
+        its file (every open document when none is found
+        against the possibly stale reached sets, rather
+        than losing the discovery silently); the whole
+        re-check, co-owner discovery and stat scan then
+        run when the pending save drains or hover
+        analyzes its own document, one document at a
+        time, and shutdown/exit discard what is still
+        pending, declared."""
+        if not defer_analysis:
+            # A symlink retargeted since a document opened
+            # moves it to a different file: refresh the
+            # cached real paths (poisoning the stat
+            # snapshots of documents that reached either
+            # target, so they seed below) before any seed
+            # or stat comparison judges the old target.
+            self._refresh_document_paths()
         saved_uris = []
         seen = set()
-        unopened_keys = set()
+        unopened_saves = []
         for params in params_list:
             uri, _td = self._document_params(params, "didSave")
             if uri is None:
@@ -5729,37 +6851,68 @@ class LspServer:
             if document is None:
                 path = uri_to_path(uri)
                 if path:
-                    unopened_keys.add(_path_key(path))
+                    keys = {_path_key(path)}
                     # And by identity: an owner that reached
                     # a hardlink name of the saved file
                     # reached neither this spelling nor its
                     # path key.
                     identity = _file_identity(path)
                     if identity is not None:
-                        unopened_keys.add(identity)
+                        keys.add(identity)
+                    unopened_saves.append(keys)
                 continue
             text = params.get("text") \
                 if isinstance(params, dict) else None
             if isinstance(text, str) \
                     and text != document["text"]:
-                # includeText is declared false; a client that
-                # sends the text anyway is taken at its word.
-                document["text"] = text
-                self._overrides_cache = None
+                oversize = _oversize_document(text)
+                if oversize is not None:
+                    # The declared document cap binds saved
+                    # text too: keep the open text, say so,
+                    # and still re-check below against disk.
+                    self._oversize_log(
+                        "didSave", uri, oversize,
+                        f", text kept as version "
+                        f"{_short_repr(document['version'])}")
+                else:
+                    # includeText is declared false; a client
+                    # that sends the text anyway is taken at
+                    # its word.
+                    document["text"] = text
+                    self._overrides_cache = None
             if uri not in seen:
                 seen.add(uri)
                 saved_uris.append(uri)
         seed_uris = list(saved_uris)
-        if unopened_keys:
+        unopened_unfound = False
+        for keys in unopened_saves:
+            found = False
             for uri in self.document_order:
-                if uri in seen:
-                    continue
                 document = self.documents.get(uri)
                 if document is not None \
-                        and not unopened_keys.isdisjoint(
+                        and not keys.isdisjoint(
                             document["reached"]):
-                    seen.add(uri)
-                    seed_uris.append(uri)
+                    found = True
+                    if uri not in seen:
+                        seen.add(uri)
+                        seed_uris.append(uri)
+            unopened_unfound = unopened_unfound or not found
+        if defer_analysis:
+            for uri in seed_uris:
+                self._defer_analysis(uri, saved=True)
+            if unopened_unfound:
+                # No owner found for an unopened save
+                # against reached sets the skipped refresh
+                # may have left stale (a retargeted
+                # symlink): queue every open document's
+                # saved re-check rather than losing this
+                # save's discovery silently.  The drain's
+                # refresh and stat scan judge them on
+                # current paths, one at a time.
+                for uri in self.document_order:
+                    if uri in self.documents:
+                        self._defer_analysis(uri, saved=True)
+            return
         for uri in self._stat_dirty_uris():
             if uri not in seen:
                 seen.add(uri)
@@ -5830,7 +6983,8 @@ class LspServer:
                                 saved=saved)
 
     def _analyze_documents(self, seed_uris, changed_uri,
-                           saved=False):
+                           saved=False,
+                           defer_dependents=False):
         """Analyze the seed documents and every other open
         document whose last check reached a seed's file (an
         unsaved helper edit changes the importer's
@@ -5841,7 +6995,18 @@ class LspServer:
         the batch also re-checks co-owners sharing a reached
         path whole, because a save means disk bytes the
         other owners' contributions were computed from may
-        have changed under them."""
+        have changed under them.  With `defer_dependents`
+        (a deferred analysis draining while the queue is
+        idle, or hover analyzing its own document out of
+        the pending set) only the seeds analyze now and
+        each dependent -- and, for a saved seed, each
+        co-owner its discovery finds -- queues as a
+        pending analysis in turn, so one document's batch
+        never re-checks every importer or co-owner while
+        a priority request waits behind it; a dependent's
+        previous diagnostics stay published under its
+        previous version until its pending analysis
+        publishes."""
         # Refresh retargeted symlinks before choosing
         # dependents: a seed that moved targets pulls in
         # the documents that reached its old target as
@@ -5885,11 +7050,22 @@ class LspServer:
                 other = self.documents.get(other_uri)
                 if other is not None \
                         and not seed_keys.isdisjoint(other["reached"]):
-                    batch.append(other)
+                    if defer_dependents:
+                        # Not if this drain already analyzed
+                        # it: an import cycle would otherwise
+                        # re-queue each member as the other's
+                        # dependent forever (see
+                        # _deferred_epoch).
+                        if other_uri not in \
+                                self._deferred_epoch:
+                            self._defer_analysis(other_uri)
+                    else:
+                        batch.append(other)
         self._analyze_batch(
             batch, changed_uri=changed_uri,
             recheck_co_owners=saved,
-            forced_uris=seed_uri_set if saved else ())
+            forced_uris=seed_uri_set if saved else (),
+            defer_co_owners=defer_dependents)
 
     def _safe_base_dir(self):
         """Directory imports of a pathless document resolve
@@ -6199,6 +7375,21 @@ class LspServer:
             return True
         return next(iter(bucket.values())) is document
 
+    def _contribution_stamp(self, uri):
+        """The version stamp a contribution about `uri`
+        describes right now: the open document's version,
+        a rejected oversize open's version, or None for a
+        file nobody has open.  Every contribution carries
+        the stamp of the target text its analysis read, so
+        _publish_union can withhold a union that mixes a
+        stale contribution with the target's newer version
+        instead of republishing the old diagnostics under
+        the new stamp."""
+        document = self.documents.get(uri)
+        if document is not None:
+            return document["version"]
+        return self._oversize_versions.get(uri)
+
     def _replace_contributions(self, document, grouped, at_least,
                                affected):
         owner = document["uri"]
@@ -6214,8 +7405,17 @@ class LspServer:
                     del self.diag_contributions[uri]
             affected.add(uri)
         for uri, diagnostics in grouped.items():
+            # Stamp the contribution with the target
+            # version this analysis read (the overrides
+            # snapshot of this batch): if the target is
+            # later re-opened or edited to a newer version
+            # whose analysis is still pending, this
+            # contribution is stale for that version and
+            # _publish_union withholds the union until a
+            # fresh contribution replaces it.
             self.diag_contributions.setdefault(uri, {})[owner] \
-                = (diagnostics, at_least)
+                = (diagnostics, at_least,
+                   self._contribution_stamp(uri))
             affected.add(uri)
         document["contribution_targets"] = set(grouped)
 
@@ -6227,7 +7427,8 @@ class LspServer:
     def _analyze_batch(self, documents, extra_affected=(),
                        force_uris=(), changed_uri=None,
                        recheck_co_owners=False,
-                       forced_uris=()):
+                       forced_uris=(),
+                       defer_co_owners=False):
         """Analyze each document, replace all their diagnostic
         contributions, then publish each affected URI's union
         once.  A URI an entry previously reported on and no
@@ -6295,7 +7496,38 @@ class LspServer:
         batch and each path/target expands once -- so a
         Save All batch of N documents is N analyses with
         near-linear discovery, not N scans of every owner.
+        With `defer_co_owners` (a deferred save draining,
+        or hover analyzing its own saved document) a
+        discovered co-owner queues as a pending saved
+        analysis instead of joining this batch, so the
+        drain stays one document at a time; its own drain
+        discovers the next ring transitively.  A batch
+        document carrying a pending saved marker upgrades
+        the batch to save semantics the same way, so a
+        later edit, re-open or dependent batch that
+        reaches a deferred save first cannot prune it or
+        drop the discovery it owed.
         """
+        documents = list(documents)
+        if any(self._pending_analyses.get(
+                document["uri"]) for document in documents):
+            # A deferred save is being analyzed through
+            # another door (its own edit/re-open, a
+            # dependent batch, a close): whole re-check,
+            # co-owner discovery and the stat scan it
+            # owed all run, with stat-dirty documents
+            # outside the batch queued pending and dirty
+            # documents inside it forced whole.
+            recheck_co_owners = True
+            batch_uris = {document["uri"]
+                          for document in documents}
+            dirty = set(self._queue_stat_dirty(
+                exclude=batch_uris))
+            forced_uris = tuple(forced_uris) + tuple(
+                document["uri"] for document in documents
+                if self._pending_analyses.get(
+                    document["uri"])
+                or document["uri"] in dirty)
         affected = set(extra_affected)
         # The source overrides once for the whole batch:
         # no text changes while a batch analyzes, and the
@@ -6415,6 +7647,11 @@ class LspServer:
             document = documents[index]
             index += 1
             pending.discard(document["uri"])
+            # This batch analyzes (or reuse-prunes) the
+            # document, so a deferred analysis for it is
+            # no longer pending.
+            self._pending_analyses.pop(document["uri"], None)
+            self._deferred_epoch.add(document["uri"])
             previous_targets = set(
                 discovery["owner_targets"].get(
                     document["uri"], ())) \
@@ -6441,7 +7678,8 @@ class LspServer:
                     self._queue_co_owners(
                         document, grouped, previous_targets,
                         previous_reached | reached, documents,
-                        pending, forced, whole, discovery)
+                        pending, forced, whole, discovery,
+                        defer=defer_co_owners)
                 continue
             if document["uri"] not in forced \
                     and reuse_dependents \
@@ -6458,7 +7696,8 @@ class LspServer:
                     self._queue_co_owners(
                         document, {}, previous_targets,
                         previous_reached, documents,
-                        pending, forced, whole, discovery)
+                        pending, forced, whole, discovery,
+                        defer=defer_co_owners)
                 continue
             grouped, reached, at_least = self._analyze(
                 document, overrides)
@@ -6470,14 +7709,153 @@ class LspServer:
                 self._queue_co_owners(
                     document, grouped, previous_targets,
                     previous_reached | reached, documents,
-                    pending, forced, whole, discovery)
+                    pending, forced, whole, discovery,
+                        defer=defer_co_owners)
         for uri in sorted(affected):
             self._publish_union(uri, force=uri in force_uris)
+        self._prebuild_indexes(documents, changed, changed_uri)
+
+    def _index_stale(self, document):
+        """True when the document's symbol index or token
+        cache does not describe the current open texts:
+        never built, built from a text that has since
+        moved (its open_texts snapshot), or lexed from a
+        superseded text object."""
+        cache = document.get("token_cache")
+        if cache is None or cache[0] is not document["text"]:
+            return True
+        index = document.get("index")
+        if index is None:
+            return True
+        snapshot = index.get("open_texts") or {}
+        return not snapshot or not all(
+            (current := self.documents.get(uri)) is not None
+            and current["text"] is text
+            and self._document_path_key(current) == key
+            for uri, (text, key) in snapshot.items())
+
+    def _check_prebuild_cancel(self):
+        """Abort a running index prebuild when a
+        shutdown/exit has arrived since it started (see
+        _prebuild_indexes).  A no-op outside a prebuild,
+        so hover's own index build is never cancelled."""
+        check = self._prebuild_cancel_check
+        if check is not None and check():
+            raise _PrebuildCancelled()
+
+    def _prebuild_indexes(self, documents, changed,
+                          changed_uri):
+        """Rebuild the symbol index and token caches of
+        every hover-wanted document this batch affected,
+        after diagnostics have published (never delaying
+        them), keyed by the exact current texts, so the
+        hover after an edit answers from cache instead of
+        re-parsing and re-lexing a second time.
+
+        Affected is wider than the changed document: an
+        importer whose index the helper edit invalidated
+        (its snapshot names the helper's old text, or the
+        reuse prune dropped its index), every document a
+        Save All batch saved or re-checked as a co-owner,
+        and a dependent still pending in the drain whose
+        index names a batch document.  Prebuilding only
+        the changed document left exactly those hovers
+        paying the full re-parse the prebuild exists to
+        save -- the importer after a helper edit, and
+        every Save All document but the first.
+
+        A shutdown/exit already queued skips the whole
+        prebuild, and one arriving while it runs cancels
+        it: the queue is polled before each document and
+        at phase boundaries inside the build (token lex,
+        index records, context walk), so shutdown waits
+        for at most the phase in flight, never the whole
+        build it used to wait behind.  A cancelled or
+        failed prebuild only costs that hover its cache,
+        which it then rebuilds (and surfaces) itself;
+        diagnostics are already published either way."""
+        if self._shutdown_queued:
+            return
+        if self._poll_shutdown is not None \
+                and self._poll_shutdown():
+            return
+        batch_uris = {document["uri"] for document in documents}
+        batch_keys = set()
+        for document in documents:
+            if document.get("path"):
+                batch_keys.add(
+                    self._document_path_key(document))
+                identity = self._document_file_identity(
+                    document)
+                if identity is not None:
+                    batch_keys.add(identity)
+        candidates = []
+        seen = set()
+
+        def consider(document):
+            if document is None \
+                    or document["uri"] in seen \
+                    or not document.get("index_wanted") \
+                    or self.documents.get(
+                        document["uri"]) is not document \
+                    or not self._index_stale(document):
+                return
+            seen.add(document["uri"])
+            candidates.append(document)
+
+        consider(changed)
+        for document in documents:
+            consider(document)
+        for uri in self.document_order:
+            document = self.documents.get(uri)
+            if document is None or uri in seen \
+                    or not document.get("index_wanted"):
+                continue
+            index = document.get("index")
+            snapshot = (index.get("open_texts") or {}) \
+                if index is not None else {}
+            if uri in self._pending_analyses \
+                    or not batch_uris.isdisjoint(snapshot) \
+                    or not batch_keys.isdisjoint(
+                        document.get("reached") or ()):
+                consider(document)
+        if not candidates:
+            return
+
+        def cancel_check():
+            if self._shutdown_queued:
+                return True
+            return self._poll_shutdown is not None \
+                and self._poll_shutdown()
+
+        previous_check = self._prebuild_cancel_check
+        self._prebuild_cancel_check = cancel_check
+        try:
+            for document in candidates:
+                if cancel_check():
+                    return
+                try:
+                    self._document_tokens(document)
+                    self._check_prebuild_cancel()
+                    self._index_for(document)
+                except _PrebuildCancelled:
+                    # Shutdown/exit arrived mid-build: the
+                    # partial index was never installed
+                    # (_index_for assigns only a finished
+                    # build), so nothing stale can answer;
+                    # stop prebuilding and let it answer.
+                    document["index"] = None
+                    return
+                except Exception:  # noqa: BLE001 - cache only
+                    document["index"] = None
+                    document["token_cache"] = None
+        finally:
+            self._prebuild_cancel_check = previous_check
 
     def _queue_co_owners(self, document, grouped,
                          previous_targets, reached_keys,
                          documents, pending, forced, whole,
-                         discovery):
+                         discovery, defer=False):
         """Queue every other open co-owner of `document`:
         every document whose pre-batch reached paths
         intersect `reached_keys` (the document's previous
@@ -6495,13 +7873,32 @@ class LspServer:
         owner's analysis is sound.  Each reached path,
         contribution path and target expands once per batch
         through the discovery index, so transitive
-        discovery over N co-owners is not N rescans."""
+        discovery over N co-owners is not N rescans.
+        With `defer`, a discovered co-owner queues as a
+        pending saved analysis instead of joining the
+        batch (see _analyze_batch)."""
         def queue(owner_uri):
             if owner_uri == document["uri"] \
                     or owner_uri in whole:
                 return
             owner = self.documents.get(owner_uri)
             if owner is None:
+                return
+            if defer:
+                # One document at a time (a deferred save
+                # draining, hover on its own saved
+                # document): the co-owner queues as a
+                # pending saved analysis and discovers
+                # the next ring when it drains, instead
+                # of the whole co-owner batch running
+                # before a priority request that arrives
+                # during the drain.  Not if this drain
+                # already analyzed it whole: queueing it
+                # again would ping-pong co-owners through
+                # the pending set forever.
+                if owner_uri not in self._deferred_epoch:
+                    self._defer_analysis(
+                        owner_uri, saved=True)
                 return
             forced.add(owner_uri)
             if owner_uri not in pending:
@@ -6635,8 +8032,9 @@ class LspServer:
             if identity is not None:
                 shared_keys.add(identity)
         for target in targets:
+            contribution = self.diag_contributions[target][owner]
             diagnostics, old_at_least = \
-                self.diag_contributions[target][owner]
+                contribution[0], contribution[1]
             affected.add(target)
             if target == owner:
                 # The importer's own diagnostics cannot change
@@ -6649,7 +8047,8 @@ class LspServer:
                 # this with a bound hit still declares it.
                 at_least = changed_at_least or old_at_least
                 self.diag_contributions[target][owner] = (
-                    diagnostics, at_least)
+                    diagnostics, at_least,
+                    self._contribution_stamp(target))
                 continue
             target_document = self.documents.get(target)
             target_keys = set()
@@ -6689,8 +8088,18 @@ class LspServer:
                     if self._diag_identity(cause_key, diag)
                     not in owned]
             if kept:
+                # The reuse proof is exactly that these
+                # kept diagnostics still describe the
+                # target's current text, so the contribution
+                # re-stamps to the target's current version;
+                # a target this edit cannot affect (the
+                # disjoint continue above) keeps its old
+                # stamp, and _publish_union withholds its
+                # union if that target has since moved to a
+                # version this contribution never read.
                 self.diag_contributions[target][owner] = (
-                    kept, changed_at_least or old_at_least)
+                    kept, changed_at_least or old_at_least,
+                    self._contribution_stamp(target))
             else:
                 del self.diag_contributions[target][owner]
                 if not self.diag_contributions[target]:
@@ -6773,8 +8182,39 @@ class LspServer:
         the broken requires) is untouched; at equal rank
         the contract's own file wins the unproven display
         name (f, not helper.f), exactly as check prefers
-        the contract's own entry."""
+        the contract's own entry.
+
+        No inconsistent intermediate publish: every
+        contribution carries the stamp of the target
+        version its analysis read (see
+        _contribution_stamp), and a union is withheld
+        whole while any contribution's stamp differs from
+        the target's current version, or while the target
+        document's current text has not been analyzed yet
+        (a deferred re-open, a superseded didChange, a
+        dependent still pending in the drain).  Stamping
+        the union with the document's current version
+        regardless republished the previous version's
+        diagnostics -- a deferred re-open's old error, a
+        rejected oversize open's ONX-E7001 -- under the
+        new version's stamp, where the client read them as
+        describing text they never described.  The
+        previous published list stays under its own stamp
+        until the pending analysis (or the stale owner's
+        re-check, queued as its dependent) replaces the
+        stale contribution and the union publishes whole.
+        """
         owners = self.diag_contributions.get(uri, {})
+        document = self.documents.get(uri)
+        if document is not None and document.get(
+                "analyzed_version") != document["version"]:
+            return
+        current_stamp = self._contribution_stamp(uri)
+        for contribution in owners.values():
+            stamp = contribution[2] if len(contribution) > 2 \
+                else current_stamp
+            if stamp != current_stamp:
+                return
 
         def owner_order(owner):
             document = self.documents.get(owner)
@@ -6798,7 +8238,8 @@ class LspServer:
         seen = {}
         at_least = False
         for owner in ordered:
-            owner_diagnostics, owner_at_least = owners[owner]
+            owner_diagnostics = owners[owner][0]
+            owner_at_least = owners[owner][1]
             at_least = at_least or owner_at_least
             for cause_key, diag in owner_diagnostics:
                 # One cause reported by two owners counts
@@ -6885,7 +8326,8 @@ class LspServer:
                     self._truncation_diagnostic(
                         len(diagnostics), 0, True)]
         document = self.documents.get(uri)
-        version = document["version"] if document else None
+        version = document["version"] if document else \
+            self._oversize_versions.get(uri)
         payload = json.dumps(diagnostics, ensure_ascii=False,
                              sort_keys=True)
         if not force \
@@ -6920,8 +8362,10 @@ class LspServer:
         a FIFO (opened non-blocking, then fstat-checked),
         never reads past the compiler's source size limit,
         and decodes the way diagnostic conversion does."""
-        limit = getattr(self.onyx, "SOURCE_FILE_LIMIT_BYTES",
-                        16 * 1024 * 1024)
+        limit = min(getattr(self.onyx,
+                            "SOURCE_FILE_LIMIT_BYTES",
+                            MAX_DOCUMENT_BYTES),
+                    MAX_DOCUMENT_BYTES)
         try:
             fd = os.open(path, os.O_RDONLY
                          | getattr(os, "O_NONBLOCK", 0)
@@ -7715,13 +9159,14 @@ class LspServer:
             if open_document is not None:
                 text, is_open = open_document["text"], True
             else:
-                try:
-                    with open(path, "rb") as f:
-                        text = f.read().decode(
-                            "utf-8", "surrogateescape")
-                    is_open = False
-                except OSError:
-                    text, is_open = None, False
+                # Capped regular-file read (16 MiB, the
+                # declared source limit), never an unbounded
+                # read of whatever is on disk: a diagnostic
+                # in an oversize sibling converts with the
+                # coarse range _range_for gives a missing
+                # source instead of loading the whole file.
+                text = self._read_regular_text(path)
+                is_open = False
         if key in cache and cache[key][0] is text:
             return cache[key]
         if text is None:
@@ -7970,6 +9415,7 @@ class LspServer:
         lines = source.split("\n")
         attempts = 16 if len(source) < 50000 else 4
         for _attempt in range(attempts):
+            self._check_prebuild_cancel()
             try:
                 tree, _tests = ir.parse_module("\n".join(lines))
                 return tree
@@ -7983,6 +9429,7 @@ class LspServer:
                     else replacement
             except Exception:  # noqa: BLE001
                 return None
+        self._check_prebuild_cancel()
         try:
             tree, _tests = ir.parse_module("\n".join(lines))
             return tree
@@ -8049,6 +9496,13 @@ class LspServer:
             segment_start = True
             index = start
             while index < len(toks):
+                if (index - start) % 8192 == 8191:
+                    # A huge parameter list is one inner
+                    # scan the outer loop's check never
+                    # reaches (it jumps past the whole
+                    # list), so prebuild cancellation polls
+                    # here too.
+                    self._check_prebuild_cancel()
                 token = toks[index]
                 val = value(index)
                 if depth == 0 and val == end_op:
@@ -8079,6 +9533,8 @@ class LspServer:
 
         index = 0
         while index < len(toks):
+            if index % 8192 == 8191:
+                self._check_prebuild_cancel()
             token = toks[index]
             val = value(index)
             if token.kind == "NAME" and val == "def":
@@ -8098,6 +9554,8 @@ class LspServer:
                 probe = index + 1
                 depth = 0
                 while probe < len(toks):
+                    if (probe - index) % 8192 == 8191:
+                        self._check_prebuild_cancel()
                     pval = value(probe)
                     if depth == 0 and pval == "in":
                         break
@@ -8115,6 +9573,8 @@ class LspServer:
                 depth = 0
                 segment_start = True
                 while probe < len(toks):
+                    if (probe - index) % 8192 == 8191:
+                        self._check_prebuild_cancel()
                     pval = value(probe)
                     if depth == 0 and pval == ":":
                         break
@@ -8178,7 +9638,9 @@ class LspServer:
             index += 1
         # Enum variant lines (single name under an enum header).
         enum_indent = None
-        for raw in split_lines(source):
+        for line_index, raw in enumerate(split_lines(source)):
+            if line_index % 8192 == 8191:
+                self._check_prebuild_cancel()
             stripped = raw.strip()
             indent = len(raw) - len(raw.lstrip())
             if re.match(r"enum\s+", stripped):
@@ -8209,8 +9671,36 @@ class LspServer:
         records = []
         by_key = {}
         open_texts = {}
+        # Reuse the last analysis instead of re-parsing the
+        # entry file after every edit, when that analysis
+        # is valid for the exact current text (same version,
+        # the compiler's source is this very text object)
+        # and its tree is the entry file's own unmerged
+        # parse: the compiler merges imported definitions
+        # into tree.body and removes the import statements
+        # when the file imports anything, and extracts a ui
+        # block before parsing, so either case re-parses
+        # here exactly as before.  With neither, the
+        # compiler's tree is parse_module(extract_ui(text))
+        # itself, and hover pays only context and tokens.
+        compiler = document.get("compiler")
+        reusable_tree = None
+        if compiler is not None \
+                and document.get("analyzed_version") \
+                == document["version"] \
+                and getattr(compiler, "source", None) \
+                is document["text"] \
+                and not getattr(compiler, "has_imports", True) \
+                and getattr(compiler, "ui", None) is None:
+            tree = getattr(compiler, "tree", None)
+            if tree is not None and not any(
+                    isinstance(stmt, (ir.Import,
+                                      ir.ImportFrom))
+                    for stmt in tree.body):
+                reusable_tree = tree
 
-        def make_record(path, uri, text, from_open_document=False):
+        def make_record(path, uri, text, from_open_document=False,
+                        reuse_tree=None):
             record = ModuleRecord(path, uri, text,
                                   from_open_document)
             records.append(record)
@@ -8229,25 +9719,32 @@ class LspServer:
             # to the unrelated definition it shadows.  Imports
             # are still scanned by line when no tree survives,
             # so dependent tracking and module words survive.
-            source = text
-            try:
-                source, record.ui = onyx.extract_ui(
-                    text, collect_errors=True)
-            except Exception as e:  # noqa: BLE001
-                record.parse_error = e
-            tree = None
-            try:
-                tree, _tests = ir.parse_module(source)
-            except Exception as e:  # noqa: BLE001
-                if record.parse_error is None:
+            self._check_prebuild_cancel()
+            if reuse_tree is not None:
+                tree = reuse_tree
+            else:
+                source = text
+                try:
+                    source, record.ui = onyx.extract_ui(
+                        text, collect_errors=True)
+                except Exception as e:  # noqa: BLE001
                     record.parse_error = e
-                tree = self._salvage_parse(source)
-                record.fallback_bound = \
-                    self._fallback_bound(source)
+                tree = None
+                try:
+                    tree, _tests = ir.parse_module(source)
+                except Exception as e:  # noqa: BLE001
+                    if record.parse_error is None:
+                        record.parse_error = e
+                    tree = self._salvage_parse(source)
+                    record.fallback_bound = \
+                        self._fallback_bound(source)
+            self._check_prebuild_cancel()
             record.tree = tree
             if tree is None:
                 return record
-            for stmt in tree.body:
+            for stmt_index, stmt in enumerate(tree.body):
+                if stmt_index % 4096 == 4095:
+                    self._check_prebuild_cancel()
                 if isinstance(stmt, (ir.FunctionDef,
                                      ir.AsyncFunctionDef)):
                     if stmt.name.startswith("__onyx_test_"):
@@ -8265,7 +9762,9 @@ class LspServer:
                         Symbol("enum", stmt.name, record, stmt))
             return record
 
-        def load(path, uri, text, depth, from_open_document=False):
+        def load(path, uri, text, depth, from_open_document=False,
+                 entry=False):
+            self._check_prebuild_cancel()
             if from_open_document:
                 # Recorded even on a by_key hit: the same
                 # file reached first as the entry can be
@@ -8276,15 +9775,19 @@ class LspServer:
                     text, _path_key(path) if path else "")
             if path and _path_key(path) in by_key:
                 return by_key[_path_key(path)]
-            record = make_record(path, uri, text,
-                                 from_open_document)
+            record = make_record(
+                path, uri, text, from_open_document,
+                reuse_tree=reusable_tree if entry else None)
             if depth > 64:
                 return record
             importer_dir = os.path.dirname(os.path.abspath(path)) \
                 if path else self._safe_base_dir()
             imports = []   # (modname, [(orig, local)], alias or None)
             if record.tree is not None:
-                for stmt in record.tree.body:
+                for stmt_index, stmt in enumerate(
+                        record.tree.body):
+                    if stmt_index % 4096 == 4095:
+                        self._check_prebuild_cancel()
                     if isinstance(stmt, ir.Import):
                         for alias in stmt.names:
                             imports.append(
@@ -8297,7 +9800,10 @@ class LspServer:
                                  [(a.name, a.asname or a.name)
                                   for a in stmt.names], None))
             else:
-                for line in record.lines:
+                for line_index, line in enumerate(
+                        record.lines):
+                    if line_index % 8192 == 8191:
+                        self._check_prebuild_cancel()
                     match = re.match(
                         r"\s*import\s+([^\s#]+)(?:\s+as\s+(\S+))?",
                         line)
@@ -8311,6 +9817,7 @@ class LspServer:
                     if match:
                         imports.append((match.group(1), [], None))
             for modname, from_names, alias in imports:
+                self._check_prebuild_cancel()
                 if "." in modname or not modname:
                     continue
                 target_path = self._resolve_module_path(
@@ -8324,11 +9831,22 @@ class LspServer:
                                   open_document["text"], depth + 1,
                                   from_open_document=True)
                 else:
-                    try:
-                        with open(target_path, "rb") as f:
-                            target_text = f.read().decode(
-                                "utf-8", "surrogateescape")
-                    except OSError:
+                    # The declared 16 MiB source cap binds
+                    # hover/index disk reads exactly as it
+                    # binds open documents and the compiler:
+                    # an unopened 32 MiB helper used to be
+                    # read whole into the symbol index (and
+                    # its doc comment built into a 33M-char
+                    # hover) although the compiler rejects
+                    # that file with ONX-E7001.  Past the cap
+                    # the module simply does not resolve in
+                    # the index, so hover/definition answer
+                    # null for it instead of inventing a
+                    # resolution from a file that cannot be
+                    # checked.
+                    target_text = self._read_regular_text(
+                        target_path)
+                    if target_text is None:
                         continue
                     target = load(target_path,
                                   path_to_uri(target_path),
@@ -8341,7 +9859,8 @@ class LspServer:
             return record
 
         entry = load(document["path"], document["uri"],
-                     document["text"], 0, from_open_document=True)
+                     document["text"], 0, from_open_document=True,
+                     entry=True)
         # The entry record must carry the client's exact URI and
         # current text even if the same file was first reached
         # through an import cycle.
@@ -8369,7 +9888,11 @@ class LspServer:
         signature, old doc comment, old definition line.
         The snapshot compares the exact text objects (and
         path keys, for a retargeted symlink) the index
-        was built from; a closed document rebuilds too."""
+        was built from; a closed document rebuilds too.
+        Using the index marks the document index-wanted,
+        so its next analysis prebuilds the caches after
+        publishing diagnostics (see _analyze_batch)."""
+        document["index_wanted"] = True
         index = document.get("index")
         if index is not None:
             snapshot = index.get("open_texts") or {}
@@ -8414,7 +9937,11 @@ class LspServer:
         in the containing scope and binds here.
         """
         stack = [node]
+        steps = 0
         while stack:
+            steps += 1
+            if steps % 1024 == 0:
+                self._check_prebuild_cancel()
             current = stack.pop()
             if isinstance(current, ir.NamedExpr):
                 if isinstance(current.target, ir.Name):
@@ -8460,7 +9987,11 @@ class LspServer:
     def _collect_bound(self, ir, nodes, bound, add_def_names,
                        add_imports):
         stack = list(nodes)
+        steps = 0
         while stack:
+            steps += 1
+            if steps % 1024 == 0:
+                self._check_prebuild_cancel()
             node = stack.pop()
             if isinstance(node, (ir.FunctionDef,
                                  ir.AsyncFunctionDef, ir.ClassDef,
@@ -8712,7 +10243,14 @@ class LspServer:
         # Iterative walk with parents (deep trees must not crash).
         stack = [(tree, None, None)]
         stack.extend((stmt, None, None) for stmt in action_roots)
+        steps = 0
         while stack:
+            steps += 1
+            if steps % 512 == 0:
+                # A prebuild cancelled by a shutdown that
+                # arrived mid-walk abandons the context
+                # whole; it is never installed half-built.
+                self._check_prebuild_cancel()
             node, parent, grandparent = stack.pop()
             if isinstance(node, ir.Name):
                 variant_decl = isinstance(parent, ir.Expr) \
@@ -8898,11 +10436,14 @@ class LspServer:
             return cache[1], cache[2], cache[3]
         onyx = self.onyx
         text = document["text"]
+        self._check_prebuild_cancel()
         lines = split_lines(text)
+        self._check_prebuild_cancel()
         # _partial_tokens blanks a raw NUL (the Lexer rejects
         # it in its constructor, which used to escape here as
         # a -32603 protocol error) and never raises.
         tokens, complete = self._partial_tokens(text)
+        self._check_prebuild_cancel()
         if not complete:
             # If the original does not lex to the end (a ui
             # line the lexer rejects), merge the ui-extracted
@@ -8922,8 +10463,11 @@ class LspServer:
                     if (t.kind, t.line, t.col, t.value)
                     not in seen)
                 tokens.sort(key=lambda t: (t.line, t.col))
+        self._check_prebuild_cancel()
         by_line = {}
         for index, token in enumerate(tokens):
+            if index % 8192 == 8191:
+                self._check_prebuild_cancel()
             if token.kind == "NAME":
                 by_line.setdefault(token.line, []).append(
                     (index, token))
@@ -9231,12 +10775,24 @@ class LspServer:
         text_document = params.get("textDocument")
         uri = text_document.get("uri") \
             if isinstance(text_document, dict) else None
+        position = params.get("position")
         if not isinstance(uri, str) \
-                or not isinstance(params.get("position"), dict):
+                or not isinstance(position, dict) \
+                or not all(
+                    isinstance(position.get(key), int)
+                    and not isinstance(position.get(key), bool)
+                    and position[key] >= 0
+                    for key in ("line", "character")):
+            # A position whose line/character are not
+            # non-negative integers is malformed params,
+            # not a position that answers null: answering
+            # null hid the client's bug exactly like a
+            # name with nothing to show.
             self.send_error(
                 request_id, INVALID_PARAMS,
                 f"ONX-E9001: {method} needs textDocument.uri and "
-                "position")
+                "a position with non-negative integer line "
+                "and character")
             return None, None
         document = self.documents.get(uri)
         if document is None:
@@ -9247,6 +10803,26 @@ class LspServer:
             return None, None
         return document, params["position"]
 
+    def _ensure_analyzed(self, document):
+        """Analyze `document` now if its analysis was
+        deferred behind this hover/definition: the
+        request answers from a fresh check of its own
+        document (enrichment included), while every other
+        queued document -- and this document's dependents
+        and, for a deferred save, its co-owners -- stay
+        pending instead of blocking the answer.  A
+        deferred save analyzes with its save semantics:
+        whole, stat-dirty documents queued, co-owners
+        queued pending in turn."""
+        uri = document["uri"]
+        if uri in self._pending_analyses:
+            saved = bool(self._pending_analyses.pop(uri))
+            if saved:
+                self._queue_stat_dirty(exclude={uri})
+            self._analyze_documents(
+                [uri], changed_uri=uri, saved=saved,
+                defer_dependents=True)
+
     def _hover(self, request_id, params):
         document, position = self._position_params(
             request_id, params, "textDocument/hover")
@@ -9256,6 +10832,7 @@ class LspServer:
         # a different file; resolve against where the
         # spellings point now, not at didOpen.
         self._refresh_document_paths()
+        self._ensure_analyzed(document)
         found = self._word_at(document, position)
         if found is None:
             self.send_result(request_id, None)
@@ -9282,6 +10859,7 @@ class LspServer:
         if document is None:
             return
         self._refresh_document_paths()
+        self._ensure_analyzed(document)
         found = self._word_at(document, position)
         if found is None:
             self.send_result(request_id, None)
@@ -9550,25 +11128,61 @@ class LspServer:
             if node.lineno == symbol.node.lineno:
                 return value
         return None
-    def _doc_comment(self, symbol):
-        """Contiguous # comment block directly above a definition."""
+    def _doc_comment(self, symbol, limit=HOVER_MAX_CHARS):
+        """(text, total) for the contiguous # comment block
+        directly above a definition: `text` is at most
+        `limit` characters, `total` the block's full
+        character count, so the caller can declare the
+        truncation with the true total.
+
+        The block is collected as (line, start, end)
+        references into the record's lines, never as
+        copied strings: joining the whole block first and
+        capping the hover after built a 33M-character
+        string from a 32 MiB helper's doc comment just to
+        show 8K of it.  Only the first `limit` characters
+        are ever sliced out."""
         lines = symbol.record.lines
         index = symbol.node.lineno - 2
-        block = []
+        block = []          # (line index, start, end)
         while index >= 0:
-            stripped = lines[index].strip()
-            if not stripped.startswith("#"):
+            line = lines[index]
+            if index == 0:
+                lead = re.match(r"[ \t]*", line).end()
+                if line[lead:lead + 2] == "#!":
+                    break
+            match = re.match(r"[ \t]*#+[ \t]*", line)
+            if match is None:
                 break
-            if index == 0 and stripped.startswith("#!"):
-                break
-            block.append(stripped.lstrip("#").strip())
+            end = len(line)
+            while end > match.end() \
+                    and line[end - 1] in " \t\r":
+                end -= 1
+            block.append((index, match.end(), end))
             index -= 1
         block.reverse()
-        while block and not block[0]:
+        while block and block[0][1] >= block[0][2]:
             block.pop(0)
-        while block and not block[-1]:
+        while block and block[-1][1] >= block[-1][2]:
             block.pop()
-        return "\n".join(block)
+        total = sum(end - start for _i, start, end in block) \
+            + max(0, len(block) - 1)
+        pieces = []
+        remaining = limit
+        for position, (line_index, start, end) in \
+                enumerate(block):
+            if remaining <= 0:
+                break
+            if position:
+                pieces.append("\n")
+                remaining -= 1
+                if remaining <= 0:
+                    break
+            take = min(end - start, remaining)
+            pieces.append(
+                lines[line_index][start:start + take])
+            remaining -= take
+        return "".join(pieces), total
 
     @staticmethod
     def _cap_hover_text(text):
@@ -9600,26 +11214,355 @@ class LspServer:
         return result
 
     @staticmethod
-    def _hover_items(items, noun):
-        """Item lines bounded at HOVER_MAX_ITEMS with the
-        remainder declared, so building the payload for a
-        struct/enum/module with thousands of entries does not
-        build an unbounded string first and cap it after."""
-        if len(items) <= HOVER_MAX_ITEMS:
-            return items
-        return items[:HOVER_MAX_ITEMS] + [
-            f"    … and {len(items) - HOVER_MAX_ITEMS} more "
+    def _bounded_piece(text, limit=1024):
+        """`text` sliced to `limit` characters with the
+        cut declared, so one huge name, annotation or
+        contract cannot make the hover build unbounded
+        before the payload cap runs."""
+        if len(text) <= limit:
+            return text
+        return text[:limit] + "… (truncated)"
+
+    @staticmethod
+    def _hover_items(items, noun, total=None):
+        """Item lines bounded at HOVER_MAX_ITEMS (and each
+        line bounded in length) with the remainder
+        declared, so building the payload for a
+        struct/enum/module with thousands of entries does
+        not build an unbounded string first and cap it
+        after.  Callers build only the first
+        HOVER_MAX_ITEMS lines and pass the true `total`
+        they counted without building the rest."""
+        if total is None:
+            total = len(items)
+        bounded = [LspServer._bounded_piece(item)
+                   for item in items[:HOVER_MAX_ITEMS]]
+        if total <= HOVER_MAX_ITEMS:
+            return bounded
+        return bounded + [
+            f"    … and {total - HOVER_MAX_ITEMS} more "
             f"{noun} (truncated)"]
 
+    def _bounded_unparse(self, node, limit):
+        """`ir.unparse(node)` bounded to `limit`
+        characters during the build, the cut declared
+        exactly as _bounded_piece declares it: the
+        result is _bounded_piece(ir.unparse(node),
+        limit) for every node unparse can render, but
+        no string longer than the limit is ever built
+        and no recursion is used, so a deeply nested
+        list[list[...]] annotation or a wide
+        dict[str, str, ...] one cannot build an
+        unbounded string -- or raise RecursionError --
+        before the hover cap slices it.  Tokens are
+        pulled from _unparse_tokens one at a time and
+        pulling stops the moment the limit is passed."""
+        pieces = []
+        total = 0
+        truncated = False
+        stack = [self._unparse_tokens(node, limit)]
+        while stack and not truncated:
+            try:
+                token = next(stack[-1])
+            except StopIteration:
+                stack.pop()
+                continue
+            if isinstance(token, str):
+                if not token:
+                    continue
+                if total + len(token) <= limit:
+                    pieces.append(token)
+                    total += len(token)
+                else:
+                    pieces.append(token[:limit - total])
+                    truncated = True
+            else:
+                stack.append(
+                    self._unparse_tokens(token, limit))
+        text = "".join(pieces)
+        return text + "… (truncated)" if truncated else text
+
+    def _unparse_tokens(self, node, limit):
+        """Yield ir.unparse(node)'s text as pieces and
+        child nodes, in order, lazily and without
+        recursion: the same shapes and spellings as
+        frontend.unparse (dict[str, int] renders
+        dict[(str, int)], a slice's step is dropped),
+        but a wide node's children are walked by index
+        as the consumer pulls, never listed whole, and
+        the postfix/slice chains that emit nothing
+        before their innermost child are walked
+        iteratively keeping only the innermost
+        limit + 1 links -- each link contributes at
+        least one character, so links further out
+        cannot reach the bounded prefix.  Every other
+        shape emits its opener before descending, so
+        the consumer's stack stays within the limit
+        too."""
+        ir = self.onyx.ir
+        if isinstance(node, ir.Constant):
+            yield from self._constant_pieces(
+                node.value, limit)
+        elif isinstance(node, ir.Name):
+            yield node.id
+        elif isinstance(node, (ir.Attribute, ir.Subscript,
+                               ir.Call)):
+            links = collections.deque(maxlen=limit + 1)
+            current = node
+            while isinstance(current, (ir.Attribute,
+                                       ir.Subscript,
+                                       ir.Call)):
+                if isinstance(current, ir.Attribute):
+                    links.append((".", current.attr))
+                    current = current.value
+                elif isinstance(current, ir.Subscript):
+                    links.append(("[", current.slice))
+                    current = current.value
+                else:
+                    links.append(("(", current.args,
+                                  current.keywords))
+                    current = current.func
+            yield current
+            for link in reversed(links):
+                if link[0] == ".":
+                    yield "."
+                    yield link[1]
+                elif link[0] == "[":
+                    yield "["
+                    yield link[1]
+                    yield "]"
+                else:
+                    yield "("
+                    first = True
+                    for arg in link[1] or ():
+                        if not first:
+                            yield ", "
+                        first = False
+                        yield arg
+                    for keyword in link[2] or ():
+                        if not first:
+                            yield ", "
+                        first = False
+                        if keyword.arg:
+                            yield keyword.arg
+                            yield "="
+                        else:
+                            yield "**"
+                        yield keyword.value
+                    yield ")"
+        elif isinstance(node, ir.Slice):
+            links = collections.deque(maxlen=limit + 1)
+            current = node
+            while isinstance(current, ir.Slice):
+                links.append(current)
+                current = current.lower
+            if current is not None:
+                yield current
+            for link in reversed(links):
+                yield ":"
+                if link.upper is not None:
+                    yield link.upper
+        elif isinstance(node, ir.BinOp):
+            yield "("
+            yield node.left
+            yield f" {ir._BIN_SYM.get(type(node.op), '?')} "
+            yield node.right
+            yield ")"
+        elif isinstance(node, ir.UnaryOp):
+            sym = {ir.USub: "-", ir.UAdd: "+",
+                   ir.Invert: "~", ir.Not: "not "}.get(
+                       type(node.op), "?")
+            yield "(" + sym
+            yield node.operand
+            yield ")"
+        elif isinstance(node, ir.BoolOp):
+            joiner = " and " if isinstance(node.op, ir.And) \
+                else " or "
+            yield "("
+            for index, value in enumerate(node.values or ()):
+                if index:
+                    yield joiner
+                yield value
+            yield ")"
+        elif isinstance(node, ir.Compare):
+            yield "("
+            yield node.left
+            ops = node.ops or ()
+            comparators = node.comparators or ()
+            for index in range(min(len(ops),
+                                   len(comparators))):
+                yield (f" {ir._CMP_SYM.get(type(ops[index]), '?')} ")
+                yield comparators[index]
+            yield ")"
+        elif isinstance(node, ir.Dict):
+            yield "{"
+            keys = node.keys or ()
+            values = node.values or ()
+            for index in range(min(len(keys), len(values))):
+                if index:
+                    yield ", "
+                if keys[index] is None:
+                    yield "**"
+                    yield values[index]
+                else:
+                    yield keys[index]
+                    yield ": "
+                    yield values[index]
+            yield "}"
+        elif isinstance(node, (ir.List, ir.Tuple)):
+            yield "[" if isinstance(node, ir.List) else "("
+            for index, elt in enumerate(node.elts or ()):
+                if index:
+                    yield ", "
+                yield elt
+            yield "]" if isinstance(node, ir.List) else ")"
+        elif isinstance(node, ir.IfExp):
+            yield "("
+            yield node.body
+            yield " if "
+            yield node.test
+            yield " else "
+            yield node.orelse
+            yield ")"
+        elif isinstance(node, ir.JoinedStr):
+            yield 'f"'
+            for value in node.values or ():
+                if isinstance(value, ir.Constant):
+                    text = value.value \
+                        if isinstance(value.value, str) \
+                        else str(value.value)
+                    for start in range(0, len(text), 256):
+                        yield text[start:start + 256] \
+                            .replace("{", "{{") \
+                            .replace("}", "}}")
+                else:
+                    yield "{"
+                    yield value.value
+                    yield "}"
+            yield '"'
+        elif isinstance(node, ir.Starred):
+            yield "*"
+            yield node.value
+        elif isinstance(node, ir.Propagate):
+            yield "("
+            yield node.value
+            yield ")?"
+        else:
+            yield type(node).__name__
+
+    @staticmethod
+    def _constant_pieces(value, limit):
+        """repr(value) as lazy pieces, bounded the same
+        way: a string/bytes constant longer than the
+        limit is escaped character by character only
+        as far as the consumer pulls (repr of the
+        whole 1M-character constant first copied it
+        whole), a shorter one reprs whole -- its repr
+        is at most a small multiple of the limit.  A
+        constant the parser cannot produce (a
+        container, an int past Python's digit limit --
+        source ints are capped at 4300 digits) is
+        named, never repr'd into a recursion or a
+        ValueError in hover."""
+        if isinstance(value, str):
+            if len(value) <= limit:
+                yield repr(value)
+                return
+            quote = '"' if "'" in value \
+                and '"' not in value else "'"
+            yield quote
+            for ch in value:
+                if ch == quote or ch == "\\":
+                    yield "\\" + ch
+                elif ch == "\n":
+                    yield "\\n"
+                elif ch == "\r":
+                    yield "\\r"
+                elif ch == "\t":
+                    yield "\\t"
+                elif ch.isprintable():
+                    yield ch
+                elif ord(ch) < 0x100:
+                    yield f"\\x{ord(ch):02x}"
+                elif ord(ch) < 0x10000:
+                    yield f"\\u{ord(ch):04x}"
+                else:
+                    yield f"\\U{ord(ch):08x}"
+            yield quote
+        elif isinstance(value, (bytes, bytearray)):
+            if len(value) <= limit:
+                yield repr(value)
+                return
+            quote = '"' if b"'" in value \
+                and b'"' not in value else "'"
+            yield ("bytearray(b"
+                   if isinstance(value, bytearray)
+                   else "b") + quote
+            for byte in value:
+                ch = chr(byte)
+                if ch == quote or ch == "\\":
+                    yield "\\" + ch
+                elif ch == "\n":
+                    yield "\\n"
+                elif ch == "\r":
+                    yield "\\r"
+                elif ch == "\t":
+                    yield "\\t"
+                elif 0x20 <= byte < 0x7F:
+                    yield ch
+                else:
+                    yield f"\\x{byte:02x}"
+            yield quote + (")"
+                           if isinstance(value, bytearray)
+                           else "")
+        elif isinstance(value, bool) or value is None \
+                or value is Ellipsis \
+                or isinstance(value, (float, complex)):
+            yield repr(value)
+        elif isinstance(value, int):
+            yield repr(value) \
+                if value.bit_length() <= 14000 \
+                else "<huge int>"
+        else:
+            yield f"<{type(value).__name__}>"
+
+    def _bounded_annotation(self, node):
+        """Annotation text bounded during the build: a
+        plain name keeps its 1024-character bound,
+        every compound shape (list[list[...]],
+        dict[str, ...], a dotted chain over a
+        subscript) is built iteratively to the hover
+        cap by _bounded_unparse instead of unparsing
+        the whole node and slicing after -- the
+        deep/wide shapes built an unbounded string,
+        or raised RecursionError, before the cap ever
+        ran."""
+        limit = 1024 if isinstance(node, self.onyx.ir.Name) \
+            else HOVER_MAX_CHARS
+        return self._bounded_unparse(node, limit)
+
     def _hover_text(self, document, resolved):
+        """Hover markdown whose build is bounded by
+        constants, not by the input size: every name,
+        annotation, contract and item line is sliced as
+        it is built, item lists build only their first
+        HOVER_MAX_ITEMS lines (counting the rest), the
+        parameter list stops at the payload cap, and the
+        doc comment is collected by reference and sliced
+        to the remaining budget.  The payload cap then
+        only declares the final cut; it is never the
+        first bound a 33M-character build meets."""
         onyx = self.onyx
         ir = onyx.ir
         if resolved[0] == "module":
             record = resolved[1]
-            name = os.path.basename(record.path) \
-                if record.path else record.uri
+            name = self._bounded_piece(
+                os.path.basename(record.path)
+                if record.path else record.uri)
             all_names = sorted(record.own)
-            names = ", ".join(all_names[:HOVER_MAX_ITEMS]) \
+            names = ", ".join(
+                self._bounded_piece(name, 256)
+                for name in all_names[:HOVER_MAX_ITEMS]) \
                 or "(no definitions)"
             if len(all_names) > HOVER_MAX_ITEMS:
                 names += (f", … and "
@@ -9636,18 +11579,21 @@ class LspServer:
                 and text.startswith("\ufeff") else 0
             raw, _end = self._raw_name_span(
                 record, index, decl_col + bom, name)
-            return f"```onyx\naction {raw}:\n```"
+            return (f"```onyx\naction "
+                    f"{self._bounded_piece(raw)}:\n```")
         if resolved[0] == "variant":
             _kind, symbol, variant, node = resolved
             record = symbol.record
-            raw_variant = self._raw_name_at_node(
-                record, node, variant)
-            raw_enum = self._raw_definition_name(symbol)
+            raw_variant = self._bounded_piece(
+                self._raw_name_at_node(record, node, variant))
+            raw_enum = self._bounded_piece(
+                self._raw_definition_name(symbol))
             return (f"```onyx\n{raw_enum}.{raw_variant}\n```\n\n"
                     f"variant of enum {raw_enum}")
         symbol = resolved[1]
         node = symbol.node
-        raw_name = self._raw_definition_name(symbol)
+        raw_name = self._bounded_piece(
+            self._raw_definition_name(symbol))
         compiled = self._compiler_symbol(document, symbol)
         lines_out = []
         if symbol.kind == "function":
@@ -9655,35 +11601,52 @@ class LspServer:
             compiled_params = compiled.params \
                 if compiled is not None else []
             args = list(node.args.args or [])
+            params_total = 0
             for position, arg in enumerate(args):
+                if params_total > HOVER_MAX_CHARS:
+                    # Past the payload cap the remaining
+                    # parameters are counted, not built.
+                    params.append(
+                        f"… and {len(args) - position} more "
+                        f"parameters (truncated)")
+                    break
                 raw = arg.arg
                 mut = raw.startswith("__onyx_mut_")
                 name = raw[len("__onyx_mut_"):] if mut else raw
-                annotation = ir.unparse(arg.annotation) \
+                annotation = self._bounded_annotation(
+                    arg.annotation) \
                     if arg.annotation is not None else None
                 if annotation is None and position < len(
                         compiled_params) \
                         and compiled_params[position][1]:
-                    annotation = onyx.disp_type(
-                        compiled_params[position][1])
-                piece = ("mut " if mut else "") + name
+                    annotation = self._bounded_piece(
+                        onyx.disp_type(
+                            compiled_params[position][1]))
+                piece = ("mut " if mut else "") \
+                    + self._bounded_piece(name)
                 if annotation:
                     piece += f": {annotation}"
                 params.append(piece)
+                params_total += len(piece) + 2
             signature = f"def {raw_name}({', '.join(params)})"
-            returns = ir.unparse(node.returns) \
+            returns = self._bounded_annotation(node.returns) \
                 if node.returns is not None else None
             if returns is None and compiled is not None \
                     and compiled.ret:
                 returns = "None" if compiled.ret == "void" \
-                    else onyx.disp_type(compiled.ret)
+                    else self._bounded_piece(
+                        onyx.disp_type(compiled.ret))
             if returns:
                 signature += f" -> {returns}"
             lines_out.append(signature)
             contract_lines = []
+            contract_total = 0
             for stmt in node.body:
                 contract = self._contract_of(stmt)
                 if contract is None:
+                    continue
+                contract_total += 1
+                if len(contract_lines) >= HOVER_MAX_ITEMS:
                     continue
                 kind, text = contract
                 # A status from an analysis of a previous
@@ -9697,47 +11660,77 @@ class LspServer:
                     else None
                 suffix = f"  # {status}" if status else ""
                 contract_lines.append(
-                    f"    {kind} {text}{suffix}")
+                    f"    {kind} "
+                    f"{self._bounded_piece(text)}{suffix}")
             lines_out.extend(self._hover_items(
-                contract_lines, "contracts"))
+                contract_lines, "contracts",
+                total=contract_total))
         elif symbol.kind == "struct":
             lines_out.append(f"struct {raw_name}:")
             compiled_fields = {}
             if compiled is not None:
                 compiled_fields = dict(compiled["fields"])
             field_lines = []
+            field_total = 0
             for stmt in node.body:
                 if isinstance(stmt, ir.AnnAssign) \
                         and isinstance(stmt.target, ir.Name):
+                    field_total += 1
+                    if len(field_lines) >= HOVER_MAX_ITEMS:
+                        continue
                     field = stmt.target.id
-                    raw_field = self._raw_name_at_node(
-                        symbol.record, stmt.target, field)
-                    annotation = ir.unparse(stmt.annotation) \
+                    raw_field = self._bounded_piece(
+                        self._raw_name_at_node(
+                            symbol.record, stmt.target, field))
+                    annotation = self._bounded_annotation(
+                        stmt.annotation) \
                         if stmt.annotation is not None else None
                     if annotation is None and field in compiled_fields:
-                        annotation = onyx.disp_type(
-                            compiled_fields[field])
+                        annotation = self._bounded_piece(
+                            onyx.disp_type(
+                                compiled_fields[field]))
                     field_lines.append(
                         f"    {raw_field}: {annotation}"
                         if annotation else f"    {raw_field}")
             lines_out.extend(self._hover_items(
-                field_lines, "fields"))
+                field_lines, "fields", total=field_total))
         elif symbol.kind == "enum":
             lines_out.append(f"enum {raw_name}:")
             variant_lines = []
+            variant_total = 0
             for stmt in node.body:
                 if isinstance(stmt, ir.Expr) \
                         and isinstance(stmt.value, ir.Name):
+                    variant_total += 1
+                    if len(variant_lines) >= HOVER_MAX_ITEMS:
+                        continue
                     variant_lines.append(
-                        "    " + self._raw_name_at_node(
-                            symbol.record, stmt.value,
-                            stmt.value.id))
+                        "    " + self._bounded_piece(
+                            self._raw_name_at_node(
+                                symbol.record, stmt.value,
+                                stmt.value.id)))
             lines_out.extend(self._hover_items(
-                variant_lines, "variants"))
+                variant_lines, "variants",
+                total=variant_total))
         text = "```onyx\n" + "\n".join(lines_out) + "\n```"
-        doc = self._doc_comment(symbol)
-        if doc:
+        # The doc comment gets only the budget the
+        # signature left, minus room for its truncation
+        # notice, and is sliced to that budget as it is
+        # collected -- never built whole and capped after.
+        reserve = 256
+        doc_limit = max(
+            0, HOVER_MAX_CHARS - len(text) - reserve)
+        doc, doc_total = self._doc_comment(
+            symbol, limit=doc_limit)
+        if doc_total:
             text += f"\n\n{doc}"
+            if doc_total > len(doc):
+                text += (
+                    f"\n\n… doc comment truncated at "
+                    f"{len(doc)} of {doc_total} characters "
+                    f"(hover cap {HOVER_MAX_CHARS}) / "
+                    f"اتقصّ تعليق التوثيق عند {len(doc)} من "
+                    f"{doc_total} حرف")
         return text
 
     def _contract_of(self, stmt):
@@ -9756,7 +11749,13 @@ class LspServer:
         if isinstance(text_node, ir.Constant) \
                 and isinstance(text_node.value, str):
             return kind, text_node.value
-        return kind, ir.unparse(stmt.value.args[0])
+        # The fallback expression is built bounded to
+        # the same 1024 characters _bounded_piece used
+        # to slice it to, never unparsed whole first:
+        # a deep/wide contract expression recursed or
+        # built unbounded before that slice.
+        return kind, self._bounded_unparse(
+            stmt.value.args[0], 1024)
 
 
 def serve_stdio(onyx):

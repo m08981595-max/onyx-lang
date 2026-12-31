@@ -793,6 +793,270 @@ class NoPythonAstTest(unittest.TestCase):
             self.assertNotIn("ast.walk", text, name)
 
 
+class ReturnPathAnalysisTest(unittest.TestCase):
+    """A declared return type must hold on every path.
+
+    Regression family: the old check looked only at the last
+    statement, and treated any `return` anywhere inside a
+    `while True` body as proof. That falsely rejected a return
+    followed by dead code, and falsely accepted a conditional or
+    unreachable return inside `while True` whose break path fell
+    off the end of the function into a runtime "missing return"
+    with no ONYX line.
+    """
+
+    ACCEPTED = (
+        # Dead code after a return does not un-return the function.
+        "def f() -> int:\n    return 1\n    print(2)\nprint(f())\n",
+        "def f() -> int:\n    return 1\n    pass\nprint(f())\n",
+        "def f(a: int) -> int:\n    if a > 0:\n        return 1\n"
+        "        print(9)\n    else:\n        return 2\n    print(3)\n"
+        "print(f(1))\n",
+        "def f(a: int) -> int:\n    match a:\n        case 1:\n"
+        "            return 1\n            print(9)\n        case _:\n"
+        "            return 2\nprint(f(1))\n",
+        "def f() -> int:\n    while True:\n        return 1\n"
+        "    print(2)\nprint(f())\n",
+        # Search loop: conditional return, otherwise iterate.
+        # Control never reaches past the loop.
+        "def f(a: int) -> int:\n    while True:\n"
+        "        if a > 0:\n            return 1\n        a = a + 1\n"
+        "print(f(0))\n",
+    )
+
+    REJECTED = (
+        # A break path out of `while True` falls off the end,
+        # however many returns the body merely contains.
+        "def f(a: int) -> int:\n    while True:\n"
+        "        if a > 0:\n            return 1\n        break\n"
+        "print(f(0))\n",
+        "def f() -> int:\n    while True:\n        break\n"
+        "        return 1\nprint(f())\n",
+        "def f() -> int:\n    while True:\n        continue\n"
+        "        return 1\nprint(f())\n",
+        "def f() -> int:\n    while True:\n"
+        "        for i in range(0):\n            return 1\n"
+        "        break\nprint(f())\n",
+        "def f(a: int) -> int:\n    while True:\n        match a:\n"
+        "            case 1:\n                return 1\n"
+        "            case _:\n                break\nprint(f(2))\n",
+        "def f() -> int:\n    while True:\n        while True:\n"
+        "            break\n            return 1\n        break\n"
+        "print(f())\n",
+        # No reachable return at all still rejects, as before.
+        "def f() -> int:\n    while True:\n        pass\nprint(f())\n",
+        "def f(a: int) -> int:\n    if a > 0:\n        return 1\n"
+        "print(f(1))\n",
+    )
+
+    def test_return_on_every_path_accepted(self):
+        for src in self.ACCEPTED:
+            with self.subTest(src=src):
+                onyx.Compiler(src).generate()
+
+    def test_fall_off_the_end_rejected_at_compile_time(self):
+        for src in self.REJECTED:
+            with self.subTest(src=src):
+                with self.assertRaises(onyx.OnyxError) as ctx:
+                    onyx.Compiler(src).generate()
+                self.assertIn("must return a int on every path",
+                              str(ctx.exception))
+
+    def test_dead_code_is_still_type_checked(self):
+        # Accepting dead code after a return must not stop the
+        # checker from reporting errors inside it, at their line.
+        src = ("def f() -> int:\n    return 1\n"
+               "    print(undefined)\nprint(f())\n")
+        with self.assertRaises(onyx.OnyxError) as ctx:
+            onyx.Compiler(src).generate()
+        self.assertIn("line 3:", str(ctx.exception))
+        self.assertIn("undefined", str(ctx.exception))
+
+
+class DefiniteAssignmentTest(unittest.TestCase):
+    """`x: int` then assignment: a read is accepted exactly
+    when every path that can reach it assigned x.
+
+    Regression family: the merge intersected every branch
+    whether it fell through or not, and loops restored the
+    entry state unconditionally -- so an else that returns, a
+    constant branch, a non-empty literal range and a
+    while True that assigns before its break were all falsely
+    rejected as "may be used before it is assigned".
+    """
+
+    ACCEPTED = (
+        # One branch assigns, the other never falls through.
+        "def f(c: bool) -> int:\n    x: int\n    if c:\n"
+        "        x = 1\n    else:\n        return 0\n"
+        "    return x\nprint(f(True))\n",
+        "def f(c: bool) -> int:\n    x: int\n    if c:\n"
+        "        return 0\n    else:\n        x = 2\n"
+        "    return x\nprint(f(True))\n",
+        "x: int\nif 1 == 2:\n    exit(0)\nelse:\n    x = 2\nprint(x)\n",
+        # Elif chain: the returning arm does not block.
+        "def f(n: int) -> int:\n    x: int\n    if n == 1:\n"
+        "        x = 1\n    elif n == 2:\n        return 0\n"
+        "    else:\n        x = 3\n    return x\nprint(f(1))\n",
+        # Constant branches prune the dead side.
+        "x: int\nif True:\n    x = 1\nprint(x)\n",
+        "x: int\nif False:\n    pass\nelse:\n    x = 2\nprint(x)\n",
+        "x: int\nif True:\n    x = 1\nelse:\n    pass\nprint(x)\n",
+        # Match: an exiting or constant-dead case does not block.
+        "enum S:\n    a\n    b\ndef f(s: S) -> int:\n    x: int\n"
+        "    match s:\n        case S.a:\n            x = 1\n"
+        "        case S.b:\n            return 0\n"
+        "    return x\nprint(f(S.a))\n",
+        "x: int\nmatch 1:\n    case 1:\n        x = 1\n"
+        "    case _:\n        pass\nprint(x)\n",
+        # Guaranteed loops assign before any fall-through.
+        "x: int\nfor i in range(3):\n    x = i\nprint(x)\n",
+        "x: int\nfor i in [7, 8]:\n    x = i\nprint(x)\n",
+        "x: int\nwhile True:\n    x = 1\n    break\nprint(x)\n",
+        "def f(c: bool) -> int:\n    x: int\n    while True:\n"
+        "        x = 1\n        if c:\n            break\n"
+        "    return x\nprint(f(True))\n",
+        "def f(c: bool) -> int:\n    x: int\n"
+        "    for i in range(3):\n        x = i\n"
+        "        if c:\n            continue\n"
+        "    return x\nprint(f(True))\n",
+        # Declared containers/struct/enum/result, same rule.
+        "struct P:\n    x: int\n    s: str\np: P\nif True:\n"
+        "    p = P(x=1, s=\"a\")\nprint(p.x)\n",
+        "enum S:\n    a\n    b\ns: S\nif True:\n    s = S.b\n"
+        "print(s)\n",
+        "r: result[int]\nif True:\n    r = ok(1)\nmatch r:\n"
+        "    case ok(v):\n        print(v)\n"
+        "    case err(e):\n        print(e)\n",
+    )
+
+    REJECTED = (
+        # A falling path that does not assign still rejects.
+        "x: int\nif 1 < 2:\n    x = 1\nprint(x)\n",
+        "x: int\nif False:\n    x = 1\nprint(x)\n",
+        "x: int\ni = 0\nwhile i < 3:\n    x = i\n    i += 1\n"
+        "print(x)\n",
+        "n = 3\nx: int\nfor i in range(n):\n    x = i\nprint(x)\n",
+        "x: int\nfor i in range(0):\n    x = i\nprint(x)\n",
+        # Break/continue before the assignment is a reaching
+        # path that never assigned.
+        "def f(c: bool) -> int:\n    x: int\n    while True:\n"
+        "        if c:\n            break\n        x = 1\n"
+        "        break\n    return x\nprint(f(True))\n",
+        "def f(c: bool) -> int:\n    x: int\n"
+        "    for i in range(3):\n        if c:\n"
+        "            continue\n        x = i\n"
+        "    return x\nprint(f(True))\n",
+        # First iteration reads before any assignment.
+        "x: int\nfor i in range(3):\n    print(x)\n    x = i\n",
+        # A falling match case that does not assign.
+        "enum S:\n    a\n    b\ndef f(s: S) -> int:\n    x: int\n"
+        "    match s:\n        case S.a:\n            pass\n"
+        "        case S.b:\n            return 0\n"
+        "    return x\nprint(f(S.a))\n",
+        "x: int\nmatch 1:\n    case 1:\n        pass\n"
+        "    case _:\n        x = 1\nprint(x)\n",
+        # Mutation channels are reads too.
+        "ys: list[int]\nys.append(1)\nprint(ys)\n",
+        "def add(mut xs: list[int]):\n    xs.append(1)\n"
+        "ys: list[int]\nadd(ys)\nprint(ys)\n",
+    )
+
+    def test_assigned_on_every_reaching_path_accepted(self):
+        for src in self.ACCEPTED:
+            with self.subTest(src=src):
+                onyx.Compiler(src).generate()
+
+    def test_unassigned_on_a_reaching_path_rejected(self):
+        for src in self.REJECTED:
+            with self.subTest(src=src):
+                with self.assertRaises(onyx.OnyxError) as ctx:
+                    onyx.Compiler(src).generate()
+                self.assertIn("may be used before it is assigned",
+                              str(ctx.exception))
+
+    def test_declaration_default_is_unobservable(self):
+        # The generated default exists only so rustc does not
+        # reject what ONYX proved assigned (it does not prune
+        # constant branches); reading before assignment is
+        # still the error above, never the default.
+        rust = onyx.Compiler(
+            "x: int\nif True:\n    x = 1\nprint(x)\n").generate()
+        self.assertIn("let mut x: i64 = 0;", rust)
+        with self.assertRaises(onyx.OnyxError):
+            onyx.Compiler("x: int\nprint(x)\n").generate()
+
+
+class DiscardedPureCallTest(unittest.TestCase):
+    """A call statement that provably does nothing but return
+    a thrown-away value is the bare-expression mistake one
+    call deep. A call with an effect may discard its value.
+    """
+
+    REJECTED = (
+        "def f(n: int) -> int:\n    return n + 1\nf(1)\n",
+        "xs = [1, 2]\nlen(xs)\nprint(2)\n",
+        "s = \"a\"\ns.upper()\nprint(s)\n",
+        # Transitive and recursive purity.
+        "def g() -> int:\n    return 1\n"
+        "def f() -> int:\n    return g() + 1\nf()\n",
+        "def f(n: int) -> int:\n    if n <= 0:\n"
+        "        return 0\n    return f(n - 1) + 1\nf(3)\n",
+        # A contract does not make the call an effect.
+        "def f(n: int) -> int:\n    requires n > 0\n"
+        "    return n\nf(1)\n",
+        # Observation alone: the value was the whole point.
+        "file_exists(\"x\")\nprint(1)\n",
+        "struct P:\n    x: int\nP(x=1)\nprint(1)\n",
+        # Even uncalled, and even in dead code, as a bare
+        # expression is.
+        "def g() -> int:\n    return 1\ndef f() -> int:\n"
+        "    g()\n    return 2\nprint(1)\n",
+        "def f() -> int:\n    return 1\nif False:\n    f()\n"
+        "print(1)\n",
+    )
+
+    ACCEPTED = (
+        # Effect inside, value incidental.
+        "def f(n: int) -> int:\n    print(n)\n"
+        "    return n + 1\nf(1)\n",
+        "def g() -> int:\n    print(1)\n    return 1\n"
+        "def f() -> int:\n    return g() + 1\nf()\n",
+        # Mutation through mut / a mutating method.
+        "def add(mut xs: list[int]) -> int:\n"
+        "    xs.append(3)\n    return len(xs)\n"
+        "ys = [1]\nadd(ys)\nprint(ys)\n",
+        "xs = [1]\nxs.append(2)\nprint(xs)\n",
+        # An assert inside is the call's purpose.
+        "def f(n: int) -> int:\n    assert n > 0\n"
+        "    return n\nf(1)\nprint(2)\n",
+        # The effect is in an argument / receiver.
+        "def g() -> int:\n    print(1)\n    return 1\n"
+        "def f(n: int) -> int:\n    return n + 1\nf(g())\n",
+        "def g() -> str:\n    print(1)\n    return \"a\"\n"
+        "g().upper()\n",
+        # Void calls have no value to throw away.
+        "def f():\n    pass\nf()\nprint(1)\n",
+        "print(1)\n",
+    )
+
+    def test_pure_call_discarded_rejected(self):
+        for src in self.REJECTED:
+            with self.subTest(src=src):
+                with self.assertRaises(onyx.OnyxError) as ctx:
+                    onyx.Compiler(src).generate()
+                self.assertIn(
+                    "a bare expression statement does nothing",
+                    str(ctx.exception))
+                self.assertIn("assign the call's value",
+                              str(ctx.exception))
+
+    def test_effectful_call_discarded_accepted(self):
+        for src in self.ACCEPTED:
+            with self.subTest(src=src):
+                onyx.Compiler(src).generate()
+
+
 class RobustnessTest(unittest.TestCase):
     def test_deep_nesting_is_explicit_error_not_crash(self):
         for src in ("print(" + "(" * 5000 + "1" + ")" * 5000 + ")\n",

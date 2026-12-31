@@ -258,6 +258,221 @@ class TestUiJsSemantics(unittest.TestCase):
         self.assertIn("no silent int-to-float", proc.stderr)
 
 
+    def test_block_scope_matches_onyx_no_duplicate_hoist(self):
+        # Adversarial UI review: JsGen used function scope
+        # where ONYX has block scope.  A for-body local
+        # declared again after the loop hoisted twice
+        # (`let x, x;`, a JS SyntaxError), sibling-branch
+        # locals of different types were rejected, and an
+        # if/else-created local was usable after the block.
+        def ui(body):
+            return (
+                "ui App:\n"
+                "    state count = 0\n"
+                "    state msg = \"\"\n"
+                "    column:\n"
+                "        text f\"{count}|{msg}\"\n"
+                "        button \"Go\" on_click=go\n"
+                "    action go:\n" + body)
+        driver = (
+            "el('onyx-button-1')._click();\n"
+            "console.log(el('onyx-text-1').textContent);")
+        for body, expected in [
+            # Redeclare after the loop: new variable, one hoist.
+            ("        for i in range(3):\n"
+             "            x = i\n"
+             "        x = 5\n"
+             "        count = x\n", "5|\n"),
+            ("        for i in range(3):\n"
+             "            x = i\n"
+             "        x = \"hi\"\n"
+             "        msg = x\n", "0|hi\n"),
+            # Sibling branches declare their own x, own types.
+            ("        if count == 0:\n"
+             "            x = 1\n"
+             "        else:\n"
+             "            x = \"hi\"\n"
+             "        count = 3\n", "3|\n"),
+            # Redeclare after an if/else with a different type.
+            ("        if count == 0:\n"
+             "            x = 1\n"
+             "        else:\n"
+             "            x = 2\n"
+             "        x = \"hi\"\n"
+             "        msg = x\n", "0|hi\n"),
+            # Predeclared, assigned in both branches: usable.
+            ("        x: int\n"
+             "        if count == 0:\n"
+             "            x = 1\n"
+             "        else:\n"
+             "            x = 2\n"
+             "        count = x\n", "1|\n"),
+            # Redeclaring the same type with no value is a
+            # no-op, exactly like ordinary ONYX.
+            ("        x = 1\n"
+             "        x: int\n"
+             "        count = x\n", "1|\n"),
+        ]:
+            rc, out, err = run_js(ui(body), driver)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out, expected)
+        for body in [
+            # Created in both branches, used after: block scope.
+            ("        if count == 0:\n"
+             "            x = 1\n"
+             "        else:\n"
+             "            x = 2\n"
+             "        count = x\n"),
+            # Loop-body local used after the loop.
+            ("        for i in range(3):\n"
+             "            x = i\n"
+             "        count = x\n"),
+            # Loop variable used after the loop.
+            ("        for i in range(3):\n"
+             "            count = i\n"
+             "        count = i\n"),
+        ]:
+            proc, _html = build_html(ui(body))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("was created inside a block",
+                          proc.stderr)
+
+    def test_action_throw_still_renders_partial_state(self):
+        # An action that mutates state and then throws must
+        # not leave the screen silently stale: render runs,
+        # then the action's own error propagates.
+        source = (
+            "ui App:\n"
+            "    state count = 0\n"
+            "    column:\n"
+            "        text f\"{count}\"\n"
+            "        button \"Go\" on_click=go\n"
+            "    action go:\n"
+            "        count = 5\n"
+            "        assert False\n"
+        )
+        rc, out, err = run_js(
+            source,
+            "try { el('onyx-button-1')._click(); }"
+            " catch (e) { console.log('THROW', e.message); }\n"
+            "console.log(el('onyx-text-1').textContent);")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            out, "THROW assertion failed (line 8)\n5\n")
+
+    def test_nul_and_cr_in_static_text_title_button_exact(self):
+        # Markup cannot carry NUL (the HTML parser replaces
+        # it with U+FFFD) and a raw CR is normalized to LF,
+        # so NUL text/title/label route through
+        # textContent/document.title and CR goes out as
+        # &#13;: the exact string reaches the DOM.
+        source = (
+            "ui App:\n"
+            "    window title=\"a\\x00b\\rc\"\n"
+            "    state count = 0\n"
+            "    column:\n"
+            "        text \"x\\x00y\\rz\"\n"
+            "        text \"p\\rq\"\n"
+            "        button \"b\\x00c\\rd\" on_click=go\n"
+            "    action go:\n"
+            "        count = 1\n"
+        )
+        proc, html = build_html(source)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("\x00", html)
+        self.assertNotIn("\r", html)
+        self.assertIn("p&#13;q", html)
+        rc, out, err = run_js(
+            source,
+            "console.log(JSON.stringify("
+            "el('onyx-text-1').textContent));\n"
+            "console.log(JSON.stringify(document.title));\n"
+            "console.log(JSON.stringify("
+            "el('onyx-button-1').textContent));")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            out,
+            '"x\\u0000y\\rz"\n"a\\u0000b\\rc"\n"b\\u0000c\\rd"\n')
+
+    def test_builtin_diagnostics_not_unknown_function(self):
+        # float(True) is a conversion error, not an unknown
+        # function; name/arity errors precede argument errors,
+        # exactly like ordinary ONYX.
+        def ui(body):
+            return (
+                "ui App:\n"
+                "    state count = 0\n"
+                "    state ratio = 0.0\n"
+                "    state flag = False\n"
+                "    column:\n"
+                "        text f\"{count}\"\n"
+                "        button \"Go\" on_click=go\n"
+                "    action go:\n" + body)
+        for body, expected in [
+            ("        ratio = float(True)\n",
+             "cannot convert bool to float"),
+            ("        flag = bool(\"x\")\n",
+             "cannot convert str to bool in v0.1"),
+            ("        count = abs(\"x\")\n",
+             "abs needs a number, got str"),
+            ("        count = min(1)\n",
+             "min takes exactly two arguments in v0.1"),
+            ("        count = int()\n",
+             "int takes exactly one argument in v0.1"),
+            ("        count = parse_int(\"3\")\n",
+             "\"parse_int\" is not supported in ui code in v0.1"),
+            ("        count = nosuch(missing)\n",
+             "unknown function \"nosuch\" in ui code"),
+            ("        count = int(missing, 2)\n",
+             "int takes exactly one argument in v0.1"),
+        ]:
+            proc, _html = build_html(ui(body))
+            self.assertNotEqual(proc.returncode, 0, body)
+            self.assertIn(expected, proc.stderr, body)
+            if "unknown function" not in expected:
+                self.assertNotIn("unknown function", proc.stderr,
+                                 body)
+
+    def test_definite_assignment_and_pure_discard_match_onyx(self):
+        # The JS generator mirrors ordinary ONYX: assignment
+        # in a guaranteed loop / on the falling branch is
+        # definite, assignment only on a maybe-zero loop is
+        # not, and a discarded pure call does nothing.
+        base = (
+            "def pick(c: bool) -> int:\n"
+            "    x: int\n"
+            "    if c:\n"
+            "        x = 1\n"
+            "    else:\n"
+            "        return 0\n"
+            "    return x\n"
+            "ui App:\n"
+            "    window title=\"t\"\n"
+            "    state n = 0\n"
+            "    column:\n"
+            "        text f\"{n}\"\n"
+            "        button \"go\" on_click=go\n"
+            "    action go:\n"
+            "        y: int\n"
+            "        for i in range(3):\n"
+            "            y = i\n"
+            "        n = y + pick(True)\n"
+        )
+        proc, html = build_html(base)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("__action_go", html)
+        proc, _html = build_html(base.replace(
+            "n = y + pick(True)", "pick(True)\n        n = y"))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("a bare expression statement does nothing",
+                      proc.stderr)
+        self.assertIn("assign the call's value", proc.stderr)
+        proc, _html = build_html(base.replace(
+            "for i in range(3):", "for i in range(n):"))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("may be used before it is assigned",
+                      proc.stderr)
+
     def test_internal_type_spelling_not_in_ui_error(self):
         # Review break 2, UI generator: a list[int] annotation in
         # an action must say list[int], never the internal

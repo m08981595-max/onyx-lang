@@ -1,10 +1,18 @@
 # ONYX standard library: text -- string helpers.
 # Import with:  import text   then call text.repeat(...)
 # Every function carries a contract and an embedded test.
+# len(str) counts characters, so padding widths are character
+# counts, including for Arabic text.
 
 def repeat(s: str, count: int) -> str:
     requires count >= 0
+    # Keeps the ensures multiplication inside int range; a repeat
+    # longer than that cannot be built or even measured in int.
+    requires count <= 9223372036854775807 // max(len(s), 1)
     ensures len(result) == len(s) * count
+    ensures count != 0 or result == ""
+    ensures count == 0 or result.starts_with(s)
+    ensures count == 0 or result.ends_with(s)
     out = ""
     i = 0
     while i < count:
@@ -18,7 +26,8 @@ def is_blank(s: str) -> bool:
 
 def pad_right(s: str, width: int) -> str:
     requires width >= 0
-    ensures len(result) >= len(s)
+    ensures len(result) == max(len(s), width)
+    ensures result.starts_with(s)
     out = s
     while len(out) < width:
         out = out + " "
@@ -26,27 +35,39 @@ def pad_right(s: str, width: int) -> str:
 
 def pad_left(s: str, width: int) -> str:
     requires width >= 0
-    ensures len(result) >= len(s)
+    ensures len(result) == max(len(s), width)
+    ensures result.ends_with(s)
     out = s
     while len(out) < width:
         out = " " + out
     return out
 
 def count_occurrences(s: str, needle: str) -> result[int]:
+    # Non-overlapping occurrences, like CPython str.count:
+    # count_occurrences("aaa", "aa") is 1, not 2.
     ensures is_ok(result) == (len(needle) > 0)
     ensures ok_or(result, 0) >= 0
-    ensures ok_or(result, 0) <= len(s)
+    ensures ok_or(result, 0) <= len(s) // max(len(needle), 1)
+    ensures len(needle) <= len(s) or ok_or(result, 0) == 0
     if len(needle) == 0:
         return err("count_occurrences needs a non-empty needle")
     parts = s.split(needle)
     return ok(len(parts) - 1)
 
 def lines(s: str) -> list[str]:
+    # Split on line breaks, normalizing CRLF and CR to LF first,
+    # the same normalization read_file applies, so a Windows text
+    # does not leave a carriage return at the end of every line.
+    # A trailing break leaves a trailing empty line, and the
+    # empty text is one empty line: lines("") == [""].
     ensures len(result) >= 1
-    return s.split("\n")
+    ensures len(s) != 0 or (len(result) == 1 and result[0] == "")
+    ensures "\n" in s or "\r" in s or (len(result) == 1 and result[0] == s)
+    return s.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 def join_ints(values: list[int], sep: str) -> str:
-    ensures len(result) >= 0
+    ensures len(values) != 0 or result == ""
+    ensures len(values) != 1 or result == str(values[0])
     parts: list[str] = []
     for v in values:
         parts.append(str(v))
@@ -55,16 +76,29 @@ def join_ints(values: list[int], sep: str) -> str:
 test "repeat builds the string":
     assert repeat("ab", 3) == "ababab"
     assert repeat("ab", 0) == ""
+    assert repeat("", 5) == ""
+    assert repeat("x", 1) == "x"
 
 test "is_blank":
     assert is_blank("   ")
     assert is_blank("")
     assert not is_blank(" x ")
+    assert is_blank("\t\n")
+    # U+001C is whitespace in the CPython set strip() uses.
+    assert is_blank("\x1c")
+    # A zero-width space is not whitespace.
+    assert not is_blank("\u200b")
 
 test "padding reaches the width":
     assert pad_right("ab", 5) == "ab   "
     assert pad_left("ab", 5) == "   ab"
     assert pad_right("abcdef", 3) == "abcdef"
+    assert pad_left("abcdef", 3) == "abcdef"
+    assert pad_right("ab", 0) == "ab"
+    assert pad_right("", 3) == "   "
+    # Width counts characters, not bytes.
+    assert pad_right("سلام", 6) == "سلام  "
+    assert len(pad_left("سلام", 6)) == 6
 
 test "count_occurrences is a handled result":
     match count_occurrences("a,b,c", ","):
@@ -77,9 +111,36 @@ test "count_occurrences is a handled result":
             assert False
         case err(e):
             assert len(e) > 0
+    # Non-overlapping: "aaa" holds one "aa", "aaaa" holds two.
+    match count_occurrences("aaa", "aa"):
+        case ok(v):
+            assert v == 1
+        case err(e):
+            assert False
+    match count_occurrences("aaaa", "aa"):
+        case ok(v):
+            assert v == 2
+        case err(e):
+            assert False
+    match count_occurrences("abc", "abcd"):
+        case ok(v):
+            assert v == 0
+        case err(e):
+            assert False
 
 test "lines and join_ints":
     assert len(lines("a\nb\nc")) == 3
+    assert lines("a\nb")[1] == "b"
+    assert len(lines("")) == 1
+    assert lines("")[0] == ""
+    assert len(lines("a\n")) == 2
+    assert lines("a\n")[1] == ""
+    # CRLF and CR breaks normalize; no stray carriage return.
+    assert lines("a\r\nb")[0] == "a"
+    assert lines("a\r\nb")[1] == "b"
+    assert lines("a\rb")[1] == "b"
     assert join_ints([1, 2, 3], "-") == "1-2-3"
     empty: list[int] = []
     assert join_ints(empty, "-") == ""
+    assert join_ints([7], "-") == "7"
+    assert join_ints([-1, 0], ", ") == "-1, 0"

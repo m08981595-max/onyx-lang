@@ -162,6 +162,17 @@ section 4:
   suppressing the callee's.  Pinned by
   AliasIdentityAndImportedUiSemanticTest.
 
+* concurrent-arrival review: a broken .onx file (or
+  broken symlink, or nested project) added to a checked
+  directory after enumeration, a manifest planted beside
+  a plain entry, and an import-shadow sibling arriving
+  beside a loaded local module all used to leave rc=0
+  "check ok" beside a tree the verdict never judged;
+  the enumerated tree/manifest/module state is now
+  re-judged before the verdict and in the success guard
+  (ONX-E7402 stale), pinned by
+  Review51ConcurrentArrivalTest.
+
 Run: python3 tests/test_check.py
 """
 import contextlib
@@ -228,6 +239,30 @@ class CorpusTest(unittest.TestCase):
                 self.assertIn("contracts", doc)
                 self.assertEqual(doc["contracts"]["broken"], 0)
 
+    def assert_unproven_warnings_accounted(self, doc):
+        """Every unproven contract is accounted for: shown as
+        an ONX-W8002 warning, or counted in the declared
+        ONX-W8003 truncation drop.  The diagnostic list is
+        capped, so past the cap shown warnings alone are
+        fewer than unproven contracts -- that is declared
+        truncation, not a lost warning, as long as
+        shown + dropped == unproven and the summary total
+        still counts them all."""
+        warnings = [d for d in doc["diagnostics"]
+                    if d["code"] == "ONX-W8002"]
+        truncation = [d for d in doc["diagnostics"]
+                      if d["code"] == "ONX-W8003"]
+        self.assertLessEqual(len(truncation), 1)
+        dropped = (truncation[0]["data"]["dropped"]
+                   if truncation else 0)
+        self.assertEqual(doc["summary"]["truncated"],
+                         bool(truncation))
+        self.assertEqual(len(warnings) + dropped,
+                         doc["contracts"]["unproven"])
+        self.assertEqual(doc["summary"]["total"]["warnings"],
+                         doc["contracts"]["unproven"])
+        return warnings, dropped
+
     def test_study_tasks_directory(self):
         proc, doc = check_json(
             os.path.join(ROOT, "examples", "study_tasks"))
@@ -235,10 +270,30 @@ class CorpusTest(unittest.TestCase):
         self.assertTrue(doc["ok"])
         # User contracts only: stdlib contracts are not counted.
         self.assertGreater(doc["contracts"]["unproven"], 0)
-        warnings = [d for d in doc["diagnostics"]
-                    if d["code"] == "ONX-W8002"]
-        self.assertEqual(len(warnings),
-                         doc["contracts"]["unproven"])
+        self.assert_unproven_warnings_accounted(doc)
+
+    def test_unproven_warnings_past_diagnostic_cap_accounted(self):
+        # Permanent case (full-discovery failure 2026-12-31):
+        # study_tasks grew past the 50-diagnostic cap (56
+        # unproven), so 49 W8002 warnings were shown and 7
+        # declared dropped; the old assertion demanded
+        # shown == unproven.  Pin the accounting on a
+        # synthetic file past the cap so it holds even if
+        # the example later shrinks below it.
+        source = "".join(
+            f"def f{i}(s: str) -> str:\n"
+            "    ensures len(result) >= 0\n"
+            "    return s\n\n" for i in range(60))
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "main.onx", source)
+            proc, doc = check_json("main.onx", cwd=tmp)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["contracts"]["unproven"], 60)
+        warnings, dropped = \
+            self.assert_unproven_warnings_accounted(doc)
+        self.assertGreater(dropped, 0)
+        self.assertLess(len(warnings), 60)
 
 
 class GoldenCrossTest(unittest.TestCase):
@@ -6932,6 +6987,164 @@ class AliasIdentityAndImportedUiSemanticTest(
                     shown,
                     doc["diagnostics"][0]["message"]["en"])
 
+
+
+class Review51ConcurrentArrivalTest(unittest.TestCase):
+    """Arrivals during check must not be blessed.
+
+    The per-entry snapshots bind files that were read;
+    they cannot see a file that arrives after the
+    directory walk.  Each case mutates the tree after
+    the first entry has been checked (deterministic
+    stand-in for a writer racing a seconds-long check)
+    and requires an explicit stale refusal, never
+    "check ok" beside the unjudged arrival.  Controls
+    without the mutation stay clean.
+    """
+
+    def _run_mutating(self, target, mutate):
+        real = onyx_module._check_one_entry
+        done = []
+
+        def wrapper(path, fast, package_modules=None):
+            result = real(path, fast,
+                          package_modules=package_modules)
+            if not done:
+                done.append(True)
+                mutate()
+            return result
+
+        sink = {"diagnostics": [], "contracts": None,
+                "path": target}
+        saved = onyx_module._diag_sink
+        onyx_module._diag_sink = sink
+        stdout, stderr = io.StringIO(), io.StringIO()
+        try:
+            with mock.patch.object(
+                    onyx_module, "_check_one_entry",
+                    wrapper), \
+                    contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                rc = onyx_module.cmd_check(target)
+        finally:
+            onyx_module._diag_sink = saved
+        return rc, sink, stdout.getvalue(), stderr.getvalue()
+
+    def _assert_stale(self, target, mutate):
+        rc, sink, stdout, stderr = self._run_mutating(
+            target, mutate)
+        self.assertEqual(rc, 1, stdout + stderr)
+        self.assertNotIn("check ok", stdout)
+        self.assertIn("changed during check", stderr)
+        self.assertEqual(
+            [diag.code for diag in sink["diagnostics"]],
+            ["ONX-E7402"])
+
+    def test_broken_file_arriving_in_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "proj/main.onx",
+                  "def main() -> int:\n    return 0\n")
+            proj = os.path.join(tmp, "proj")
+            self._assert_stale(proj, lambda: write(
+                tmp, "proj/zzz_new.onx",
+                "def g() -> int:\n"
+                "    return undefined_new\n"))
+
+    def test_broken_symlink_arriving_in_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "proj/main.onx",
+                  "def main() -> int:\n    return 0\n")
+            proj = os.path.join(tmp, "proj")
+            self._assert_stale(proj, lambda: os.symlink(
+                "/nonexistent-onyx-check-target",
+                os.path.join(proj, "zzz_link.onx")))
+
+    def test_nested_project_arriving_in_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "proj/main.onx",
+                  "def main() -> int:\n    return 0\n")
+            proj = os.path.join(tmp, "proj")
+
+            def arrive():
+                write(tmp, "proj/nested/onx.toml",
+                      '[package]\nname = "nested"\n'
+                      'version = "0.1.0"\nedition = 1\n')
+                write(tmp, "proj/nested/bad.onx",
+                      "def g() -> int:\n"
+                      "    return undefined_nested\n")
+
+            self._assert_stale(proj, arrive)
+
+    def test_manifest_planted_beside_plain_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main = write(tmp, "main.onx",
+                         "def main() -> int:\n"
+                         "    return 0\n")
+            self._assert_stale(main, lambda: write(
+                tmp, "onx.toml",
+                '[package]\nname = "app"\n'
+                'version = "0.1.0"\nedition = 1\n'))
+
+    def test_import_shadow_sibling_arriving(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main = write(
+                tmp, "main.onx",
+                "import helper\n\n"
+                "def main() -> int:\n"
+                "    return helper.value()\n")
+            write(tmp, "helper.onyx",
+                  "def value() -> int:\n    return 1\n")
+            self._assert_stale(main, lambda: write(
+                tmp, "helper.onx",
+                "def value() -> int:\n"
+                "    return undefined_shadow\n"))
+
+    def test_arrival_json_envelope_agrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "proj/main.onx",
+                  "def main() -> int:\n    return 0\n")
+            proj = os.path.join(tmp, "proj")
+            real = onyx_module._check_one_entry
+            done = []
+
+            def wrapper(path, fast, package_modules=None):
+                result = real(
+                    path, fast,
+                    package_modules=package_modules)
+                if not done:
+                    done.append(True)
+                    write(tmp, "proj/zzz_new.onx",
+                          "def g() -> int:\n"
+                          "    return undefined_new\n")
+                return result
+
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(
+                    onyx_module, "_check_one_entry",
+                    wrapper), \
+                    contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                rc = onyx_module.main(
+                    ["check", "--format", "json", proj])
+            self.assertEqual(rc, 1, stderr.getvalue())
+            doc = json.loads(stdout.getvalue())
+            self.assertFalse(doc["ok"])
+            self.assertEqual(
+                [item["code"]
+                 for item in doc["diagnostics"]],
+                ["ONX-E7402"])
+            self.assertEqual(doc["summary"]["errors"], 1)
+
+    def test_no_arrival_control_stays_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "proj/main.onx",
+                  "def main() -> int:\n    return 0\n")
+            proj = os.path.join(tmp, "proj")
+            rc, sink, stdout, stderr = self._run_mutating(
+                proj, lambda: None)
+            self.assertEqual(rc, 0, stdout + stderr)
+            self.assertIn("check ok", stdout)
+            self.assertEqual(sink["diagnostics"], [])
 
 class TimingSmokeTest(unittest.TestCase):
     """Coarse gates; raw p50/p95/max numbers come from

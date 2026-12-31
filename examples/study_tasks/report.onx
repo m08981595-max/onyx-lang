@@ -7,7 +7,14 @@ import text
 import nums
 
 def task_row(task: tasks.Task) -> str:
+    # repeat() below needs a non-negative count; a directly
+    # built task with priority outside 1-5 fails here at the
+    # contract instead of inside the standard library.
+    requires task.id > 0
+    requires task.priority >= 1
+    requires task.priority <= 5
     ensures len(result) > 0
+    ensures task.title in result
     stars = text.repeat("*", task.priority)
     return (f"#{task.id} [{tasks.status_name(task.status)}] "
         f"{text.pad_right(task.subject, 10)} "
@@ -15,6 +22,10 @@ def task_row(task: tasks.Task) -> str:
         f"{task.minutes}min  {task.title}")
 
 def print_tasks(items: list[tasks.Task], only_status: str) -> int:
+    requires only_status == "all" or only_status == "todo" or only_status == "doing" \
+        or only_status == "done"
+    ensures result >= 0
+    ensures result <= len(items)
     shown = 0
     for task in items:
         if only_status == "all" or tasks.status_name(task.status) == only_status:
@@ -25,6 +36,11 @@ def print_tasks(items: list[tasks.Task], only_status: str) -> int:
     return shown
 
 def print_search(items: list[tasks.Task], word: str) -> int:
+    # An empty word is contained in every haystack and would
+    # silently list everything.
+    requires len(word) > 0
+    ensures result >= 0
+    ensures result <= len(items)
     needle = word.lower()
     shown = 0
     for task in items:
@@ -37,6 +53,9 @@ def print_search(items: list[tasks.Task], word: str) -> int:
     return shown
 
 def print_overdue(items: list[tasks.Task], today: str) -> int:
+    requires tasks.valid_due(today)
+    ensures result >= 0
+    ensures result <= len(items)
     shown = 0
     for task in items:
         if tasks.is_overdue(task, today):

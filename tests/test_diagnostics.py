@@ -9,7 +9,9 @@ and the corpus drift apart in either direction.  Expected JSON is
 literal except tool.version.
 """
 import ast
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -3555,6 +3557,253 @@ class Review50FifteenthTest(_DiagnoseMixin, unittest.TestCase):
             with self.subTest(message=message):
                 diag = diagnostics.make_diagnostic(message)
                 self.assertEqual(diag.data["name"], name)
+
+
+class Review50SixteenthTest(unittest.TestCase):
+    """Manufactured corruption of the envelope and the
+    CLI sink (new family): the envelope docstring
+    promises structurally corrupt internal inputs
+    degrade declared, never a raw exception -- but a
+    data value the envelope cannot serialize (set,
+    bytes, NaN, a several-thousand-digit int), a
+    corrupt contracts shape, tampered severity/category,
+    a retired code, overlapping or precondition-less
+    machine edits, and a corrupt sink reaching
+    _emit_json_envelope all crashed the emitter or left
+    non-strict JSON (a NaN token) on stdout."""
+
+    SRC = 'x: int = "s"\n'
+
+    def diag(self):
+        return diagnostics.make_diagnostic(
+            "type mismatch: expected int, got str",
+            line=1, col=1, file="a.onx")
+
+    def strict(self, doc):
+        payload = json.dumps(
+            doc, ensure_ascii=False, allow_nan=False)
+        return json.loads(
+            payload,
+            parse_constant=lambda name: (_ for _ in ()).throw(
+                ValueError(name)))
+
+    def test_corrupt_data_and_envelope_fields_degrade(self):
+        for label, value in (
+                ("set", {1, 2}), ("bytes", b"x"),
+                ("nan", float("nan")), ("inf", float("inf")),
+                ("huge int", 10 ** 5000),
+                ("nested set", {"a": {1}}),
+                ("deep", [[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]])):
+            with self.subTest(label=label):
+                diag = self.diag()
+                diag.data = {"detail": "kept",
+                             "expected": value}
+                doc = self.strict(diagnostics.envelope(
+                    "check", "1", [diag], ok=False,
+                    sources={"a.onx": self.SRC}))
+                data = doc["diagnostics"][0]["data"]
+                self.assertEqual(data.get("detail"), "kept")
+                self.assertNotIn("expected", data)
+        # A lone surrogate becomes U+FFFD, so the payload
+        # encodes as UTF-8, not only as an escaped dump.
+        diag = self.diag()
+        diag.message_en = "\ud800bad"
+        doc = diagnostics.envelope(
+            "check", "1", [diag], ok=False,
+            sources={"a.onx": self.SRC})
+        json.dumps(doc, ensure_ascii=False).encode("utf-8")
+        self.assertIn("\ufffd",
+                      doc["diagnostics"][0]["message"]["en"])
+        # Corrupt envelope fields: contracts omits and
+        # declares its reason, ok fails closed, a
+        # non-string output drops, checks_skipped
+        # deduplicates.
+        for index, contracts in enumerate(("junk", {"proven": float("nan"),
+                                    "unproven": 0,
+                                    "broken": 0},
+                          {"proven": -1, "unproven": 0,
+                           "broken": 0},
+                          {"proven": 10 ** 5000,
+                           "unproven": 0, "broken": 0},
+                          {"proven": 0})):
+            with self.subTest(contracts=index):
+                doc = self.strict(diagnostics.envelope(
+                    "check", "1", [], ok="yes",
+                    contracts=contracts, output=b"x",
+                    checks_skipped=["embedded_tests",
+                                    "embedded_tests"]))
+                self.assertNotIn("contracts", doc)
+                self.assertEqual(
+                    doc["checks_skipped"],
+                    ["contracts", "embedded_tests"])
+                self.assertIs(doc["ok"], False)
+                self.assertNotIn("output", doc)
+
+    def test_registry_severity_category_and_retired_code(self):
+        diag = self.diag()
+        diag.severity = "warning"
+        diag.category = "ui"
+        doc = diagnostics.envelope(
+            "check", "1", [diag], ok=False,
+            sources={"a.onx": self.SRC})
+        item = doc["diagnostics"][0]
+        self.assertEqual(item["severity"], "error")
+        self.assertEqual(item["category"], "type")
+        self.assertEqual(doc["summary"]["errors"], 1)
+        self.assertEqual(doc["summary"]["warnings"], 0)
+        diag = self.diag()
+        diag.code = "ONX-E9002"  # retired; replacement E7002
+        doc = diagnostics.envelope(
+            "check", "1", [diag], ok=False,
+            sources={"a.onx": self.SRC})
+        self.assertEqual(doc["diagnostics"][0]["code"],
+                         "ONX-E7002")
+
+    def test_unapplicable_machine_edits_downgrade(self):
+        sha = "a" * 64
+        for label, edits, precondition in (
+                ("reversed", [(1, 5, 1, 2, "x")], sha),
+                ("overlap", [(1, 1, 1, 5, "x"),
+                             (1, 3, 1, 8, "y")], sha),
+                ("two inserts one point",
+                 [(1, 2, 1, 2, "x"), (1, 2, 1, 2, "y")], sha),
+                ("unsorted", [(2, 1, 2, 2, "x"),
+                              (1, 1, 1, 2, "y")], sha),
+                ("no precondition", [(1, 1, 1, 2, "x")], None),
+                ("bad precondition", [(1, 1, 1, 2, "x")], "zz")):
+            with self.subTest(label=label):
+                diag = self.diag()
+                diag.fix_kind = "machine_applicable"
+                diag.edits = edits
+                diag.source_sha256 = precondition
+                doc = diagnostics.envelope(
+                    "check", "1", [diag], ok=False,
+                    sources={"a.onx": self.SRC})
+                fix = doc["diagnostics"][0]["fix"]
+                self.assertEqual(fix["kind"], "manual")
+                self.assertEqual(fix["edits"], [])
+        # Control: a sorted non-overlapping edit with its
+        # precondition stays machine_applicable.
+        diag = self.diag()
+        diag.fix_kind = "machine_applicable"
+        diag.edits = [(1, 1, 1, 2, "y")]
+        diag.source_sha256 = sha
+        doc = diagnostics.envelope(
+            "check", "1", [diag], ok=False,
+            sources={"a.onx": self.SRC})
+        fix = doc["diagnostics"][0]["fix"]
+        self.assertEqual(fix["kind"], "machine_applicable")
+        self.assertEqual(
+            fix["precondition"]["source_sha256"], sha)
+
+    def test_import_resource_caps_are_not_internal(self):
+        # The declared imported-module caps (count and
+        # total source bytes) are import refusals; both
+        # templates fell through to ONX-E9001, dressing a
+        # user resource limit as a compiler bug.
+        for message in (
+                'too many imported modules: over 10000 '
+                'distinct modules in one program (at "m2")',
+                'imported modules total over 67108864 '
+                'bytes of source in one program (at "m2")'):
+            diag = diagnostics.make_diagnostic(message)
+            self.assertEqual(diag.code, "ONX-E5004", message)
+            self.assertEqual(diag.category, "import")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for i in range(3):
+            with open(os.path.join(tmp, f"m{i}.onx"), "w",
+                      encoding="utf-8") as f:
+                f.write(f"def f{i}() -> int:\n"
+                        f"    return {i}\n")
+        source = "import m0\nimport m1\nimport m2\nprint(1)\n"
+        saved = onyx.IMPORTED_MODULE_COUNT_LIMIT
+        onyx.IMPORTED_MODULE_COUNT_LIMIT = 2
+        try:
+            with self.assertRaises(onyx.OnyxError) as ctx:
+                onyx.compile_source(source, base_dir=tmp)
+        finally:
+            onyx.IMPORTED_MODULE_COUNT_LIMIT = saved
+        self.assertEqual(ctx.exception.diagnostic.code,
+                         "ONX-E5004")
+
+    def test_corrupt_sink_still_emits_envelope(self):
+        def emit(sink, output=None):
+            saved = onyx._diag_sink
+            onyx._diag_sink = sink
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    onyx._emit_json_envelope(
+                        "check", 1, output)
+            finally:
+                onyx._diag_sink = saved
+            return self.strict(json.loads(
+                buf.getvalue(),
+                parse_constant=lambda name: (_ for _ in ()
+                                             ).throw(
+                                                 ValueError(
+                                                     name))))
+
+        base = {"diagnostics": [self.diag()],
+                "contracts": {"proven": 0, "unproven": 0,
+                              "broken": 0},
+                "path": "a.onx"}
+        doc = emit(dict(base))
+        self.assertEqual(doc["diagnostics"][0]["code"],
+                         "ONX-E1001")
+        for label, sink in (
+                ("diagnostics str",
+                 {"diagnostics": "junk", "path": "a.onx"}),
+                ("diagnostics none",
+                 {"diagnostics": None, "path": "a.onx"}),
+                ("sink not dict", "junk"),
+                ("contracts nan",
+                 dict(base, contracts={
+                     "proven": float("nan"),
+                     "unproven": 0, "broken": 0})),
+                ("checks_skipped int",
+                 dict(base, checks_skipped=123)),
+                ("checks_skipped str",
+                 dict(base, checks_skipped="contracts")),
+                ("skipped_nested str",
+                 dict(base, skipped_nested="junk")),
+                ("skipped_nested missing keys",
+                 dict(base, skipped_nested={"total": 1})),
+                ("path int", dict(base, path=123)),
+                ("output int", dict(base, output=123))):
+            with self.subTest(label=label):
+                doc = emit(sink)
+                self.assertEqual(doc["command"], "check")
+                self.assertIs(doc["ok"], False)
+        # A string checks_skipped is one name, never its
+        # characters.
+        doc = emit(dict(base, checks_skipped="contracts"))
+        self.assertEqual(doc["checks_skipped"], ["contracts"])
+        # Corrupt per-diagnostic sink fields drop or
+        # degrade; the diagnostic itself still leaves.
+        for label, mutate in (
+                ("related str",
+                 lambda d: setattr(d, "related", "junk")),
+                ("related short",
+                 lambda d: setattr(d, "related", [(1, 1)])),
+                ("scrub_paths int",
+                 lambda d: setattr(d, "scrub_paths", [123])),
+                ("file int", lambda d: setattr(d, "file", 123)),
+                ("message none",
+                 lambda d: setattr(d, "message_en", None)),
+                ("data expected set",
+                 lambda d: d.data.update(expected={1}))):
+            with self.subTest(label=label):
+                diag = self.diag()
+                mutate(diag)
+                doc = emit({"diagnostics": [diag],
+                            "contracts": None,
+                            "path": "a.onx"})
+                self.assertEqual(
+                    doc["diagnostics"][0]["code"], "ONX-E1001")
+        doc = emit(dict(base), output=b"junk")
+        self.assertNotIn("output", doc)
 
 
 if __name__ == "__main__":
