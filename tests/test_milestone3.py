@@ -2088,6 +2088,39 @@ class TestReview5SymlinkSnapshot(unittest.TestCase):
         self.assertEqual(self.bytes_of(helper),
                          self.HELPER.encode("utf-8"))
 
+    def test_sibling_identical_and_utime_not_changed(self):
+        # A plain source/module binds bytes, links,
+        # identity, mode and link count -- not its own
+        # or its parent directory's times.  A new file
+        # beside it (the build output itself), a
+        # byte-identical rewrite and a utime therefore
+        # name nothing changed, while junk bytes with
+        # mtime put back are still caught by content.
+        # (Protected manifest/lock/package entries keep
+        # the strict time binding; see test_packages.)
+        tmp = self.make_tmp()
+        self.plain_project(tmp)
+        helper = os.path.join(tmp, "helper.onx")
+        snapshot = self.snapshot(tmp)
+        self.write(os.path.join(tmp, "program"), "")
+        self.write(helper, self.HELPER)
+        os.utime(helper, (1000000000, 1000000000))
+        self.assertEqual(onyx._restore_snapshot(snapshot),
+                         ([], [], []))
+        snapshot = self.snapshot(tmp)
+        before = os.stat(helper)
+        self.write(helper, "junk")
+        os.utime(helper, ns=(before.st_atime_ns,
+                             before.st_mtime_ns))
+        changed, restored, failed = \
+            onyx._restore_snapshot(snapshot)
+        self.assertEqual((_canon_paths(changed),
+                          _canon_paths(restored), failed),
+                         (_canon_paths([helper]),
+                          _canon_paths([helper]), []))
+        self.assertEqual(self.bytes_of(helper),
+                         self.HELPER.encode("utf-8"))
+
     # -- direct snapshot/restore tamper cases ----------------
     # ONYX test code can only write/append; planting,
     # retargeting, or deleting links during the run is what a

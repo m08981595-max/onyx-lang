@@ -3711,11 +3711,12 @@ class _SourceOverrides(dict):
 
     def merged_over(self, package_overrides):
         # Foreign code in either side (a protocol
-        # getter, items(), a captured merged_over)
-        # that throws -- SystemExit included --
-        # answers a TypeError, never its raw
-        # exception; KeyboardInterrupt and
-        # MemoryError stay raw deliberately.
+        # getter, items()) that throws -- SystemExit
+        # included -- answers a TypeError, never its
+        # raw exception; KeyboardInterrupt and
+        # MemoryError stay raw deliberately.  Neither
+        # side's own merged_over is ever called here:
+        # the merge is computed from frozen data.
         try:
             return _SourceOverrides._merged_over_inner(
                 self, package_overrides)
