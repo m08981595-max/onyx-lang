@@ -7356,6 +7356,62 @@ class LspServer:
             return next(iter(bucket.values()))
         return None
 
+    def _uri_for_path(self, document, path):
+        """Client-spelled URI for a file nobody has open.
+
+        CI run 89: the client opened main under the short
+        spelling (``C:\\Users\\RUNNER~1\\...``, what tempfile
+        hands out) while the compiler's diagnostic file
+        carried the long realpath spelling
+        (``runneradmin``), so sibling diagnostics published
+        on a URI the client never looks up and every
+        unopened-target case timed out.  URI identity is
+        the client's: a file in (or under) an open
+        document's directory inherits that document's URI
+        directory spelling, with only the remaining
+        components appended.  Anything else keeps
+        path_to_uri."""
+        open_document = self._open_document_for_path(path)
+        if open_document is not None:
+            return open_document["uri"]
+        candidates = []
+        seen = set()
+        for candidate in [document] + list(
+                self.documents.values()):
+            if not candidate or not candidate.get("path"):
+                continue
+            uri = candidate.get("uri") or ""
+            if not uri.startswith("file:") or uri in seen:
+                continue
+            seen.add(uri)
+            candidates.append(candidate)
+        normalized = str(path)
+        if os.name == "nt":
+            normalized = normalized.replace("/", "\\")
+        path_parts = [part for part in
+                      _path_key(normalized).split(os.sep)
+                      if part]
+        raw_parts = [part for part in
+                     normalized.split(os.sep) if part]
+        for candidate in candidates:
+            doc_dir = os.path.dirname(candidate["path"])
+            if not doc_dir:
+                continue
+            dir_parts = [part for part in
+                         _path_key(doc_dir).split(os.sep)
+                         if part]
+            if len(path_parts) <= len(dir_parts) or \
+                    path_parts[:len(dir_parts)] != dir_parts:
+                continue
+            extra = raw_parts[len(dir_parts):]
+            if len(extra) != len(path_parts) - len(dir_parts):
+                continue
+            uri_dir = candidate["uri"].rsplit("/", 1)[0]
+            return uri_dir + "/" + "/".join(
+                urllib.parse.quote(part, safe="")
+                for part in extra)
+        return path_to_uri(path)
+
     def _is_identity_winner(self, document):
         """True when `document` is the first-opened winner
         of its file-identity group (or of its path-key
@@ -9256,9 +9312,7 @@ class LspServer:
                             == self._document_path_key(document)):
             uri = document["uri"]
         else:
-            open_document = self._open_document_for_path(path)
-            uri = open_document["uri"] if open_document \
-                else path_to_uri(path)
+            uri = self._uri_for_path(document, path)
         source = self._source_for(document, path, source_cache)
         related_entries = []
         for entry in diag.related or []:
@@ -9269,9 +9323,7 @@ class LspServer:
                                   == self._document_path_key(document)):
                 r_uri = document["uri"]
             else:
-                r_open = self._open_document_for_path(r_file)
-                r_uri = r_open["uri"] if r_open \
-                    else path_to_uri(r_file)
+                r_uri = self._uri_for_path(document, r_file)
             r_source = self._source_for(document, r_file,
                                         source_cache)
             related_entries.append(
@@ -9848,9 +9900,11 @@ class LspServer:
                         target_path)
                     if target_text is None:
                         continue
-                    target = load(target_path,
-                                  path_to_uri(target_path),
-                                  target_text, depth + 1)
+                    target = load(
+                        target_path,
+                        self._uri_for_path(
+                            document, target_path),
+                        target_text, depth + 1)
                 record.module_words.setdefault(modname, target)
                 if alias is not None:
                     record.alias_map.setdefault(alias, target)

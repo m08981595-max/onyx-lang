@@ -881,6 +881,42 @@ class ImportDiagnosticsTest(LspTestCase):
         self.assertEqual(helper_params["diagnostics"], [])
         self.finish()
 
+    def test_sibling_uri_inherits_client_dir_spelling(self):
+        # CI run 89: main opened under the short RUNNER~1
+        # spelling, the compiler's helper path carried the
+        # long realpath spelling, and sibling diagnostics
+        # published on a URI the client never looks up.
+        # A symlinked directory alias reproduces the same
+        # spelling split on any platform: the sibling must
+        # publish under the alias directory the client
+        # used, not the resolved one.
+        client = self.client
+        proj = os.path.join(self.tmp.name, "proj")
+        os.makedirs(proj)
+        with open(os.path.join(proj, "helper.onx"), "w",
+                  encoding="utf-8", newline="") as f:
+            f.write(self.HELPER_BROKEN)
+        with open(os.path.join(proj, "main.onx"), "w",
+                  encoding="utf-8", newline="") as f:
+            f.write(self.MAIN)
+        alias = os.path.join(self.tmp.name, "alias")
+        try:
+            os.symlink(proj, alias, target_is_directory=True)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"symlinks unavailable: {e}")
+        main_uri = pathlib.Path(
+            os.path.join(alias, "main.onx")).as_uri()
+        helper_uri = pathlib.Path(
+            os.path.join(alias, "helper.onx")).as_uri()
+        client.initialize(root=alias)
+        client.open(main_uri, self.MAIN, version=1)
+        helper_params, _index = client.diagnostics(
+            helper_uri, start=0)
+        self.assertEqual(
+            [d["code"] for d in helper_params["diagnostics"]],
+            ["ONX-E2001"])
+        self.finish()
+
     def test_didsave_clears_multi_owner_sibling_error(self):
         # main and helper are both open and both import sub,
         # which is broken on disk and not open: each owner's

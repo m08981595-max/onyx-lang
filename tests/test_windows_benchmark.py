@@ -458,11 +458,50 @@ def _failure_excerpt(stdout, stderr):
     # locked in the admin-only log).  Headers are one line
     # each; cap the list and say so rather than truncating
     # silently.
-    headers = [line.strip() for line in text.splitlines()
-               if line.startswith(("FAIL: ", "ERROR: "))]
+    # Run 89: five slices failed with ~30 failures and the
+    # budget still cut 9 headers and every tail, so the
+    # causes stayed unreadable.  Headers therefore drop the
+    # (__main__.Class.test) path -- the test name plus any
+    # subTest parameters identify the case -- and each
+    # header carries the last line of its traceback block
+    # (the AssertionError/exception line, capped), which is
+    # the one line that names the cause.
+    headers = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.startswith(("FAIL: ", "ERROR: ")):
+            continue
+        head = line.strip()
+        kind, _, rest = head.partition(": ")
+        name, _, params = rest.partition(" (")
+        if params and params.rstrip().endswith(")"):
+            # rest is "test_x (__main__.Cls.test_x)" or with
+            # subTest params "test_x (Cls.test_x) (k='v')":
+            # keep only a trailing parameter group that is
+            # not the dotted class path.
+            groups = params.rstrip()[:-1].split(") (")
+            kept = [g for g in groups
+                    if "." not in g.split("=")[0]]
+            head = f"{kind}: {name}"
+            if kept:
+                head += " (" + ") (".join(kept) + ")"
+        detail = ""
+        for follow in lines[index + 1:]:
+            if follow.startswith(("=====", "FAIL: ",
+                                  "ERROR: ")):
+                break
+            if follow.strip() and not follow.startswith(
+                    ("-----", "Traceback")):
+                detail = follow.strip()
+        headers.append(head)
+        if detail and not detail.startswith(
+                ("File \"", "self.assert")):
+            if len(detail) > 180:
+                detail = detail[:177] + "..."
+            headers.append("  " + detail)
     prefix = ""
     if headers:
-        shown = headers[:40]
+        shown = headers[:80]
         prefix = "\n".join(shown)
         if len(headers) > len(shown):
             prefix += (f"\n... and {len(headers) - len(shown)} "
@@ -507,8 +546,13 @@ def _slice_annotation(results, details):
     # forty failures cannot starve the others' names; a
     # header that does not fit is counted, not dropped
     # silently.
+    # Headers (FAIL:/ERROR:) before their indented detail
+    # lines, so a tight budget names every failure before
+    # it spends bytes explaining any of them (run 89).
     header_lines = {
-        name: headers.splitlines() if headers else []
+        name: sorted(headers.splitlines(),
+                     key=lambda line: line.startswith("  "))
+        if headers else []
         for name, headers, _tail in sections}
     omitted = {name: 0 for name, _h, _t in sections}
     shown = {name: [] for name, _h, _t in sections}
@@ -542,7 +586,7 @@ def _slice_annotation(results, details):
             if omitted[name]:
                 lines.append(
                     f"... and {omitted[name]} more "
-                    "FAIL/ERROR headers (annotation budget)")
+                    "failure lines (annotation budget)")
     # Tails share the remaining budget equally; each cut
     # keeps the end of the output (the FAILED summary) and
     # says it was cut.
@@ -556,8 +600,13 @@ def _slice_annotation(results, details):
             title = f"--- {name} output tail ---"
             room = share - size(title) - 40
             if room < 80:
-                lines.append(
-                    title + " [omitted: annotation budget]")
+                # The omission note itself must fit: at
+                # run-89 volume headers+details fill the
+                # budget and five notes overflowed it.
+                note = title + " [omitted: annotation budget]"
+                if size("\n".join(lines)) + size(note) + 1 \
+                        <= ANNOTATION_BUDGET_BYTES:
+                    lines.append(note)
                 continue
             if size(tail) > room:
                 marker = "...[truncated]...\n"
@@ -1163,6 +1212,52 @@ class SliceTestsStageTest(unittest.TestCase):
                 self.assertIn(
                     f"FAIL: test_{name[5:-3]}_{i}", line)
         self.assertIn("[truncated]", line)
+
+    def test_annotation_names_causes_at_run89_volume(self):
+        # CI run 89: five slices, ~30 failures with long
+        # class paths; the budget cut 9 headers and every
+        # tail, so no cause was readable.  Shortened
+        # headers plus one capped detail line each must
+        # name every failure and its AssertionError inside
+        # the same budget.
+        outputs = {}
+        failing = [name for name in SLICE_TESTS
+                   if name not in (
+                       "test_ai_repair_corpus.py",
+                       "test_claude_fixes.py")]
+        for name in SLICE_TESTS:
+            if name not in failing:
+                outputs[name] = (b"", b"OK\n")
+                continue
+            blocks = []
+            for i in range(8):
+                blocks.append(
+                    f"FAIL: test_{name[5:-3]}_case_{i} "
+                    f"(__main__.VeryLongClassNameTest."
+                    f"test_{name[5:-3]}_case_{i}) "
+                    f"(events=[('open', 'main.onx')])\n"
+                    "Traceback (most recent call last):\n"
+                    f"AssertionError: cause {name} {i} "
+                    "'expected' != 'actual'\n")
+            outputs[name] = (
+                b"", "".join(blocks).encode()
+                + b"FAILED (failures=8)\n")
+        rc, ran, text = self._run(
+            {name: 1 for name in failing}, outputs=outputs)
+        self.assertEqual(rc, 1)
+        line = [entry for entry in text.splitlines()
+                if entry.startswith("::error")][0]
+        message = line.split("::", 2)[-1].replace(
+            "%0A", "\n").replace("%0D", "\r").replace(
+                "%25", "%")
+        self.assertLessEqual(
+            len(message.encode("utf-8")),
+            ANNOTATION_BUDGET_BYTES)
+        for name in failing:
+            for i in range(8):
+                self.assertIn(
+                    f"FAIL: test_{name[5:-3]}_case_{i}", line)
+        self.assertIn("AssertionError: cause", line)
 
     def test_missing_required_slice_fails(self):
         rc, ran, text = self._run(missing={"test_fmt.py"})

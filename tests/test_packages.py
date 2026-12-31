@@ -6907,7 +6907,7 @@ class PackageProject(unittest.TestCase):
             with open(path, "rb") as f:
                 before[path] = f.read()
         body = "".join(
-            f'    match write_file("{path}", "junk"):\n'
+            f'    match write_file("{path.replace(chr(92), "/")}", "junk"):\n'
             "        case ok(v):\n"
             "            assert True\n"
             "        case err(e):\n"
@@ -7221,30 +7221,39 @@ class PackageProject(unittest.TestCase):
             onyx._path_within("C:\\main.onx", "C:\\"))
         self.assertFalse(onyx._path_within(
             "C:\\proj2\\x.onx", "C:\\proj"))
+        # The platform root as stored: "/" on POSIX, the
+        # drive root on Windows -- a synthetic "/" entry
+        # abspaths to C:\\main.onx there and matches no
+        # "/" root (run 89).
+        fs_root = os.path.abspath(os.sep)
+        greeter_root = os.path.join(
+            fs_root, ".onx", "packages", "greeter")
         compiler = onyx.Compiler(
             "def main() -> None:\n    print(1)\n",
-            base_dir="/",
+            base_dir=fs_root,
             package_modules={
                 "entries": {},
                 "importers": [
-                    {"name": "app", "root": "/",
+                    {"name": "app", "root": fs_root,
                      "allowed": {"greeter"},
                      "is_package": False},
                     {"name": "greeter",
-                     "root": "/.onx/packages/greeter",
+                     "root": greeter_root,
                      "allowed": set(),
                      "is_package": True}],
-                "entry_file": "/main.onx"})
-        importer = compiler._package_importer(None, "/")
+                "entry_file": os.path.join(
+                    fs_root, "main.onx")})
+        importer = compiler._package_importer(None, fs_root)
         self.assertIsNotNone(importer)
         self.assertEqual(importer["name"], "app")
         self.assertIn("greeter", importer["allowed"])
         # Longest root still wins inside the installed tree.
-        compiler.package_entry_file = \
-            "/.onx/packages/greeter/greeter.onx"
+        compiler.package_entry_file = os.path.join(
+            greeter_root, "greeter.onx")
         compiler._package_importer_cache.clear()
         self.assertEqual(
-            compiler._package_importer(None, "/")["name"],
+            compiler._package_importer(
+                None, fs_root)["name"],
             "greeter")
         # The Windows drive root, spelled as stored.
         compiler.package_importers = [
@@ -7856,7 +7865,12 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("symlink/junction", proc.stderr)
         self.assertNotIn("is missing", proc.stderr)
-        os.unlink(base)
+        # A directory symlink is removed with rmdir on
+        # Windows; unlink there raises WinError 5.
+        if os.name == "nt":
+            os.rmdir(base)
+        else:
+            os.unlink(base)
         shutil.copytree(copy_base, base)
         # Root swapped away and back during install.
         self.direct_lock_install()
@@ -8977,7 +8991,7 @@ class PackageProject(unittest.TestCase):
         write(main,
               "import greeter\n\n"
               "def main() -> None:\n"
-              f'    match write_file("{lock}", "junk"):\n'
+              f'    match write_file("{lock.replace(chr(92), "/")}", "junk"):\n'
               "        case ok(v):\n"
               '            print("wrote")\n'
               "        case err(e):\n"
@@ -9692,7 +9706,7 @@ class PackageProject(unittest.TestCase):
         write(main,
               "import greeter\n\n"
               "def main() -> None:\n"
-              f'    match write_file("{lock}", "junk"):\n'
+              f'    match write_file("{lock.replace(chr(92), "/")}", "junk"):\n'
               "        case ok(v):\n"
               '            print("wrote")\n'
               "        case err(e):\n"

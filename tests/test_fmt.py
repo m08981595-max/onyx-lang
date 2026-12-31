@@ -1688,7 +1688,11 @@ class Review52FifthBreaksTest(unittest.TestCase):
                 ("a\tb.onx", "--- a\\tb.onx"),
                 # A literal backslash-n is not an escaped
                 # newline: the two names stay distinct.
-                ("a\\nb.onx", "--- a\\\\nb.onx"),
+                # On Windows the backslash is a separator,
+                # so the basename is nb.onx (run 89).
+                ("a\\nb.onx",
+                 "--- nb.onx" if os.name == "nt"
+                 else "--- a\\\\nb.onx"),
                 ("ملف.onx", "--- ملف.onx"),
                 ("./a.onx", "--- a.onx")):
             with self.subTest(name=name):
