@@ -4880,6 +4880,23 @@ def _remove_bare_tree_by_path(tree, entries,
                         dir_fd=handle)
                 else:
                     child = os.path.join(handle, component)
+                    if not os.path.lexists(child):
+                        # A missing intermediate component is
+                        # absence, not a swap: after the swap
+                        # the staged packages tree has moved
+                        # out of staging, so every entry under
+                        # it is already gone (CI run 88: this
+                        # raised ELOOP, verify refused the
+                        # whole cleanup, and every Windows
+                        # install left its staging tree named
+                        # as an orphan).  verify/delete decide
+                        # by mode -- absent in staging mode, a
+                        # change in exact mode -- exactly as
+                        # the dir_fd traversal's FileNotFound
+                        # from os.open does.
+                        raise FileNotFoundError(
+                            errno.ENOENT, "tree entry gone",
+                            child)
                     if _is_link(child) or \
                             not os.path.isdir(child):
                         raise OSError(

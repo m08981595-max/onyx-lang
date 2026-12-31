@@ -473,6 +473,103 @@ def _failure_excerpt(stdout, stderr):
     return prefix + text
 
 
+# GitHub truncates an annotation message at about 4 KiB,
+# silently (CI run 88: two failing slices' excerpts filled
+# it and the remaining five slices' results -- pass or
+# fail -- never appeared, so their state was unreadable
+# from outside).  The aggregated slice annotation is
+# therefore assembled inside this budget, in priority
+# order: every slice's result line first, then every
+# failing slice's FAIL/ERROR headers, then output tails
+# sharing what is left, each cut declared.
+ANNOTATION_BUDGET_BYTES = 3800
+
+
+def _slice_annotation(results, details):
+    """Annotation message for the slice stage within budget.
+
+    ``results`` is one PASS/FAIL line per slice; ``details``
+    is [(name, excerpt)] for the failing slices, excerpt in
+    _failure_excerpt form (headers, --- tail ---, tail).
+    """
+    def size(text):
+        return len(text.encode("utf-8", "replace"))
+
+    lines = list(results)
+    sections = []
+    for name, excerpt in details:
+        headers, sep, tail = excerpt.partition(
+            "\n--- tail ---\n")
+        if not sep:
+            headers, tail = "", excerpt
+        sections.append((name, headers, tail))
+    # Headers next, round-robin by slice so one slice with
+    # forty failures cannot starve the others' names; a
+    # header that does not fit is counted, not dropped
+    # silently.
+    header_lines = {
+        name: headers.splitlines() if headers else []
+        for name, headers, _tail in sections}
+    omitted = {name: 0 for name, _h, _t in sections}
+    shown = {name: [] for name, _h, _t in sections}
+    # Reserve room for the section titles and the omission
+    # notes themselves.
+    reserve = sum(size(f"--- {name} failures ---\n")
+                  + 60 for name, _h, _t in sections)
+    used = size("\n".join(lines)) + reserve
+    depth = 0
+    while True:
+        progressed = False
+        for name, _headers, _tail in sections:
+            queue = header_lines[name]
+            if depth >= len(queue):
+                continue
+            progressed = True
+            line = queue[depth]
+            if used + size(line) + 1 <= \
+                    ANNOTATION_BUDGET_BYTES:
+                shown[name].append(line)
+                used += size(line) + 1
+            else:
+                omitted[name] += 1
+        depth += 1
+        if not progressed:
+            break
+    for name, _headers, _tail in sections:
+        if shown[name] or omitted[name]:
+            lines.append(f"--- {name} failures ---")
+            lines.extend(shown[name])
+            if omitted[name]:
+                lines.append(
+                    f"... and {omitted[name]} more "
+                    "FAIL/ERROR headers (annotation budget)")
+    # Tails share the remaining budget equally; each cut
+    # keeps the end of the output (the FAILED summary) and
+    # says it was cut.
+    tails = [(name, tail) for name, _h, tail in sections
+             if tail]
+    if tails:
+        remaining = ANNOTATION_BUDGET_BYTES - \
+            size("\n".join(lines))
+        share = remaining // len(tails)
+        for name, tail in tails:
+            title = f"--- {name} output tail ---"
+            room = share - size(title) - 40
+            if room < 80:
+                lines.append(
+                    title + " [omitted: annotation budget]")
+                continue
+            if size(tail) > room:
+                marker = "...[truncated]...\n"
+                keep = room - size(marker)
+                tail = marker + tail.encode(
+                    "utf-8", "replace")[-keep:].decode(
+                        "utf-8", "replace")
+            lines.append(title)
+            lines.append(tail)
+    return "\n".join(lines)
+
+
 def run_slice_tests():
     """Run every milestone 5.x slice test in allowlist order;
     return 0 only if all present required slices passed.
@@ -488,6 +585,7 @@ def run_slice_tests():
     (test_lsp.py) is an explicit printed + annotated skip."""
     failures = []
     results = []
+    details = []
     for name in SLICE_TESTS:
         path = _slice_path(name)
         if path is None:
@@ -526,12 +624,13 @@ def run_slice_tests():
                 f"{name}: FAIL rc={rc} in {elapsed:.0f}s")
             excerpt = _failure_excerpt(child_out, child_err)
             if excerpt:
-                results.append(
-                    f"--- {name} output tail ---\n{excerpt}")
+                details.append((name, excerpt))
             failures.append(name)
     kind = "::error" if failures else "::notice"
     print(f"{kind} title=ONYX Windows 5.x tests::"
-          + _annotation_escape("\n".join(results)), flush=True)
+          + _annotation_escape(
+              _slice_annotation(results, details)),
+          flush=True)
     if failures:
         print(f"[windows-benchmark] slice stage FAILED: "
               f"{', '.join(failures)}.", flush=True)
@@ -1023,6 +1122,47 @@ class SliceTestsStageTest(unittest.TestCase):
         # and the excerpt is bounded.
         self.assertLess(len(error_lines[0]),
                         FAILURE_EXCERPT_CHARS + 1000)
+
+    def test_annotation_budget_names_every_slice(self):
+        # CI run 88: GitHub truncated the aggregated
+        # annotation at about 4 KiB, so after two failing
+        # slices' excerpts the remaining slices' results
+        # never appeared.  With every slice failing long,
+        # the one annotation must still carry every slice
+        # result and every failure header inside the
+        # budget, tails cut with the cut declared.
+        outputs = {}
+        for name in SLICE_TESTS:
+            headers = b"\n".join(
+                b"FAIL: test_%s_%d (SomeTest.test_%s_%d)"
+                % (name[5:-3].encode(), i,
+                   name[5:-3].encode(), i)
+                for i in range(5))
+            outputs[name] = (b"", headers + b"\n"
+                             + b"noise line\n" * 400
+                             + b"FAILED (failures=5)\n")
+        rc, ran, text = self._run(
+            {name: 1 for name in SLICE_TESTS},
+            outputs=outputs)
+        self.assertEqual(rc, 1)
+        error_lines = [line for line in text.splitlines()
+                       if line.startswith("::error")]
+        self.assertEqual(len(error_lines), 1)
+        line = error_lines[0]
+        # Escaped newlines inflate the line; the message
+        # itself stays inside the byte budget.
+        message = line.split("::", 2)[-1].replace(
+            "%0A", "\n").replace("%0D", "\r").replace(
+                "%25", "%")
+        self.assertLessEqual(
+            len(message.encode("utf-8")),
+            ANNOTATION_BUDGET_BYTES)
+        for name in SLICE_TESTS:
+            self.assertIn(f"{name}: FAIL rc=1", line)
+            for i in range(5):
+                self.assertIn(
+                    f"FAIL: test_{name[5:-3]}_{i}", line)
+        self.assertIn("[truncated]", line)
 
     def test_missing_required_slice_fails(self):
         rc, ran, text = self._run(missing={"test_fmt.py"})

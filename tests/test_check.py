@@ -217,6 +217,25 @@ def write(tmp, name, source):
     return path
 
 
+def file_uri(path):
+    """The file:// URI a real client sends for ``path``.
+
+    pathname2url already yields ///C:/... for a Windows
+    drive path, so prefixing "file://" made file://///C:/...
+    (CI run 88): the server echoed that spelling for open
+    documents but published an unopened imported file under
+    the correct file:///C:/..., so every LSP case whose
+    target was not open looked up a URI nobody published
+    on and saw no diagnostics.  Same construction as
+    lsp.path_to_uri for a plain local path.
+    """
+    import urllib.request
+    url = urllib.request.pathname2url(os.path.abspath(path))
+    if url.startswith("///"):
+        return "file:" + url
+    return "file://" + url
+
+
 class CorpusTest(unittest.TestCase):
     def test_examples_and_stdlib_check_clean(self):
         files = []
@@ -2042,34 +2061,66 @@ class Review51ThirdBreaksTest(unittest.TestCase):
                         "proj/orphan.onx")
             self.assertEqual(len(set(outputs)), 1)
 
+    def test_file_uri_matches_server_spelling(self):
+        # CI run 88: the LSP test helpers built
+        # "file://" + pathname2url(path), which is
+        # file://///C:/... on Windows; the server echoed
+        # it for open documents but published unopened
+        # imports under file:///C:/..., so those cases saw
+        # no diagnostics.  The helper must spell the URI
+        # exactly as the server does for the same path.
+        import lsp as lsp_module
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "helper.onx")
+            self.assertEqual(file_uri(path),
+                             lsp_module.path_to_uri(path))
+            self.assertFalse(
+                file_uri(path).startswith("file:////"),
+                file_uri(path))
+
     def test_display_path_short_long_spelling(self):
         # Run 68: on Windows the entry dir spelled with an
         # 8.3 short component (RUNNER~1) while the diagnostic
         # file was spelled long (runneradmin), so relpath
         # escaped the tree and spans collapsed to the
         # basename (helper.onx, not proj/helper.onx).  Both
-        # sides expand through _long_path first.
-        mapping = {"/short/proj": "/long/proj",
-                   "/short": "/long"}
+        # sides expand through _long_path first.  The
+        # simulated roots carry this platform's root spelling
+        # (CI run 88: bare "/short" on Windows abspaths onto
+        # the current drive, the fake mapping never matched,
+        # and the case failed on the simulation, not the
+        # display logic).
+        def rooted(*parts):
+            if os.name == "nt":
+                return os.path.join("C:\\", *parts)
+            return os.path.join("/", *parts)
+        short = rooted("short")
+        long = rooted("long")
+        mapping = {os.path.join(short, "proj"):
+                   os.path.join(long, "proj"),
+                   short: long}
         def fake_long(path):
-            for short, long in mapping.items():
-                if path == short or path.startswith(short + "/"):
-                    return long + path[len(short):]
+            for short_root, long_root in mapping.items():
+                if path == short_root or path.startswith(
+                        short_root + os.sep):
+                    return long_root + path[len(short_root):]
             return path
         with mock.patch.object(onyx_module, "_long_path",
                                fake_long):
             self.assertEqual(
                 onyx_module._display_path(
-                    "/long/proj/helper.onx", "/short"),
+                    os.path.join(long, "proj", "helper.onx"),
+                    short),
                 "proj/helper.onx")
             self.assertEqual(
                 onyx_module._display_path(
-                    "/short/proj/helper.onx", "/long"),
+                    os.path.join(short, "proj", "helper.onx"),
+                    long),
                 "proj/helper.onx")
             # Genuinely outside still reduces to basename.
             self.assertEqual(
                 onyx_module._display_path(
-                    "/elsewhere/helper.onx", "/short"),
+                    rooted("elsewhere", "helper.onx"), short),
                 "helper.onx")
 
     def test_directory_symlink_dotdot_walks_resolved(self):
@@ -5309,9 +5360,8 @@ class StructuralAtLeastLspConsistencyTest(unittest.TestCase):
     def _lsp_diagnostics(self, text, tmp):
         import urllib.request
         path = write(tmp, "m.onx", text)
-        uri = "file://" + urllib.request.pathname2url(path)
-        root_uri = "file://" + \
-            urllib.request.pathname2url(tmp)
+        uri = file_uri(path)
+        root_uri = file_uri(tmp)
 
         def frame(obj):
             body = json.dumps(obj).encode("utf-8")
@@ -5511,11 +5561,9 @@ class ContractWarningIdentityAndBrokenUiHeaderTest(
         for name, text in files.items():
             write(tmp, name, text)
         uris = {
-            name: "file://" + urllib.request.pathname2url(
-                os.path.join(tmp, name))
+            name: file_uri(os.path.join(tmp, name))
             for name in files}
-        root_uri = "file://" + \
-            urllib.request.pathname2url(tmp)
+        root_uri = file_uri(tmp)
 
         def frame(obj):
             body = json.dumps(obj).encode("utf-8")
@@ -5893,11 +5941,9 @@ class ContractRankUiSemanticAndOwnerOrderTest(
         for name, text in files.items():
             write(tmp, name, text)
         uris = {
-            name: "file://" + urllib.request.pathname2url(
-                os.path.join(tmp, name))
+            name: file_uri(os.path.join(tmp, name))
             for name in files}
-        root_uri = "file://" + \
-            urllib.request.pathname2url(tmp)
+        root_uri = file_uri(tmp)
 
         def frame(obj):
             body = json.dumps(obj).encode("utf-8")
@@ -6480,11 +6526,9 @@ class AliasIdentityAndImportedUiSemanticTest(
                 self.skipTest(f"{kind}s unavailable: {exc}")
             texts[name] = files[target]
         uris = {
-            name: "file://" + urllib.request.pathname2url(
-                os.path.join(tmp, name))
+            name: file_uri(os.path.join(tmp, name))
             for name in texts}
-        root_uri = "file://" + \
-            urllib.request.pathname2url(tmp)
+        root_uri = file_uri(tmp)
 
         def frame(obj):
             body = json.dumps(obj).encode("utf-8")

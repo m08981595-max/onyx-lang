@@ -1070,6 +1070,16 @@ class Review50SecondTest(_DiagnoseMixin, unittest.TestCase):
                 envelope["diagnostics"][0]["message"]["ar"])
 
     # 4: a filename that is not valid UTF-8 still yields JSON.
+    # Windows filenames are UTF-16 and argv is Unicode, so a
+    # byte name that is not valid UTF-8 cannot exist there
+    # (CI run 88: os.open on the bytes path raised
+    # UnicodeDecodeError inside the test itself).  The
+    # surrogateescape form such a name takes on POSIX is
+    # pinned on every platform by the next case.
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "invalid-UTF-8 byte filenames cannot exist on "
+        "Windows (UTF-16 names, Unicode argv)")
     def test_invalid_utf8_filename(self):
         with tempfile.TemporaryDirectory() as tmp:
             name = b"bad-\xff.onx"
@@ -1091,6 +1101,22 @@ class Review50SecondTest(_DiagnoseMixin, unittest.TestCase):
                 shown = (diag["span"]["file"] if diag["span"]
                          else diag["data"]["file"])
                 self.assertIn("\ufffd", shown)
+
+    def test_surrogate_filename_envelope_safe(self):
+        # The form an invalid-UTF-8 filename takes inside
+        # the process (surrogateescape) must reach JSON as
+        # U+FFFD in message and data alike, encodable as
+        # strict UTF-8 -- on Windows too, where the byte
+        # name itself cannot be created.
+        diag = diagnostics.make_diagnostic(
+            'file not found: "bad-\udcff.onx"')
+        envelope = diagnostics.envelope(
+            "emit-rust", "0.1.0", [diag], ok=False)
+        text = json.dumps(envelope, ensure_ascii=False)
+        text.encode("utf-8")  # strict: no lone surrogate
+        shown = envelope["diagnostics"][0]
+        self.assertIn("\ufffd", shown["message"]["en"])
+        self.assertIn("\ufffd", shown["data"]["detail"])
 
     # 5: path scrubbing at component boundaries, no absolute
     # path leaks into the envelope.
@@ -2808,13 +2834,22 @@ class Review50EleventhTest(_DiagnoseMixin, unittest.TestCase):
     # display form -- not the absolute spelling -- is shown.
     def test_path_slot_quoted_bilingual(self):
         trap = " عربي كلام كثير هنا"
+        # On-disk directory names cannot carry a trailing
+        # space on Windows (Win32 strips it per component,
+        # and a cwd spelled with one is invalid there --
+        # CI run 88 errored in this case), so the created
+        # tree drops it there; the path *arguments* below
+        # keep the " / " trap spelling on every platform,
+        # which is what the quoted-slot assertions judge.
+        disk_space = "" if sys.platform == "win32" else " "
         with tempfile.TemporaryDirectory() as base:
-            proj = os.path.join(base, "a ", trap)
+            proj = os.path.join(base, "a" + disk_space, trap)
             os.makedirs(proj)
             with open(os.path.join(proj, "main.onx"), "w",
                       encoding="utf-8") as f:
                 f.write("print(1)\n")
-            os.makedirs(os.path.join(proj, "outdir ", trap))
+            os.makedirs(os.path.join(
+                proj, "outdir" + disk_space, trap))
 
             def run(argv):
                 proc = self.run_cli(argv, proj)
@@ -2906,8 +2941,9 @@ class Review50EleventhTest(_DiagnoseMixin, unittest.TestCase):
         # The same trap project in two locations: same bytes.
         outputs = []
         with tempfile.TemporaryDirectory() as base:
-            for loc in ("one ", "deep two "):
-                proj = os.path.join(base, loc, trap)
+            for loc in ("one", "deep two"):
+                proj = os.path.join(
+                    base, loc + disk_space, trap)
                 os.makedirs(proj)
                 with open(os.path.join(proj, "main.onx"), "w",
                           encoding="utf-8") as f:
@@ -2938,7 +2974,8 @@ class Review50EleventhTest(_DiagnoseMixin, unittest.TestCase):
             self.assertIn("اختر مسار -o تاني", diag.message_ar)
             self.assertFalse(
                 diag.message_ar.startswith("عربي كلام"))
-            fifo_dir = os.path.join(base, "outdir ", trap)
+            fifo_dir = os.path.join(
+                base, "outdir" + disk_space, trap)
             os.makedirs(fifo_dir)
             text, paths = onyx._output_write_error(
                 fifo_dir, os.path.join(base, "main.onx"),

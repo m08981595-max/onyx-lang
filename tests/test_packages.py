@@ -2925,6 +2925,37 @@ class PackageProject(unittest.TestCase):
         self.assertTrue(packages._remove_bare_tree(
             tree, created))
         self.assertFalse(os.path.lexists(tree))
+        # CI run 88 (Windows): after the swap the staged
+        # packages tree has moved out of staging, so every
+        # inventoried entry's intermediate component is
+        # missing.  The path fallback (no dir_fd on
+        # Windows) raised ELOOP for that absence, verify
+        # refused the whole cleanup, and install reported
+        # its own staging tree as an orphan.  Absence is
+        # absence in staging mode; in exact mode the same
+        # missing intermediate is a changed tree and the
+        # root is preserved.
+        for exact, removed in ((False, True), (True, False)):
+            tree = tempfile.mkdtemp(dir=self.tmp)
+            created = []
+            packages._write_tree(tree, fake, created)
+            moved = os.path.join(
+                self.tmp, "moved-%s" % exact)
+            os.rename(os.path.join(tree, "packages"), moved)
+            with mock.patch.object(
+                    packages, "_supports_dir_fd",
+                    lambda: False):
+                self.assertEqual(
+                    packages._remove_bare_tree_by_path(
+                        tree, created, exact_files=exact),
+                    removed)
+            self.assertEqual(
+                os.path.lexists(tree), not removed)
+            self.assertTrue(os.path.isfile(os.path.join(
+                moved, "greeter", "greeter.onx")))
+            shutil.rmtree(moved)
+            if not removed:
+                shutil.rmtree(tree)
         # Unknown content added after the inventory is
         # never enumerated or deleted: it survives and
         # keeps the tree in place to be named.
