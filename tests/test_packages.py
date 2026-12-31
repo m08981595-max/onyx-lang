@@ -1569,6 +1569,14 @@ class PackageProject(unittest.TestCase):
         refs = []
         freed_at_reresolve = []
 
+        with open(os.path.join(self.app, "onx.toml"),
+                  "rb") as f:
+            manifest_raw = f.read()
+        lock_raw = packages._lock_bytes(
+            packages.lock_document(
+                root_manifest, manifest_raw,
+                [fake_package()]))
+
         def fake_resolve(root, display_root=None):
             if refs:
                 gc.collect()
@@ -1578,7 +1586,7 @@ class PackageProject(unittest.TestCase):
             if not refs:
                 refs.extend([weakref.ref(pkgs[0]),
                              weakref.ref(pkgs[0]["files"])])
-            return root_manifest, b"manifest", pkgs
+            return root_manifest, manifest_raw, pkgs
 
         with mock.patch.object(packages, "resolve",
                                fake_resolve):
@@ -1600,11 +1608,11 @@ class PackageProject(unittest.TestCase):
             if not refs:
                 refs.extend([weakref.ref(pkgs[0]),
                              weakref.ref(pkgs[0]["files"])])
-            return root_manifest, pkgs
+            return root_manifest, manifest_raw, pkgs, lock_raw
 
-        with mock.patch.object(packages, "verify_lock",
+        with mock.patch.object(packages, "_verify_lock_full",
                                fake_verify):
-            _manifest, pkgs, _totals, _replaced = \
+            _manifest, pkgs, _totals, _replaced, _bound = \
                 packages.cmd_install(self.app, self.app)
         self.assertEqual(freed_at_reresolve, [True])
         self.assertEqual([pkg["name"] for pkg in pkgs],
@@ -2499,8 +2507,12 @@ class PackageProject(unittest.TestCase):
         def fake_verify(root, display_root=None):
             return root_manifest, [fake_package()]
 
-        with mock.patch.object(packages, "verify_lock",
-                               fake_verify):
+        def fake_verify_full(root, display_root=None):
+            manifest, pkgs = fake_verify(root, display_root)
+            return manifest, b"manifest", pkgs, b"lock"
+
+        with mock.patch.object(packages, "_verify_lock_full",
+                               fake_verify_full):
             with self.assertRaises(RuntimeError) as caught:
                 packages.cmd_install(self.app, self.app,
                                      check_fn=boom)
@@ -2515,8 +2527,8 @@ class PackageProject(unittest.TestCase):
                 raise OSError(28, "No space left on device")
             return real_open(path, mode, *args, **kwargs)
 
-        with mock.patch.object(packages, "verify_lock",
-                               fake_verify), \
+        with mock.patch.object(packages, "_verify_lock_full",
+                               fake_verify_full), \
                 mock.patch("builtins.open", failing_open):
             with self.assertRaises(
                     packages.PackageError) as caught:
@@ -3573,7 +3585,7 @@ class PackageProject(unittest.TestCase):
         packages.cmd_lock(self.app, self.app)
         base = os.path.join(self.app, ".onx", "packages")
         os.makedirs(base)
-        _manifest, _pkgs, _totals, replaced = \
+        _manifest, _pkgs, _totals, replaced, _bound = \
             packages.cmd_install(self.app, self.app)
         self.assertEqual(replaced,
                          ["(empty .onx/packages tree)"])
@@ -6190,7 +6202,7 @@ class PackageProject(unittest.TestCase):
         os.unlink(os.path.join(
             self.app, ".onx", "packages", "greeter",
             "greeter.onx"))
-        _manifest, _pkgs, _totals, replaced = \
+        _manifest, _pkgs, _totals, replaced, _bound = \
             packages.cmd_install(self.app, self.app)
         self.assertIn("greeter", replaced)
         self.assertEqual(self.installed_greeter(), before)
@@ -9288,6 +9300,750 @@ class PackageProject(unittest.TestCase):
         shown = packages._display_changed_keys(keys)
         self.assertLess(len(shown), 12000)
         self.assertIn("(50 total)", shown)
+
+
+
+    def test_zero_packages_lock_only_every_command(self):
+        # Re-review break 1: zero packages, lock without
+        # install (no .onx at all) broke check/build/
+        # test/emit as stale on the absent
+        # .onx/packages -- its absent immediate parent
+        # .onx was metadata-checked by lstat and failed
+        # intact.  A recorded-missing component still
+        # missing is intact; every command succeeds
+        # lock-only, verify included.
+        write(os.path.join(self.app, "onx.toml"),
+              manifest("app", "0.1.0"))
+        write(os.path.join(self.app, "main.onx"),
+              "def main() -> None:\n    print(1)\n\n"
+              'test "t":\n    assert 1 == 1\n')
+        proc = self.onx("pkg", "lock", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.lexists(
+            os.path.join(self.app, ".onx")))
+        for args in (("pkg", "verify", "app"),
+                     ("check", "app/main.onx"),
+                     ("check", "app"),
+                     ("test", "app/main.onx"),
+                     ("emit-rust", "app/main.onx")):
+            proc = self.onx(*args)
+            self.assertEqual(proc.returncode, 0,
+                             (args, proc.stderr))
+            self.assertFalse(os.path.lexists(
+                os.path.join(self.app, ".onx")), args)
+        for target in ("app/main.onx", "app"):
+            proc = self.onx("--format", "json", "check",
+                            target)
+            self.assertEqual(proc.returncode, 0,
+                             (target, proc.stderr))
+            self.assertTrue(json.loads(proc.stdout)["ok"])
+        output = os.path.join(self.tmp, "zero-prog")
+        proc = self.onx("build", "app/main.onx",
+                        "-o", output)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.path.exists(output))
+        self.assertFalse(os.path.lexists(
+            os.path.join(self.app, ".onx")))
+
+    def test_run_json_envelope_guard(self):
+        # Re-review break 2: run registered no guard, so
+        # a lock corrupted while the --format json
+        # envelope was written left rc=0, ok:true and
+        # junk uncorrected.  The guard baselines the
+        # post-execution state: the program's own write
+        # still only warns, envelope-window corruption
+        # fails the success.
+        self.direct_lock_install()
+        main = os.path.join(self.app, "main.onx")
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+
+        class EnvelopeWriter(io.StringIO):
+            def write(self, text):
+                if '"schema_version"' in text:
+                    write(lock, "JUNK\n")
+                return super().write(text)
+
+        writer, err = EnvelopeWriter(), io.StringIO()
+        with mock.patch.object(sys, "stdout", writer), \
+                contextlib.redirect_stderr(err):
+            rc = onyx.main(["--format", "json", "run", main])
+        self.assertEqual(rc, 1)
+        self.assertIn('"ok": true', writer.getvalue())
+        self.assertIn("changed during run success",
+                      err.getvalue())
+        with open(lock, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "JUNK\n")
+        with open(lock, "wb") as f:
+            f.write(lock_bytes)
+        # The program itself writes the lock: warned,
+        # left, and the envelope still succeeds -- the
+        # baseline is the post-execution state.
+        write(main,
+              "import greeter\n\n"
+              "def main() -> None:\n"
+              f'    match write_file("{lock}", "junk"):\n'
+              "        case ok(v):\n"
+              '            print("wrote")\n'
+              "        case err(e):\n"
+              '            print("failed")\n')
+        proc = self.onx("--format", "json", "run",
+                        "app/main.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("cannot distinguish", proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["ok"])
+        with open(lock, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "junk")
+
+    def test_lock_bound_bytes_and_final_reverification(self):
+        # Re-review break 3: the pkg lock guard captured
+        # its truth by re-reading after cmd_lock
+        # returned; the post-write re-verification was
+        # sequential root -> lock -> manifest/source;
+        # verify/install ended on a step that never
+        # judged the lock.  Bound bytes ride in the
+        # result, and every operation ends with a
+        # repeated confirmation in the API itself.
+        self.direct_lock_install()
+        lock = os.path.join(self.app, "onx.lock")
+        manifest_path = os.path.join(self.app, "onx.toml")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        with open(manifest_path, "rb") as f:
+            manifest_bytes = f.read()
+        _m, _pkgs, _t, _r, bound = packages.cmd_lock(
+            self.app, self.app)
+        self.assertEqual(bound["lock_raw"], lock_bytes)
+        self.assertEqual(bound["manifest_raw"],
+                         manifest_bytes)
+
+        def restore_lock():
+            with open(lock, "wb") as f:
+                f.write(lock_bytes)
+
+        # Corruption between cmd_lock returning and the
+        # guard's old capture is not the guard's truth.
+        real_cmd_lock = packages.cmd_lock
+
+        def corrupting_cmd_lock(*args, **kwargs):
+            result = real_cmd_lock(*args, **kwargs)
+            write(lock, "JUNK\n")
+            return result
+
+        err = io.StringIO()
+        with mock.patch.object(packages, "cmd_lock",
+                               corrupting_cmd_lock), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = onyx.cmd_pkg("lock", self.app)
+        self.assertEqual(rc, 1)
+        self.assertIn("changed during pkg lock success",
+                      err.getvalue())
+        restore_lock()
+        # Lock corrupted during the post-write source
+        # check: refused, previous lock restored.
+        real_sources = \
+            packages._source_fingerprints_unchanged
+        corrupted = []
+
+        def corrupting_sources(root, pkgs):
+            if not corrupted:
+                corrupted.append(True)
+                write(lock, "JUNK\n")
+            return real_sources(root, pkgs)
+
+        with mock.patch.object(
+                packages, "_source_fingerprints_unchanged",
+                corrupting_sources):
+            with self.assertRaises(packages.PackageError):
+                packages.cmd_lock(self.app, self.app)
+        with open(lock, "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        # Lock corrupted during verify's root-identity
+        # step: the API itself refuses.
+        real_identity = \
+            packages._check_project_root_identity
+
+        def corrupting_identity(*args, **kwargs):
+            result = real_identity(*args, **kwargs)
+            write(lock, "JUNK\n")
+            return result
+
+        with mock.patch.object(
+                packages, "_check_project_root_identity",
+                corrupting_identity):
+            with self.assertRaises(packages.PackageError):
+                packages.cmd_verify(self.app, self.app)
+        restore_lock()
+        # Lock corrupted during install's final verify:
+        # the API itself refuses.
+        real_final = packages._final_install_verify
+
+        def corrupting_final(*args, **kwargs):
+            result = real_final(*args, **kwargs)
+            write(lock, "JUNK\n")
+            return result
+
+        with mock.patch.object(
+                packages, "_final_install_verify",
+                corrupting_final):
+            with self.assertRaises(packages.PackageError):
+                packages.cmd_install(self.app, self.app)
+        restore_lock()
+        packages.cmd_verify(self.app, self.app)
+
+    def test_check_failure_guard_neither_misleads_nor_doubles(
+            self):
+        # Re-review break 4: the check guard ran even
+        # on failure, adding a success-printing message
+        # and a second diagnostic the printed count
+        # never named (text 1 error, envelope 2).  A
+        # failed check registers no success guard.
+        self.direct_lock_install()
+        main = os.path.join(self.app, "main.onx")
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        write(main,
+              "import greeter\n\n"
+              "def main() -> int:\n"
+              '    return "no"\n')
+
+        class CorruptingWriter(io.StringIO):
+            def write(self, text):
+                if "check failed" in text:
+                    write(lock, "JUNK\n")
+                return super().write(text)
+
+        writer, err = io.StringIO(), CorruptingWriter()
+        with mock.patch.object(sys, "stdout", writer), \
+                mock.patch.object(sys, "stderr", err):
+            rc = onyx.main(["--format", "json", "check",
+                            main])
+        self.assertEqual(rc, 1)
+        self.assertIn("check failed: 1 error(s)",
+                      err.getvalue())
+        self.assertNotIn("success printing",
+                         err.getvalue())
+        document = json.loads(writer.getvalue())
+        self.assertFalse(document["ok"])
+        self.assertEqual(document["summary"]["errors"], 1)
+        self.assertEqual(
+            len(document["diagnostics"]), 1)
+        self.assertNotEqual(
+            document["diagnostics"][0]["code"],
+            "ONX-E7402")
+        with open(lock, "wb") as f:
+            f.write(lock_bytes)
+
+    def test_display_caps_bind_after_escaping(self):
+        # Re-review break 5: caps bound the raw text
+        # before escaping, so control paths expanded
+        # past them (50 x 10000 ESC printed 34389
+        # characters), packages left raw controls in
+        # the list, and PackageError's own truncation
+        # cut the "(50 total)" suffix.  Caps bind the
+        # escaped spelling and the total always rides.
+        paths = ["\x1b" * 10000 for _index in range(50)]
+        shown = onyx._display_path_list(paths)
+        self.assertNotIn("\x1b", shown)
+        self.assertLess(len(shown), 11000)
+        self.assertIn("(50 total)", shown)
+        slot = onyx._path_slot_capped("\x1b" * 100)
+        self.assertLessEqual(len(slot), 202)
+        self.assertIn("truncated, 100 chars", slot)
+        labels = ["\x1b" * 10000 for _index in range(50)]
+        shown = packages._display_list(labels)
+        self.assertNotIn("\x1b", shown)
+        self.assertLessEqual(
+            len(shown), packages._DISPLAY_LIST_CHARS)
+        self.assertIn("(50 total)", shown)
+        error = packages.PackageError(
+            "ONX-E7402", f"changed: {shown}; retry",
+            f"changed: {shown}; retry", "fix", "fix")
+        self.assertIn("(50 total)", error.message_en)
+        self.assertIn("(50 total)", error.message_ar)
+        shown = packages._display_changed(
+            labels[:10], hidden=40)
+        self.assertNotIn("\x1b", shown)
+        self.assertIn("(50 total)", shown)
+        shown = packages._display_changed_keys(
+            [("pkg" + "\x1b" * 10000, "source",
+              "\x1b" * 10000 + ".onx")
+             for _index in range(50)])
+        self.assertNotIn("\x1b", shown)
+        self.assertIn("(50 total)", shown)
+
+    # --- re-review breaks: pkg guard bound state, check
+    # --- guard diagnostic cap, replaced-line cap
+
+    def test_pkg_guard_compares_bound_state_not_current(self):
+        # Break 1: the verify/install post-print guard
+        # re-verified the current state and compared only
+        # locked digests, so a coherent root-version swap
+        # (new onx.toml + its matching onx.lock, packages
+        # unchanged), a chmod 777 of lock/toml/installed/
+        # source/.onx, a root swapped for an identical
+        # copy, or a stranger planted in .onx/packages --
+        # during success printing or the JSON envelope --
+        # returned rc=0 for a state the operation never
+        # proved.  The guard now compares bound bytes,
+        # identity, metadata and full protected
+        # fingerprints for verify, install and lock alike.
+        if sys.platform == "win32":
+            self.skipTest("POSIX permission bits")
+        self.direct_lock_install()
+        lock = os.path.join(self.app, "onx.lock")
+        toml = os.path.join(self.app, "onx.toml")
+
+        def read_bytes(path):
+            with open(path, "rb") as f:
+                return f.read()
+
+        def write_bytes(path, data):
+            with open(path, "wb") as f:
+                f.write(data)
+
+        original_toml = read_bytes(toml)
+        original_lock = read_bytes(lock)
+        # A coherent new root version: same packages, its
+        # own matching lock, generated in a sibling copy.
+        app_v2 = os.path.join(self.tmp, "app-v2")
+        shutil.copytree(self.app, app_v2)
+        write(os.path.join(app_v2, "onx.toml"),
+              manifest("app", "0.2.0",
+                       [("greeter", "1.0.0", "../greeter"),
+                        ("mathlib", "2.0.0",
+                         "../mathlib")]))
+        packages.cmd_lock(app_v2, app_v2)
+        new_toml = read_bytes(os.path.join(app_v2, "onx.toml"))
+        new_lock = read_bytes(os.path.join(app_v2, "onx.lock"))
+        shutil.rmtree(app_v2)
+        self.assertNotEqual(new_lock, original_lock)
+
+        def restore_files():
+            write_bytes(toml, original_toml)
+            write_bytes(lock, original_lock)
+
+        def run_pkg(subcommand, action):
+            fired = []
+
+            class HookWriter(io.StringIO):
+                def write(self, text):
+                    if not fired:
+                        fired.append(True)
+                        action()
+                    return super().write(text)
+
+            writer, err = HookWriter(), io.StringIO()
+            with mock.patch.object(sys, "stdout", writer), \
+                    contextlib.redirect_stderr(err):
+                rc = onyx.cmd_pkg(subcommand, self.app)
+            return rc, err.getvalue()
+
+        def coherent_swap():
+            write_bytes(toml, new_toml)
+            write_bytes(lock, new_lock)
+
+        for subcommand in ("verify", "install", "lock"):
+            rc, err = run_pkg(subcommand, coherent_swap)
+            self.assertEqual(rc, 1, subcommand)
+            self.assertIn(
+                "changed during pkg " + subcommand
+                + " success", err)
+            restore_files()
+        targets = [
+            lock, toml,
+            os.path.join(self.app, ".onx", "packages",
+                         "greeter", "greeter.onx"),
+            os.path.join(self.tmp, "greeter", "greeter.onx"),
+            os.path.join(self.app, ".onx")]
+        for subcommand in ("verify", "install", "lock"):
+            for target in targets:
+                mode = os.stat(target).st_mode & 0o777
+                rc, err = run_pkg(
+                    subcommand,
+                    lambda target=target:
+                        os.chmod(target, 0o777))
+                self.assertEqual(
+                    rc, 1, (subcommand, target))
+                self.assertIn(
+                    "changed during pkg " + subcommand
+                    + " success", err)
+                os.chmod(target, mode)
+        evil = os.path.join(self.app, ".onx", "packages",
+                            "evil.onx")
+        for subcommand in ("verify", "install", "lock"):
+            rc, err = run_pkg(
+                subcommand,
+                lambda: write(
+                    evil, "def evil() -> int:\n"
+                          "    return 1\n"))
+            self.assertEqual(rc, 1, subcommand)
+            self.assertIn(
+                "changed during pkg " + subcommand
+                + " success", err)
+            os.unlink(evil)
+        real_app = os.path.join(self.tmp, "app-real-guard")
+        for subcommand in ("verify", "install", "lock"):
+            def root_swap():
+                os.rename(self.app, real_app)
+                shutil.copytree(real_app, self.app)
+
+            rc, err = run_pkg(subcommand, root_swap)
+            self.assertEqual(rc, 1, subcommand)
+            self.assertIn(
+                "changed during pkg " + subcommand
+                + " success", err)
+            shutil.rmtree(self.app)
+            os.rename(real_app, self.app)
+        # The same changes during the JSON envelope
+        # write: the envelope cannot be retracted, so the
+        # correction is explicit on stderr with rc=1.
+        envelope_cases = [
+            ("verify", coherent_swap, restore_files),
+            ("install", lambda: os.chmod(lock, 0o777),
+             lambda: os.chmod(lock, 0o644)),
+            ("lock", lambda: write(
+                evil, "def evil() -> int:\n"
+                      "    return 1\n"),
+             lambda: os.unlink(evil))]
+        for subcommand, action, restore in envelope_cases:
+            fired = []
+
+            class EnvelopeWriter(io.StringIO):
+                def write(self, text):
+                    if '"schema_version"' in text \
+                            and not fired:
+                        fired.append(True)
+                        action()
+                    return super().write(text)
+
+            writer, err = EnvelopeWriter(), io.StringIO()
+            with mock.patch.object(sys, "stdout", writer), \
+                    contextlib.redirect_stderr(err):
+                rc = onyx.main(["--format", "json", "pkg",
+                                subcommand, self.app])
+            self.assertEqual(rc, 1, subcommand)
+            self.assertIn('"ok": true', writer.getvalue())
+            self.assertIn(
+                "changed during pkg " + subcommand
+                + " success", err.getvalue())
+            restore()
+
+    def test_bound_capture_window_root_lock_tamper_refused(
+            self):
+        # Bound-capture window: lock's bound fingerprints
+        # are taken after os.replace and the early
+        # comparison excluded project_root/root_lock, so
+        # metadata planted in that window became bound
+        # truth -- a chmod 777 / setxattr / utime of the
+        # new onx.lock inside os.replace, a chmod /
+        # setxattr of the root, or a stranger planted in
+        # the root returned rc=0 (and verify after
+        # succeeded beside the 777 lock).  Install had
+        # the same hole for the root: project_root was
+        # outside the early comparison and the
+        # pre-cleanup capture is taken after the swap
+        # renames, so a root chmod or planted stranger
+        # at _rename_in_onx returned rc=0.  The root now
+        # binds against its early state (times aside,
+        # listing included, only the entry the operation
+        # itself creates allowed) and the new lock
+        # against the mode/xattrs/mtime fixed before the
+        # replace.
+        if sys.platform == "win32":
+            self.skipTest("POSIX permission bits")
+        lock = os.path.join(self.app, "onx.lock")
+        evil = os.path.join(self.app, "evil.onx")
+        root_mode = os.stat(self.app).st_mode & 0o777
+        try:
+            os.setxattr(self.app, "user.probe", b"1")
+            os.removexattr(self.app, "user.probe")
+            xattrs_supported = True
+        except (OSError, AttributeError):
+            xattrs_supported = False
+
+        def run_pkg(subcommand):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = onyx.cmd_pkg(subcommand, self.app)
+            return rc, err.getvalue()
+
+        real_replace = os.replace
+
+        def replace_hook(action):
+            fired = []
+
+            def hook(src, dst, *args, **kwargs):
+                result = real_replace(src, dst, *args,
+                                      **kwargs)
+                if not fired and os.path.basename(
+                        str(dst)) == "onx.lock":
+                    fired.append(True)
+                    action()
+                return result
+
+            return hook
+
+        # First lock, no previous: a chmod of the new
+        # lock inside os.replace refuses and the new
+        # lock is removed, never left at 777.
+        with mock.patch(
+                "os.replace",
+                replace_hook(
+                    lambda: os.chmod(lock, 0o777))):
+            rc, err = run_pkg("lock")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("changed during the lock write", err)
+        self.assertFalse(os.path.exists(lock))
+        # Legitimate first lock + install: creating
+        # onx.lock and .onx in the root is the allowance
+        # itself, not a refusal.
+        rc, err = run_pkg("lock")
+        self.assertEqual(rc, 0, err)
+        rc, err = run_pkg("install")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.isdir(
+            os.path.join(self.app, ".onx")))
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        lock_mode = os.stat(lock).st_mode & 0o777
+
+        def plant_evil():
+            write(evil, "def evil() -> int:\n"
+                        "    return 1\n")
+
+        lock_actions = [
+            ("chmod lock", lambda: os.chmod(lock, 0o777),
+             None),
+            ("utime lock",
+             lambda: os.utime(lock, (1000000000,
+                                     1000000000)),
+             None),
+            ("chmod root",
+             lambda: os.chmod(self.app, 0o777),
+             lambda: os.chmod(self.app, root_mode)),
+            ("evil in root", plant_evil,
+             lambda: os.unlink(evil)),
+        ]
+        if xattrs_supported:
+            lock_actions += [
+                ("xattr lock",
+                 lambda: os.setxattr(
+                     lock, "user.planted", b"1"),
+                 None),
+                ("xattr root",
+                 lambda: os.setxattr(
+                     self.app, "user.planted", b"1"),
+                 lambda: os.removexattr(
+                     self.app, "user.planted")),
+            ]
+        for label, action, restore in lock_actions:
+            with mock.patch("os.replace",
+                            replace_hook(action)):
+                rc, err = run_pkg("lock")
+            self.assertEqual(rc, 1, (label, err))
+            self.assertIn("changed during the lock write",
+                          err, label)
+            # The previous lock is back: same bytes, its
+            # own mode, no planted xattr, no old mtime.
+            with open(lock, "rb") as f:
+                self.assertEqual(f.read(), lock_bytes,
+                                 label)
+            self.assertEqual(
+                os.stat(lock).st_mode & 0o777, lock_mode,
+                label)
+            self.assertNotEqual(
+                int(os.stat(lock).st_mtime), 1000000000,
+                label)
+            if xattrs_supported:
+                self.assertNotIn("user.planted",
+                                 os.listxattr(lock),
+                                 label)
+            if restore is not None:
+                restore()
+        # The same root plant earlier in the write
+        # window, inside mkstemp, refuses too.
+        real_mkstemp = packages.tempfile.mkstemp
+        fired = []
+
+        def mkstemp_hook(*args, **kwargs):
+            fd, tmp = real_mkstemp(*args, **kwargs)
+            if not fired:
+                fired.append(True)
+                plant_evil()
+            return fd, tmp
+
+        with mock.patch.object(packages.tempfile,
+                               "mkstemp", mkstemp_hook):
+            rc, err = run_pkg("lock")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("changed during the lock write", err)
+        os.unlink(evil)
+        rc, err = run_pkg("verify")
+        self.assertEqual(rc, 0, err)
+
+        # Install: root tamper at either swap rename
+        # (previous aside, then staged into place),
+        # after the root identity check and before the
+        # pre-cleanup capture.
+        before = self.installed_greeter()
+        install_actions = [
+            ("chmod root",
+             lambda: os.chmod(self.app, 0o777),
+             lambda: os.chmod(self.app, root_mode)),
+            ("evil in root", plant_evil,
+             lambda: os.unlink(evil)),
+        ]
+        if xattrs_supported:
+            install_actions.append((
+                "xattr root",
+                lambda: os.setxattr(
+                    self.app, "user.planted", b"1"),
+                lambda: os.removexattr(
+                    self.app, "user.planted")))
+        real_rename = packages._rename_in_onx
+        for nth in (1, 2):
+            for label, action, restore in install_actions:
+                calls = []
+
+                def rename_hook(*args, nth=nth,
+                                action=action,
+                                calls=calls, **kwargs):
+                    calls.append(True)
+                    if len(calls) == nth:
+                        action()
+                    return real_rename(*args, **kwargs)
+
+                with mock.patch.object(
+                        packages, "_rename_in_onx",
+                        rename_hook):
+                    rc, err = run_pkg("install")
+                self.assertEqual(rc, 1, (nth, label, err))
+                self.assertIn("project root", err,
+                              (nth, label))
+                self.assertEqual(self.installed_greeter(),
+                                 before, (nth, label))
+                self.assertEqual(self.staging_leftovers(),
+                                 [], (nth, label))
+                restore()
+        # Cleaned up, install succeeds again.
+        rc, err = run_pkg("install")
+        self.assertEqual(rc, 0, err)
+
+    def test_check_guard_diagnostic_keeps_cap_and_total(self):
+        # Break 2: a successful check at the cap (50
+        # warnings, or 60 truncated to 49 + ONX-W8003)
+        # with onx.lock corrupted during the "check ok"
+        # printing emitted 51 diagnostics, summary errors
+        # 1 / warnings 50, and a truncation message naming
+        # the old total.  The cap is total, guard error
+        # included, and the truncation message names the
+        # new total.
+        self.direct_lock_install()
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        for count, total_after, dropped in (
+                (50, 51, 2), (60, 61, 12)):
+            source = "".join(
+                f"def f{i}(n: int) -> int:\n"
+                f"    ensures result >= 0\n"
+                f"    total = 0\n    i = 0\n"
+                f"    while i < n:\n"
+                f"        total += n\n        i += 1\n"
+                f"    return total\n" for i in range(count))
+            write(os.path.join(self.app, "main.onx"),
+                  source
+                  + "def main() -> None:\n"
+                    "    print(f0(1))\n")
+
+            class CorruptingWriter(io.StringIO):
+                def write(self, text):
+                    if "check ok" in text:
+                        write(lock, "JUNK\n")
+                    return super().write(text)
+
+            writer, err = CorruptingWriter(), io.StringIO()
+            with mock.patch.object(sys, "stdout", writer), \
+                    contextlib.redirect_stderr(err):
+                rc = onyx.main(["--format", "json", "check",
+                                self.app])
+            self.assertEqual(rc, 1, count)
+            self.assertIn("changed during check success",
+                          err.getvalue())
+            text = writer.getvalue()
+            document = json.loads(
+                text[text.index("\n{\n") + 1:])
+            self.assertFalse(document["ok"])
+            self.assertEqual(
+                len(document["diagnostics"]), 50, count)
+            # The guard error moves the summary totals
+            # with it: count real warnings plus the one
+            # guard error, never the shown 49 alone.
+            self.assertEqual(
+                document["summary"],
+                {"errors": 1, "warnings": 49, "notes": 0,
+                 "truncated": True, "at_least": False,
+                 "total": {"errors": 1, "warnings": count,
+                           "notes": 0}},
+                count)
+            codes = [d["code"]
+                     for d in document["diagnostics"]]
+            self.assertIn("ONX-E7402", codes)
+            truncation = document["diagnostics"][-1]
+            self.assertEqual(truncation["code"], "ONX-W8003")
+            self.assertIn(
+                f"showing 49 of {total_after} diagnostics; "
+                f"{dropped} dropped",
+                truncation["message"]["en"])
+            self.assertEqual(truncation["data"]["shown"], 49)
+            self.assertEqual(
+                truncation["data"]["dropped"], dropped)
+            with open(lock, "wb") as f:
+                f.write(lock_bytes)
+
+    def test_replaced_line_bounded_with_total(self):
+        # Break 3: the replaced-packages line printed the
+        # whole list uncapped (256 packages, one
+        # 16820-character line).  It is a bounded display
+        # list now: escaped, character-capped, total named.
+        self.direct_lock_install()
+
+        def read_bytes(name):
+            with open(os.path.join(self.app, name),
+                      "rb") as f:
+                return f.read()
+
+        replaced = [f"pkg{i:03d}-" + "x" * 58
+                    for i in range(256)]
+        replaced[0] = "evil\x1b[31m" + "y" * 58
+        bound = {
+            "manifest_raw": read_bytes("onx.toml"),
+            "lock_raw": read_bytes("onx.lock"),
+            "protected_fingerprints":
+                packages._protected_fingerprints(
+                    self.app, [])}
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+                packages, "cmd_install",
+                return_value=(None, [], None, replaced,
+                              bound)), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = onyx.cmd_pkg("install", self.app)
+        self.assertEqual(rc, 0, err.getvalue())
+        line = next(
+            item for item in out.getvalue().splitlines()
+            if item.startswith("replaced previous"))
+        self.assertLessEqual(len(line), 3100)
+        self.assertIn("(256 total)", line)
+        self.assertIn("more", line)
+        self.assertNotIn("\x1b", line)
+        self.assertNotIn(replaced[-1], line)
 
 
 

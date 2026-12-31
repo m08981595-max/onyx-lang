@@ -238,7 +238,10 @@ import collections
 import contextlib
 import errno
 import hashlib
-import inspect
+# No top-level ``import inspect``: inspect imports ``ast``, and
+# onyx.py imports this module at startup, so that would make
+# the compiler import Python's ast (test_frontend.py
+# NoPythonAstTest).  _check_packages imports it lazily.
 import json
 import os
 import re
@@ -596,6 +599,23 @@ def _is_portable_component(component):
         "utf-8", "surrogatepass")) <= MAX_COMPONENT_BYTES
 
 
+def _escaped_char(ch):
+    """One character's escape_controls spelling."""
+    code = ord(ch)
+    if ch == "\n":
+        return "\\n"
+    if ch == "\r":
+        return "\\r"
+    if ch == "\t":
+        return "\\t"
+    if code < 0x20 or 0x7f <= code <= 0x9f:
+        return "\\x%02x" % code
+    if 0xd800 <= code <= 0xdfff or \
+            _is_hostile_format(ch):
+        return "\\u%04x" % code
+    return ch
+
+
 def escape_controls(text):
     """``text`` with terminal-hostile characters escaped visibly.
 
@@ -619,23 +639,7 @@ def escape_controls(text):
     truncated = len(text) > 4000
     if truncated:
         text = text[:4000]
-    out = []
-    for ch in text:
-        code = ord(ch)
-        if ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif ch == "\t":
-            out.append("\\t")
-        elif code < 0x20 or 0x7f <= code <= 0x9f:
-            out.append("\\x%02x" % code)
-        elif 0xd800 <= code <= 0xdfff or \
-                _is_hostile_format(ch):
-            out.append("\\u%04x" % code)
-        else:
-            out.append(ch)
-    result = "".join(out)
+    result = "".join(_escaped_char(ch) for ch in text)
     if len(result) > 4000:
         result = result[:4000]
         truncated = True
@@ -1647,27 +1651,89 @@ def _hash_regular_file(root, rel, display, max_bytes, code,
     return digest.hexdigest(), total
 
 
-def _display_list(items, cap=50):
+def _escaped_slot(item, limit=200):
+    """One display item, escaped, capped after escaping.
+
+    Capping the raw item at ``limit`` and leaving the
+    escaping to PackageError let control characters
+    expand fourfold past the cap -- and the error's own
+    4000-character truncation then cut the list's
+    "(N total)" suffix off entirely.  The escaped
+    spelling is capped here, walking only until the
+    budget is spent, with the full length declared.
+    Returns (spelling, was_capped).
+    """
+    text = item if isinstance(item, str) else str(item)
+    out = []
+    spent = 0
+    for ch in text:
+        spelling = _escaped_char(ch)
+        if spent + len(spelling) > limit:
+            marker = f"...[truncated, {len(text)} chars]"
+            keep = max(limit - len(marker), 0)
+            kept = []
+            spent = 0
+            for spelling in out:
+                if spent + len(spelling) > keep:
+                    break
+                kept.append(spelling)
+                spent += len(spelling)
+            return "".join(kept) + marker, True
+        out.append(spelling)
+        spent += len(spelling)
+    return "".join(out), False
+
+
+# Whole-list budget: a list rides inside a PackageError
+# message, itself capped at 4000 characters by
+# escape_controls, with template text around the list.
+# 50 items at the 200-character item cap would pass
+# that message cap and lose the total suffix to its
+# truncation, so the list as a whole stays under this
+# budget -- fewer items shown, every unshown item
+# counted in the suffix, the total always named.
+_DISPLAY_LIST_CHARS = 3000
+
+
+def _display_list(items, cap=50, total=None):
     """A bounded spelling of a name list for a diagnostic.
 
-    At most ``cap`` items, each capped at 200 characters
-    with its full length declared (see _short_slot), and
-    the total always named whenever anything was cut by
-    count or by length -- a count cap alone let 50
-    10000-character labels print half a million
-    characters.
+    At most ``cap`` items, each escaped and capped at
+    200 escaped characters with its full length
+    declared, the whole list under
+    _DISPLAY_LIST_CHARS, and the total always named
+    whenever anything was cut by count, by length or
+    by the whole-list budget -- a count cap alone let
+    50 10000-character labels print half a million
+    characters, and raw control characters expanded
+    past every cap when PackageError escaped them.
+    ``total`` counts unlisted items beside ``items``
+    (the extras sample), so the suffix names every
+    item not shown.
     """
-    shown = ", ".join(_short_slot(item, 200)
-                      for item in items[:cap])
-    truncated = any(
-        isinstance(item, str) and len(item) > 200
-        for item in items[:cap])
-    if len(items) > cap:
-        shown += (f", ... and {len(items) - cap} more "
-                  f"({len(items)} total)")
-    elif truncated:
-        shown += f" ({len(items)} total)"
-    return shown
+    if total is None:
+        total = len(items)
+    shown_items = []
+    capped = False
+    for item in items[:cap]:
+        spelling, was_capped = _escaped_slot(item, 200)
+        capped = capped or was_capped
+        shown_items.append(spelling)
+
+    def render(count):
+        shown = ", ".join(shown_items[:count])
+        if total > count:
+            shown += (f", ... and {total - count} more "
+                      f"({total} total)")
+        elif capped:
+            shown += f" ({total} total)"
+        return shown
+
+    count = len(shown_items)
+    while count > 1 and \
+            len(render(count)) > _DISPLAY_LIST_CHARS:
+        count -= 1
+    return render(count)
 
 
 def _display_changed_keys(changed_keys):
@@ -1703,18 +1769,8 @@ def _display_changed(items, hidden=0, cap=50):
     happened.  The hidden count rides beside the list, so
     the suffix always names every item not shown.
     """
-    shown = ", ".join(_short_slot(item, 200)
-                      for item in items[:cap])
-    total = len(items) + hidden
-    truncated = any(
-        isinstance(item, str) and len(item) > 200
-        for item in items[:cap])
-    if total > cap:
-        shown += (f", ... and {total - cap} more "
-                  f"({total} total)")
-    elif truncated:
-        shown += f" ({total} total)"
-    return shown
+    return _display_list(items, cap=cap,
+                         total=len(items) + hidden)
 
 
 def _fingerprint_from_stat(path, st, raw_limit=None,
@@ -1873,6 +1929,188 @@ def _protected_fingerprints(root, packages):
     return fingerprints
 
 
+def _xattrs_match(early, current):
+    """Captured xattrs still match; unobservable early skips.
+
+    A None early capture means not observable here (no
+    listxattr, unreadable, or past the capture bound --
+    see _xattrs_of), so nothing is claimed for it.  A
+    captured early dict beside a None current is a
+    change: attributes were added past the capture
+    bound or became unreadable in the window.
+    """
+    if early is None:
+        return True
+    return current == early
+
+
+def _project_root_state(root):
+    """Root link + followed-directory state, times aside.
+
+    Lock and install legitimately move the root
+    directory's ctime/mtime (the lock temp/replace, a
+    created ``.onx``), so the exact early fingerprint
+    cannot be compared against the bound capture for
+    the root -- and excluding the root from that
+    comparison let a chmod, a setxattr or a stranger
+    planted in the root during the write window ride
+    into the bound state as truth.  This state binds
+    everything else: both spellings (the root may be a
+    symlink, and a chmod/setxattr/plant acts on the
+    followed directory while the link's own fingerprint
+    stands still), identity, mode, ownership, link
+    count, size, link target, captured xattrs and a
+    bounded listing (None past MAX_DIRECTORY_ENTRIES
+    or unreadable, the declared enumeration bound).
+    The listing lives here, not in
+    _protected_fingerprints: build outputs legitimately
+    land beside main.onx, so the build snapshot must
+    not record the root listing -- lock/install compare
+    it only across their own write window.
+    """
+    try:
+        link_st = os.lstat(root)
+    except (OSError, ValueError):
+        return {"exists": False}
+    state = {
+        "exists": True,
+        "link_dev": link_st.st_dev,
+        "link_ino": link_st.st_ino,
+        "link_mode": link_st.st_mode,
+        "link_uid": link_st.st_uid,
+        "link_gid": link_st.st_gid,
+        "link_nlink": link_st.st_nlink,
+        "link_size": link_st.st_size,
+        "link_target": None,
+        "link_xattrs": _xattrs_of(root),
+        "dir_exists": False,
+        "listing": None,
+    }
+    if stat.S_ISLNK(link_st.st_mode):
+        try:
+            state["link_target"] = os.readlink(root)
+        except (OSError, ValueError):
+            state["link_target"] = ""
+    try:
+        dir_st = os.stat(root)
+    except (OSError, ValueError):
+        return state
+    state.update({
+        "dir_exists": True,
+        "dir_dev": dir_st.st_dev,
+        "dir_ino": dir_st.st_ino,
+        "dir_mode": dir_st.st_mode,
+        "dir_uid": dir_st.st_uid,
+        "dir_gid": dir_st.st_gid,
+        "dir_nlink": dir_st.st_nlink,
+        "dir_size": dir_st.st_size,
+        "dir_xattrs": _xattrs_of(root, follow_symlinks=True)
+        if stat.S_ISLNK(link_st.st_mode)
+        else state["link_xattrs"],
+    })
+    if stat.S_ISDIR(dir_st.st_mode):
+        names = []
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    names.append(entry.name)
+                    if len(names) > MAX_DIRECTORY_ENTRIES:
+                        names = None
+                        break
+        except (OSError, ValueError):
+            names = None
+        state["listing"] = tuple(sorted(names)) \
+            if names is not None else None
+    return state
+
+
+def _project_root_state_matches(early, current, added=(),
+                                nlink_delta=0,
+                                size_may_grow=False):
+    """Current root state is early plus legitimate growth.
+
+    ``added`` names the entries the operation itself may
+    create in the root (``onx.lock`` for lock, ``.onx``
+    for a first install), ``nlink_delta`` the directory
+    link-count growth a created ``.onx`` causes, and
+    ``size_may_grow`` admits a directory size that grew
+    for the transient temp / added entry and did not
+    shrink back.  Times are not in the state at all:
+    the write legitimately moves them.  Everything
+    else -- mode, ownership, xattrs, identity, and the
+    listing beyond ``added`` -- must still be early's.
+    """
+    if not early.get("exists") or \
+            not current.get("exists"):
+        return False
+    for field in ("link_dev", "link_ino", "link_mode",
+                  "link_uid", "link_gid", "link_target",
+                  "dir_exists", "dir_dev", "dir_ino",
+                  "dir_mode", "dir_uid", "dir_gid"):
+        if current.get(field) != early.get(field):
+            return False
+    # For a symlink root the link's own size/link count
+    # are its target spelling and never move; for a
+    # real directory they are the directory's size and
+    # link count, governed by the allowances below.
+    if early.get("link_target") is not None and (
+            current.get("link_nlink") !=
+            early.get("link_nlink") or
+            current.get("link_size") !=
+            early.get("link_size")):
+        return False
+    if not _xattrs_match(early.get("link_xattrs"),
+                         current.get("link_xattrs")) or \
+            not _xattrs_match(early.get("dir_xattrs"),
+                              current.get("dir_xattrs")):
+        return False
+    if early.get("dir_exists"):
+        # Some filesystems (Windows, FUSE) do not count
+        # subdirectories in a directory's link count at
+        # all, so a created ``.onx`` may leave it
+        # unmoved; the listing still binds the entry
+        # itself where it is observable.
+        if current.get("dir_nlink") not in (
+                early["dir_nlink"],
+                early["dir_nlink"] + nlink_delta):
+            return False
+        if size_may_grow:
+            if current.get("dir_size", -1) < \
+                    early["dir_size"]:
+                return False
+        elif current.get("dir_size") != early["dir_size"]:
+            return False
+    if early.get("listing") is not None:
+        expected = tuple(sorted(
+            set(early["listing"]) | set(added)))
+        if current.get("listing") != expected:
+            return False
+    return True
+
+
+def _new_lock_xattrs_match(created, current):
+    """A fresh lock temp's xattrs, still only its own.
+
+    ``user.*`` attributes are never inherited by a newly
+    created temp file, so any on the written lock were
+    planted in the write window -- including inside
+    mkstemp itself, before the creation baseline could
+    be captured.  Non-user attributes (a SELinux label,
+    an ACL) may legitimately be assigned at creation;
+    those must still equal the creation baseline.
+    """
+    if created is None:
+        return True
+    if current is None:
+        return False
+    if any(name.startswith("user.") for name in current):
+        return False
+    return {name: value for name, value in current.items()
+            if not name.startswith("user.")} == \
+        {name: value for name, value in created.items()
+         if not name.startswith("user.")}
+
+
 def _source_fingerprints_unchanged(root, packages):
     """True when every package source fingerprint the
     resolve captured still matches the disk.
@@ -1892,6 +2130,33 @@ def _source_fingerprints_unchanged(root, packages):
                     (pkg["name"], "source", rel)) != \
                     fingerprint:
                 return False
+    return True
+
+
+def _bound_raw_intact(root, manifest_raw, lock_raw):
+    """Manifest/lock on disk still the bound bytes.
+
+    The final confirmation every package operation
+    ends with: the bytes a resolve/lock/verify proved
+    (or wrote) are compared against the disk again
+    after the last other check, so corruption during
+    that last check -- root identity, source
+    fingerprints, installed-tree hash -- is refused
+    in the API itself instead of returning success
+    beside junk for a CLI guard to catch later.
+    Either bound value may be None (not bound by this
+    operation), and is then not compared.
+    """
+    if manifest_raw is not None and _path_fingerprint(
+            os.path.join(root, MANIFEST_NAME),
+            raw_limit=MAX_MANIFEST_BYTES).get(
+                "raw") != manifest_raw:
+        return False
+    if lock_raw is not None and _path_fingerprint(
+            os.path.join(root, LOCK_NAME),
+            raw_limit=MAX_LOCK_BYTES).get(
+                "raw") != lock_raw:
+        return False
     return True
 
 
@@ -3917,8 +4182,33 @@ def _verify_lock_document(root, display_root=None):
     display = os.path.join(display_root, LOCK_NAME)
     if document == expected:
         if raw == _lock_bytes(expected):
-            _check_project_root_identity(
-                root, root_snapshot, display_root)
+            # Final confirmation, twice: root identity
+            # was the last step, so a lock corrupted
+            # during it returned success beside junk.
+            # Each cycle ends by comparing the bound
+            # manifest/lock bytes against the disk, so
+            # corruption during any earlier step of a
+            # cycle is refused here, in the API itself.
+            for _cycle in range(2):
+                _check_project_root_identity(
+                    root, root_snapshot, display_root)
+                if not _bound_raw_intact(
+                        root, root_raw, raw):
+                    _err("ONX-E7402",
+                         f"{MANIFEST_NAME}/{LOCK_NAME} "
+                         f"changed during package "
+                         f"verification; refusing to "
+                         f"bless a tree that moved while "
+                         f"it was being verified -- run "
+                         f"onx pkg verify again",
+                         f"{MANIFEST_NAME}/{LOCK_NAME} "
+                         f"اتغيّر أثناء التحقق من الحزم؛ "
+                         f"رفض اعتماد شجرة اتحرّكت أثناء "
+                         f"التحقق منها — شغّل onx pkg "
+                         f"verify تاني",
+                         "run onx pkg verify again",
+                         "شغّل onx pkg verify تاني",
+                         file=display)
             return root_manifest, root_raw, packages, raw
         # Semantic equality is not enough: the lock must be
         # byte-for-byte the canonical form pkg lock writes, so
@@ -5680,20 +5970,44 @@ def _verify_installed(root, display_root=None):
         # import_context is a window too: corrupting
         # onx.lock inside it, after fingerprints_after,
         # used to return verify success beside junk.
-        # Re-fingerprint after it and refuse the same
-        # way; the context carries these final
-        # fingerprints, so the build snapshot binds
-        # exactly what was last proven.
-        fingerprints_final = _protected_fingerprints(
-            root, packages)
-        refuse_changed(fingerprints_final)
+        # The final confirmation runs twice, each cycle
+        # root identity -> fingerprints -> bound
+        # manifest/lock bytes, so corruption during
+        # any step of a cycle (the root-identity check
+        # used to be last, and a lock corrupted during
+        # it returned API success beside junk) is
+        # refused by a later step of the same or the
+        # next cycle, in the API itself.  The context
+        # carries the final fingerprints, so the build
+        # snapshot binds exactly what was last proven.
+        fingerprints_final = None
+        for _cycle in range(2):
+            _check_project_root_identity(
+                root, root_snapshot, display_root)
+            fingerprints_final = _protected_fingerprints(
+                root, packages)
+            refuse_changed(fingerprints_final)
+            if not _bound_raw_intact(
+                    root, root_raw, lock_raw):
+                _err("ONX-E7402",
+                     f"protected package content changed "
+                     f"during verification "
+                     f"({MANIFEST_NAME}/{LOCK_NAME}); "
+                     f"refusing to build against a tree "
+                     f"that moved while it was being "
+                     f"verified -- run onx pkg verify "
+                     f"again",
+                     f"محتوى حزم محمي اتغيّر أثناء التحقق "
+                     f"({MANIFEST_NAME}/{LOCK_NAME})؛ رفض "
+                     f"البناء ضد شجرة اتحرّكت أثناء التحقق "
+                     f"منها — شغّل onx pkg verify تاني",
+                     "run onx pkg verify again",
+                     "شغّل onx pkg verify تاني")
         context["protected_expected"] = {
             "root_manifest_raw": root_raw,
             "lock_raw": lock_raw}
         context["protected_fingerprints"] = \
             fingerprints_final
-        _check_project_root_identity(
-            root, root_snapshot, display_root)
     except PackageError:
         raise
     except (ValueError, UnicodeError) as e:
@@ -5837,6 +6151,7 @@ def _check_packages(packages, entry_of, check_fn,
     # legacy three-argument checker keeps its contract
     # (and the identity snapshot below still binds it).
     accepts_bytes = False
+    import inspect  # lazy: see the import block note (ast)
     try:
         parameters = list(
             inspect.signature(check_fn).parameters.values())
@@ -5914,6 +6229,28 @@ def _cmd_lock(root, display_root=None, check_fn=None):
     root, display_root = _normalize_roots(root, display_root)
     root_snapshot = _project_root_identity(root)
     root_manifest, root_raw, packages = resolve(root, display_root)
+    # Full protected fingerprints before the check: the
+    # bound state the caller's post-print guard compares
+    # against.  Lock writes only onx.lock in the root, so
+    # every other protected entry -- manifest, sources,
+    # .onx and the installed tree as found -- must still
+    # match these after the write; a chmod or a planted
+    # stranger in .onx/packages during the check, the
+    # write, the success printing or the JSON envelope is
+    # then a change from bound truth, never blessed by
+    # re-verifying whatever coherent state replaced it.
+    early_fingerprints = _protected_fingerprints(
+        root, packages)
+    # The root itself is excluded from that exact
+    # comparison (the write legitimately moves its
+    # times), so its state -- mode, xattrs, listing,
+    # both spellings, times aside -- is captured here
+    # too and compared after the write: a chmod, a
+    # setxattr or a stranger planted in the root in
+    # the write window is then refused (previous lock
+    # restored) instead of riding into the bound
+    # capture, taken after the replace, as truth.
+    early_root_state = _project_root_state(root)
     totals = _check_packages(
         packages,
         lambda pkg: os.path.join(pkg["root"],
@@ -6072,7 +6409,21 @@ def _cmd_lock(root, display_root=None, check_fn=None):
     pending = None
     orphan_tmp = False
     installed_identity = None
+    # Independent expectation for the lock this write
+    # installs, fixed before the replace: the bound
+    # capture is taken after the replace, so metadata
+    # planted on the new lock in that window (a chmod
+    # 777, a setxattr, a utime inside os.replace) used
+    # to become bound truth and verify happily after.
+    # The mode is the formula below, the xattrs are the
+    # temp's at creation, and mtime/owner/link count
+    # are the temp's after the write -- a rename moves
+    # none of them.
+    expected_lock_mode = None
+    created_lock_xattrs = None
+    expected_lock_stat = None
     try:
+        created_lock_xattrs = _xattrs_of(tmp)
         # mkstemp creates 0600 whatever the umask; the lock
         # is a project file other tools and teammates read,
         # so its mode is 0644 masked by the umask (0600
@@ -6083,10 +6434,32 @@ def _cmd_lock(root, display_root=None, check_fn=None):
         if hasattr(os, "fchmod"):
             current_umask = os.umask(0)
             os.umask(current_umask)
-            os.fchmod(fd, 0o644 & ~current_umask)
+            expected_lock_mode = 0o644 & ~current_umask
+            os.fchmod(fd, expected_lock_mode)
         with os.fdopen(fd, "wb") as f:
             fd = None
             f.write(payload)
+        expected_lock_stat = os.stat(tmp)
+        if expected_lock_stat.st_size != len(payload) or \
+                (expected_lock_mode is not None and
+                 stat.S_IMODE(
+                     expected_lock_stat.st_mode) !=
+                 expected_lock_mode) or \
+                not _new_lock_xattrs_match(
+                    created_lock_xattrs, _xattrs_of(tmp)):
+            _err("ONX-E7402",
+                 f"{LOCK_NAME} changed during the lock "
+                 f"write (its temporary file's mode, "
+                 f"size or extended attributes moved "
+                 f"before it was installed); nothing was "
+                 f"written -- run onx pkg lock again",
+                 f"{LOCK_NAME} اتغيّر أثناء كتابة القفل "
+                 f"(صلاحيات ملفه المؤقت أو حجمه أو سماته "
+                 f"اتحرّكت قبل تثبيته)؛ مفيش حاجة اتكتبت "
+                 f"— شغّل onx pkg lock تاني",
+                 "run onx pkg lock again",
+                 "شغّل onx pkg lock تاني",
+                 file=lock_display)
         if root_fd is not None:
             os.replace(tmp_name, LOCK_NAME,
                        src_dir_fd=root_fd,
@@ -6167,31 +6540,114 @@ def _cmd_lock(root, display_root=None, check_fn=None):
                    for index in range(len(now))
                    if index not in (2, 7))
 
-    post_detail = None
-    try:
+    # Bound fingerprints of the state this lock leaves:
+    # captured after the write (the root and lock entries
+    # legitimately moved) and compared in every pass
+    # below, against both the disk now and the pre-check
+    # capture for every entry the write itself does not
+    # move.  They ride in the result so the caller's
+    # post-print guard compares the disk against this
+    # bound state -- bytes, identity and metadata --
+    # instead of re-verifying a coherent replacement.
+    bound_fingerprints = _protected_fingerprints(
+        root, packages)
+
+    # Two passes, lock last in each: the sequential
+    # root -> lock -> manifest/source order used to
+    # bless a lock corrupted during the final source
+    # check, success beside junk with no restore of
+    # the previous lock.  Corruption during any step
+    # of a pass is caught by a later step of the same
+    # or the next pass, and any failure below puts
+    # the previous lock back.
+    def post_check_pass():
         if not root_identity_intact():
-            post_detail = (
-                "the project root changed during the "
-                "lock write")
-        lock_now = _path_fingerprint(
-            lock_path, raw_limit=MAX_LOCK_BYTES)
-        if post_detail is not None:
-            pass
-        elif lock_now.get("raw") != payload or (
-                installed_identity is not None and
-                (lock_now.get("dev"), lock_now.get("ino"))
-                != installed_identity):
-            post_detail = (
-                f"{LOCK_NAME} on disk is not the lock "
-                f"this operation wrote")
-        elif _path_fingerprint(
+            return ("the project root changed during "
+                    "the lock write")
+        if _path_fingerprint(
                 os.path.join(root, MANIFEST_NAME)) != \
                 root_manifest_before or not \
                 _source_fingerprints_unchanged(
                     root, packages):
-            post_detail = (
-                "package sources changed during the "
-                "lock write")
+            return ("package sources changed during "
+                    "the lock write")
+        # Every protected entry the lock write does not
+        # itself move must still equal its pre-check
+        # fingerprint, and the whole bound state must
+        # still be the disk: a chmodded installed file
+        # or a stranger planted in .onx/packages during
+        # the check or write refuses here (previous lock
+        # restored below), never rides into the bound
+        # state the post-print guard will trust.
+        if any(bound_fingerprints.get(key) != fingerprint
+               for key, fingerprint in
+               early_fingerprints.items()
+               if key not in (("project_root",),
+                              ("root_lock",))) or \
+                _protected_fingerprints(
+                    root, packages) != bound_fingerprints:
+            return ("protected package content changed "
+                    "during the lock write")
+        # The two entries excluded above bind against
+        # independent expectation instead, in every
+        # pass: the root against its pre-check state
+        # (times aside, the lock itself the only entry
+        # the write may add -- a chmod, setxattr or
+        # planted stranger in the root during the write
+        # refuses here), and the new lock against the
+        # mode/xattrs/mtime/owner/link count fixed
+        # before the replace, never against the bound
+        # capture taken after it.
+        if not _project_root_state_matches(
+                early_root_state,
+                _project_root_state(root),
+                added=(LOCK_NAME,),
+                size_may_grow=True):
+            return ("the project root changed during "
+                    "the lock write")
+        lock_now = _path_fingerprint(
+            lock_path, raw_limit=MAX_LOCK_BYTES)
+        if lock_now.get("raw") != payload or (
+                installed_identity is not None and
+                (lock_now.get("dev"), lock_now.get("ino"))
+                != installed_identity) or \
+                expected_lock_stat is None or \
+                not lock_now.get("exists") or \
+                not stat.S_ISREG(lock_now["mode"]) or \
+                (expected_lock_mode is not None and
+                 stat.S_IMODE(lock_now["mode"]) !=
+                 expected_lock_mode) or \
+                lock_now.get("uid") != \
+                expected_lock_stat.st_uid or \
+                lock_now.get("gid") != \
+                expected_lock_stat.st_gid or \
+                lock_now.get("nlink") != \
+                expected_lock_stat.st_nlink or \
+                lock_now.get("size") != len(payload) or \
+                lock_now.get("mtime_ns") != \
+                expected_lock_stat.st_mtime_ns or \
+                lock_now.get("link") is not None or \
+                not _new_lock_xattrs_match(
+                    created_lock_xattrs,
+                    lock_now.get("xattrs")):
+            return (f"{LOCK_NAME} on disk is not the "
+                    f"lock this operation wrote")
+        # Bound manifest bytes too: the fingerprint
+        # above was captured after the re-resolve, so
+        # a manifest corrupted between resolve and
+        # that capture would match its own junk
+        # fingerprint; the resolved bytes are truth.
+        if not _bound_raw_intact(root, root_raw, payload):
+            return ("package sources changed during "
+                    "the lock write")
+        return None
+
+    post_detail = None
+    try:
+        for _pass in range(2):
+            post_detail = post_check_pass()
+            if post_detail is not None:
+                break
     except PackageError as e:
         post_detail = e.message_en
     if post_detail is not None:
@@ -6297,7 +6753,16 @@ def _cmd_lock(root, display_root=None, check_fn=None):
              file=lock_display)
     if root_fd is not None:
         os.close(root_fd)
-    return root_manifest, packages, totals, []
+    # Bound bytes and fingerprints ride in the result:
+    # the caller's post-print guard compares the disk
+    # against the payload this operation wrote, the
+    # manifest bytes it resolved and the protected
+    # fingerprints it proved, never against a state
+    # captured after this return (corruption in that
+    # capture window used to become the guard's truth).
+    return root_manifest, packages, totals, [], {
+        "manifest_raw": root_raw, "lock_raw": payload,
+        "protected_fingerprints": bound_fingerprints}
 
 def cmd_lock(root, display_root=None, check_fn=None):
     """_cmd_lock, freeing package bytes on every error.
@@ -6929,7 +7394,7 @@ def _verify_locked_base(base, packages, abort, label_en,
               f"شجرة {label_ar_pkgs} اتغيّرت أثناء التثبيت")
 
 
-def _xattrs_of(path):
+def _xattrs_of(path, follow_symlinks=False):
     """{name: value} extended attributes, or None.
 
     None means "not observable here" -- the platform has
@@ -6953,14 +7418,16 @@ def _xattrs_of(path):
     if listxattr is None or getxattr is None:
         return None
     try:
-        names = listxattr(path, follow_symlinks=False)
+        names = listxattr(
+            path, follow_symlinks=follow_symlinks)
         if len(names) > 64:
             return None
         attrs = {}
         total = 0
         for name in names:
-            value = getxattr(path, name,
-                             follow_symlinks=False)
+            value = getxattr(
+                path, name,
+                follow_symlinks=follow_symlinks)
             total += len(name) + len(value)
             if total > 64 * 1024:
                 return None
@@ -7422,7 +7889,28 @@ def _cmd_install(root, display_root=None, check_fn=None):
     by package name in the returned list, never silent.
     """
     root, display_root = _normalize_roots(root, display_root)
-    root_manifest, packages = verify_lock(root, display_root)
+    root_manifest, root_raw, packages, lock_raw = \
+        _verify_lock_full(root, display_root)
+    # Protected fingerprints as verified, before staging:
+    # the manifest, lock and source entries install never
+    # legitimately moves, so the bound state captured
+    # after cleanup must still match these for those keys
+    # -- a chmod of onx.lock during the check or cleanup
+    # is then refused, not captured as bound truth for
+    # the caller's post-print guard.
+    early_fingerprints = _protected_fingerprints(
+        root, packages)
+    # The root's own state as verified, times aside:
+    # install may legitimately create ``.onx`` in it
+    # (moving its times, size and link count), so the
+    # root cannot join the exact early comparison --
+    # but excluding it let a chmod, setxattr or planted
+    # stranger in the root at the swap renames, after
+    # the root identity check and before the
+    # pre-cleanup capture, ride into the bound state.
+    # The bound capture is compared against this state
+    # below, ``.onx`` creation the only allowance.
+    early_root_state = _project_root_state(root)
     onx_dir = os.path.join(root, ".onx")
     if _is_link(onx_dir) or (os.path.lexists(onx_dir)
                                    and not os.path.isdir(onx_dir)):
@@ -7573,8 +8061,9 @@ def _cmd_install(root, display_root=None, check_fn=None):
             # frames (see cmd_lock).
             changed_error = None
             try:
-                root_manifest_now, packages_now = verify_lock(
-                    root, display_root)
+                root_manifest_now, root_raw_now, \
+                    packages_now, lock_raw_now = \
+                    _verify_lock_full(root, display_root)
             except PackageError as e:
                 changed_error = (e.code, e.message_en,
                                  e.message_ar, e.file, e.data)
@@ -7616,8 +8105,11 @@ def _cmd_install(root, display_root=None, check_fn=None):
                      "run onx pkg install again",
                      "شغّل onx pkg install تاني")
             root_manifest = root_manifest_now
+            root_raw = root_raw_now
+            lock_raw = lock_raw_now
             packages = packages_now
-            del root_manifest_now, packages_now, summary
+            del root_manifest_now, root_raw_now, \
+                packages_now, lock_raw_now, summary
             # Re-inventory the previous tree immediately before
             # replacement: unknown content added during the
             # check refuses by name, and a package-shaped change
@@ -8011,7 +8503,9 @@ def _cmd_install(root, display_root=None, check_fn=None):
                          "deliberately",
                          "شيل الشجرة السابقة المسماة بقصد")
             result = (root_manifest, packages, totals,
-                      replaced_report)
+                      replaced_report,
+                      {"manifest_raw": root_raw,
+                       "lock_raw": lock_raw})
         except BaseException as e:
             failure = e
             # Drop the resolved copy before re-raising: the
@@ -8019,6 +8513,15 @@ def _cmd_install(root, display_root=None, check_fn=None):
             # locals must not retain the package bytes for as
             # long as the caller holds the diagnostic.
             packages = root_manifest = result = None
+        # Protected state before staging cleanup: cleanup
+        # legitimately moves only .onx itself (its listing
+        # and times), so the bound capture after cleanup
+        # must match this everywhere else -- content
+        # chmodded or planted during the cleanup deletions
+        # is refused below instead of becoming bound truth.
+        pre_cleanup_fingerprints = \
+            _protected_fingerprints(root, result[1]) \
+            if result is not None else None
         # Staging cleanup always runs, and an orphan staging
         # tree is named even when the install also failed for
         # another reason (double failure): the combined error
@@ -8153,35 +8656,153 @@ def _cmd_install(root, display_root=None, check_fn=None):
                  "install again",
                  "شيل المحتوى المسمى بقصد وبعدين شغّل "
                  "onx pkg install تاني")
+        # Bound fingerprints of the installed state,
+        # captured before the final cycles and compared
+        # in each of them: they ride in the result so the
+        # caller's post-print guard compares the disk
+        # against this bound state -- bytes, identity and
+        # metadata -- instead of re-verifying a coherent
+        # replacement swapped in while success printed.
+        # The capture must agree with the pre-cleanup
+        # state everywhere cleanup does not legitimately
+        # move (.onx itself) and with the as-verified
+        # state for the entries install never moves
+        # (manifest, lock, sources).  The root joins the
+        # as-verified comparison through its state,
+        # times aside: the pre-cleanup capture is taken
+        # after the swap renames, so a root chmod,
+        # setxattr or planted stranger at a rename --
+        # after the root identity check -- matched both
+        # captures and became bound truth; against the
+        # early state only a created ``.onx`` (its
+        # listing entry, link count and size growth) is
+        # legitimate.
+        bound_fingerprints = _protected_fingerprints(
+            root, result[1])
+        bound_moved = [
+            key for key, fingerprint in
+            bound_fingerprints.items()
+            if (key != ("onx_dir",)
+                and pre_cleanup_fingerprints is not None
+                and pre_cleanup_fingerprints.get(key)
+                != fingerprint)
+            or ((key in (("root_manifest",),
+                         ("root_lock",))
+                 or (len(key) == 3
+                     and key[1] == "source"))
+                and early_fingerprints.get(key)
+                != fingerprint)]
+        onx_created = not early_fingerprints.get(
+            ("onx_dir",), {}).get("exists")
+        if not _project_root_state_matches(
+                early_root_state,
+                _project_root_state(root),
+                added=(".onx",) if onx_created else (),
+                nlink_delta=1 if onx_created else 0,
+                size_may_grow=onx_created) and \
+                ("project_root",) not in bound_moved:
+            bound_moved.insert(0, ("project_root",))
+        if bound_moved or (
+                pre_cleanup_fingerprints is not None
+                and set(pre_cleanup_fingerprints)
+                != set(bound_fingerprints)):
+            _err("ONX-E7402",
+                 "final verification after install "
+                 "cleanup failed: protected package "
+                 "content changed during install ("
+                 + _display_changed_keys(bound_moved)
+                 + "); the content was left exactly as "
+                 "found -- run onx pkg install again",
+                 "التحقق الأخير بعد تنضيف التثبيت فشل: "
+                 "محتوى حزم محمي اتغيّر أثناء التثبيت؛ "
+                 "المحتوى اتساب زي ما اتلقى بالضبط — "
+                 "شغّل onx pkg install تاني",
+                 "run onx pkg install again",
+                 "شغّل onx pkg install تاني")
+        result[4]["protected_fingerprints"] = \
+            bound_fingerprints
         # Final inventory + verify, after the previous tree
         # was deleted and staging cleaned up, before success
         # is returned: content changed or added during those
         # deletions fails here by name instead of install
-        # reporting success beside it.
-        _final_install_verify(root, result[1],
-                              created=staging_created,
-                              created_xattrs=staging_xattrs)
-        if _dir_mode_identity(onx_dir) != \
-                onx_final_identity or \
-                (onx_xattrs is not None and
-                 _xattrs_of(onx_dir) != onx_xattrs):
-            _err("ONX-E7402",
-                 "final verification after install "
-                 "cleanup failed: \".onx\" changed "
-                 "during install cleanup; the content "
-                 "was left exactly as found -- remove "
-                 "the named content deliberately, then "
-                 "run onx pkg install again",
-                 "التحقق الأخير بعد تنضيف التثبيت فشل: "
-                 "\".onx\" اتغيّر أثناء تنضيف التثبيت؛ "
-                 "المحتوى اتساب زي ما اتلقى بالضبط — "
-                 "شيل المحتوى المسمى بقصد وبعدين شغّل "
-                 "onx pkg install تاني",
-                 "remove the named content "
-                 "deliberately, then run onx pkg "
-                 "install again",
-                 "شيل المحتوى المسمى بقصد وبعدين شغّل "
-                 "onx pkg install تاني")
+        # reporting success beside it.  Two cycles, each
+        # ending with the bound manifest/lock bytes: the
+        # .onx identity check used to be last and never
+        # judged the lock at all, so a lock corrupted
+        # during the final verification returned API
+        # success beside junk.  Corruption during any
+        # step of a cycle is refused by a later step of
+        # the same or the next cycle, in the API itself.
+        for _cycle in range(2):
+            _final_install_verify(root, result[1],
+                                  created=staging_created,
+                                  created_xattrs=staging_xattrs)
+            if _dir_mode_identity(onx_dir) != \
+                    onx_final_identity or \
+                    (onx_xattrs is not None and
+                     _xattrs_of(onx_dir) != onx_xattrs):
+                _err("ONX-E7402",
+                     "final verification after install "
+                     "cleanup failed: \".onx\" changed "
+                     "during install cleanup; the content "
+                     "was left exactly as found -- remove "
+                     "the named content deliberately, then "
+                     "run onx pkg install again",
+                     "التحقق الأخير بعد تنضيف التثبيت فشل: "
+                     "\".onx\" اتغيّر أثناء تنضيف التثبيت؛ "
+                     "المحتوى اتساب زي ما اتلقى بالضبط — "
+                     "شيل المحتوى المسمى بقصد وبعدين شغّل "
+                     "onx pkg install تاني",
+                     "remove the named content "
+                     "deliberately, then run onx pkg "
+                     "install again",
+                     "شيل المحتوى المسمى بقصد وبعدين شغّل "
+                     "onx pkg install تاني")
+            if not _source_fingerprints_unchanged(
+                    root, result[1]):
+                _err("ONX-E7402",
+                     "final verification after install "
+                     "cleanup failed: package sources "
+                     "changed during install; the content "
+                     "was left exactly as found -- run onx "
+                     "pkg install again",
+                     "التحقق الأخير بعد تنضيف التثبيت فشل: "
+                     "مصادر الحزم اتغيّرت أثناء التثبيت؛ "
+                     "المحتوى اتساب زي ما اتلقى بالضبط — "
+                     "شغّل onx pkg install تاني",
+                     "run onx pkg install again",
+                     "شغّل onx pkg install تاني")
+            if not _bound_raw_intact(
+                    root, result[4]["manifest_raw"],
+                    result[4]["lock_raw"]):
+                _err("ONX-E7402",
+                     "final verification after install "
+                     "cleanup failed: "
+                     f"{MANIFEST_NAME}/{LOCK_NAME} changed "
+                     "during install; the content was "
+                     "left exactly as found -- run onx "
+                     "pkg install again",
+                     "التحقق الأخير بعد تنضيف التثبيت فشل: "
+                     f"{MANIFEST_NAME}/{LOCK_NAME} اتغيّر "
+                     "أثناء التثبيت؛ المحتوى اتساب زي ما "
+                     "اتلقى بالضبط — شغّل onx pkg install "
+                     "تاني",
+                     "run onx pkg install again",
+                     "شغّل onx pkg install تاني")
+            if _protected_fingerprints(
+                    root, result[1]) != bound_fingerprints:
+                _err("ONX-E7402",
+                     "final verification after install "
+                     "cleanup failed: protected package "
+                     "content changed during install; the "
+                     "content was left exactly as found "
+                     "-- run onx pkg install again",
+                     "التحقق الأخير بعد تنضيف التثبيت فشل: "
+                     "محتوى حزم محمي اتغيّر أثناء التثبيت؛ "
+                     "المحتوى اتساب زي ما اتلقى بالضبط — "
+                     "شغّل onx pkg install تاني",
+                     "run onx pkg install again",
+                     "شغّل onx pkg install تاني")
         return result
     finally:
         for fd in (staging_fd, onx_fd, root_fd):
@@ -8210,6 +8831,18 @@ def cmd_install(root, display_root=None, check_fn=None):
 
 
 def cmd_verify(root, display_root=None):
-    root_manifest, _context, packages = verify_installed(
+    root_manifest, context, packages = verify_installed(
         root, display_root)
-    return root_manifest, packages, None, []
+    expected = context.get("protected_expected") or {}
+    # The gate's final protected fingerprints ride in
+    # the bound state: the caller's post-print guard
+    # compares the disk against the exact bytes,
+    # identities and metadata this verification proved,
+    # never against a coherent state swapped in while
+    # success printed (a new root version with its own
+    # matching lock, a chmod, a planted stranger).
+    return root_manifest, packages, None, [], {
+        "manifest_raw": expected.get("root_manifest_raw"),
+        "lock_raw": expected.get("lock_raw"),
+        "protected_fingerprints":
+            context.get("protected_fingerprints")}

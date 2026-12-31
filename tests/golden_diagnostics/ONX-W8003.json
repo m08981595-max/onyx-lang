@@ -1947,7 +1947,14 @@
   "summary": {
     "errors": 49,
     "warnings": 1,
-    "notes": 0
+    "notes": 0,
+    "truncated": true,
+    "at_least": false,
+    "total": {
+      "errors": 51,
+      "warnings": 0,
+      "notes": 0
+    }
   },
   "checks_skipped": [
     "embedded_tests"

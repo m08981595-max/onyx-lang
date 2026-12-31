@@ -2395,9 +2395,20 @@ class Verifier:
                                F_TRUE, F_TRUE, (), True)
         # ui actions and element expressions: state values are not
         # exact, so these sites can be proven but never declared broken.
-        ui = getattr(self.c, "ui", None)
-        if ui:
-            for action in ui.get("actions", {}).values():
+        # Every attempted block in check mode (ui_specs: a
+        # broken-header recovery spec beside a valid one, two
+        # valid blocks) is collected on its own states, and
+        # duplicate (extra) actions too: a requires call in
+        # any of them must not read as proven by absence.
+        ui_specs = getattr(self.c, "ui_specs", None)
+        if not ui_specs:
+            ui = getattr(self.c, "ui", None)
+            ui_specs = [ui] if ui else []
+        for ui in ui_specs:
+            actions = list(ui.get("actions", {}).values()) + [
+                action for _name, action
+                in ui.get("extra_actions", [])]
+            for action in actions:
                 scope = Scope()
                 env = self._ui_state_env(ui, scope)
                 translator = Translator(self, scope, allow_calls=True)
@@ -3149,6 +3160,20 @@ class Verifier:
                         sig, cond, node, path, caller, model)
                 if validated is not None:
                     caller_name, caller_sig, scope = caller
+                    # Caller parameters are context, the
+                    # callee's validated argument values are
+                    # the counterexample itself: both are
+                    # shown, and a name the two share is
+                    # labelled with the caller's function
+                    # instead of suppressing the callee's
+                    # value -- g(n) calling f(0 - 1, n * n)
+                    # against requires n >= 0 used to read
+                    # "counterexample: n=0, m=0", the
+                    # caller's n standing where f's n=-1
+                    # belonged, a counterexample that looks
+                    # like it satisfies the contract.
+                    callee_names = {
+                        pname for pname, _t, _m in sig.params}
                     parts = []
                     if caller_sig is not None:
                         for pname, ptype, _mut in caller_sig.params:
@@ -3156,11 +3181,16 @@ class Verifier:
                                 raw = model.get(
                                     scope.param_var(pname, ptype), 0)
                                 shown = bool(raw) if ptype == "bool" else raw
-                                parts.append(f"{pname}={shown!r}")
+                                label = pname
+                                if pname in callee_names \
+                                        and caller_name is not None:
+                                    label = (
+                                        f"{self.display_name(caller_name)}"
+                                        f".{pname}")
+                                parts.append(f"{label}={shown!r}")
                     for (pname, _ptype, _mut), value in zip(
                             sig.params, validated):
-                        if f"{pname}=" not in " ".join(parts):
-                            parts.append(f"{pname}={value!r}")
+                        parts.append(f"{pname}={value!r}")
                     shown = ", ".join(parts) or "no arguments"
                     # The call site is where the callee is
                     # written, not the '(' the Call node points
