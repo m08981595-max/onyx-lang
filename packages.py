@@ -24,7 +24,15 @@ implemented here, each declared rather than silent:
   the lock only: a manifest changed without ``onx pkg lock``
   is a stale-lock error, and any byte changed in a source, the
   lock, or the installed copy is a hash error before any build.
-  Nothing is re-fetched or repaired silently.  The verified
+  Nothing is re-fetched or repaired silently.  Writing a
+  lock likewise refuses an existing ``onx.lock`` that is
+  not a regular sole-link file (a FIFO, directory,
+  symlink/junction, device or hard link): it is left
+  exactly as found, never silently deleted by the
+  replace, and the previous lock's identity is re-checked
+  immediately before that replace, so one swapped in
+  during the write is preserved and named instead of
+  overwritten.  The verified
   packages' held bytes travel with the import context as
   source overrides, so build/check compile exactly the
   bytes the gate verified, never a re-read of the installed
@@ -863,10 +871,47 @@ def _strip_comment(line):
         else:
             out.append(ch)
         i += 1
-    return "".join(out).strip()
+    # Space/tab only, never str.strip(): that also strips
+    # NBSP, form feed, vertical tab and U+2028/U+2029, so a
+    # manifest spelled with those as separators -- invisible
+    # or line-breaking in other tools, and not TOML
+    # whitespace -- parsed as if they were plain spaces.
+    return "".join(out).strip(" \t")
 
 
 def _parse_string(token, file, what):
+    # json.loads below is only the decoder; JSON is not
+    # TOML.  The \/ escape and surrogate \u escapes (lone
+    # or paired, spelling a character outside the BMP) are
+    # JSON spellings no TOML reader takes for the same
+    # manifest, so they are refused here instead of
+    # silently meaning a path/name other tools refuse.
+    if isinstance(token, str) and token.startswith('"'):
+        i = 1
+        while i < len(token):
+            if token[i] != "\\":
+                i += 1
+                continue
+            nxt = token[i + 1:i + 2]
+            surrogate = False
+            if nxt == "u":
+                try:
+                    surrogate = 0xd800 <= int(
+                        token[i + 2:i + 6], 16) <= 0xdfff
+                except ValueError:
+                    surrogate = False
+            if nxt == "/" or surrogate:
+                _manifest_err(
+                    f"{what} uses a string escape TOML does "
+                    f"not allow (\\/ or a surrogate \\u "
+                    f"escape); write the character itself "
+                    f"or a \\u escape for a Unicode scalar "
+                    f"value",
+                    f"{what} بيستعمل هروب نص TOML ما "
+                    f"بيسمحش بيه (\\/ أو هروب \\u "
+                    f"لـsurrogate)؛ اكتب الحرف نفسه أو "
+                    f"هروب \\u لقيمة يونيكود حقيقية", file)
+            i += 2
     try:
         value = json.loads(token)
     except (ValueError, TypeError):
@@ -907,7 +952,21 @@ def _split_table(body, file, dep_name):
             f'الاعتماد "{dep_name}" فيه نص غير مقفول', file,
             {"package": dep_name})
     parts.append("".join(current))
-    return [p.strip() for p in parts if p.strip()]
+    if not body.strip(" \t"):
+        return []
+    parts = [p.strip(" \t") for p in parts]
+    if not all(parts):
+        # A trailing, leading or doubled comma leaves an
+        # empty entry: TOML refuses it, and silently
+        # dropping it accepted a spelling no other TOML
+        # reader would take for the same manifest.
+        _manifest_err(
+            f'dependency "{dep_name}" has an empty entry '
+            f"(a trailing, leading or doubled comma)",
+            f'الاعتماد "{dep_name}" فيه بند فارغ (فاصلة '
+            f"أخيرة أو أولى أو مزدوجة)", file,
+            {"package": dep_name})
+    return parts
 
 
 def _is_portable_relative_path(path):
@@ -1012,14 +1071,14 @@ def _parse_dependency(name, token, file):
              file=file, data={"package": name})
     fields = {}
     for part in _split_table(token[1:-1], file, name):
-        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", part)
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.+)$", part)
         if not m:
             _manifest_err(
                 f'dependency "{name}" entry {_short_repr(part)} is not '
                 f"key = value",
                 f'بند الاعتماد "{name}" ‏{_short_repr(part)} مش مفتاح = قيمة',
                 file, {"package": name})
-        key, value = m.group(1), m.group(2).strip()
+        key, value = m.group(1), m.group(2).strip(" \t")
         if key in fields:
             _manifest_err(
                 f'dependency "{name}" repeats key "{key}"',
@@ -1088,7 +1147,30 @@ def parse_manifest(text, file):
     """Parse manifest text strictly; return the manifest dict."""
     sections = {}
     current = None
-    for lineno, raw in enumerate(text.splitlines(), 1):
+    # LF/CRLF lines only, never str.splitlines(): that also
+    # splits on CR alone, form feed, vertical tab and
+    # U+2028/U+2029, so a manifest other TOML readers see
+    # as one line (or refuse) parsed here as several.
+    for lineno, raw in enumerate(text.split("\n"), 1):
+        if raw.endswith("\r"):
+            raw = raw[:-1]
+        # A raw control character (tab excepted) or DEL
+        # anywhere on the line -- inside a string, a
+        # comment, or between tokens -- is not TOML: other
+        # readers refuse the manifest, so accepting it
+        # here (a control in a comment used to parse)
+        # meant the same file was two manifests.  A CR
+        # left after the CRLF strip above is an interior
+        # or doubled CR and is refused the same way.
+        if any((ord(ch) < 0x20 and ch != "\t") or
+               ord(ch) == 0x7f for ch in raw):
+            _manifest_err(
+                f"line {lineno}: control character in the "
+                f"manifest (only tab is allowed raw; escape "
+                f"it inside a string or remove it)",
+                f"سطر {lineno}: حرف تحكم في البيان "
+                f"(التاب بس المسموح خام؛ اهربه جوه نص أو "
+                f"شيله)", file)
         line = _strip_comment(raw)
         if not line:
             continue
@@ -1116,12 +1198,12 @@ def parse_manifest(text, file):
                 f"section: {_short_repr(line)}",
                 f"سطر {lineno}: بند بيان برّه أي قسم: "f"{_short_repr(line)}",
                 file)
-        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", line)
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.+)$", line)
         if not m:
             _manifest_err(
                 f"line {lineno}: not a key = value entry: "f"{_short_repr(line)}",
                 f"سطر {lineno}: مش بند مفتاح = قيمة: "f"{_short_repr(line)}", file)
-        key, token = m.group(1), m.group(2).strip()
+        key, token = m.group(1), m.group(2).strip(" \t")
         if key in sections[current]:
             _manifest_err(
                 f'line {lineno}: duplicate key "{key}" in '
@@ -1151,17 +1233,26 @@ def parse_manifest(text, file):
     _check_name(name, file)
     version = _parse_string(pkg["version"], file, "package version")
     _check_version(version, file, name)
-    if not re.match(r"^[0-9]+$", pkg["edition"]):
+    if not re.match(r"^(0|[1-9][0-9]*)\Z", pkg["edition"]):
+        # Digits only, and no leading zeros: edition = 01
+        # is not a TOML integer, so no other TOML reader
+        # takes this manifest for the same one.  A sign or
+        # digit separators are outside the documented
+        # subset and refused the same explicit way.
         _manifest_err(
             f'package "{name}" edition {_short_repr(pkg["edition"])} is '
-            f"not an integer",
+            f"not an integer in the documented manifest "
+            f"form (digits only, no leading zeros, sign "
+            f"or separators)",
             f'إصدار لغة الحزمة "{name}" ‏{_short_repr(pkg["edition"])} مش عددًا '
-            f"صحيحًا", file, {"package": name})
+            f"صحيحًا بصيغة البيان الموثقة (أرقام بس، بلا "
+            f"أصفار بادئة ولا إشارة ولا فواصل)",
+            file, {"package": name})
     # Compare as text first: int() on an edition token with
     # thousands of digits raises ValueError (the int digit
     # limit), which must be this explicit rejection, never a
-    # traceback.  Leading zeros keep their old meaning.
-    edition_text = pkg["edition"].lstrip("0") or "0"
+    # traceback.
+    edition_text = pkg["edition"]
     if len(edition_text) > 6 or \
             int(edition_text) != SUPPORTED_EDITION:
         shown = edition_text if len(edition_text) <= 20 else \
@@ -5370,6 +5461,22 @@ def _installed_files(root, packages):
              "استبدل .onx/packages بمجلد حقيقي وبعدين شغّل "
              "onx pkg install")
     if not os.path.isdir(base):
+        if os.path.lexists(base):
+            # Present but not a directory (a FIFO, device
+            # or regular file): naming it "missing" sent
+            # the user to an install that refuses to
+            # delete it, in a loop.
+            _err("ONX-E7402",
+                 f"{INSTALL_DIR} exists but is not a "
+                 f"directory; refusing to trust it as an "
+                 f"installed tree -- remove it deliberately, "
+                 f"then run onx pkg install",
+                 f"{INSTALL_DIR} موجود بس مش مجلد؛ رفض الثقة "
+                 f"فيه كشجرة مثبتة — شيله بقصد وبعدين شغّل "
+                 f"onx pkg install",
+                 "remove it deliberately, then run "
+                 "onx pkg install",
+                 "شيله بقصد وبعدين شغّل onx pkg install")
         _err("ONX-E7401",
              f"packages are locked but not installed "
              f"({INSTALL_DIR} is missing); run onx pkg install "
@@ -5404,10 +5511,27 @@ def _installed_files(root, packages):
     for name, pkg in sorted(expected.items()):
         pkg_root = os.path.join(base, name)
         if _is_link(pkg_root) or not os.path.isdir(pkg_root):
+            if os.path.lexists(pkg_root):
+                # Present but a link or not a directory
+                # (FIFO/device/file): install preserves
+                # it, so "missing; run install" loops.
+                _err("ONX-E7402",
+                     f'installed package "{name}" exists '
+                     f"but is a symlink/junction or not a "
+                     f"directory; refusing to trust it -- "
+                     f"remove it deliberately, then run "
+                     f"onx pkg install",
+                     f'الحزمة المثبتة "{name}" موجودة بس رابط '
+                     f"رمزي أو مش مجلد؛ رفض الثقة فيها — شيلها "
+                     f"بقصد وبعدين شغّل onx pkg install",
+                     "remove it deliberately, then run "
+                     "onx pkg install",
+                     "شيلها بقصد وبعدين شغّل onx pkg install",
+                     data={"package": name})
             _err("ONX-E7402",
-                 f'installed package "{name}" is missing or a '
-                 f"symlink/junction; run onx pkg install",
-                 f'الحزمة المثبتة "{name}" مفقودة أو رابط رمزي؛ '
+                 f'installed package "{name}" is missing; '
+                 f"run onx pkg install",
+                 f'الحزمة المثبتة "{name}" مفقودة؛ '
                  f"شغّل onx pkg install",
                  "run onx pkg install",
                  "شغّل onx pkg install", data={"package": name})
@@ -5711,10 +5835,16 @@ def _decode_held_source(pkg, rel, raw, path):
     """Held package bytes as compiler source text.
 
     Exactly the normalization reading the file would apply:
-    one leading BOM, CRLF/CR to LF.  Non-UTF-8 held bytes
-    are refused from the held bytes themselves, before any
-    language check or build could read a different file by
-    path instead.
+    CRLF/CR to LF, and a leading BOM kept -- read_source
+    keeps it too (the lexer drops one BOM and refuses a
+    doubled one), so stripping it here made the override
+    text differ from the on-disk source the build snapshot
+    hashes: a package file saved with a BOM locked and
+    installed, then check/run failed it as tampered, and a
+    doubled BOM slipped past the lock check the same way.
+    Non-UTF-8 held bytes are refused from the held bytes
+    themselves, before any language check or build could
+    read a different file by path instead.
     """
     try:
         text = raw.decode("utf-8")
@@ -5732,8 +5862,6 @@ def _decode_held_source(pkg, rel, raw, path):
              "save the file as UTF-8",
              "احفظ الملف بصيغة UTF-8",
              file=path, data={"package": pkg["name"]})
-    if text.startswith("\ufeff"):
-        text = text[1:]
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -5845,6 +5973,70 @@ def import_context(root_manifest, packages, root_dir=None,
             "held_sources": held}
 
 
+def _refuse_path_too_long(root, packages, staging=False):
+    """Refuse a tree this OS cannot name by path, up front.
+
+    A package file path may carry up to the declared
+    MAX_PORTABLE_PATH_CHARS characters, so a package near
+    that limit locks from a shallow source directory yet
+    its installed spelling -- project root plus
+    ``.onx/packages/<name>/`` (plus the longer staging
+    prefix during install) -- crosses the OS path limit
+    (PC_PATH_MAX) at a deeper project location.  The
+    path-based metadata checks then failed with
+    ENAMETOOLONG and reported the staged tree as
+    "changed during install", a tamper claim about a
+    tree nothing touched, with a useless retry fix.
+    Refuse before staging (install) or before the
+    installed-tree walk (verify) with the real cause and
+    the real fix.  Where the platform reports no
+    PC_PATH_MAX, its own errors stay the diagnostic.
+    """
+    try:
+        limit = os.pathconf(root, "PC_PATH_MAX")
+    except (AttributeError, OSError, ValueError):
+        return
+    if not limit or limit <= 0:
+        return
+    base = os.path.join(
+        os.path.abspath(root), ".onx",
+        ".staging-" + "0" * 16 if staging else "packages")
+    if staging:
+        base = os.path.join(base, "packages")
+    for pkg in packages:
+        for rel in pkg["files"]:
+            path = os.path.join(base, pkg["name"],
+                                *rel.split("/"))
+            length = len(os.fsencode(path))
+            if length >= limit:
+                _err("ONX-E7401",
+                     f'package "{pkg["name"]}" file '
+                     f'"{_escaped_slot(rel)[0]}" cannot be '
+                     f"installed or verified here: its "
+                     f"{'staged ' if staging else ''}"
+                     f"installed path would be {length} "
+                     f"bytes, at or over this system's "
+                     f"{limit}-byte path limit; nothing was "
+                     f"changed or tampered with -- the "
+                     f"package path is too deep for this "
+                     f"project location",
+                     f'ملف الحزمة "{pkg["name"]}" '
+                     f'"{_escaped_slot(rel)[0]}" ما يقدرش '
+                     f"يتثبّت أو يتحقق منه هنا: مساره "
+                     f"المثبّت هيبقى {length} بايت، عند أو "
+                     f"فوق حد مسار النظام {limit} بايت؛ "
+                     f"مفيش حاجة اتغيّرت أو اتعبث فيها — "
+                     f"مسار الحزمة عميق زيادة لمكان "
+                     f"المشروع ده",
+                     "flatten the package's directory "
+                     "nesting, or move the project closer "
+                     "to the filesystem root, then retry",
+                     "سطّح تداخل مجلدات الحزمة، أو انقل "
+                     "المشروع أقرب لجذر نظام الملفات، "
+                     "وبعدين حاول تاني",
+                     data={"package": pkg["name"]})
+
+
 def _verify_installed(root, display_root=None):
     """Lock + installed tree verified; return (manifest, ctx).
 
@@ -5895,6 +6087,7 @@ def _verify_installed(root, display_root=None):
     try:
         root_manifest, root_raw, packages, lock_raw = \
             _verify_lock_full(root, display_root)
+        _refuse_path_too_long(root, packages)
         fingerprints_before = _protected_fingerprints(
             root, packages)
         # Source fingerprints captured during resolution
@@ -6343,6 +6536,35 @@ def _cmd_lock(root, display_root=None, check_fn=None):
         os.path.join(root, MANIFEST_NAME))
     previous_raw = previous_fp.get("raw")
     previous_exists = bool(previous_fp.get("exists"))
+    # A deliberate re-lock rewrites lock BYTES; it does not
+    # delete whatever else occupies the lock path.  An
+    # existing onx.lock that is not a regular sole-link
+    # file -- FIFO, directory, symlink/junction, device,
+    # socket or hard link -- is unknown content, refused
+    # and left exactly as found (the replace below used
+    # to unlink a FIFO/symlink lock silently and succeed,
+    # and to report a directory lock as a permissions or
+    # disk-space write failure).
+    if previous_exists and (
+            previous_fp.get("link") is not None or
+            not stat.S_ISREG(previous_fp["mode"])):
+        _err("ONX-E7402",
+             f'"{lock_display}" is not a regular file (a '
+             f"symlink, junction, directory, FIFO or device "
+             f"cannot be a manifest, lock or package file); "
+             f"refusing to write {LOCK_NAME} over it, so it "
+             f"was left exactly as found",
+             f'"{lock_display}" مش ملفًا عاديًا (رابط رمزي أو '
+             f"مجلد أو FIFO أو جهاز ما ينفعش بيانًا أو قفلًا أو "
+             f"ملف حزمة)؛ رفض كتابة {LOCK_NAME} فوقه، فاتساب "
+             f"زي ما اتلقى بالضبط",
+             "replace it with a regular file deliberately, "
+             "then run onx pkg lock again",
+             "استبدله بملف عادي بقصد وبعدين شغّل onx pkg lock "
+             "تاني", file=lock_display,
+             data={"kind": "not_regular"})
+    if previous_exists and previous_fp["nlink"] > 1:
+        _refuse_hardlink(lock_display, "ONX-E7402")
     # Pin the project root by descriptor and bind the
     # temp creation and the replace to it: writing by
     # path let a root swapped in the mkstemp/replace
@@ -6460,6 +6682,55 @@ def _cmd_lock(root, display_root=None, check_fn=None):
                  "run onx pkg lock again",
                  "شغّل onx pkg lock تاني",
                  file=lock_display)
+        # The previous lock is still exactly the entry
+        # captured above, immediately before the replace:
+        # one swapped in during mkstemp/the temp write
+        # (a FIFO or symlink planted where a regular lock
+        # was, or where none was) must be preserved and
+        # named, never silently unlinked by the replace.
+        try:
+            if root_fd is not None:
+                current_lock = os.stat(
+                    LOCK_NAME, dir_fd=root_fd,
+                    follow_symlinks=False)
+            else:
+                current_lock = os.lstat(lock_path)
+        except (FileNotFoundError, NotADirectoryError):
+            current_lock = None
+        if (current_lock is None) == previous_exists or (
+                current_lock is not None and (
+                    current_lock.st_dev,
+                    current_lock.st_ino,
+                    current_lock.st_mode,
+                    current_lock.st_uid,
+                    current_lock.st_gid,
+                    current_lock.st_nlink,
+                    current_lock.st_size,
+                    current_lock.st_mtime_ns,
+                    current_lock.st_ctime_ns) != (
+                    previous_fp["dev"], previous_fp["ino"],
+                    previous_fp["mode"], previous_fp["uid"],
+                    previous_fp["gid"],
+                    previous_fp["nlink"],
+                    previous_fp["size"],
+                    previous_fp["mtime_ns"],
+                    previous_fp["ctime_ns"])):
+            _err("ONX-E7402",
+                 f"{LOCK_NAME} changed during the lock "
+                 f"write (the previous lock entry was "
+                 f"replaced while the new lock was being "
+                 f"written); refusing to overwrite it, so "
+                 f"it was left exactly as found -- run "
+                 f"onx pkg lock again deliberately",
+                 f"{LOCK_NAME} اتغيّر أثناء كتابة القفل "
+                 f"(بند القفل السابق اتبدّل أثناء كتابة "
+                 f"القفل الجديد)؛ رفض الكتابة فوقه، فاتساب "
+                 f"زي ما اتلقى بالضبط — شغّل onx pkg lock "
+                 f"تاني بقصد",
+                 "run onx pkg lock again deliberately",
+                 "شغّل onx pkg lock تاني بقصد",
+                 file=lock_display,
+                 data={"kind": "changed"})
         if root_fd is not None:
             os.replace(tmp_name, LOCK_NAME,
                        src_dir_fd=root_fd,
@@ -7605,10 +7876,10 @@ def _verify_staged_tree(staging, staged_base, packages,
         staged_base, created, created_xattrs)
     if changed_entry is not None:
         abort(f"the staging tree changed during install "
-              f"(\"{changed_entry}\" was chmodded or "
+              f"(\"{_escaped_slot(changed_entry)[0]}\" was chmodded or "
               f"replaced after it was staged)",
               f"شجرة المرحلة اتغيّرت أثناء التثبيت "
-              f"(\"{changed_entry}\" صلاحياته اتغيّرت أو "
+              f"(\"{_escaped_slot(changed_entry)[0]}\" صلاحياته اتغيّرت أو "
               f"اتستبدل بعد ما اتجهّز)")
     if _listdir_bounded(
             staging, "ONX-E7402", "the staging tree",
@@ -7646,10 +7917,10 @@ def _verify_installed_base(target_base, packages,
         target_base, created, created_xattrs)
     if changed_entry is not None:
         abort(f"the installed tree changed during install "
-              f"(\"{changed_entry}\" was chmodded or "
+              f"(\"{_escaped_slot(changed_entry)[0]}\" was chmodded or "
               f"replaced after it was staged)",
               f"الشجرة المثبتة اتغيّرت أثناء التثبيت "
-              f"(\"{changed_entry}\" صلاحياته اتغيّرت أو "
+              f"(\"{_escaped_slot(changed_entry)[0]}\" صلاحياته اتغيّرت أو "
               f"اتستبدل بعد ما اتجهّز)")
 
 
@@ -7725,9 +7996,9 @@ def _final_install_verify(root, packages, created=None,
     changed_entry = _created_entry_changed(
         base, created, created_xattrs)
     if changed_entry is not None:
-        abort(f'"{changed_entry}" was chmodded or replaced '
+        abort(f'"{_escaped_slot(changed_entry)[0]}" was chmodded or replaced '
               f"during install cleanup",
-              f'"{changed_entry}" صلاحياته اتغيّرت أو اتستبدل '
+              f'"{_escaped_slot(changed_entry)[0]}" صلاحياته اتغيّرت أو اتستبدل '
               f"أثناء تنضيف التثبيت")
 
 
@@ -7891,6 +8162,7 @@ def _cmd_install(root, display_root=None, check_fn=None):
     root, display_root = _normalize_roots(root, display_root)
     root_manifest, root_raw, packages, lock_raw = \
         _verify_lock_full(root, display_root)
+    _refuse_path_too_long(root, packages, staging=True)
     # Protected fingerprints as verified, before staging:
     # the manifest, lock and source entries install never
     # legitimately moves, so the bound state captured

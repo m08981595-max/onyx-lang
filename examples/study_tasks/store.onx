@@ -24,6 +24,16 @@ def load_tasks(path: str) -> result[list[tasks.Task]]:
     i = 0
     while i < len(lines):
         line = lines[i].strip()
+        if i == 0 and line.starts_with("\ufeff"):
+            # A UTF-8 byte order mark, as some Windows editors
+            # write, is not part of the first line.
+            pieces = line.split("\ufeff")
+            line = pieces[1]
+            j = 2
+            while j < len(pieces):
+                line = line + "\ufeff" + pieces[j]
+                j = j + 1
+            line = line.strip()
         if len(line) > 0 and not line.starts_with("#"):
             match tasks.parse_task_line(line):
                 case ok(task):
@@ -44,20 +54,56 @@ def load_tasks(path: str) -> result[list[tasks.Task]]:
     return ok(loaded.copy())
 
 def save_tasks(path: str, items: list[tasks.Task]) -> result[int]:
+    # Validate before writing anything: a Task built directly
+    # as a struct literal bypasses new_task, and writing it
+    # unchecked would silently produce a data file that the
+    # next load rejects as corrupt (or, for a tab in a title,
+    # misreads).  An invalid list is an err and the file on
+    # disk is left untouched.
+    ensures is_err(result) or ok_or(result, 0) >= 0
+    seen: dict[int, int] = {}
+    for task in items:
+        if task.id <= 0:
+            return err(f"cannot save a task with id {task.id}")
+        problem = tasks.field_problem("title", task.title)
+        if len(problem) > 0:
+            return err(f"cannot save task {task.id}: {problem}")
+        problem = tasks.field_problem("subject", task.subject)
+        if len(problem) > 0:
+            return err(f"cannot save task {task.id}: {problem}")
+        if task.priority < 1 or task.priority > 5:
+            return err(f"cannot save task {task.id}: " "priority must be between 1 and 5")
+        if task.minutes <= 0 or task.minutes > 100000:
+            return err(f"cannot save task {task.id}: " "minutes must be between 1 and 100000")
+        if not tasks.valid_due(task.due):
+            return err(f"cannot save task {task.id}: due date "
+                f"must be a real calendar date, got: {task.due}")
+        match seen[task.id]:
+            case ok(first):
+                return err(f"cannot save duplicate task id {task.id}")
+            case err(e):
+                seen[task.id] = 1
     content = "# study-tasks v1\n"
     for task in items:
         content = content + tasks.task_to_line(task) + "\n"
     return write_file(path, content)
 
-def next_id(items: list[tasks.Task]) -> int:
-    ensures result > 0
+def next_id(items: list[tasks.Task]) -> result[int]:
+    ensures is_err(result) or ok_or(result, 0) > 0
     best = 0
     for task in items:
         if task.id > best:
             best = task.id
-    return best + 1
+    if best == 9223372036854775807:
+        return err("task ids are exhausted; the data file " "holds the largest possible id")
+    return ok(best + 1)
 
 def find_index(items: list[tasks.Task], id: int) -> result[int]:
+    ensures is_err(result) or (
+        ok_or(result, -1) >= 0 and ok_or(result, -1) < len(items) and items[
+            ok_or(result, 0)
+        ].id == id
+    )
     i = 0
     while i < len(items):
         if items[i].id == id:
@@ -68,7 +114,12 @@ def find_index(items: list[tasks.Task], id: int) -> result[int]:
 def add_task(mut items: list[tasks.Task], title: str, subject: str,
     priority: int, minutes: int,
     due: str) -> result[int]:
-    id = next_id(items)
+    id = 0
+    match next_id(items):
+        case ok(v):
+            id = v
+        case err(e):
+            return err(e)
     match tasks.new_task(id, title, subject, priority, minutes, due):
         case ok(task):
             items.append(task.copy())
@@ -77,6 +128,7 @@ def add_task(mut items: list[tasks.Task], title: str, subject: str,
             return err(e)
 
 def set_status(mut items: list[tasks.Task], id: int, status: tasks.Status) -> result[bool]:
+    requires id > 0
     match find_index(items, id):
         case ok(index):
             items[index].status = status
@@ -85,6 +137,7 @@ def set_status(mut items: list[tasks.Task], id: int, status: tasks.Status) -> re
             return err(e)
 
 def remove_task(mut items: list[tasks.Task], id: int) -> result[tasks.Task]:
+    requires id > 0
     match find_index(items, id):
         case ok(index):
             return items.remove_at(index)
@@ -92,6 +145,7 @@ def remove_task(mut items: list[tasks.Task], id: int) -> result[tasks.Task]:
             return err(e)
 
 def count_by_status(items: list[tasks.Task]) -> dict[str, int]:
+    ensures len(result) == 3
     counts: dict[str, int] = {"todo": 0, "doing": 0, "done": 0}
     for task in items:
         name = tasks.status_name(task.status)
@@ -103,6 +157,7 @@ def count_by_status(items: list[tasks.Task]) -> dict[str, int]:
     return counts.copy()
 
 def count_by_subject(items: list[tasks.Task]) -> dict[str, int]:
+    ensures len(result) <= len(items)
     counts: dict[str, int] = {}
     for task in items:
         match counts[task.subject]:
@@ -113,6 +168,7 @@ def count_by_subject(items: list[tasks.Task]) -> dict[str, int]:
     return counts.copy()
 
 def minutes_by_subject(items: list[tasks.Task]) -> dict[str, int]:
+    ensures len(result) <= len(items)
     totals: dict[str, int] = {}
     for task in items:
         if tasks.is_open(task):
@@ -184,6 +240,31 @@ test "add, find, complete and remove":
         case err(e):
             assert False
     assert len(items) == 1
+    match find_index(items, 1):
+        case ok(index):
+            assert index == 0
+        case err(e):
+            assert False
+    match find_index(items, 99):
+        case ok(index):
+            assert False
+        case err(e):
+            assert len(e) > 0
+    match next_id(items):
+        case ok(id):
+            assert id == 2
+        case err(e):
+            assert False
+    # The largest possible id has no successor: an err value,
+    # not an overflow failure.
+    huge = [tasks.Task(id=9223372036854775807, title="x",
+        subject="Arabic", priority=3, status=tasks.Status.todo,
+        minutes=30, due="2026-12-30")]
+    match next_id(huge):
+        case ok(id):
+            assert False
+        case err(e):
+            assert len(e) > 0
 
 test "counts use dicts with handled missing keys":
     items: list[tasks.Task] = []
@@ -210,6 +291,18 @@ test "counts use dicts with handled missing keys":
         case err(e):
             assert False
     assert open_minutes(items) == 75
+    by_status = count_by_status(items)
+    assert len(by_status) == 3
+    match by_status["todo"]:
+        case ok(v):
+            assert v == 2
+        case err(e):
+            assert False
+    match by_status["done"]:
+        case ok(v):
+            assert v == 0
+        case err(e):
+            assert False
 
 test "display order is priority then due date":
     items: list[tasks.Task] = []
@@ -232,6 +325,9 @@ test "display order is priority then due date":
     assert items[0].title == "urgent sooner"
     assert items[1].title == "urgent later"
     assert items[2].title == "low"
+    empty: list[tasks.Task] = []
+    sort_for_display(empty)
+    assert len(empty) == 0
 
 test "a missing file loads as an empty list":
     match load_tasks("definitely-not-here-study-tasks.txt"):
@@ -239,3 +335,26 @@ test "a missing file loads as an empty list":
             assert len(items) == 0
         case err(e):
             assert False
+    # Saving a directly built invalid task is an err value and
+    # writes nothing, instead of poisoning the data file.
+    bad = [tasks.Task(id=1, title="bad\ttitle", subject="Arabic",
+        priority=3, status=tasks.Status.todo, minutes=30,
+        due="2026-12-30")]
+    match save_tasks("definitely-not-written-study-tasks.txt", bad):
+        case ok(n):
+            assert False
+        case err(e):
+            assert "tab" in e
+    assert not file_exists("definitely-not-written-study-tasks.txt")
+    dup = [tasks.Task(id=1, title="a", subject="Arabic",
+        priority=3, status=tasks.Status.todo, minutes=30,
+        due="2026-12-30"),
+        tasks.Task(id=1, title="b", subject="English",
+        priority=3, status=tasks.Status.todo, minutes=30,
+        due="2026-12-30")]
+    match save_tasks("definitely-not-written-study-tasks.txt", dup):
+        case ok(n):
+            assert False
+        case err(e):
+            assert "duplicate" in e
+    assert not file_exists("definitely-not-written-study-tasks.txt")

@@ -1133,5 +1133,117 @@ class TestMilestone2ThirdReviewBreaks(VerifierTestCase):
         self.assertLess(elapsed, 5.0)
 
 
+class TestShortCircuitSiblingSafety(VerifierTestCase):
+    """Adversarial review (2026-12-31): a preceding sibling's
+    safety/definitions are assumed by a call's proven query, so
+    they must only cover what really evaluates before the call.
+    A short-circuited BoolOp operand that never evaluates used to
+    prove the following call's requires falsely (check removed,
+    violating call ran silently)."""
+
+    K = ("def k(z: int) -> int:\n"
+         "    requires z != 0\n"
+         "    return z\n")
+
+    def test_unevaluated_boolop_operand_safety_is_not_assumed(self):
+        for label, expr in (
+                ("or", "x == 0 or 10 // x > 1"),
+                ("and", "x != 0 and 10 // x > 1"),
+                ("nested-list", "[x == 0 or 10 // x > 1, k(x)]")):
+            with self.subTest(shape=label):
+                if label == "nested-list":
+                    stmt = f"    print({expr})\n"
+                else:
+                    stmt = f"    print({expr}, k(x))\n"
+                proc = self.run_source(
+                    self.K
+                    + "def h(x: int) -> int:\n"
+                    + stmt
+                    + "    return x\n"
+                    + "print(h(0))\n")
+                # x == 0 reaches k(x) by short-circuit: broken
+                # with a verified counterexample, never proven.
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertIn("contract broken: requires z != 0",
+                              proc.stderr)
+                self.assertIn("x=0", proc.stderr)
+
+    def test_unevaluated_call_ensures_defs_do_not_leak(self):
+        # The g(x) operand never evaluates at x == 0 (the first
+        # operand decides the or); its inlined ensures definitions
+        # must not prove k's requires in the following argument.
+        source = (
+            "def g(x: int) -> int:\n"
+            "    requires x > 0\n"
+            "    ensures result == x\n"
+            "    ensures result > 0\n"
+            "    return x\n"
+            "def k(z: int) -> int:\n"
+            "    requires z > 0\n"
+            "    return z\n"
+            "def h(x: int) -> int:\n"
+            "    print(x <= 0 or len(\"a\") // x > 1 or g(x) > 0,"
+            " k(x))\n"
+            "    return x\n"
+            "print(h(0))\n")
+        report = "\n".join(self.report(source))
+        self.assertIn("k requires z > 0", report)
+        self.assertIn("runtime check kept", report)
+        self.assertNotIn("k requires z > 0 (line 8): proven", report)
+        proc = self.run_source(source)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("contract violated: requires z > 0",
+                      proc.stderr + proc.stdout)
+
+    def test_first_boolop_operand_safety_still_proves(self):
+        # Positive control: the division is the first operand, so
+        # it really evaluates before k(x) and its safety (x != 0)
+        # legitimately proves the requires.
+        source = (self.K
+                  + "def h(x: int) -> int:\n"
+                  + "    print(10 // x > 1 or x == 0, k(x))\n"
+                  + "    return x\n"
+                  + "print(h(5))\n")
+        report = "\n".join(self.report(source))
+        self.assertIn("k requires z != 0 (line 2): proven", report)
+        proc = self.run_source(source)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.endswith("True 5\n5\n"),
+                        proc.stdout)
+
+    def test_dict_literal_evaluation_order(self):
+        # {0: k(x), 10 // x: 1} evaluates the first value before
+        # the second key; assuming the key's safety first proved
+        # k's requires falsely.
+        source = (self.K
+                  + "def h(x: int) -> int:\n"
+                  + "    d = {0: k(x), 10 // x: 1}\n"
+                  + "    return x\n"
+                  + "print(h(0))\n")
+        report = "\n".join(self.report(source))
+        self.assertIn("k requires z != 0", report)
+        self.assertNotIn("k requires z != 0 (line 2): proven",
+                         report)
+        self.assertIn("runtime check kept", report)
+
+    def test_ensures_cannot_reference_body_local(self):
+        # An ensures speaks about parameters and result only; a
+        # body local used to leak into its translation, be proven,
+        # and have its (ungeneratable) runtime check removed.
+        source = ("def g(x: int) -> int:\n"
+                  "    requires x < 100\n"
+                  "    ensures result == y\n"
+                  "    y = x + 1\n"
+                  "    return y\n"
+                  "print(g(5))\n")
+        report = "\n".join(self.report(source))
+        self.assertNotIn("g ensures result == y (line 3): proven",
+                         report)
+        self.assertIn("runtime check kept", report)
+        proc = self.run_source(source)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn('undefined variable "y"', proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

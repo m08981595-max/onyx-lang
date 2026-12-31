@@ -214,6 +214,103 @@ section 6:
   (membership is by identity, without duplicating a
   canonical copy that already lands on its URI).
 
+* the three breaks of the 2026-12-31 adversarial review
+  left after the BrokenPipe fix
+  (TenthReReviewBreaksTest): shutdown/hover blocked
+  behind a burst of queued didOpen analyses (excess
+  opens queued ahead of a priority request register and
+  defer their analyses; hover analyzes its own
+  document, pending analyses drain one at a time while
+  the queue is idle or before the next non-priority
+  message, shutdown/exit discard the rest declared),
+  hover re-parsing the whole file after every edit (the
+  symbol index reuses a valid analysis tree for the
+  exact current text, and a hovered document's index and
+  token caches rebuild after its next analysis publishes
+  diagnostics, keyed by that text), and a 17 MiB
+  document silently accepted past the declared 16 MiB
+  source limit (didOpen/didChange past the cap rejected
+  and logged with size and limit; a fresh oversize open
+  is not opened and publishes ONX-E7001, an oversize
+  change keeps the previous text and version);
+* the seven breaks of the adversarial re-review of those
+  fixes (EleventhReReviewBreaksTest): a pending document's
+  old diagnostics republished under its new version stamp
+  (every contribution carries its target version stamp and
+  an inconsistent union is withheld whole), queued opens
+  counted in total instead of ahead of the priority
+  request, with an 8/9 cliff deferring a whole burst (the
+  first 8 opens before the priority request analyze, only
+  the excess defers, opens after it count against the
+  next), shutdown waiting for index prebuilding that
+  started before it arrived (the queue is polled during
+  the build and the build cancels), hover reading a
+  32 MiB helper from disk uncapped and building a
+  33M-character hover before the payload cap (the 16 MiB
+  source cap binds index disk reads, and the hover build
+  is bounded piece by piece), prebuilding covering only
+  the changed document (every hover-wanted document a
+  batch affected, importers and Save All included), the
+  frame limit rejecting an under-cap document for its
+  JSON escaping (the limit is sized for worst-case
+  escaping, oversize answers ONX-E7001 after decoding),
+  and exit/EOF discarding pending analyses unannounced
+  (a log message at exit where the session allows it,
+  stderr at EOF);
+* a compound annotation falling through to a whole-node
+  unparse before the hover cap (BoundedAnnotationTest):
+  a deep list[list[...]] recursed and a wide
+  dict[str, str, ...] built an unbounded string before
+  slicing, and the contract fallback expression did the
+  same; both are now built iteratively to the cap, with
+  the ordinary rendering byte-identical;
+* a broken stdout pipe on any send path (BrokenPipeTest):
+  diagnostics published from a didOpen notification, a
+  window/logMessage, a parse error, and a request response
+  each end the server cleanly with exit code 1 and no
+  stderr flood, instead of the notification path swallowing
+  BrokenPipeError as an internal error and staying alive
+  as a zombie logging one line per further message;
+* the didOpen deferral bypassed by spelling the burst as
+  didChange/didSave (TwelfthReReviewBreaksTest): 40 heavy
+  didChange to distinct documents, and 40 didSave merged
+  into one batch, each analyzed every document before
+  shutdown where 40 didOpen analyzed 8 and deferred 32
+  declared.  didOpen/didChange/didSave now share the one
+  segment budget (a superseded didChange spends none, so
+  the newest version still analyzes), a deferred save
+  keeps its whole/co-owner/stat discovery in the pending
+  set and drains one document at a time, and a general
+  stdout write failure (ENOSPC/EIO/closed-stream
+  ValueError) ends the server like a broken pipe instead
+  of the notification path swallowing it as a zombie;
+* the declared residues attacked again
+  (ThirteenthReReviewBreaksTest): an invalid or already
+  cancelled hover/definition/shutdown earning priority
+  over queued analyses and starving deferred
+  diagnostics (only a well-formed, uncancelled priority
+  request defers), low protocol leniency with state
+  consequences (a client response answered with a second
+  response, a null request id executing untracked,
+  malformed initialize params silently agreeing utf-16,
+  a malformed hover position answering null), the frame
+  envelope bound (6x the document cap plus a declared
+  1 MiB envelope; past it a parse error naming
+  ONX-E7001 with no diagnostic published), and prebuild
+  cancellation polls inside the fallback token scan's
+  inner loops (a single whole-document lex/parse phase
+  remains a declared, size-growing bound);
+* cancellation targeting and effective barriers
+  (FourteenthReReviewBreaksTest): a late $/cancelRequest
+  for a completed id poisoning the priority of the legal
+  reuse queued behind a burst, a cancellation unmarking
+  every queued request with its id instead of its first
+  target, and an ineffective barrier (shutdown as a
+  notification or with an invalid id, exit as a request,
+  a rejected didOpen, a cancelled shutdown) bounding
+  supersession so a stale version published although its
+  newer version was already queued;
+
 NOT covered here, by design: acceptance criterion 4, a real
 editor on Windows and Linux with recorded evidence.  That is
 still owed before the slice can close; no editor support is
@@ -813,6 +910,11 @@ class ImportDiagnosticsTest(LspTestCase):
         client.open(main_uri, main, version=1)
         client.open(helper_uri, helper, version=1)
         client.barrier()
+        # Opens queued ahead of the barrier hover defer
+        # their analyses behind it and drain while the
+        # queue is idle: wait for the publishes instead
+        # of assuming the barrier flushed them.
+        client.diagnostics(helper_uri)
 
         def latest(uri):
             published = [
@@ -1582,7 +1684,8 @@ class SecondReviewBreaksTest(LspTestCase):
         # ends cleanly after the parse error.
         client.send_raw(
             b"garbage header\r\n"
-            b"Content-Length: 40000000\r\n\r\n{}"
+            b"Content-Length: %d\r\n\r\n{}"
+            % (lsp_module.MAX_MESSAGE_BYTES + 1)
             + frame({"jsonrpc": "2.0", "id": 77,
                      "method": "initialize",
                      "params": {"capabilities": {}}}))
@@ -1884,26 +1987,42 @@ class ThirdReviewBreaksTest(LspTestCase):
         client.diagnostics(uri)
         lines = source.splitlines()
 
+        # Locate lines by content, never by hardcoded number:
+        # the example grows (full-discovery error 2026-12-31:
+        # a new requires + comment + assert shifted every ui
+        # line by 4 and the pinned numbers pointed at text
+        # lines with no next_count on them).
+        def find(needle):
+            matches = [i for i, text in enumerate(lines)
+                       if needle in text]
+            self.assertEqual(len(matches), 1, needle)
+            return matches[0]
+
         def at(line, needle):
             return line, lines[line].index(needle) + 1
 
-        hover = client.hover(uri, *at(29, "next_count"))["result"]
+        call_line = find("count = next_count(count)")
+        def_line = find("def next_count")
+        action_line = find("action increment:")
+        hover = client.hover(
+            uri, *at(call_line, "next_count"))["result"]
         self.assertIsNotNone(hover)
         self.assertIn("def next_count(n: int) -> int",
                       hover["contents"]["value"])
         self.assertIn("requires n >= 0", hover["contents"]["value"])
         definition = client.definition(
-            uri, *at(29, "next_count"))["result"]
+            uri, *at(call_line, "next_count"))["result"]
         self.assertEqual(definition["uri"], uri)
         self.assertEqual(
             (definition["range"]["start"]["line"],
              definition["range"]["start"]["character"],
              definition["range"]["end"]["character"]),
-            (9, 4, 14))
+            (def_line, 4, 14))
         # on_click=increment and the action declaration itself
         # resolve to the action, never to a function.
-        for line, char in (at(25, "increment"),
-                           at(28, "increment")):
+        for line, char in (at(find("on_click=increment"),
+                              "increment"),
+                           at(action_line, "increment")):
             hover = client.hover(uri, line, char)["result"]
             self.assertIsNotNone(hover, (line, char))
             self.assertIn("action increment:",
@@ -1914,11 +2033,11 @@ class ThirdReviewBreaksTest(LspTestCase):
             self.assertEqual(
                 (definition["range"]["start"]["line"],
                  definition["range"]["start"]["character"]),
-                (28, 11), (line, char))
+                (action_line, 11), (line, char))
         # The state variable is a variable: null, as declared
         # for locals, in both its assignment and its use.
-        for line, char in (at(29, "count ="),
-                           at(29, "count)")):
+        for line, char in (at(call_line, "count ="),
+                           at(call_line, "count)")):
             self.assertIsNone(
                 client.hover(uri, line, char)["result"],
                 (line, char))
@@ -2764,6 +2883,14 @@ class SixthReviewBreaksTest(LspTestCase):
             client.open(uri, importer, version=1)
         client.open(helper_uri, helper, version=1)
         client.barrier()
+        # Deferred opens drain after the barrier hover:
+        # wait for every importer's publish (the helper's
+        # list publishes with the first importer) before
+        # judging the latest lists.
+        index = 0
+        for uri in importer_uris:
+            _params, index = client.diagnostics(
+                uri, start=index)
         # One truncation notice, on the helper whose
         # diagnostics were dropped; clean importers get none,
         # in any publish ever sent.
@@ -3583,10 +3710,21 @@ class ThirdReReviewBreaksTest(LspTestCase):
                         "contentChanges": [change_item]}}
 
         def barrier(method, doc=uri):
+            # An effective barrier: a shutdown request (not
+            # a notification), an exit notification, and a
+            # well-formed didOpen -- the ineffective spellings
+            # bound nothing (FourteenthReReviewBreaksTest).
             message = {"jsonrpc": "2.0", "method": method}
+            if method == "shutdown":
+                message["id"] = 1
             if method.startswith("textDocument/"):
+                text_document = {"uri": doc}
+                if method == "textDocument/didOpen":
+                    text_document.update(
+                        languageId="onyx", version=1,
+                        text="x")
                 message["params"] = {
-                    "textDocument": {"uri": doc}}
+                    "textDocument": text_document}
             return message
 
         def run(messages):
@@ -4077,13 +4215,15 @@ class FifthReReviewBreaksTest(LspTestCase):
         # ahead of shutdown.  Handling each save in turn
         # re-checked every co-owner per save -- the helper
         # and its importers alone cost a batch of analyses
-        # per saved importer.  Merged, the run is one batch:
-        # each document analyzes once for its open and once
-        # for the whole Save All, unrelated saved documents
-        # included (their save texts break them, so skipping
-        # to the last save would leave them clean), and a
-        # document saved twice in the run publishes only
-        # its last text, never the intermediate one.
+        # per saved importer.  Merged within the segment
+        # budget (and deferred declared past it, opens and
+        # saves sharing the budget), the run is bounded:
+        # no document analyzes per save, unrelated saved
+        # documents included (their save texts break them,
+        # so skipping to the last save would leave them
+        # clean when the run does analyze), and a document
+        # saved twice in the run never publishes its
+        # intermediate text.
         helper = ("def inc(n: int) -> int:\n"
                   "    return n + 1\n")
         _hp, helper_uri = self.write("helper.onx", helper)
@@ -4165,12 +4305,20 @@ class FifthReReviewBreaksTest(LspTestCase):
         self.assertLess(
             elapsed, 2.0,
             f"Save All behind shutdown took {elapsed:.2f}s")
-        self.assertEqual(
-            compiler.call_count, 2 * documents,
+        # The opens and saves together are an excess
+        # burst queued ahead of shutdown, sharing the one
+        # segment budget: the first handful analyze in
+        # order and the rest defer, discarded declared at
+        # shutdown (TwelfthReReviewBreaksTest) -- at most
+        # one analysis per document plus the bounded
+        # handful, never one per open plus one per save,
+        # and never the whole burst before shutdown.
+        self.assertLessEqual(
+            compiler.call_count,
+            documents
+            + lsp_module.MAX_QUEUED_OPENS_BEFORE_PRIORITY,
             f"{documents} documents opened and saved "
-            f"together analyzed {compiler.call_count} times; "
-            f"one analysis per open plus one per document "
-            f"for the merged Save All is {2 * documents}")
+            f"together analyzed {compiler.call_count} times")
         frames = SixthReviewBreaksTest.drain_frames(out)
         self.assertIn(
             {"jsonrpc": "2.0", "id": 2, "result": None}, frames)
@@ -4181,14 +4329,29 @@ class FifthReReviewBreaksTest(LspTestCase):
         def latest(uri):
             lists = [p["diagnostics"] for p in published
                      if p["uri"] == uri]
-            self.assertTrue(lists, uri)
-            return [d["code"] for d in lists[-1]]
+            return [d["code"] for d in lists[-1]] \
+                if lists else None
 
-        for uri, _text in solos:
-            self.assertEqual(latest(uri), ["ONX-E2001"])
-        for uri in importer_uris:
-            self.assertEqual(latest(uri), [])
-        self.assertEqual(latest(helper_uri), [])
+        # Either the whole run merged and analyzed before
+        # shutdown was visible (every solo's broken save
+        # text published), or the excess deferred and
+        # shutdown discarded it declared -- never a
+        # silent partial loss.  Whatever did publish for
+        # an importer or the helper is clean.
+        discards = [
+            m["params"]["message"] for m in frames
+            if m.get("method") == "window/logMessage"
+            and "shutdown: discarding" in
+            m["params"]["message"]]
+        if discards:
+            self.assertTrue(any(
+                "pending document analyses" in log
+                for log in discards), discards)
+        else:
+            for uri, _text in solos:
+                self.assertEqual(latest(uri), ["ONX-E2001"])
+        for uri in importer_uris + [helper_uri]:
+            self.assertIn(latest(uri), (None, []))
         intermediate = [
             d["code"] for p in published
             if p["uri"] == importer_uris[0]
@@ -4502,13 +4665,17 @@ class SixthReReviewBreaksTest(LspTestCase):
                 wraps=onyx_module.Compiler) as compiler:
             code = server.serve()
         self.assertEqual(code, 0)
-        self.assertEqual(
-            compiler.call_count, 2 * documents,
+        # As above: opens and saves share the segment
+        # budget ahead of shutdown -- the merged run
+        # analyzes within it, no-ops crossed, and the
+        # excess defers instead of analyzing per save.
+        self.assertLessEqual(
+            compiler.call_count,
+            documents
+            + lsp_module.MAX_QUEUED_OPENS_BEFORE_PRIORITY,
             f"{documents} documents saved together with "
             f"no-ops between saves analyzed "
-            f"{compiler.call_count} times; one analysis per "
-            f"open plus one per document for the merged "
-            f"Save All is {2 * documents}")
+            f"{compiler.call_count} times")
         # A request between two saves still bounds the run:
         # the intermediate saved text publishes before the
         # request answers, never merged away across it.
@@ -9267,6 +9434,2268 @@ class NinthReReviewBreaksTest(LspTestCase):
                 self.assertEqual(
                     self._latest_codes(messages, b_uri),
                     ["ONX-E5002"])
+
+
+class TenthReReviewBreaksTest(LspTestCase):
+    """Permanent cases for the three breaks the
+    2026-12-31 adversarial review confirmed in 5.3 after
+    the BrokenPipe fix: shutdown/hover blocked behind
+    queued didOpen analyses, hover re-analyzing the file
+    after every edit, and a document past the declared
+    16 MiB source limit silently accepted."""
+
+    def _server(self):
+        out = io.BytesIO()
+        server = lsp_module.LspServer(
+            onyx_module, io.BytesIO(), out,
+            errstream=io.StringIO())
+        messages = []
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"capabilities": {},
+                       "rootUri": pathlib.Path(
+                           self.tmp.name).as_uri()}})
+        return server, out, messages
+
+    @staticmethod
+    def _send(server, out, messages, message, **kwargs):
+        server.handle(message, **kwargs)
+        messages.extend(
+            SixthReviewBreaksTest.drain_frames(out))
+
+    @staticmethod
+    def _open(uri, text, version=1):
+        return {"jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri, "languageId": "onyx",
+                    "version": version, "text": text}}}
+
+    @staticmethod
+    def _diag_uris(messages):
+        return [m["params"]["uri"] for m in messages
+                if m.get("method")
+                == "textDocument/publishDiagnostics"]
+
+    def test_shutdown_hover_not_blocked_by_queued_opens(self):
+        # 300 didOpen pipelined ahead of hover+shutdown
+        # used to answer after every open was checked
+        # (seconds, 300 diagnostic publishes first).  Now
+        # the opens register and defer, hover analyzes its
+        # own document, and shutdown discards the rest
+        # declared instead of waiting for them.
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        messages = []
+        uris = []
+        for i in range(300):
+            uri = pathlib.Path(
+                self.tmp.name, f"m{i}.onx").as_uri()
+            uris.append(uri)
+            text = (f"def f{i}(x: int) -> int:\n"
+                    f"    return x + {i}\n"
+                    f"def main() -> None:\n"
+                    f"    print(f{i}(1))\n")
+            messages.append({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri, "languageId": "onyx",
+                    "version": 1, "text": text}}})
+        messages.append({
+            "jsonrpc": "2.0", "id": 900,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uris[0]},
+                       "position": {"line": 3,
+                                    "character": 11}}})
+        messages.append({"jsonrpc": "2.0", "id": 901,
+                         "method": "shutdown"})
+        started = time.monotonic()
+        client.send_raw(b"".join(frame(m) for m in messages))
+        hover = client.wait_response(900, timeout=10)
+        shutdown = client.wait_response(901, timeout=10)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2)
+        self.assertIn("def f0(x: int) -> int",
+                      hover["result"]["contents"]["value"])
+        self.assertIsNone(shutdown["result"])
+        diag_uris = [m["params"]["uri"]
+                     for m in client.notifications
+                     if m["method"]
+                     == "textDocument/publishDiagnostics"]
+        # Only the hovered document was analyzed before
+        # shutdown answered (a few opens may win the race
+        # against the reader queueing the burst, never
+        # the whole burst).
+        self.assertIn(uris[0], diag_uris)
+        self.assertLess(len(diag_uris), 30)
+        logs = [m["params"]["message"]
+                for m in client.notifications
+                if m["method"] == "window/logMessage"]
+        self.assertTrue(any(
+            "shutdown: discarding" in log
+            and "pending document analyses" in log
+            for log in logs), logs)
+        client.notify("exit")
+        self.assertEqual(client.proc.wait(timeout=2), 0)
+
+    def test_deferred_opens_resume_when_queue_idle(self):
+        # Deferred is not dropped: after the priority
+        # hover answers, pending analyses drain one at a
+        # time while the queue is idle and every opened
+        # document's diagnostics eventually publish.
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        uris = []
+        messages = []
+        for i in range(60):
+            uri = pathlib.Path(
+                self.tmp.name, f"r{i}.onx").as_uri()
+            uris.append(uri)
+            text = ("def main() -> None:\n"
+                    f"    print(nope{i})\n")
+            messages.append({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri, "languageId": "onyx",
+                    "version": 1, "text": text}}})
+        messages.append({
+            "jsonrpc": "2.0", "id": 900,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uris[0]},
+                       "position": {"line": 0,
+                                    "character": 5}}})
+        client.send_raw(b"".join(frame(m) for m in messages))
+        client.wait_response(900, timeout=10)
+        # The last document's diagnostics only publish
+        # when its deferred analysis drains.
+        params, _index = client.diagnostics(uris[-1],
+                                            timeout=20)
+        self.assertEqual(
+            [d["code"] for d in params["diagnostics"]],
+            ["ONX-E2001"])
+        diag_uris = {m["params"]["uri"]
+                     for m in client.notifications
+                     if m["method"]
+                     == "textDocument/publishDiagnostics"}
+        self.assertEqual(diag_uris, set(uris))
+        self.finish()
+
+    def test_deferred_open_semantics_declared(self):
+        # Deterministic in-process pin of the declared
+        # semantics: a deferred open publishes nothing
+        # until hover analyzes its own document, and
+        # shutdown discards what is still pending, logged.
+        server, out, messages = self._server()
+        _p, a_uri = self.write(
+            "a.onx", "def main() -> None:\n    print(nope)\n")
+        _p, b_uri = self.write(
+            "b.onx", "def main() -> None:\n    print(1)\n")
+        self._send(server, out, messages,
+                   self._open(a_uri,
+                              "def main() -> None:\n"
+                              "    print(nope)\n"),
+                   defer_analysis=True)
+        self._send(server, out, messages,
+                   self._open(b_uri,
+                              "def main() -> None:\n"
+                              "    print(1)\n"),
+                   defer_analysis=True)
+        self.assertEqual(self._diag_uris(messages), [])
+        self.assertEqual(set(server._pending_analyses),
+                         {a_uri, b_uri})
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0", "id": 7,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": a_uri},
+                       "position": {"line": 0,
+                                    "character": 5}}})
+        self.assertEqual(self._diag_uris(messages), [a_uri])
+        self.assertEqual(set(server._pending_analyses),
+                         {b_uri})
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0", "id": 8, "method": "shutdown"})
+        self.assertEqual(server._pending_analyses, {})
+        logs = [m["params"]["message"] for m in messages
+                if m.get("method") == "window/logMessage"]
+        self.assertTrue(any(
+            "shutdown: discarding 1 pending" in log
+            for log in logs), logs)
+        self.assertNotIn(b_uri, self._diag_uris(messages))
+        # Exit discards pending analyses the same way,
+        # without waiting for them.
+        server, out, messages = self._server()
+        self._send(server, out, messages,
+                   self._open(a_uri,
+                              "def main() -> None:\n"
+                              "    print(nope)\n"),
+                   defer_analysis=True)
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0", "method": "exit"})
+        self.assertEqual(server.exit_code, 1)
+        self.assertEqual(server._pending_analyses, {})
+        self.assertEqual(self._diag_uris(messages), [])
+
+    def test_deferred_import_cycle_drain_terminates(self):
+        # Two deferred opens importing each other: the
+        # idle drain must not re-queue each member as the
+        # other's dependent forever.
+        server, out, messages = self._server()
+        a_text = ("import b\n"
+                  "def fa() -> int:\n"
+                  "    return b.fb()\n")
+        b_text = ("import a\n"
+                  "def fb() -> int:\n"
+                  "    return a.fa()\n")
+        _p, a_uri = self.write("a.onx", a_text)
+        _p, b_uri = self.write("b.onx", b_text)
+        self._send(server, out, messages,
+                   self._open(a_uri, a_text),
+                   defer_analysis=True)
+        self._send(server, out, messages,
+                   self._open(b_uri, b_text),
+                   defer_analysis=True)
+        drains = 0
+        while server._pending_analyses and drains < 10:
+            uri = next(iter(server._pending_analyses))
+            del server._pending_analyses[uri]
+            server._analyze_documents(
+                [uri], changed_uri=uri,
+                defer_dependents=True)
+            drains += 1
+        self.assertEqual(server._pending_analyses, {})
+        self.assertLessEqual(drains, 4)
+        messages.extend(
+            SixthReviewBreaksTest.drain_frames(out))
+        for uri in (a_uri, b_uri):
+            published = [
+                m["params"]["diagnostics"] for m in messages
+                if m.get("method")
+                == "textDocument/publishDiagnostics"
+                and m["params"]["uri"] == uri]
+            self.assertTrue(published, uri)
+            self.assertEqual(
+                [d["code"] for d in published[-1]],
+                ["ONX-E5002"])
+
+    def test_hover_after_edit_reuses_analysis_cache(self):
+        # A 5001-line file: hover after an edit used to
+        # re-parse and re-lex the whole file (~1s) on top
+        # of the edit's own analysis.  The index now
+        # reuses the valid analysis tree for the exact
+        # current text and the caches rebuild right after
+        # the edit's diagnostics publish, keyed by that
+        # text -- and a changed signature is what hover
+        # shows, never the previous version's.
+        server, out, messages = self._server()
+        text = "".join(
+            f"def f{j}(x: int) -> int:\n"
+            f"    return x + {j}\n" for j in range(2500))
+        text += ("def main() -> None:\n"
+                 "    print(f0(1))\n")
+        _p, uri = self.write("big.onx", text)
+
+        def hover(request_id):
+            started = time.monotonic()
+            self._send(server, out, messages, {
+                "jsonrpc": "2.0", "id": request_id,
+                "method": "textDocument/hover",
+                "params": {"textDocument": {"uri": uri},
+                           "position": {"line": 5001,
+                                        "character": 11}}})
+            elapsed = time.monotonic() - started
+            answer = [m for m in messages
+                      if m.get("id") == request_id][-1]
+            return elapsed, answer["result"]["contents"]["value"]
+
+        self._send(server, out, messages,
+                   self._open(uri, text))
+        _elapsed, value = hover(10)
+        self.assertIn("def f0(x: int) -> int", value)
+        edited = text.replace(
+            "def f0(x: int) -> int:\n    return x + 0\n",
+            "def f0(value: int) -> int:\n"
+            "    return value + 0\n", 1)
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": uri,
+                                        "version": 2},
+                       "contentChanges": [{"text": edited}]}})
+        document = server.documents[uri]
+        # Caches rebuilt for the edited text before any
+        # hover asks, keyed by that exact text object.
+        self.assertIsNotNone(document["index"])
+        self.assertIs(document["token_cache"][0],
+                      document["text"])
+        elapsed, value = hover(11)
+        self.assertLess(elapsed, 0.5)
+        self.assertIn("def f0(value: int) -> int", value)
+        self.assertNotIn("def f0(x: int)", value)
+
+    def test_reused_analysis_tree_matches_reparse(self):
+        # Reusing the compiler's tree for the symbol index
+        # (no imports, no ui) must answer exactly what a
+        # fresh parse answers, across the constructs the
+        # occurrence context judges.
+        server, out, messages = self._server()
+        text = (
+            "struct Item:\n"                       # 0
+            "    name: str\n"                      # 1
+            "    size: int\n"                     # 2
+            "enum Color:\n"                        # 3
+            "    red\n"                            # 4
+            "    blue\n"                           # 5
+            "def inc(n: int) -> int:\n"            # 6
+            "    requires n >= 0\n"                # 7
+            "    return n + 1\n"                   # 8
+            "def main() -> None:\n"                # 9
+            "    item = Item(name=\"x\", size=inc(1))\n"  # 10
+            "    f = lambda inc: inc + 1\n"        # 11
+            "    xs = [inc(v) for v in [1, 2]]\n"  # 12
+            "    print(item.size + xs[0] + f(2)"
+            " + inc(3))\n")                        # 13
+        _p, uri = self.write("rich.onx", text)
+        self._send(server, out, messages,
+                   self._open(uri, text))
+        lines = text.splitlines()
+        positions = []
+        for line, needle in [
+                (10, "Item("), (10, "name="), (10, "inc(1)"),
+                (11, "inc:"), (11, "inc +"), (12, "inc(v)"),
+                (13, "inc(3)"), (6, "inc("), (0, "Item"),
+                (3, "Color"), (4, "red")]:
+            positions.append(
+                (line, lines[line].index(needle) + 1))
+
+        def answers(first_id):
+            results = []
+            for offset, (line, character) in \
+                    enumerate(positions):
+                for method in ("textDocument/hover",
+                               "textDocument/definition"):
+                    request_id = first_id + offset * 2 + (
+                        method.endswith("definition"))
+                    self._send(server, out, messages, {
+                        "jsonrpc": "2.0", "id": request_id,
+                        "method": method,
+                        "params": {
+                            "textDocument": {"uri": uri},
+                            "position": {"line": line,
+                                         "character":
+                                         character}}})
+                    answer = [m for m in messages
+                              if m.get("id")
+                              == request_id][-1]
+                    results.append(answer.get("result"))
+            return results
+
+        reused = answers(100)
+        document = server.documents[uri]
+        # Force the reparse path: no compiler to reuse,
+        # no cached index or tokens.
+        document["compiler"] = None
+        document["index"] = None
+        document["token_cache"] = None
+        reparsed = answers(200)
+        # Enrichment (contract status) comes from the
+        # compiler, so hover text may lose it on the
+        # reparse path; resolution itself -- null or not,
+        # definition target, signature line -- must match.
+        for before, after in zip(reused, reparsed):
+            self.assertEqual(before is None, after is None)
+            if before is None:
+                continue
+            if "contents" in before:
+                self.assertEqual(
+                    before["contents"]["value"]
+                    .splitlines()[1],
+                    after["contents"]["value"]
+                    .splitlines()[1])
+                self.assertEqual(before["range"],
+                                 after["range"])
+            else:
+                self.assertEqual(before, after)
+
+    def test_oversize_document_rejected_declared(self):
+        # The cap is the compiler's declared source limit,
+        # in UTF-8 bytes, exact at the boundary.
+        self.assertEqual(
+            lsp_module.MAX_DOCUMENT_BYTES,
+            onyx_module.SOURCE_FILE_LIMIT_BYTES)
+        limit = lsp_module.MAX_DOCUMENT_BYTES
+        self.assertIsNone(
+            lsp_module._oversize_document("x" * limit))
+        self.assertEqual(
+            lsp_module._oversize_document("x" * (limit + 1)),
+            (limit + 1, False))
+        # Two-byte characters: half the characters is
+        # exactly the limit, one more is past it exactly.
+        self.assertIsNone(lsp_module._oversize_document(
+            "é" * (limit // 2)))
+        self.assertEqual(
+            lsp_module._oversize_document(
+                "é" * (limit // 2 + 1)),
+            (limit + 2, True))
+
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        uri = pathlib.Path(self.tmp.name, "huge.onx").as_uri()
+        huge = ("# " + "x" * 100 + "\n") * (
+            (17 * 1024 * 1024) // 103 + 1)
+        huge += "def main() -> None:\n    print(1)\n"
+        self.assertGreater(len(huge.encode()), limit)
+        # Fresh oversize open: not opened, logged with
+        # size and limit, one ONX-E7001 published under
+        # the rejected version, hover answers null.
+        client.open(uri, huge, version=1)
+        params, index = client.diagnostics(uri, timeout=20)
+        self.assertEqual(params["version"], 1)
+        self.assertEqual(
+            [d["code"] for d in params["diagnostics"]],
+            ["ONX-E7001"])
+        self.assertIn(str(limit),
+                      params["diagnostics"][0]["message"])
+        logs = [m["params"]["message"]
+                for m in client.notifications
+                if m["method"] == "window/logMessage"]
+        self.assertTrue(any(
+            "oversize" in log and "not opened" in log
+            and str(limit) in log for log in logs), logs)
+        self.assertIsNone(client.hover(uri, 0, 0)["result"])
+        # A valid open of the same URI replaces the
+        # oversize diagnostic with the real check.
+        broken = ("def main() -> None:\n"
+                  "    print(nope)\n")
+        client.open(uri, broken, version=2)
+        params, index = client.diagnostics(
+            uri, timeout=20, start=index)
+        self.assertEqual(params["version"], 2)
+        self.assertEqual(
+            [d["code"] for d in params["diagnostics"]],
+            ["ONX-E2001"])
+        # Oversize change: rejected whole, previous text
+        # and version kept, declared in the log; the next
+        # in-limit version applies normally.
+        client.change(uri, huge, version=3)
+        fixed = ("def main() -> None:\n"
+                 "    print(1)\n")
+        client.change(uri, fixed, version=4)
+        params, index = client.diagnostics(
+            uri, timeout=20, start=index)
+        self.assertEqual(params["version"], 4)
+        self.assertEqual(params["diagnostics"], [])
+        logs = [m["params"]["message"]
+                for m in client.notifications
+                if m["method"] == "window/logMessage"]
+        self.assertTrue(any(
+            "didChange with oversize" in log
+            and "text kept as version 2" in log
+            for log in logs), logs)
+        # Oversize duplicate open keeps the open text too.
+        client.open(uri, huge, version=5)
+        hover = client.hover(uri, 0, 5)
+        self.assertIsNotNone(hover["result"])
+        logs = [m["params"]["message"]
+                for m in client.notifications
+                if m["method"] == "window/logMessage"]
+        self.assertTrue(any(
+            "didOpen with oversize" in log
+            and "text kept as version 4" in log
+            for log in logs), logs)
+        # Closing a rejected oversize open clears its
+        # ONX-E7001 instead of leaving it published.
+        other = pathlib.Path(
+            self.tmp.name, "huge2.onx").as_uri()
+        client.open(other, huge, version=1)
+        params, index = client.diagnostics(
+            other, timeout=20, start=index)
+        self.assertEqual(
+            [d["code"] for d in params["diagnostics"]],
+            ["ONX-E7001"])
+        client.notify("textDocument/didClose",
+                      {"textDocument": {"uri": other}})
+        params, index = client.diagnostics(
+            other, timeout=20, start=index)
+        self.assertEqual(params["diagnostics"], [])
+        self.finish()
+
+
+class EleventhReReviewBreaksTest(LspTestCase):
+    """Permanent cases for the seven breaks the adversarial
+    re-review confirmed in the TenthReReviewBreaksTest
+    fixes: pending diagnostics republished under a new
+    version stamp, opens counted in total with an 8/9
+    cliff, shutdown waiting on index prebuilding, hover
+    disk reads and hover build uncapped, prebuilding
+    covering only the changed document, the frame limit
+    rejecting escaped under-cap documents, and exit/EOF
+    discarding pending analyses unannounced."""
+
+    def _server(self):
+        out = io.BytesIO()
+        server = lsp_module.LspServer(
+            onyx_module, io.BytesIO(), out,
+            errstream=io.StringIO())
+        messages = []
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"capabilities": {},
+                       "rootUri": pathlib.Path(
+                           self.tmp.name).as_uri()}})
+        return server, out, messages
+
+    @staticmethod
+    def _send(server, out, messages, message, **kwargs):
+        server.handle(message, **kwargs)
+        messages.extend(
+            SixthReviewBreaksTest.drain_frames(out))
+
+    @staticmethod
+    def _open(uri, text, version=1):
+        return {"jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri, "languageId": "onyx",
+                    "version": version, "text": text}}}
+
+    @staticmethod
+    def _publishes(messages, uri):
+        return [(m["params"].get("version"),
+                 [d["code"]
+                  for d in m["params"]["diagnostics"]])
+                for m in messages
+                if m.get("method")
+                == "textDocument/publishDiagnostics"
+                and m["params"]["uri"] == uri]
+
+    def test_pending_union_not_republished_under_new_stamp(self):
+        # Deferred re-open: the old error must not
+        # republish stamped with the new version while
+        # its analysis is pending, however the union is
+        # triggered (here an importer's edit dropping its
+        # contribution); the pending analysis then
+        # publishes the new text's list under its stamp.
+        server, out, messages = self._server()
+        broken = "def main() -> None:\n    print(nope)\n"
+        clean = "def main() -> None:\n    print(1)\n"
+        _p, a_uri = self.write("a.onx", broken)
+        other_text = ("import a\n"
+                      "def main() -> None:\n    print(1)\n")
+        _p, other_uri = self.write("other.onx", other_text)
+        self._send(server, out, messages,
+                   self._open(a_uri, broken, 1))
+        self._send(server, out, messages,
+                   self._open(other_uri, other_text, 1))
+        self.assertEqual(self._publishes(messages, a_uri)[-1],
+                         (1, ["ONX-E2001"]))
+        mark = len(messages)
+        self._send(server, out, messages,
+                   self._open(a_uri, clean, 2),
+                   defer_analysis=True)
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": other_uri,
+                                        "version": 2},
+                       "contentChanges": [{"text":
+                           other_text.replace(
+                               "print(1)", "print(2)")} ]}})
+        self.assertEqual(
+            self._publishes(messages[mark:], a_uri), [])
+        # The drain analyzes the pending re-open and only
+        # then publishes, clean under version 2.
+        del server._pending_analyses[a_uri]
+        server._analyze_documents(
+            [a_uri], changed_uri=a_uri, defer_dependents=True)
+        messages.extend(
+            SixthReviewBreaksTest.drain_frames(out))
+        self.assertEqual(self._publishes(messages[mark:], a_uri),
+                         [(2, [])])
+
+        # A rejected oversize open's ONX-E7001 likewise
+        # never republishes under the valid re-open's
+        # version while that re-open is pending.
+        server, out, messages = self._server()
+        huge_uri = pathlib.Path(
+            self.tmp.name, "huge.onx").as_uri()
+        huge = "# " + "x" * (17 * 1024 * 1024) + "\n"
+        self._send(server, out, messages,
+                   self._open(huge_uri, huge, 1))
+        self.assertEqual(
+            self._publishes(messages, huge_uri),
+            [(1, ["ONX-E7001"])])
+        mark = len(messages)
+        self._send(server, out, messages,
+                   self._open(huge_uri, clean, 2),
+                   defer_analysis=True)
+        server._publish_union(huge_uri, force=True)
+        messages.extend(
+            SixthReviewBreaksTest.drain_frames(out))
+        self.assertEqual(
+            self._publishes(messages[mark:], huge_uri), [])
+        del server._pending_analyses[huge_uri]
+        server._analyze_documents(
+            [huge_uri], changed_uri=huge_uri,
+            defer_dependents=True)
+        messages.extend(
+            SixthReviewBreaksTest.drain_frames(out))
+        self.assertEqual(
+            self._publishes(messages[mark:], huge_uri),
+            [(2, [])])
+
+        # A superseded didChange applied but not analyzed
+        # is the same pending state: no publish under its
+        # stamp until a version actually analyzes.
+        server, out, messages = self._server()
+        self._send(server, out, messages,
+                   self._open(a_uri, broken, 1))
+        mark = len(messages)
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": a_uri,
+                                        "version": 2},
+                       "contentChanges": [{"text": clean}]}},
+            superseded=True)
+        server._publish_union(a_uri, force=True)
+        messages.extend(
+            SixthReviewBreaksTest.drain_frames(out))
+        self.assertEqual(
+            self._publishes(messages[mark:], a_uri), [])
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": a_uri,
+                                        "version": 3},
+                       "contentChanges": [{"text": clean}]}})
+        self.assertEqual(
+            self._publishes(messages[mark:], a_uri),
+            [(3, [])])
+
+    def test_opens_counted_before_priority_only(self):
+        # First 8 opens before shutdown analyze in order,
+        # only the ninth defers (no 8/9 cliff deferring
+        # the whole burst); opens after a hover count
+        # against the next priority request, not the
+        # hover they already answered behind.
+        def heavy(i):
+            return "".join(
+                f"def f{j}(x: int) -> int:\n"
+                f"    return x + {j}\n" for j in range(700)) \
+                + f"def main() -> None:\n    print(nope{i})\n"
+
+        def run(client, sequence):
+            client.initialize(root=self.tmp.name)
+            messages = []
+            uris = []
+            for step in sequence:
+                if step == "open":
+                    uri = pathlib.Path(
+                        self.tmp.name,
+                        f"burst{len(uris)}.onx").as_uri()
+                    uris.append(uri)
+                    messages.append(self._open(
+                        uri, heavy(len(uris))))
+                elif step == "hover":
+                    messages.append({
+                        "jsonrpc": "2.0", "id": 900,
+                        "method": "textDocument/hover",
+                        "params": {
+                            "textDocument": {"uri": uris[0]},
+                            "position": {"line": 1400,
+                                         "character": 5}}})
+                else:
+                    messages.append({
+                        "jsonrpc": "2.0", "id": 901,
+                        "method": "shutdown"})
+            client.send_raw(
+                b"".join(frame(m) for m in messages))
+            if "hover" in sequence:
+                hover = client.wait_response(900, timeout=20)
+                self.assertIsNotNone(hover["result"])
+            client.wait_response(901, timeout=20)
+            diag_uris = [
+                m["params"]["uri"]
+                for m in client.notifications
+                if m["method"]
+                == "textDocument/publishDiagnostics"]
+            logs = [m["params"]["message"]
+                    for m in client.notifications
+                    if m["method"] == "window/logMessage"]
+            client.notify("exit")
+            self.assertEqual(client.proc.wait(timeout=5), 0)
+            return diag_uris, logs
+
+        diag_uris, logs = run(
+            self.client, ["open"] * 9 + ["shutdown"])
+        self.assertEqual(len(diag_uris), 8)
+        self.assertTrue(any(
+            "shutdown: discarding 1 pending" in log
+            for log in logs), logs)
+
+        client = LspClient(cwd=self.tmp.name)
+        self.addCleanup(client.close)
+        diag_uris, logs = run(
+            client,
+            ["open"] * 5 + ["hover"] + ["open"] * 5
+            + ["shutdown"])
+        self.assertEqual(len(diag_uris), 10)
+        self.assertFalse(any(
+            "discarding" in log for log in logs), logs)
+
+    def test_shutdown_cancels_prebuild(self):
+        # A shutdown arriving while index prebuilding runs
+        # (or already queued when it would start) cancels
+        # it: diagnostics still publish, the cache is
+        # simply not built, and no exception escapes.
+        server, out, messages = self._server()
+        text = "".join(
+            f"def f{j}(x: int) -> int:\n"
+            f"    return x + {j}\n" for j in range(400)) \
+            + "def main() -> None:\n    print(f0(1))\n"
+        _p, uri = self.write("big.onx", text)
+        self._send(server, out, messages,
+                   self._open(uri, text))
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0", "id": 10,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uri},
+                       "position": {"line": 801,
+                                    "character": 11}}})
+        document = server.documents[uri]
+        self.assertTrue(document["index_wanted"])
+
+        def change(version, marker):
+            edited = text.replace(
+                "return x + 0", f"return x + {marker}", 1)
+            self._send(server, out, messages, {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {"textDocument": {"uri": uri,
+                                            "version": version},
+                           "contentChanges": [
+                               {"text": edited}]}})
+
+        # Shutdown already queued at prebuild start.
+        server._poll_shutdown = lambda: True
+        change(2, 100)
+        self.assertEqual(self._publishes(messages, uri)[-1],
+                         (2, []))
+        self.assertIsNone(document["index"])
+        # Shutdown arrives mid-build: the poll answers
+        # False for the first checks, then True.
+        polls = iter([False, False, False, True])
+        server._poll_shutdown = lambda: next(polls, True)
+        change(3, 200)
+        self.assertEqual(self._publishes(messages, uri)[-1],
+                         (3, []))
+        self.assertIsNone(document["index"])
+        # No shutdown: the prebuild completes as before.
+        server._poll_shutdown = None
+        change(4, 300)
+        self.assertIsNotNone(document["index"])
+        self.assertIs(document["token_cache"][0],
+                      document["text"])
+
+    def test_hover_disk_cap_and_bounded_build(self):
+        # A helper past the 16 MiB source cap on disk is
+        # not read into the symbol index: hover and
+        # definition answer null instead of resolving
+        # from a file the compiler rejects.
+        helper_path = os.path.join(self.tmp.name, "helper.onx")
+        with open(helper_path, "wb") as f:
+            f.write(b"# " + b"x" * (17 * 1024 * 1024)
+                    + b"\ndef inc(x: int) -> int:\n"
+                    b"    return x + 1\n")
+        main_text = ("import helper\n"
+                     "def main() -> None:\n"
+                     "    print(helper.inc(1))\n")
+        _p, main_uri = self.write("main.onx", main_text)
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        client.open(main_uri, main_text, version=1)
+        client.barrier()
+        self.assertIsNone(
+            client.hover(main_uri, 2, 17)["result"])
+        self.assertIsNone(
+            client.definition(main_uri, 2, 17)["result"])
+        self.finish()
+
+        # The hover build itself is bounded before the
+        # payload cap: a 1M-character doc comment and a
+        # 100k-character annotation build a hover of cap
+        # size, with the truncation declared.
+        server, out, messages = self._server()
+        doc_text = ("# " + "x" * 1000000 + "\n"
+                    "def inc(x: int) -> int:\n"
+                    "    return x + 1\n"
+                    "def main() -> None:\n"
+                    "    print(inc(1))\n")
+        _p, doc_uri = self.write("doc.onx", doc_text)
+        self._send(server, out, messages,
+                   self._open(doc_uri, doc_text))
+        document = server.documents[doc_uri]
+        found = server._word_at(
+            document, {"line": 4, "character": 11})
+        resolved = server._resolve(
+            document, found[0], found[2], found[3])
+        built = server._hover_text(document, resolved)
+        self.assertLessEqual(
+            len(built),
+            lsp_module.HOVER_MAX_CHARS + 512)
+        self.assertIn("def inc", built)
+        self.assertIn("truncated", built)
+        self.assertIn("1000000", built)
+
+        ann_text = ("def f(x: " + "A" * 100000
+                    + ") -> int:\n    return 1\n"
+                    "def main() -> None:\n"
+                    "    print(f(1))\n")
+        _p, ann_uri = self.write("ann.onx", ann_text)
+        self._send(server, out, messages,
+                   self._open(ann_uri, ann_text))
+        document = server.documents[ann_uri]
+        found = server._word_at(
+            document, {"line": 3, "character": 11})
+        resolved = server._resolve(
+            document, found[0], found[2], found[3])
+        built = server._hover_text(document, resolved)
+        self.assertLessEqual(
+            len(built),
+            lsp_module.HOVER_MAX_CHARS + 512)
+        self.assertIn("truncated", built)
+
+    def test_prebuild_covers_importer_and_save_all(self):
+        # Helper edit: the hover-wanted importer's index
+        # rebuilds after the batch, not only the helper's.
+        server, out, messages = self._server()
+        helper_text = ("def inc(x: int) -> int:\n"
+                       "    return x + 1\n")
+        _p, helper_uri = self.write("helper.onx", helper_text)
+        importer_text = ("import helper\n"
+                         "def main() -> None:\n"
+                         "    print(helper.inc(1))\n")
+        _p, importer_uri = self.write(
+            "importer.onx", importer_text)
+        self._send(server, out, messages,
+                   self._open(helper_uri, helper_text))
+        self._send(server, out, messages,
+                   self._open(importer_uri, importer_text))
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0", "id": 10,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": importer_uri},
+                       "position": {"line": 2,
+                                    "character": 17}}})
+        importer = server.documents[importer_uri]
+        self.assertTrue(importer["index_wanted"])
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": helper_uri,
+                                        "version": 2},
+                       "contentChanges": [{"text":
+                           helper_text.replace(
+                               "x + 1", "x + 2")} ]}})
+        self.assertIsNotNone(importer["index"])
+        self.assertIs(
+            importer["index"]["open_texts"][helper_uri][0],
+            server.documents[helper_uri]["text"])
+
+        # Save All: every saved hover-wanted document
+        # prebuilds, not only the first in the batch.
+        server, out, messages = self._server()
+        uris = []
+        for i in range(2):
+            text = (f"def f{i}() -> int:\n"
+                    f"    return {i}\n"
+                    f"def main() -> None:\n"
+                    f"    print(f{i}())\n")
+            _p, uri = self.write(f"save{i}.onx", text)
+            uris.append(uri)
+            self._send(server, out, messages,
+                       self._open(uri, text))
+            self._send(server, out, messages, {
+                "jsonrpc": "2.0", "id": 20 + i,
+                "method": "textDocument/hover",
+                "params": {"textDocument": {"uri": uri},
+                           "position": {"line": 3,
+                                        "character": 11}}})
+            self.assertTrue(
+                server.documents[uri]["index_wanted"])
+        saved = []
+        for i, uri in enumerate(uris):
+            text = (f"def f{i}() -> int:\n"
+                    f"    return {i + 10}\n"
+                    f"def main() -> None:\n"
+                    f"    print(f{i}())\n")
+            saved.append({"textDocument": {"uri": uri},
+                          "text": text})
+        server._did_save_batch(saved)
+        messages.extend(
+            SixthReviewBreaksTest.drain_frames(out))
+        for uri in uris:
+            document = server.documents[uri]
+            self.assertIsNotNone(document["index"], uri)
+            self.assertIs(document["token_cache"][0],
+                          document["text"], uri)
+
+    def test_escaped_frame_document_cap(self):
+        # The frame limit admits the worst-case JSON
+        # escaping of an at-cap document, so an escaped
+        # Arabic document under the cap is checked, and
+        # an oversize one answers ONX-E7001 after
+        # decoding -- neither is a parse error.
+        self.assertGreaterEqual(
+            lsp_module.MAX_MESSAGE_BYTES,
+            6 * lsp_module.MAX_DOCUMENT_BYTES)
+
+        def escaped_frame(message):
+            body = json.dumps(
+                message, ensure_ascii=True).encode("ascii")
+            return (b"Content-Length: %d\r\n\r\n" % len(body)
+                    + body)
+
+        def serve_open(text):
+            uri = pathlib.Path(
+                self.tmp.name, "arabic.onx").as_uri()
+            stream = io.BytesIO(
+                escaped_frame({
+                    "jsonrpc": "2.0", "id": 1,
+                    "method": "initialize",
+                    "params": {"capabilities": {},
+                               "rootUri": pathlib.Path(
+                                   self.tmp.name).as_uri()}})
+                + escaped_frame(self._open(uri, text, 1)))
+            out = io.BytesIO()
+            server = lsp_module.LspServer(
+                onyx_module, stream, out,
+                errstream=io.StringIO())
+            server.serve()
+            messages = SixthReviewBreaksTest.drain_frames(out)
+            return uri, messages
+
+        # 6M Arabic characters: 12 MB of UTF-8, under the
+        # cap, framing at 36 MB escaped -- past the old
+        # 32 MiB frame limit.
+        under = ("# " + "ع" * 6000000
+                 + "\ndef main() -> None:\n    print(1)\n")
+        self.assertLess(len(under.encode()),
+                        lsp_module.MAX_DOCUMENT_BYTES)
+        uri, messages = serve_open(under)
+        self.assertEqual(self._publishes(messages, uri),
+                         [(1, [])])
+        self.assertFalse(any(
+            m.get("error", {}).get("code") == -32700
+            for m in messages), messages)
+
+        # 9M Arabic characters: 18 MB of UTF-8, oversize,
+        # framing at 54 MB escaped.
+        over = ("# " + "ع" * 9000000
+                + "\ndef main() -> None:\n    print(1)\n")
+        self.assertGreater(len(over.encode()),
+                           lsp_module.MAX_DOCUMENT_BYTES)
+        uri, messages = serve_open(over)
+        self.assertEqual(self._publishes(messages, uri),
+                         [(1, ["ONX-E7001"])])
+        self.assertFalse(any(
+            m.get("error", {}).get("code") == -32700
+            for m in messages), messages)
+
+    def test_exit_and_eof_discard_declared(self):
+        # Exit declares the discard to the client before
+        # exiting, not only to stderr.
+        server, out, messages = self._server()
+        _p, uri = self.write(
+            "a.onx", "def main() -> None:\n    print(nope)\n")
+        self._send(server, out, messages,
+                   self._open(
+                       uri,
+                       "def main() -> None:\n"
+                       "    print(nope)\n", 1),
+                   defer_analysis=True)
+        self._send(server, out, messages,
+                   {"jsonrpc": "2.0", "method": "exit"})
+        self.assertEqual(server.exit_code, 1)
+        logs = [m["params"]["message"] for m in messages
+                if m.get("method") == "window/logMessage"]
+        self.assertTrue(any(
+            "exit: discarding 1 pending" in log
+            for log in logs), logs)
+
+        # EOF discards declared on stderr: a burst of
+        # opens ahead of EOF defers past the first 8, and
+        # the pending rest is named when the session ends.
+        heavy = "".join(
+            f"def f{j}(x: int) -> int:\n"
+            f"    return x + {j}\n" for j in range(700)) \
+            + "def main() -> None:\n    print(nope)\n"
+        frames = [frame({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"capabilities": {},
+                       "rootUri": pathlib.Path(
+                           self.tmp.name).as_uri()}})]
+        for i in range(12):
+            uri = pathlib.Path(
+                self.tmp.name, f"eof{i}.onx").as_uri()
+            frames.append(frame(self._open(uri, heavy)))
+        out = io.BytesIO()
+        err = io.StringIO()
+        server = lsp_module.LspServer(
+            onyx_module, io.BytesIO(b"".join(frames)), out,
+            errstream=err)
+        self.assertEqual(server.serve(), 1)
+        self.assertIn("EOF: discarding 4 pending",
+                      err.getvalue())
+        messages = SixthReviewBreaksTest.drain_frames(out)
+        diag_uris = [m["params"]["uri"] for m in messages
+                     if m.get("method")
+                     == "textDocument/publishDiagnostics"]
+        self.assertEqual(len(diag_uris), 8)
+
+
+class TwelfthReReviewBreaksTest(LspTestCase):
+    """Permanent cases for the adversarial break in the
+    didOpen deferral: the segment budget counted only
+    didOpen, so the same burst spelled as didChange to
+    distinct documents (40 heavy, shutdown after every
+    one analyzed) or as didSave (merged into one batch
+    of every document) blocked shutdown/hover exactly
+    as the undeferred opens had.  didOpen, didChange
+    and didSave share the one budget now; a superseded
+    didChange spends none of it; a deferred save keeps
+    its save semantics pending and drains one document
+    at a time."""
+
+    @staticmethod
+    def _heavy(index, functions=350):
+        return "".join(
+            f"def g{index}_{j}(x: int) -> int:\n"
+            f"    return x + {j}\n"
+            for j in range(functions)) + (
+                "def main() -> None:\n"
+                f"    print(nope{index})\n")
+
+    @staticmethod
+    def _light(index):
+        return ("def main() -> None:\n"
+                f"    print({index})\n")
+
+    def _open_all(self, client, texts):
+        uris = []
+        index = 0
+        for i, text in enumerate(texts):
+            uri = pathlib.Path(
+                self.tmp.name, f"m{i}.onx").as_uri()
+            uris.append(uri)
+            client.open(uri, text, version=1)
+            _params, index = client.diagnostics(
+                uri, timeout=20, start=index)
+        return uris, index
+
+    @staticmethod
+    def _discard_counts(client):
+        counts = []
+        for message in client.notifications:
+            if message["method"] != "window/logMessage":
+                continue
+            text = message["params"]["message"]
+            if "discarding" in text \
+                    and "pending document analyses" in text:
+                counts.append(int(
+                    text.split("discarding ")[1]
+                    .split(" pending")[0]))
+        return counts
+
+    def test_change_burst_shutdown_not_blocked_and_resumes(self):
+        # 24 heavy didChange to distinct documents ahead
+        # of shutdown: the first 8 analyze, the excess
+        # defers and shutdown discards it declared --
+        # not all 24 analyzed first, as before the fix.
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        uris, index = self._open_all(
+            client, [self._light(i) for i in range(24)])
+        messages = [{
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [
+                    {"text": self._heavy(i)}]}}
+            for i, uri in enumerate(uris)]
+        messages.append({"jsonrpc": "2.0", "id": 900,
+                         "method": "shutdown"})
+        started = time.monotonic()
+        client.send_raw(b"".join(frame(m) for m in messages))
+        shutdown = client.wait_response(900, timeout=20)
+        elapsed = time.monotonic() - started
+        self.assertIsNone(shutdown["result"])
+        self.assertLess(elapsed, 6)
+        published = [
+            m for m in client.notifications[index:]
+            if m["method"]
+            == "textDocument/publishDiagnostics"]
+        self.assertLessEqual(len(published), 10)
+        self.assertTrue(all(
+            m["params"]["version"] == 2 for m in published))
+        discards = self._discard_counts(client)
+        self.assertEqual(len(discards), 1)
+        self.assertGreaterEqual(discards[0], 14)
+        client.notify("exit")
+        self.assertEqual(client.proc.wait(timeout=2), 0)
+
+        # Deferred is not dropped: behind a hover instead
+        # of shutdown, every deferred change drains while
+        # the queue is idle and publishes version 2.
+        client = LspClient(cwd=self.tmp.name)
+        self.addCleanup(client.close)
+        client.initialize(root=self.tmp.name)
+        uris, index = self._open_all(
+            client, [self._light(i) for i in range(24)])
+        messages = [{
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [
+                    {"text": self._heavy(i)}]}}
+            for i, uri in enumerate(uris)]
+        messages.append({
+            "jsonrpc": "2.0", "id": 901,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uris[0]},
+                       "position": {"line": 700,
+                                    "character": 5}}})
+        client.send_raw(b"".join(frame(m) for m in messages))
+        client.wait_response(901, timeout=20)
+        params, _index = client.diagnostics(
+            uris[-1], timeout=30, start=index)
+        self.assertEqual(params["version"], 2)
+        self.assertEqual(
+            [d["code"] for d in params["diagnostics"]],
+            ["ONX-E2001"])
+        published_uris = {
+            m["params"]["uri"]
+            for m in client.notifications[index:]
+            if m["method"]
+            == "textDocument/publishDiagnostics"
+            and m["params"]["version"] == 2}
+        self.assertEqual(published_uris, set(uris))
+        self.assertEqual(self._discard_counts(client), [])
+        _response, code, _elapsed = \
+            client.shutdown_and_exit(timeout=5)
+        self.assertEqual(code, 0)
+
+    def test_save_burst_and_mixed_burst_share_the_budget(self):
+        # A pure Save All run ahead of shutdown: the
+        # merge spends the budget per save, so only the
+        # first 8 merge and analyze; the excess saves
+        # defer individually instead of one batch of 24.
+        client = self.client
+        client.initialize(root=self.tmp.name)
+        uris, _index = self._open_all(
+            client, [self._heavy(i) for i in range(24)])
+        messages = [{
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": {"textDocument": {"uri": uri}}}
+            for uri in uris]
+        messages.append({"jsonrpc": "2.0", "id": 900,
+                         "method": "shutdown"})
+        started = time.monotonic()
+        client.send_raw(b"".join(frame(m) for m in messages))
+        client.wait_response(900, timeout=20)
+        self.assertLess(time.monotonic() - started, 6)
+        discards = self._discard_counts(client)
+        self.assertEqual(len(discards), 1)
+        self.assertGreaterEqual(discards[0], 12)
+        client.notify("exit")
+        self.assertEqual(client.proc.wait(timeout=2), 0)
+
+        # Mixed spelling, one budget: 8 heavy changes
+        # spend it, so the 16 saves behind them defer
+        # even though no didOpen is in the burst at all.
+        client = LspClient(cwd=self.tmp.name)
+        self.addCleanup(client.close)
+        client.initialize(root=self.tmp.name)
+        uris, index = self._open_all(
+            client, [self._light(i) for i in range(24)])
+        messages = [{
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": uris[i],
+                                 "version": 2},
+                "contentChanges": [
+                    {"text": self._heavy(i)}]}}
+            for i in range(8)]
+        messages += [{
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": {"textDocument": {"uri": uri}}}
+            for uri in uris[8:]]
+        messages.append({"jsonrpc": "2.0", "id": 901,
+                         "method": "shutdown"})
+        started = time.monotonic()
+        client.send_raw(b"".join(frame(m) for m in messages))
+        client.wait_response(901, timeout=20)
+        self.assertLess(time.monotonic() - started, 6)
+        discards = self._discard_counts(client)
+        self.assertEqual(len(discards), 1)
+        self.assertGreaterEqual(discards[0], 14)
+        client.notify("exit")
+        self.assertEqual(client.proc.wait(timeout=2), 0)
+
+    def _server(self):
+        out = io.BytesIO()
+        server = lsp_module.LspServer(
+            onyx_module, io.BytesIO(), out,
+            errstream=io.StringIO())
+        messages = []
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"capabilities": {},
+                       "rootUri": pathlib.Path(
+                           self.tmp.name).as_uri()}})
+        return server, out, messages
+
+    @staticmethod
+    def _send(server, out, messages, message, **kwargs):
+        server.handle(message, **kwargs)
+        messages.extend(
+            SixthReviewBreaksTest.drain_frames(out))
+
+    @staticmethod
+    def _diag_versions(messages, uri):
+        return [(m["params"].get("version"),
+                 [d["code"]
+                  for d in m["params"]["diagnostics"]])
+                for m in messages
+                if m.get("method")
+                == "textDocument/publishDiagnostics"
+                and m["params"]["uri"] == uri]
+
+    def test_deferred_change_and_save_semantics_declared(self):
+        # Deterministic pin: a deferred change applies
+        # its text and publishes nothing until hover
+        # analyzes its own document; a deferred save
+        # upgrades the pending marker and shutdown
+        # discards it declared; a superseded change
+        # registers nothing, so the newest version is
+        # the one that analyzes.
+        server, out, messages = self._server()
+        broken = "def main() -> None:\n    print(nope)\n"
+        fixed = "def main() -> None:\n    print(1)\n"
+        _p, a_uri = self.write("a.onx", broken)
+        _p, b_uri = self.write("b.onx", fixed)
+        for uri, text in ((a_uri, broken), (b_uri, fixed)):
+            self._send(server, out, messages, {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri, "languageId": "onyx",
+                    "version": 1, "text": text}}})
+        self.assertEqual(self._diag_versions(messages, a_uri),
+                         [(1, ["ONX-E2001"])])
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": a_uri, "version": 2},
+                "contentChanges": [{"text": fixed}]}},
+            defer_analysis=True)
+        # Applied, not analyzed: no version-2 publish,
+        # the version-1 list stands under its own stamp.
+        self.assertEqual(server.documents[a_uri]["version"], 2)
+        self.assertEqual(server._pending_analyses,
+                         {a_uri: False})
+        self.assertEqual(self._diag_versions(messages, a_uri),
+                         [(1, ["ONX-E2001"])])
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0", "id": 7,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": a_uri},
+                       "position": {"line": 0,
+                                    "character": 5}}})
+        self.assertEqual(server._pending_analyses, {})
+        self.assertEqual(self._diag_versions(messages, a_uri),
+                         [(1, ["ONX-E2001"]), (2, [])])
+        # Deferred change, then a deferred save of the
+        # same document: the marker upgrades to saved
+        # and shutdown discards it declared, unpublished.
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": b_uri, "version": 2},
+                "contentChanges": [{"text": broken}]}},
+            defer_analysis=True)
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": {"textDocument": {"uri": b_uri}}},
+            defer_analysis=True)
+        self.assertEqual(server._pending_analyses,
+                         {b_uri: True})
+        self.assertEqual(self._diag_versions(messages, b_uri),
+                         [(1, [])])
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0", "id": 8, "method": "shutdown"})
+        self.assertEqual(server._pending_analyses, {})
+        logs = [m["params"]["message"] for m in messages
+                if m.get("method") == "window/logMessage"]
+        self.assertTrue(any(
+            "shutdown: discarding 1 pending" in log
+            for log in logs), logs)
+        self.assertEqual(self._diag_versions(messages, b_uri),
+                         [(1, [])])
+        # Supersession is not deferral: a superseded
+        # version applies and registers nothing, and the
+        # newest version analyzes and publishes.
+        server, out, messages = self._server()
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": a_uri, "languageId": "onyx",
+                "version": 1, "text": broken}}})
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": a_uri, "version": 2},
+                "contentChanges": [{"text": fixed}]}},
+            superseded=True, defer_analysis=True)
+        self.assertEqual(server.documents[a_uri]["version"], 2)
+        self.assertEqual(server._pending_analyses, {})
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": a_uri, "version": 3},
+                "contentChanges": [{"text": broken}]}})
+        self.assertEqual(self._diag_versions(messages, a_uri),
+                         [(1, ["ONX-E2001"]),
+                          (3, ["ONX-E2001"])])
+
+    def test_deferred_save_coowner_drains_one_at_a_time(self):
+        # A deferred save keeps its discovery: main and
+        # helper both import a broken sub; fixing sub on
+        # disk and deferring main's save publishes
+        # nothing yet, draining main queues helper as a
+        # pending saved analysis (not a whole co-owner
+        # batch in the drain), and draining helper
+        # clears sub everywhere -- no stale contribution
+        # survives, none clears early.
+        server, out, messages = self._server()
+        sub_broken = ("def inc(n: int) -> int:\n"
+                      "    return n + nope\n")
+        sub_fixed = ("def inc(n: int) -> int:\n"
+                     "    return n + 1\n")
+        _p, sub_uri = self.write("sub.onx", sub_broken)
+        main = ("import sub\n"
+                "def main() -> None:\n"
+                "    print(sub.inc(1))\n")
+        helper = ("import sub\n"
+                  "def get() -> int:\n"
+                  "    return sub.inc(2)\n")
+        _p, main_uri = self.write("main.onx", main)
+        _p, helper_uri = self.write("helper.onx", helper)
+        for uri, text in ((main_uri, main),
+                          (helper_uri, helper)):
+            self._send(server, out, messages, {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri, "languageId": "onyx",
+                    "version": 1, "text": text}}})
+
+        def latest_sub():
+            published = self._diag_versions(messages, sub_uri)
+            self.assertTrue(published)
+            return published[-1][1]
+
+        self.assertEqual(latest_sub(), ["ONX-E2001"])
+        self.write("sub.onx", sub_fixed)
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": {"textDocument": {"uri": main_uri}}},
+            defer_analysis=True)
+        self.assertEqual(server._pending_analyses,
+                         {main_uri: True})
+        self.assertEqual(latest_sub(), ["ONX-E2001"])
+
+        def drain_one():
+            uri, saved = next(
+                iter(server._pending_analyses.items()))
+            del server._pending_analyses[uri]
+            if saved:
+                server._queue_stat_dirty(exclude={uri})
+            server._analyze_documents(
+                [uri], changed_uri=uri, saved=saved,
+                defer_dependents=True)
+            messages.extend(
+                SixthReviewBreaksTest.drain_frames(out))
+            return uri
+
+        self.assertEqual(drain_one(), main_uri)
+        # Helper queued pending saved, not analyzed in
+        # main's drain batch; its stale contribution
+        # keeps sub's error published until it drains.
+        self.assertEqual(server._pending_analyses,
+                         {helper_uri: True})
+        self.assertEqual(latest_sub(), ["ONX-E2001"])
+        self.assertEqual(drain_one(), helper_uri)
+        self.assertEqual(server._pending_analyses, {})
+        self.assertEqual(latest_sub(), [])
+
+
+class BoundedAnnotationTest(unittest.TestCase):
+    """Permanent case for the adversarial break after the
+    eleventh re-review: _bounded_annotation sliced a
+    plain/dotted name during the build, but every
+    compound shape fell through to ir.unparse(node)
+    whole before slicing -- a deep list[list[...]]
+    raised RecursionError in hover and a wide
+    dict[str, str, ...] built a 1.5M-character string
+    to show 8K of it.  The contract fallback expression
+    in _contract_of unparsed whole the same way.  Both
+    now build iteratively to the cap (ir.unparse is
+    never called), and the ordinary rendering is
+    byte-identical to the old unparse-then-slice."""
+
+    def setUp(self):
+        self.ir = onyx_module.ir
+        self.server = lsp_module.LspServer(
+            onyx_module, io.BytesIO(), io.BytesIO(),
+            errstream=io.StringIO())
+
+    def name(self, text):
+        return self.ir.Name(id=text, ctx=self.ir.Load())
+
+    def test_ordinary_rendering_is_literal(self):
+        ir = self.ir
+        shapes = [
+            (self.name("int"), "int"),
+            (ir.Attribute(value=self.name("mod"),
+                          attr="Thing", ctx=ir.Load()),
+             "mod.Thing"),
+            (ir.Subscript(
+                value=self.name("list"),
+                slice=ir.Subscript(value=self.name("list"),
+                                   slice=self.name("int"),
+                                   ctx=ir.Load()),
+                ctx=ir.Load()),
+             "list[list[int]]"),
+            # unparse's own spelling, parentheses included.
+            (ir.Subscript(
+                value=self.name("dict"),
+                slice=ir.Tuple(
+                    elts=[self.name("str"), self.name("int")],
+                    ctx=ir.Load()),
+                ctx=ir.Load()),
+             "dict[(str, int)]"),
+            (ir.BinOp(left=self.name("int"), op=ir.BitOr(),
+                      right=self.name("None")),
+             "(int | None)"),
+            (ir.Attribute(
+                value=ir.Subscript(value=self.name("list"),
+                                   slice=self.name("int"),
+                                   ctx=ir.Load()),
+                attr="x", ctx=ir.Load()),
+             "list[int].x"),
+            (ir.Constant(value="x" * 100000),
+             "'" + "x" * (lsp_module.HOVER_MAX_CHARS - 1)
+             + "… (truncated)"),
+            # A plain name keeps its 1024 bound.
+            (self.name("A" * 5000),
+             "A" * 1024 + "… (truncated)"),
+        ]
+        for node, expected in shapes:
+            self.assertEqual(
+                self.server._bounded_annotation(node),
+                expected)
+        # Exactly at the cap: no truncation declared.
+        exact = ir.Subscript(
+            value=self.name("list"),
+            slice=self.name(
+                "A" * (lsp_module.HOVER_MAX_CHARS - 6)),
+            ctx=ir.Load())
+        rendered = self.server._bounded_annotation(exact)
+        self.assertEqual(len(rendered),
+                         lsp_module.HOVER_MAX_CHARS)
+        self.assertNotIn("truncated", rendered)
+
+    def test_deep_and_wide_build_bounded_without_unparse(self):
+        ir = self.ir
+        deep = self.name("int")
+        for _ in range(20000):
+            deep = ir.Subscript(value=self.name("list"),
+                                slice=deep, ctx=ir.Load())
+        wide = ir.Subscript(
+            value=self.name("dict"),
+            slice=ir.Tuple(elts=[self.name("str")] * 300000,
+                           ctx=ir.Load()),
+            ctx=ir.Load())
+        chain = ir.Subscript(value=self.name("list"),
+                             slice=self.name("int"),
+                             ctx=ir.Load())
+        for index in range(20000):
+            chain = ir.Attribute(value=chain,
+                                 attr=f"a{index}",
+                                 ctx=ir.Load())
+        expr = self.name("x")
+        for _ in range(20000):
+            expr = ir.BinOp(left=expr, op=ir.Add(),
+                            right=self.name("y"))
+        contract = ir.Expr(value=ir.Call(
+            func=self.name("__onyx_requires__"),
+            args=[expr, ir.Constant(value=123)],
+            keywords=[]))
+        suffix = "… (truncated)"
+        with mock.patch.object(
+                ir, "unparse",
+                side_effect=AssertionError(
+                    "hover unparsed a whole node")):
+            rendered = self.server._bounded_annotation(deep)
+            self.assertEqual(
+                len(rendered),
+                lsp_module.HOVER_MAX_CHARS + len(suffix))
+            self.assertTrue(
+                rendered.startswith("list[list[list["))
+            self.assertTrue(rendered.endswith(suffix))
+            rendered = self.server._bounded_annotation(wide)
+            self.assertEqual(
+                len(rendered),
+                lsp_module.HOVER_MAX_CHARS + len(suffix))
+            self.assertTrue(
+                rendered.startswith("dict[(str, str, "))
+            rendered = self.server._bounded_annotation(chain)
+            self.assertEqual(
+                len(rendered),
+                lsp_module.HOVER_MAX_CHARS + len(suffix))
+            self.assertTrue(
+                rendered.startswith("list[int].a0.a1."))
+            kind, text = self.server._contract_of(contract)
+            self.assertEqual(kind, "requires")
+            self.assertEqual(len(text), 1024 + len(suffix))
+            self.assertTrue(text.endswith(suffix))
+
+
+class BrokenPipeTest(unittest.TestCase):
+    """Stdout breaks: the server ends cleanly with exit
+    code 1 on every send path, without flooding stderr.
+
+    The adversarial review of 2026-12-31 confirmed the
+    notification path was the exception: BrokenPipeError
+    while publishing diagnostics from didOpen was caught
+    by the notification dispatch's internal-error handler,
+    so the server stayed alive as a zombie and logged one
+    internal-error line to stderr per further notification,
+    while a broken request response already exited 1.
+    Each scenario below closes the read end of the
+    server's stdout after initialize, then drives one send
+    path; every one must end the process with 1, promptly,
+    with no traceback and no repeated internal-error lines.
+    """
+
+    def _run_scenario(self, trigger):
+        with tempfile.TemporaryDirectory() as tmp:
+            err_path = os.path.join(tmp, "stderr.txt")
+            with open(err_path, "wb") as err:
+                proc = subprocess.Popen(
+                    [sys.executable,
+                     os.path.join(ROOT, "onyx.py"), "lsp"],
+                    cwd=tmp, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=err)
+                try:
+                    def send(payload):
+                        # A bytes payload is already framed.
+                        try:
+                            proc.stdin.write(
+                                payload if isinstance(
+                                    payload, bytes)
+                                else frame(payload))
+                            proc.stdin.flush()
+                        except (BrokenPipeError,
+                                ConnectionResetError):
+                            pass    # server already gone
+
+                    send({"jsonrpc": "2.0", "id": 1,
+                          "method": "initialize",
+                          "params": {
+                              "capabilities": {},
+                              "rootUri":
+                                  pathlib.Path(tmp).as_uri()}})
+                    headers = {}
+                    while True:
+                        line = proc.stdout.readline()
+                        if line in (b"\r\n", b"\n"):
+                            break
+                        name, _, value = line.decode(
+                            "ascii").partition(":")
+                        headers[name.strip().lower()] = \
+                            value.strip()
+                    body = proc.stdout.read(
+                        int(headers["content-length"]))
+                    self.assertEqual(json.loads(body)["id"], 1)
+                    send({"jsonrpc": "2.0",
+                          "method": "initialized",
+                          "params": {}})
+                    # The client vanishes: nobody reads the
+                    # server's stdout any more.
+                    proc.stdout.close()
+                    trigger(send, tmp)
+                    code = proc.wait(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    for stream in (proc.stdin, proc.stdout):
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+            with open(err_path, encoding="utf-8",
+                      errors="replace") as f:
+                stderr = f.read()
+            self.assertEqual(code, 1)
+            self.assertNotIn("Traceback", stderr)
+            self.assertNotIn("internal error", stderr)
+            # No flood: at most the one log line a scenario
+            # itself declares (the logMessage scenario).
+            self.assertLessEqual(len(stderr.splitlines()), 1,
+                                 stderr)
+
+    def test_broken_pipe_on_every_send_path_exits_one(self):
+        broken = ("def main() -> None:\n"
+                  "    print(nope)\n")
+
+        def did_open_diagnostics(send, tmp):
+            # The confirmed break: publishing diagnostics
+            # from a notification.  Several opens, so a
+            # zombie would log several internal errors.
+            for i in range(3):
+                uri = pathlib.Path(
+                    tmp, f"f{i}.onx").as_uri()
+                send({"jsonrpc": "2.0",
+                      "method": "textDocument/didOpen",
+                      "params": {"textDocument": {
+                          "uri": uri, "languageId": "onyx",
+                          "version": 1, "text": broken}}})
+
+        def log_message(send, tmp):
+            # A malformed version is rejected and logged:
+            # the window/logMessage send is what breaks.
+            uri = pathlib.Path(tmp, "f.onx").as_uri()
+            send({"jsonrpc": "2.0",
+                  "method": "textDocument/didOpen",
+                  "params": {"textDocument": {
+                      "uri": uri, "languageId": "onyx",
+                      "version": "one", "text": broken}}})
+
+        def parse_error(send, tmp):
+            # Bad JSON: the parse-error response breaks.
+            send(frame(b"{not json"))
+
+        def request_response(send, tmp):
+            send({"jsonrpc": "2.0", "id": 2,
+                  "method": "textDocument/hover",
+                  "params": {
+                      "textDocument": {"uri": "untitled:x"},
+                      "position": {"line": 0,
+                                   "character": 0}}})
+
+        for name, trigger in (
+                ("didOpen diagnostics", did_open_diagnostics),
+                ("window/logMessage", log_message),
+                ("parse error", parse_error),
+                ("request response", request_response)):
+            with self.subTest(path=name):
+                self._run_scenario(trigger)
+
+    def test_general_stdout_failure_ends_like_broken_pipe(self):
+        # Not only BrokenPipe/ConnectionReset: ENOSPC
+        # (stdout redirected to a full disk), EIO and the
+        # ValueError of a closed stream used to be
+        # swallowed by the notification dispatch as an
+        # internal error -- a zombie logging one stderr
+        # line per further message.  Every write/flush
+        # failure at send() is the transport break it is:
+        # serve() ends with 1 on the diagnostics,
+        # logMessage and request-response paths alike.
+        import errno
+        broken = ("def main() -> None:\n"
+                  "    print(nope)\n")
+        triggers = {
+            "didOpen diagnostics": [{
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": f"untitled:{i}",
+                    "languageId": "onyx", "version": 1,
+                    "text": broken}}} for i in range(3)],
+            "window/logMessage": [{
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": "untitled:x",
+                    "languageId": "onyx", "version": "one",
+                    "text": broken}}}],
+            "request response": [{
+                "jsonrpc": "2.0", "id": 2,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": "untitled:x"},
+                    "position": {"line": 0,
+                                 "character": 0}}}],
+        }
+        failures = {
+            "ENOSPC": OSError(errno.ENOSPC, "no space left"),
+            "EIO": OSError(errno.EIO, "input/output error"),
+            "closed": ValueError(
+                "I/O operation on closed file"),
+        }
+        for failure_name, failure in failures.items():
+            for path, trigger in triggers.items():
+                with self.subTest(failure=failure_name,
+                                  path=path):
+                    class FailingOut:
+                        def __init__(self):
+                            self.writes = 0
+
+                        def write(self, data):
+                            self.writes += 1
+                            if self.writes > 1:
+                                raise failure
+
+                        def flush(self):
+                            pass
+
+                    frames = [frame({
+                        "jsonrpc": "2.0", "id": 1,
+                        "method": "initialize",
+                        "params": {"capabilities": {}}}),
+                        frame({"jsonrpc": "2.0",
+                               "method": "initialized",
+                               "params": {}})]
+                    frames += [frame(m) for m in trigger]
+                    err = io.StringIO()
+                    server = lsp_module.LspServer(
+                        onyx_module,
+                        io.BytesIO(b"".join(frames)),
+                        FailingOut(), errstream=err)
+                    self.assertEqual(server.serve(), 1)
+                    self.assertTrue(server.transport_broken)
+                    self.assertNotIn("internal error",
+                                     err.getvalue())
+                    self.assertLessEqual(
+                        len(err.getvalue().splitlines()), 1,
+                        err.getvalue())
+
+    def test_reader_framing_error_on_broken_stdout_exits_one(self):
+        # The reader thread answers a framing error itself;
+        # if that send breaks, no handler is on its stack
+        # to propagate through, so serve() must still end
+        # with 1 -- even after shutdown, where a plain EOF
+        # would be a clean 0.
+        class BrokenOut:
+            def write(self, data):
+                raise BrokenPipeError("stdout gone")
+
+            def flush(self):
+                raise BrokenPipeError("stdout gone")
+
+        server = lsp_module.LspServer(
+            onyx_module,
+            io.BytesIO(b"Content-Length: 2\r\n"
+                       b"Content-Length: 3\r\n\r\n{}"),
+            BrokenOut(), errstream=io.StringIO())
+        server.state = "shutdown"
+        self.assertEqual(server.serve(), 1)
+        self.assertTrue(server.transport_broken)
+
+
+class ThirteenthReReviewBreaksTest(LspTestCase):
+    """Permanent cases for the declared 5.3 residues
+    attacked again: invalid/cancelled priority requests
+    deferring analyses, protocol leniency with state
+    consequences, the frame envelope bound, and prebuild
+    cancellation inside fallback inner loops."""
+
+    @staticmethod
+    def _heavy(index, functions=150):
+        return "".join(
+            f"def g{index}_{j}(x: int) -> int:\n"
+            f"    return x + {j}\n"
+            for j in range(functions)) + (
+                "def main() -> None:\n"
+                f"    print(nope{index})\n")
+
+    def _burst(self, tail, wait_id, opens=12, prefix=()):
+        # A real client session with no shutdown queued
+        # behind the burst: a queued shutdown defers the
+        # excess itself, which would mask whether the
+        # tail message earned priority.  Diagnostics are
+        # counted in wire order before the tail answer.
+        client = LspClient(cwd=self.tmp.name)
+        self.addCleanup(client.close)
+        client.initialize(root=self.tmp.name)
+        for message in prefix:
+            client.send(message)
+        messages = []
+        for i in range(opens):
+            uri = pathlib.Path(
+                self.tmp.name, f"t{i}.onx").as_uri()
+            messages.append({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri, "languageId": "onyx",
+                    "version": 1,
+                    "text": self._heavy(i)}}})
+        messages.extend(tail)
+        client.send_raw(b"".join(frame(m) for m in messages))
+        response = client.wait_response(wait_id, timeout=30)
+        diags = sum(
+            1 for m in client.notifications
+            if m["method"]
+            == "textDocument/publishDiagnostics")
+        _r, code, _e = client.shutdown_and_exit(timeout=5)
+        self.assertEqual(code, 0)
+        return diags, response
+
+    def test_invalid_or_cancelled_priority_does_not_defer(self):
+        # A valid hover behind 12 heavy opens defers past
+        # the budget of 8 (control), but an invalid or
+        # already-cancelled one answers without executing
+        # and must not defer the diagnostics behind its
+        # error answer: all 12 publish before it.
+        hover = {"jsonrpc": "2.0", "id": 50,
+                 "method": "textDocument/hover",
+                 "params": {"textDocument":
+                            {"uri": "untitled:x"},
+                            "position": {"line": 0,
+                                         "character": 0}}}
+        diags, response = self._burst([hover], 50)
+        self.assertEqual(diags, 8)
+        self.assertIsNone(response["result"])
+        variants = [
+            ("id true", {**hover, "id": True}, None),
+            ("id null", {**hover, "id": None}, None),
+            ("params empty", {**hover, "params": {}}, 50),
+            ("position negative", {
+                **hover,
+                "params": {"textDocument":
+                           {"uri": "untitled:x"},
+                           "position": {"line": -1,
+                                        "character": 0}}},
+             50),
+            ("shutdown id true", {
+                "jsonrpc": "2.0", "id": True,
+                "method": "shutdown"}, None),
+        ]
+        for label, message, wait_id in variants:
+            with self.subTest(label=label):
+                diags, response = self._burst(
+                    [message], wait_id)
+                self.assertEqual(diags, 12)
+                self.assertIn("error", response)
+        # Cancelled in the queue behind it: same, and the
+        # answer is the cancellation.
+        diags, response = self._burst([
+            hover,
+            {"jsonrpc": "2.0", "method": "$/cancelRequest",
+             "params": {"id": 50}}], 50)
+        self.assertEqual(diags, 12)
+        self.assertEqual(response["error"]["code"], -32800)
+        # Cancelled before the burst queued: the hover
+        # still earns no priority.
+        diags, response = self._burst(
+            [hover], 50,
+            prefix=[{"jsonrpc": "2.0",
+                     "method": "$/cancelRequest",
+                     "params": {"id": 50}}])
+        self.assertEqual(diags, 12)
+        self.assertEqual(response["error"]["code"], -32800)
+
+    def test_protocol_leniency_with_state_consequences(self):
+        out = io.BytesIO()
+        err = io.StringIO()
+        server = lsp_module.LspServer(
+            onyx_module, io.BytesIO(), out, errstream=err)
+
+        def send(message):
+            server.handle(message)
+            return SixthReviewBreaksTest.drain_frames(out)
+
+        # Malformed initialize params refuse and leave the
+        # server uninitialized for a retry, instead of
+        # silently agreeing utf-16 with no root.
+        for params in ("garbage", [],
+                       {"capabilities": "x"},
+                       {"capabilities": {"general": "x"}},
+                       {"capabilities": {"general": {
+                           "positionEncodings": "utf-8"}}}):
+            messages = send({"jsonrpc": "2.0", "id": 1,
+                             "method": "initialize",
+                             "params": params})
+            self.assertEqual(
+                messages[0]["error"]["code"], -32602, params)
+            self.assertEqual(server.state, "uninitialized")
+        messages = send({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"capabilities": {},
+                       "rootUri": pathlib.Path(
+                           self.tmp.name).as_uri()}})
+        self.assertIn("result", messages[0])
+        self.assertEqual(server.state, "running")
+        # A client response is ignored, never answered
+        # with a second response under its id.
+        self.assertEqual(send({"jsonrpc": "2.0", "id": 7,
+                               "result": None}), [])
+        self.assertEqual(send({"jsonrpc": "2.0", "id": 8,
+                               "error": {"code": -1,
+                                         "message": "x"}}),
+                         [])
+        # A null request id does not execute.
+        messages = send({
+            "jsonrpc": "2.0", "id": None,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": "untitled:x"},
+                       "position": {"line": 0,
+                                    "character": 0}}})
+        self.assertEqual(messages[0]["error"]["code"], -32600)
+        self.assertIsNone(messages[0]["id"])
+        # A malformed hover position is invalid params,
+        # not a null result.
+        for position in ({"line": True, "character": 0},
+                         {"line": 0, "character": 1.5},
+                         {"line": -1, "character": 0},
+                         {"line": 0}):
+            messages = send({
+                "jsonrpc": "2.0", "id": 3,
+                "method": "textDocument/hover",
+                "params": {"textDocument":
+                           {"uri": "untitled:x"},
+                           "position": position}})
+            self.assertEqual(
+                messages[0]["error"]["code"], -32602,
+                position)
+
+    def test_frame_envelope_bound_declared(self):
+        # The arithmetic: worst-case escaping is 6 frame
+        # bytes per UTF-8 byte (a control character), so
+        # the limit is 6x the document cap plus the
+        # declared 1 MiB envelope -- no more.  Past it the
+        # frame is discarded with a parse error naming
+        # ONX-E7001 and both limits, no diagnostic is
+        # published (the URI is inside the discarded
+        # body), and the session continues.
+        self.assertEqual(
+            lsp_module.MAX_MESSAGE_BYTES,
+            6 * lsp_module.MAX_DOCUMENT_BYTES + 1024 * 1024)
+        uri = pathlib.Path(self.tmp.name, "big.onx").as_uri()
+        frames = b"".join([
+            frame({"jsonrpc": "2.0", "id": 1,
+                   "method": "initialize",
+                   "params": {"capabilities": {},
+                              "rootUri": pathlib.Path(
+                                  self.tmp.name).as_uri()}}),
+            frame({"jsonrpc": "2.0",
+                   "method": "textDocument/didOpen",
+                   "params": {"textDocument": {
+                       "uri": uri, "languageId": "onyx",
+                       "version": 1,
+                       "text": "# " + "x" * 5000 + "\n"}}}),
+            frame({"jsonrpc": "2.0", "id": 9,
+                   "method": "shutdown"}),
+            frame({"jsonrpc": "2.0", "method": "exit"}),
+        ])
+        out = io.BytesIO()
+        server = lsp_module.LspServer(
+            onyx_module, io.BytesIO(frames), out,
+            errstream=io.StringIO())
+        with mock.patch.object(
+                lsp_module, "MAX_MESSAGE_BYTES", 1000):
+            self.assertEqual(server.serve(), 0)
+        messages = SixthReviewBreaksTest.drain_frames(out)
+        errors = [m for m in messages if "error" in m]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["error"]["code"], -32700)
+        self.assertIn("ONX-E7001",
+                      errors[0]["error"]["message"])
+        self.assertIn("1000-byte limit",
+                      errors[0]["error"]["message"])
+        self.assertFalse(any(
+            m.get("method")
+            == "textDocument/publishDiagnostics"
+            for m in messages), messages)
+        self.assertTrue(any(
+            m.get("id") == 9 and m.get("result") is None
+            and "error" not in m for m in messages),
+            messages)
+
+    def test_prebuild_cancel_inside_fallback_inner_loops(self):
+        # The fallback token scan's inner loops (a huge
+        # lambda parameter list, a huge case pattern) poll
+        # prebuild cancellation instead of running to
+        # completion after shutdown arrived; the outer
+        # loop's check jumps past the whole list.
+        server = lsp_module.LspServer(
+            onyx_module, io.BytesIO(), io.BytesIO(),
+            errstream=io.StringIO())
+        server._prebuild_cancel_check = lambda: True
+        lam = "x = lambda " + ", ".join(
+            f"a{j}" for j in range(50000)) + ": 1\n"
+        with self.assertRaises(
+                lsp_module._PrebuildCancelled):
+            server._fallback_bound(lam)
+        case = ("def main() -> None:\n    match x:\n"
+                "        case " + " | ".join(
+                    f"v{j}" for j in range(50000))
+                + ":\n            print(1)\n")
+        with self.assertRaises(
+                lsp_module._PrebuildCancelled):
+            server._fallback_bound(case)
+        # Without a prebuild in flight the same scans
+        # complete and collect the bindings.
+        server._prebuild_cancel_check = None
+        self.assertIn("a49999", server._fallback_bound(lam))
+
+
+class FourteenthReReviewBreaksTest(LspTestCase):
+    """Permanent cases for cancellation targeting and
+    effective supersession barriers: a late cancellation
+    must not poison a legal id reuse's priority, a
+    cancellation answers only the first queued request
+    with its id, and only a barrier that will actually
+    take effect bounds supersession."""
+
+    _heavy = staticmethod(
+        ThirteenthReReviewBreaksTest._heavy)
+
+    def _burst_client(self, tail, opens=12):
+        client = LspClient(cwd=self.tmp.name)
+        self.addCleanup(client.close)
+        client.initialize(root=self.tmp.name)
+        messages = []
+        for i in range(opens):
+            uri = pathlib.Path(
+                self.tmp.name, f"f{i}.onx").as_uri()
+            messages.append({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri, "languageId": "onyx",
+                    "version": 1,
+                    "text": self._heavy(i)}}})
+        messages.extend(tail)
+        client.send_raw(b"".join(frame(m) for m in messages))
+        return client
+
+    @staticmethod
+    def _diag_count(client):
+        return sum(
+            1 for m in client.notifications
+            if m["method"]
+            == "textDocument/publishDiagnostics")
+
+    def test_late_cancel_does_not_poison_reuse_priority(self):
+        # Hover id 50 answers, so a later $/cancelRequest
+        # for 50 is late for that finished request and the
+        # id's reuse executes.  Pipelined behind a heavy
+        # open that keeps the main thread busy while the
+        # reader frames the burst, the reuse used to lose
+        # its priority to the still-queued late cancel and
+        # wait for all 12 burst analyses (13 diagnostics
+        # with the busy open) instead of the segment
+        # budget of 8.
+        client = LspClient(cwd=self.tmp.name)
+        self.addCleanup(client.close)
+        client.initialize(root=self.tmp.name)
+        hover = {"jsonrpc": "2.0", "id": 50,
+                 "method": "textDocument/hover",
+                 "params": {"textDocument":
+                            {"uri": "untitled:x"},
+                            "position": {"line": 0,
+                                         "character": 0}}}
+        client.send(hover)
+        self.assertIsNone(
+            client.wait_response(50)["result"])
+        busy_uri = pathlib.Path(
+            self.tmp.name, "busy.onx").as_uri()
+        messages = [{
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": busy_uri, "languageId": "onyx",
+                "version": 1,
+                "text": self._heavy(99, 1500)}}},
+            {"jsonrpc": "2.0",
+             "method": "$/cancelRequest",
+             "params": {"id": 50}}]
+        for i in range(12):
+            uri = pathlib.Path(
+                self.tmp.name, f"t{i}.onx").as_uri()
+            messages.append({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri, "languageId": "onyx",
+                    "version": 1,
+                    "text": self._heavy(i)}}})
+        messages.append(hover)
+        client.send_raw(b"".join(frame(m) for m in messages))
+        response = client.wait_response(50, timeout=30)
+        self.assertIsNone(response["result"])
+        self.assertEqual(self._diag_count(client), 8)
+        _r, code, _e = client.shutdown_and_exit(timeout=5)
+        self.assertEqual(code, 0)
+
+    def test_cancel_targets_first_queued_request_only(self):
+        # A cancellation answers the first queued request
+        # carrying its id: a hover queued behind an
+        # unknown-method request with the same id, or
+        # behind an earlier hover the cancellation does
+        # target, executes with its priority intact (8 of
+        # 12 diagnostics before it), instead of the
+        # cancellation unmarking every queued item with
+        # the id and the hover waiting for all 12.
+        hover = {"jsonrpc": "2.0", "id": 50,
+                 "method": "textDocument/hover",
+                 "params": {"textDocument":
+                            {"uri": "untitled:x"},
+                            "position": {"line": 0,
+                                         "character": 0}}}
+        cancel = {"jsonrpc": "2.0",
+                  "method": "$/cancelRequest",
+                  "params": {"id": 50}}
+        variants = [
+            ("unknown first",
+             [{"jsonrpc": "2.0", "id": 50,
+               "method": "workspace/symbol",
+               "params": {"query": "x"}}, hover, cancel]),
+            ("hover first", [hover, hover, cancel]),
+            ("cancel first", [cancel, hover, hover]),
+        ]
+        for label, tail in variants:
+            with self.subTest(label=label):
+                client = self._burst_client(tail)
+                first = client.wait_response(50, timeout=30)
+                self.assertEqual(
+                    first["error"]["code"], -32800)
+                second = client.wait_response(50, timeout=30)
+                self.assertIsNone(second["result"])
+                self.assertEqual(self._diag_count(client), 8)
+                _r, code, _e = client.shutdown_and_exit(
+                    timeout=5)
+                self.assertEqual(code, 0)
+
+    def test_ineffective_barrier_does_not_bound_supersession(
+            self):
+        # Version 2 is superseded by version 3 already
+        # queued behind it, so its diagnostics must not
+        # publish -- unless a barrier that actually takes
+        # effect (a real close/reopen, a real shutdown)
+        # sits between them.  A shutdown notification, an
+        # exit request, a shutdown with an invalid id, a
+        # rejected didOpen and a cancelled shutdown (queued
+        # either side of its cancellation) take no effect
+        # and used to bound supersession anyway, publishing
+        # the stale version 2 diagnostics first.
+        uri = pathlib.Path(self.tmp.name, "a.onx").as_uri()
+        good = "def main() -> None:\n    print(1)\n"
+        bad = "def main() -> None:\n    print(nope)\n"
+
+        def open_(text, version):
+            return {"jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {
+                        "uri": uri, "languageId": "onyx",
+                        "version": version, "text": text}}}
+
+        def change(text, version):
+            return {"jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": uri,
+                                         "version": version},
+                        "contentChanges": [{"text": text}]}}
+
+        shutdown = {"jsonrpc": "2.0", "id": 60,
+                    "method": "shutdown"}
+        cancel60 = {"jsonrpc": "2.0",
+                    "method": "$/cancelRequest",
+                    "params": {"id": 60}}
+        variants = [
+            ("shutdown notification",
+             [{"jsonrpc": "2.0", "method": "shutdown"}]),
+            ("exit request",
+             [{"jsonrpc": "2.0", "id": 60,
+               "method": "exit"}]),
+            ("shutdown invalid id",
+             [{"jsonrpc": "2.0", "id": True,
+               "method": "shutdown"}]),
+            ("didOpen bad version", [open_("x", -5)]),
+            ("didOpen bad text", [{
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri, "languageId": "onyx",
+                    "version": 9, "text": 42}}}]),
+            ("cancelled shutdown", [shutdown, cancel60]),
+            ("pre-cancelled shutdown", [cancel60, shutdown]),
+        ]
+        for label, barrier in variants:
+            with self.subTest(label=label):
+                client = LspClient(cwd=self.tmp.name)
+                self.addCleanup(client.close)
+                client.initialize(root=self.tmp.name)
+                messages = [open_(good, 1), change(bad, 2)]
+                messages.extend(barrier)
+                messages.extend([
+                    change(good, 3),
+                    {"jsonrpc": "2.0", "id": 99,
+                     "method": "shutdown"},
+                    {"jsonrpc": "2.0", "method": "exit"}])
+                client.send_raw(
+                    b"".join(frame(m) for m in messages))
+                client.wait_response(99, timeout=10)
+                versions = [
+                    m["params"].get("version")
+                    for m in client.notifications
+                    if m["method"]
+                    == "textDocument/publishDiagnostics"]
+                self.assertEqual(versions, [1, 3], label)
+                client.close()
+        # Controls: a real close/reopen and a real shutdown
+        # still bound supersession, so version 2 publishes.
+        client = LspClient(cwd=self.tmp.name)
+        self.addCleanup(client.close)
+        client.initialize(root=self.tmp.name)
+        messages = [
+            open_(good, 1), change(bad, 2),
+            {"jsonrpc": "2.0",
+             "method": "textDocument/didClose",
+             "params": {"textDocument": {"uri": uri}}},
+            open_(good, 1),
+            {"jsonrpc": "2.0", "id": 99,
+             "method": "shutdown"},
+            {"jsonrpc": "2.0", "method": "exit"}]
+        client.send_raw(b"".join(frame(m) for m in messages))
+        client.wait_response(99, timeout=10)
+        versions = [
+            m["params"].get("version")
+            for m in client.notifications
+            if m["method"]
+            == "textDocument/publishDiagnostics"]
+        self.assertEqual(versions, [1, 2, None, 1])
+        client.close()
 
 
 class CliTest(unittest.TestCase):

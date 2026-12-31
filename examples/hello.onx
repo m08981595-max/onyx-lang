@@ -4,13 +4,17 @@
 
 def greet(name: str) -> str:
     ensures len(result) > 0
+    ensures result.starts_with("Hello, ")
+    ensures result.ends_with("!")
     return f"Hello, {name}!"
 
 test "greet mentions the name":
     assert greet("Abdullah") == "Hello, Abdullah!"
+    assert greet("عبد الله") == "Hello, عبد الله!"
 
 test "greet is never empty":
     assert len(greet("")) > 0
+    assert greet("") == "Hello, !"
 
 name = "Abdullah"
 print(greet(name))

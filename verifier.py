@@ -1536,13 +1536,30 @@ def _expr_safety(translator, node, env):
     if isinstance(node, ir.BinOp):
         return _binop_safety(translator, node, env)
     if isinstance(node, ir.Compare):
-        parts = [node.left] + list(node.comparators)
+        # A chained comparison short-circuits: only the left side
+        # and the first comparator always evaluate.  The safety
+        # and definitions returned here are *assumed* by a later
+        # call's proven query (preceding-sibling safety and the
+        # reach definitions in its context), so assuming a later
+        # comparator's safety (`x < 0 < 10 // x` assuming x != 0
+        # for a following call that x == 0 reaches by
+        # short-circuit) would be a false proof, not merely a
+        # downgraded broken verdict.
+        parts = [node.left] + list(node.comparators[:1])
         return _combine_safety(translator, parts, env)
     if isinstance(node, ir.BoolOp):
-        # Later operands are conditional, but requiring every
-        # operand safe is sound for reachability (it can only
-        # downgrade a broken verdict to unproven).
-        return _combine_safety(translator, node.values, env)
+        # Translation failed (an operand is out of proof scope),
+        # so there is no guard formula for the later operands:
+        # only the first operand always evaluates.  Assuming
+        # every operand's safety/definitions here was a false
+        # proof: `print(x == 0 or 10 // x > 1, k(x))` proved
+        # k's `requires z != 0` from the unevaluated division's
+        # safety, and an unevaluated user call's inlined ensures
+        # definitions likewise leaked into the context.  The
+        # first operand's safety/definitions are genuinely
+        # preceding, so a proof that needs only those (the
+        # division written first) still proves.
+        return _combine_safety(translator, node.values[:1], env)
     if isinstance(node, ir.IfExp):
         cond_safety, cond_defs = expr_safety(translator, node.test, env)
         a_safety, a_defs = expr_safety(translator, node.body, env)
@@ -2249,7 +2266,16 @@ class Verifier:
             kind, value = path.returned
             if kind != sig.ret:
                 return "unproven", "return type does not match ensures"
-            env = dict(path.env)
+            # An ensures speaks about the parameters and `result`
+            # only (the runtime check is generated in exactly
+            # that scope).  Translating it in the path's full
+            # environment let a body local leak in:
+            # `ensures result == y` with `y = x + 1` was proven
+            # and its check removed, while the same contract
+            # unproven is an explicit undefined-variable error.
+            env = {pname: path.env[pname]
+                   for pname, _ptype, _mut in sig.params
+                   if pname in path.env}
             env["result"] = (kind, value)
             try:
                 formula, cond_safety, defs = translator.bool_expr(cond, env)
@@ -3001,7 +3027,21 @@ class Verifier:
         preceded = preceded_by_call or not modeled
         child_safety, child_defs, child_exprs = \
             reach_safety, reach_defs, reach_exprs
-        for child in ir.iter_child_nodes(node):
+        if isinstance(node, ir.Dict):
+            # A dict literal evaluates key, value, key, value in
+            # written order; the AST child order (all keys, then
+            # all values) would assume a later key's safety
+            # (`{0: k(x), 10 // x: 1}` assuming x != 0) before a
+            # call in an earlier value that runs first -- a false
+            # proof of that call's requires.
+            children = []
+            for key, value in zip(node.keys, node.values):
+                if key is not None:
+                    children.append(key)
+                children.append(value)
+        else:
+            children = ir.iter_child_nodes(node)
+        for child in children:
             if isinstance(child, ir._Op):
                 continue
             self._analyze_expr_calls(

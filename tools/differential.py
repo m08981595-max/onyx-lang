@@ -253,7 +253,7 @@ CASES += [
     ("append_mutating_arg", "def bump(mut xs: list[int]) -> int:\n    xs.append(9)\n    return len(xs)\nxs = [1, 2]\nxs.append(bump(xs))\nprint(len(xs))\nprint(xs[3])\n"),
     ("reject_break_outside_loop", "break\n"),
     ("reject_use_before_assign", "x: int\nprint(x)\n"),
-    ("reject_assign_one_branch", "x: int\nif True:\n    x = 1\nprint(x)\n"),
+    ("assign_if_true_branch", "x: int\nif True:\n    x = 1\nprint(x)\n"),
     ("assign_both_branches", "x: int\nif 1 < 2:\n    x = 1\nelse:\n    x = 2\nprint(x)\n"),
     ("float_pow_nan_inf_exp", "print((-1.0) ** float('nan'))\nprint((-1.0) ** float('inf'))\n"),
     ("int_float_compare_nan", "print(1 != float('nan'))\nprint(float('nan') < 5)\nprint(float('nan') != 1)\nprint(1 == float('nan'))\n"),
@@ -457,6 +457,161 @@ CASES += [
      "def f(r: result[int]) -> result[int]:\n"
      "    return g(r, parse_int('x')?)\n"
      "print(1)\n"),
+]
+
+
+CASES += [
+    # --- expansion 2026-12-31: probed edges (141 exploratory
+    # programs, zero silent differences); these 50 are kept
+    # permanently so the boundaries cannot regress silently ---
+    # float edges: signed zero, inf/nan arithmetic, subnormal
+    # and max-double printing must match CPython byte for byte.
+    ("float_neg_zero",
+     "print(-0.0)\nprint(0.0 * -1)\nprint(-0.0 == 0.0)\n"),
+    ("float_inf_nan_arith",
+     "print(float('inf') - float('inf'))\n"
+     "print(float('inf') / float('inf'))\n"
+     "print(float('inf') % 2)\nprint(-float('inf'))\n"),
+    ("float_subnormal_max",
+     "print(5e-324)\nprint(1.7976931348623157e308)\n"
+     "print(2.675)\n"),
+    ("error_int_inf_nan",
+     "print(int(float('inf')))\n"),
+    ("error_int_nan", "print(int(float('nan')))\n"),
+    ("error_float_pow_overflow", "print(1e308 ** 2)\n"),
+    ("error_float_div_neg_zero", "print(1.0 / -0.0)\n"),
+    # i64 boundaries are loud runtime diffs, never silent:
+    # CPython prints the big value, ONYX errors with a line.
+    ("runtime_shift_into_overflow",
+     "x = 1\ny = 63\nprint(x << y)\n"),
+    ("runtime_abs_i64_min",
+     "x = -9223372036854775807 - 1\nprint(abs(x))\n"),
+    ("runtime_int_parse_huge",
+     "print(int('9223372036854775808'))\n"),
+    ("i64_min_mod_floordiv",
+     "x = -9223372036854775807 - 1\nprint(x % -1)\n"
+     "print(x % 3)\nprint(x // 3)\n"),
+    ("pow_zero_cases",
+     "print(0 ** 0)\nprint(0 ** 5)\nprint((-1) ** 100)\n"
+     "print((-1) ** 101)\n"),
+    # strings: empty-pattern replace/affix/in, Unicode
+    # comparison and case mapping, explicit-space split keeps
+    # empty parts (unlike whitespace split).
+    ("string_replace_empty_overlap",
+     "print('abc'.replace('', '-'))\n"
+     "print('aaa'.replace('aa', 'b'))\n"
+     "print('aaa'.replace('a', 'bb'))\n"),
+    ("string_empty_affix_in",
+     "print('abc'.startswith(''))\nprint('abc'.endswith(''))\n"
+     "print('' in 'abc')\nprint('' in '')\n"),
+    ("string_compare_unicode",
+     "print('é' > 'z')\nprint('🦅' > 'z')\n"
+     "print('abc' < 'abcd')\n"),
+    ("string_case_mapping_special",
+     "print('ﬀ'.upper())\nprint(len('İ'.lower()))\n"
+     "print('ǅ'.lower())\nprint('ǆ'.upper())\n"),
+    ("string_combining_char_len",
+     "print(len('e\\u0301'))\nprint(len('é'))\n"
+     "print('e\\u0301' == 'é')\n"),
+    ("string_split_explicit_space_empties",
+     "parts = 'a  b'.split(' ')\nprint(len(parts))\n"
+     "print(len(parts[1]))\n"),
+    ("string_join_empty_single",
+     "xs: list[str] = []\nprint('-'.join(xs))\n"
+     "print(len('-'.join(xs)))\nprint('-'.join(['only']))\n"),
+    ("string_adjacent_and_raw",
+     "print('a' 'b')\nprint(len(r'a\\nb'))\nprint(r'a\\nb')\n"),
+    # borrowed split parts stay correct when the source name
+    # is rebound afterwards.
+    ("string_split_borrowed_source_reassign",
+     "text = 'a,b'\nparts = text.split(',')\n"
+     "text = 'x,y,z'\nprint(len(parts))\nprint(parts[0])\n"
+     "print(text)\n"),
+    # containers: insert clamping, string sort order, int-key
+    # insertion order, duplicate variable keys collapse.
+    ("list_insert_out_of_range",
+     "xs = [1, 2]\nxs.insert(99, 3)\nprint(len(xs))\n"
+     "print(xs[2])\nxs.insert(-99, 0)\nprint(xs[0])\n"
+     "print(len(xs))\n"),
+    ("list_sort_strings",
+     "xs = ['b', 'A', 'a', 'B']\nxs.sort()\nprint(xs[0])\n"
+     "print(xs[1])\nprint(xs[2])\nprint(xs[3])\n"),
+    ("dict_int_keys_order",
+     "d = {3: 'c', 1: 'a', 2: 'b'}\nfor k in d:\n"
+     "    print(k)\nprint(d)\n"),
+    ("dict_duplicate_var_keys",
+     "k = 'a'\nd = {k: 1, k: 2}\nprint(len(d))\nprint(d)\n"),
+    ("print_repr_unicode_control",
+     "print(['مرحبا', '🦅', '\\x01', '\\t', '\\\\'])\n"
+     "print({\"a'b\": 'é'})\n"),
+    # evaluation order matches CPython, including RHS before
+    # the subscript target and short-circuit call order.
+    ("eval_order_index_assign",
+     "def idx() -> int:\n    print('idx')\n    return 0\n"
+     "def val() -> int:\n    print('val')\n    return 9\n"
+     "xs = [1, 2]\nxs[idx()] = val()\nprint(xs[0])\n"),
+    ("eval_order_and_or_calls",
+     "def t() -> bool:\n    print('t')\n    return True\n"
+     "def f() -> bool:\n    print('f')\n    return False\n"
+     "print(f() and t())\nprint(t() or f())\n"
+     "print(t() and f())\n"),
+    ("mutual_recursion_forward",
+     "def is_even(n: int) -> bool:\n    if n == 0:\n"
+     "        return True\n    return is_odd(n - 1)\n"
+     "def is_odd(n: int) -> bool:\n    if n == 0:\n"
+     "        return False\n    return is_even(n - 1)\n"
+     "print(is_even(10))\nprint(is_odd(7))\n"),
+    ("match_int_wildcard",
+     "x = 2\nmatch x:\n    case 1:\n        print('one')\n"
+     "    case 2:\n        print('two')\n    case _:\n"
+     "        print('other')\n"),
+    ("aug_assign_more_ops",
+     "x = 17\nx //= 5\nprint(x)\nx %= 2\nprint(x)\n"
+     "y = 2\ny **= 10\nprint(y)\nz = 1\nz <<= 4\n"
+     "print(z)\nz &= 12\nprint(z)\n"),
+    ("numeric_literals_bases",
+     "print(1_000)\nprint(0xFF)\nprint(0b101)\nprint(0o17)\n"
+     "print(.5)\nprint(5.)\n"),
+    ("parse_float_words",
+     "print(float('infinity'))\nprint(float('-Infinity'))\n"
+     "print(float('1_0.5'))\nprint(float('.5'))\n"
+     "print(float('5.'))\n"),
+    ("unicode_identifier",
+     "متغير = 5\nprint(متغير + 1)\n"),
+    # explicit rejects: Python accepts, ONYX refuses loudly.
+    ("reject_list_equality",
+     "print([1, 2] == [1, 2])\n"),
+    ("reject_dict_equality",
+     "print({'a': 1} == {'a': 1})\n"),
+    ("reject_range_negative_step",
+     "for i in range(5, 0, -1):\n    print(i)\n"),
+    ("reject_fstring_format_spec",
+     "x = 3.14159\nprint(f'{x:.2f}')\n"),
+    ("reject_index_with_bool",
+     "xs = [10, 20]\nprint(xs[True])\n"),
+    ("reject_bool_and_value",
+     "print(True and 5)\nprint(False or 5)\n"),
+    ("reject_strip_with_arg",
+     "print('xxhixx'.strip('x'))\n"),
+    ("reject_split_maxsplit",
+     "parts = 'a,b,c'.split(',', 1)\nprint(len(parts))\n"),
+    ("reject_chained_assignment",
+     "x = y = 3\nprint(x + y)\n"),
+    ("reject_print_none", "print(None)\n"),
+    ("reject_conditional_mixed_numeric",
+     "print(1 if 1 < 2 else 2.5)\n"),
+    ("reject_mutate_while_iterating",
+     "xs = [1, 2, 3]\nfor v in xs:\n    xs[1] = 99\n"
+     "    print(v)\n"),
+    ("reject_function_redefined",
+     "def f(n: int) -> int:\n    return n + 1\n"
+     "def f(n: int) -> int:\n    return n + 2\nprint(f(1))\n"),
+    ("reject_loop_var_after_loop",
+     "for i in range(3):\n    print(i)\nprint(i)\n"),
+    ("reject_dict_duplicate_literal_keys",
+     "d = {'a': 1, 'a': 2}\nprint(len(d))\n"),
+    ("reject_for_over_string",
+     "for c in 'ab':\n    print(c)\n"),
 ]
 
 

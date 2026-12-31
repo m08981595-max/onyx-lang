@@ -19,7 +19,8 @@ import report
 def print_help() -> None:
     print("study_tasks -- study task manager (written in ONYX)")
     print("usage: study_tasks [--file PATH] <command> [arguments]")
-    print("  add <subject> <priority 1-5> <minutes> <due YYYY-MM-DD> <title...>")
+    print("  add <subject> <priority 1-5> <minutes 1-100000> <due YYYY-MM-DD> <title...>")
+    print("      due years are 2000-2100")
     print("  list [all|todo|doing|done]")
     print("  start <id>          mark a task as doing")
     print("  done <id>           mark a task as done")
@@ -31,10 +32,16 @@ def print_help() -> None:
     print("  help                this text")
 
 def fail(message: str) -> int:
+    ensures result == 1
     print(f"error: {message}")
     return 1
 
 def join_from(parts: list[str], start: int) -> str:
+    # A negative start would index from the end of the list
+    # and silently duplicate words into the title.
+    requires start >= 0
+    requires start <= len(parts)
+    ensures start != len(parts) or result == ""
     words: list[str] = []
     i = start
     while i < len(parts):
@@ -43,6 +50,7 @@ def join_from(parts: list[str], start: int) -> str:
     return " ".join(words)
 
 def save_or_fail(path: str, items: list[tasks.Task]) -> int:
+    ensures result == 0 or result == 1
     match store.save_tasks(path, items):
         case ok(n):
             return 0
@@ -50,6 +58,8 @@ def save_or_fail(path: str, items: list[tasks.Task]) -> int:
             return fail(e)
 
 def command_add(path: str, mut items: list[tasks.Task], argv: list[str], at: int) -> int:
+    requires at >= 0
+    requires at <= len(argv)
     if len(argv) < at + 5:
         return fail("add needs: add <subject> <priority> <minutes> " "<due> <title...>")
     subject = argv[at]
@@ -79,14 +89,18 @@ def command_add(path: str, mut items: list[tasks.Task], argv: list[str], at: int
 def command_set_status(path: str, mut items: list[tasks.Task],
     argv: list[str], at: int,
     status: tasks.Status) -> int:
-    if len(argv) < at + 1:
-        return fail("this command needs a task id")
+    requires at >= 0
+    requires at <= len(argv)
+    if len(argv) != at + 1:
+        return fail("this command needs exactly one task id")
     id = 0
     match parse_int(argv[at]):
         case ok(v):
             id = v
         case err(e):
             return fail(f"id must be a number: {argv[at]}")
+    if id <= 0:
+        return fail(f"no task with id {id}")
     match store.set_status(items, id, status):
         case ok(v):
             code = save_or_fail(path, items)
@@ -97,14 +111,18 @@ def command_set_status(path: str, mut items: list[tasks.Task],
             return fail(e)
 
 def command_remove(path: str, mut items: list[tasks.Task], argv: list[str], at: int) -> int:
-    if len(argv) < at + 1:
-        return fail("remove needs a task id")
+    requires at >= 0
+    requires at <= len(argv)
+    if len(argv) != at + 1:
+        return fail("remove needs exactly one task id")
     id = 0
     match parse_int(argv[at]):
         case ok(v):
             id = v
         case err(e):
             return fail(f"id must be a number: {argv[at]}")
+    if id <= 0:
+        return fail(f"no task with id {id}")
     match store.remove_task(items, id):
         case ok(task):
             code = save_or_fail(path, items)
@@ -174,9 +192,12 @@ def command_interactive(path: str, mut items: list[tasks.Task]) -> int:
             return fail(e)
 
 def run(argv: list[str]) -> int:
+    ensures result == 0 or result == 1
     path = "study_tasks.txt"
     at = 0
-    if len(argv) >= 2 and argv[0] == "--file":
+    if len(argv) >= 1 and argv[0] == "--file":
+        if len(argv) < 2 or len(argv[1]) == 0:
+            return fail("--file needs a non-empty path")
         path = argv[1]
         at = 2
     if len(argv) <= at:
@@ -185,6 +206,8 @@ def run(argv: list[str]) -> int:
     command = argv[at]
     at = at + 1
     if command == "help":
+        if len(argv) != at:
+            return fail("help takes no arguments")
         print_help()
         return 0
     items: list[tasks.Task] = []
@@ -198,6 +221,8 @@ def run(argv: list[str]) -> int:
         case "add":
             return command_add(path, items, argv, at)
         case "list":
+            if len(argv) > at + 1:
+                return fail("list takes at most one filter")
             only = "all"
             if len(argv) > at:
                 only = argv[at]
@@ -214,19 +239,26 @@ def run(argv: list[str]) -> int:
         case "search":
             if len(argv) <= at:
                 return fail("search needs a word")
-            shown = report.print_search(items, join_from(argv, at))
+            word = join_from(argv, at)
+            if len(word.strip()) == 0:
+                return fail("search needs a word")
+            shown = report.print_search(items, word)
             return 0
         case "overdue":
-            if len(argv) <= at:
-                return fail("overdue needs today's date YYYY-MM-DD")
+            if len(argv) != at + 1:
+                return fail("overdue needs exactly today's date YYYY-MM-DD")
             if not tasks.valid_due(argv[at]):
                 return fail("today must be a real calendar date " "YYYY-MM-DD")
             shown = report.print_overdue(items, argv[at])
             return 0
         case "stats":
+            if len(argv) != at:
+                return fail("stats takes no arguments")
             report.print_stats(items)
             return 0
         case "interactive":
+            if len(argv) != at:
+                return fail("interactive takes no arguments")
             return command_interactive(path, items)
         case _:
             print_help()
@@ -246,5 +278,7 @@ def main() -> None:
 
 test "join_from joins the title words":
     parts = ["add", "Arabic", "mission", "3"]
+    assert join_from(parts, 0) == "add Arabic mission 3"
     assert join_from(parts, 1) == "Arabic mission 3"
+    assert join_from(parts, 3) == "3"
     assert join_from(parts, 4) == ""

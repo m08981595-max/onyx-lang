@@ -2,11 +2,16 @@
 # Import with:  import nums   then call nums.clamp(...)
 # Every function carries a contract and an embedded test; importing
 # this module runs its tests mandatorily before your build.
+# Contracts pin the semantics, not just a bound: where the contract
+# language can state the exact result, it does.
 
 def clamp(value: int, low: int, high: int) -> int:
     requires low <= high
     ensures result >= low
     ensures result <= high
+    ensures value < low or value > high or result == value
+    ensures value >= low or result == low
+    ensures value <= high or result == high
     if value < low:
         return low
     if value > high:
@@ -14,8 +19,7 @@ def clamp(value: int, low: int, high: int) -> int:
     return value
 
 def sign(value: int) -> int:
-    ensures result >= -1
-    ensures result <= 1
+    ensures result == (1 if value > 0 else (-1 if value < 0 else 0))
     if value > 0:
         return 1
     if value < 0:
@@ -27,7 +31,14 @@ def is_even(value: int) -> bool:
     return value % 2 == 0
 
 def abs_diff(a: int, b: int) -> int:
+    # The difference itself must fit in int: abs_diff(0, i64::MIN)
+    # is 9223372036854775808, which no int can hold, so that input
+    # is the caller's to exclude here instead of an overflow
+    # failure inside the body.
+    requires a < 0 or b >= a - 9223372036854775807
+    requires b < 0 or a >= b - 9223372036854775807
     ensures result >= 0
+    ensures result == (a - b if a >= b else b - a)
     if a >= b:
         return a - b
     return b - a
@@ -36,18 +47,23 @@ def min3(a: int, b: int, c: int) -> int:
     ensures result <= a
     ensures result <= b
     ensures result <= c
+    ensures result == a or result == b or result == c
     return min(a, min(b, c))
 
 def max3(a: int, b: int, c: int) -> int:
     ensures result >= a
     ensures result >= b
     ensures result >= c
+    ensures result == a or result == b or result == c
     return max(a, max(b, c))
 
 def gcd(a: int, b: int) -> int:
     requires a >= 0
     requires b >= 0
     ensures result >= 0
+    ensures result <= max(a, b)
+    ensures result == 0 or (a % result == 0 and b % result == 0)
+    ensures a > 0 or b > 0 or result == 0
     x = a
     y = b
     while y != 0:
@@ -57,36 +73,82 @@ def gcd(a: int, b: int) -> int:
     return x
 
 def percent(part: int, total: int) -> result[int]:
+    # floor(part * 100 / total), computed without ever forming
+    # part * 100: that product overflows for large part even when
+    # the percent itself is small (percent(i64::MAX, i64::MAX) is
+    # 100).  A percent too large for int is an err value, never an
+    # overflow failure and never a wrapped number.
     requires part >= 0
-    ensures is_ok(result) == (total > 0)
+    ensures total > 0 or is_err(result)
+    ensures is_err(result) or ok_or(result, 0) >= 0
+    ensures total <= 0 or part > total or is_err(result) or ok_or(result, 0) <= 100
+    ensures total <= 0 or part // total >= 92233720368547758 or is_ok(result)
     if total <= 0:
         return err("percent needs a positive total")
-    return ok(part * 100 // total)
+    whole = part // total
+    rest = part % total
+    # carry = floor(rest * 100 / total), by adding rest 100 times
+    # modulo total; rem stays below total, so nothing overflows.
+    carry = 0
+    rem = 0
+    i = 0
+    while i < 100:
+        if rem >= total - rest:
+            rem = rem - (total - rest)
+            carry = carry + 1
+        else:
+            rem = rem + rest
+        i = i + 1
+    if whole > 92233720368547758:
+        return err("percent result is too large for int")
+    base = whole * 100
+    if carry > 9223372036854775807 - base:
+        return err("percent result is too large for int")
+    return ok(base + carry)
 
 test "clamp keeps the value inside the range":
     assert clamp(5, 0, 10) == 5
     assert clamp(-3, 0, 10) == 0
     assert clamp(99, 0, 10) == 10
+    assert clamp(0, 0, 10) == 0
+    assert clamp(10, 0, 10) == 10
+    assert clamp(7, 7, 7) == 7
+    assert clamp(-5, -10, -1) == -5
 
 test "sign reports direction":
     assert sign(7) == 1
     assert sign(0) == 0
     assert sign(-7) == -1
+    assert sign(9223372036854775807) == 1
+    assert sign(-9223372036854775808) == -1
 
 test "is_even and abs_diff":
     assert is_even(4)
     assert not is_even(5)
+    assert is_even(0)
+    assert is_even(-4)
+    assert not is_even(-3)
+    assert is_even(-9223372036854775808)
     assert abs_diff(3, 10) == 7
     assert abs_diff(10, 3) == 7
+    assert abs_diff(5, 5) == 0
+    assert abs_diff(9223372036854775807, 0) == 9223372036854775807
+    assert abs_diff(-1, -9223372036854775808) == 9223372036854775807
 
 test "min3 and max3":
     assert min3(3, 1, 2) == 1
     assert max3(3, 1, 2) == 3
+    assert min3(2, 2, 2) == 2
+    assert max3(-1, -5, -3) == -1
+    assert min3(-1, -5, -3) == -5
 
 test "gcd":
     assert gcd(12, 18) == 6
     assert gcd(7, 0) == 7
     assert gcd(0, 0) == 0
+    assert gcd(0, 5) == 5
+    assert gcd(17, 5) == 1
+    assert gcd(1071, 462) == 21
 
 test "percent is a handled result":
     match percent(1, 4):
@@ -95,6 +157,33 @@ test "percent is a handled result":
         case err(e):
             assert False
     match percent(1, 0):
+        case ok(v):
+            assert False
+        case err(e):
+            assert len(e) > 0
+    match percent(150, 100):
+        case ok(v):
+            assert v == 150
+        case err(e):
+            assert False
+    match percent(0, 5):
+        case ok(v):
+            assert v == 0
+        case err(e):
+            assert False
+    # Large part, small percent: no overflow on the way.
+    match percent(9223372036854775807, 9223372036854775807):
+        case ok(v):
+            assert v == 100
+        case err(e):
+            assert False
+    match percent(9223372036854775806, 9223372036854775807):
+        case ok(v):
+            assert v == 99
+        case err(e):
+            assert False
+    # A percent that cannot fit in int is an err value.
+    match percent(9223372036854775807, 1):
         case ok(v):
             assert False
         case err(e):

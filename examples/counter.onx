@@ -9,12 +9,16 @@
 
 def next_count(n: int) -> int:
     requires n >= 0
+    # This function also runs as JavaScript in the generated
+    # interface, where integers are exact only below 2^53.
+    requires n < 9007199254740991
     ensures result == n + 1
     return n + 1
 
 test "next_count adds exactly one":
     assert next_count(0) == 1
     assert next_count(41) == 42
+    assert next_count(9007199254740990) == 9007199254740991
 
 ui App:
     window title="عداد ONYX"

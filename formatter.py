@@ -258,14 +258,35 @@ class _Item:
     def block_starter(self):
         """The block keyword this line starts, or None:
         ``async def`` is a ``def`` block (blank-line policy
-        included), not an ``async`` line."""
+        included), not an ``async`` line.  ``test``/``struct``/
+        ``enum`` are contextual names too (``test = 2``,
+        ``struct.foo()``, ``enum[0] = 2`` are ordinary
+        statements), so they count only in block shape --
+        ``test "name":``, ``struct P:``, ``enum E:`` --
+        never by first word alone."""
         if not self.tokens:
             return None
-        if self.tokens[0].raw == "async" \
-                and len(self.tokens) > 1 \
-                and self.tokens[1].raw == "def":
+        toks = [t for t in self.tokens
+                if not isinstance(t, _Item)]
+        if not toks:
+            return None
+        first = toks[0].raw
+        if first == "async" and len(toks) > 2 \
+                and toks[1].raw == "def" \
+                and toks[2].kind == "NAME":
             return "def"
-        return self.tokens[0].raw
+        if first == "def":
+            return "def" if len(toks) > 1 \
+                and toks[1].kind == "NAME" else None
+        if first == "test":
+            return "test" if len(toks) > 1 \
+                and toks[1].kind == "STRING" else None
+        if first in ("struct", "enum", "ui"):
+            if len(toks) > 2 and toks[1].kind == "NAME" \
+                    and toks[2].raw in (":", "(", "["):
+                return first
+            return None
+        return first
 
 
 def _comments_in_gaps(source, tokens):
@@ -345,6 +366,8 @@ def _build_items(source):
     # inline suite (parameter/annotation/dict/slice colons sit
     # inside brackets).
     suite_state = None
+    suite_pos = 0  # code tokens seen in the current item
+    suite_first = None
 
     def ensure(line):
         nonlocal current
@@ -354,11 +377,12 @@ def _build_items(source):
         return current
 
     def flush():
-        nonlocal current, suite_state
+        nonlocal current, suite_state, suite_pos
         if current is not None and (current.tokens or current.comment):
             items.append(current)
         current = None
         suite_state = None
+        suite_pos = 0
 
     for _offset, is_token, payload in events:
         if not is_token:
@@ -423,9 +447,34 @@ def _build_items(source):
                 continue
             if suite_state is None:
                 suite_state = raw in _SUITE_STARTERS
-            elif suite_state is True and tok.kind == "OP" \
-                    and raw == ":" and bracket == 0:
-                suite_state = "in"
+                suite_first = raw
+            elif suite_state is True:
+                # Contextual names are not suites by first
+                # word alone: ``test: int = 2; y = 3`` is an
+                # annotated assignment plus a second
+                # statement (the ``;`` splits), while
+                # ``test "t": a(); b()`` is a suite (it does
+                # not).  Downgrade before the colon check, or
+                # the annotation colon opens a phantom suite.
+                if suite_pos == 1:
+                    if suite_first == "test" \
+                            and tok.kind != "STRING":
+                        suite_state = False
+                    elif suite_first in ("struct", "enum",
+                                         "action") \
+                            and tok.kind != "NAME":
+                        suite_state = False
+                    elif suite_first == "case" and raw in (
+                            ":", "=", "(", "[", "."):
+                        suite_state = False
+                elif suite_pos == 2 and suite_first in (
+                        "struct", "enum", "action") \
+                        and raw not in (":", "(", "["):
+                    suite_state = False
+                if suite_state is True and tok.kind == "OP" \
+                        and raw == ":" and bracket == 0:
+                    suite_state = "in"
+            suite_pos += 1
             if tok.kind == "OP":
                 if raw in _OPENERS:
                     bracket += 1
@@ -451,13 +500,66 @@ def _is_unary(tokens, i):
     return False
 
 
-def _eq_nospace(tokens, i, stack):
+def _lambda_param_eqs(tokens):
+    """Indices of ``=`` that are lambda parameter defaults.
+
+    A lambda head sits in no brackets of its own, so the
+    bracket rule in _eq_nospace glued only the first default
+    (``lambda a=1, b = 2: ...`` -- the comma before ``b``
+    read as an ordinary separator).  Same frame walk as
+    _lambda_colons: an ``=`` after a name while a lambda at
+    this bracket depth still awaits its colon, with the name
+    right after ``lambda``/``,``/``*``/``**``/``/``, is a
+    parameter default however many parameters precede it.
+    Linear in the token count."""
+    eqs = set()
+    frames = [[[], 0]]
+    for i, tok in enumerate(tokens):
+        if isinstance(tok, _Item):
+            continue
+        if tok.kind == "OP" and tok.raw in _OPENERS:
+            frames.append([[], 0])
+            continue
+        if tok.kind == "OP" and tok.raw in _CLOSERS:
+            if len(frames) > 1:
+                frames.pop()
+            continue
+        stack, awaiting = frames[-1]
+        if tok.kind == "NAME" and tok.raw == "lambda":
+            stack.append(True)
+            frames[-1][1] = awaiting + 1
+        elif tok.kind == "OP" and tok.raw in (",", ":"):
+            if awaiting:
+                while stack and not stack[-1]:
+                    stack.pop()
+                if tok.raw == ":" and stack:
+                    stack[-1] = False
+                    frames[-1][1] = awaiting - 1
+            else:
+                stack.clear()
+        elif tok.kind == "OP" and tok.raw == ";":
+            stack.clear()
+            frames[-1][1] = 0
+        elif tok.kind == "OP" and tok.raw == "=" and awaiting \
+                and i >= 2 \
+                and not isinstance(tokens[i - 1], _Item) \
+                and tokens[i - 1].kind == "NAME" \
+                and not isinstance(tokens[i - 2], _Item) \
+                and tokens[i - 2].raw in (
+                    "lambda", ",", "*", "**", "/"):
+            eqs.add(i)
+    return eqs
+
+
+def _eq_nospace(tokens, i, stack, param_eqs=()):
     """True for keyword-argument/default/ui-property ``=`` (no
     spaces): inside brackets after a name, or a ui property
     ``name=value`` following the element name / a previous
     property.  Assignment, annotated assignment (``x: int = 5``),
     subscript/attribute assignment and ``state name = value``
     keep spaces."""
+    if i in param_eqs:
+        return True
     if i == 0 or tokens[i - 1].kind != "NAME":
         return False
     if stack:
@@ -523,7 +625,8 @@ def _lambda_colons(tokens):
     return colons
 
 
-def _space_before(tokens, i, stack, lambda_colons=()):
+def _space_before(tokens, i, stack, lambda_colons=(),
+                  param_eqs=()):
     """One space between tokens[i-1] and tokens[i]?  ``stack`` is
     the bracket stack ('(', '[', '{') open before tokens[i] and
     ``lambda_colons`` the _lambda_colons indices for the list."""
@@ -540,8 +643,27 @@ def _space_before(tokens, i, stack, lambda_colons=()):
     if c == ".":
         # ``1 .bit_length()``: gluing the dot to the number
         # re-lexes as an invalid number, so the space stays.
-        return prev.kind == "NUMBER"
+        # A relative import's leading dot is not an attribute
+        # dot either: ``from . import x``, never
+        # ``from.import x``.
+        return prev.kind == "NUMBER" or (p == "from"
+                                         and i == 1)
     if p == ".":
+        # ``from . import x`` / ``from .. import x``: the
+        # import keyword after the leading dots (at most two;
+        # a third is refused by the parser) takes its space,
+        # unless a later ``import`` makes this one a module
+        # name (``from .import import x`` stays glued, or the
+        # meaning would change).  The lookahead stops at the
+        # first later ``import``, so it stays short.
+        if c == "import" and i in (2, 3) \
+                and tokens[0].raw == "from" \
+                and all(not isinstance(t, _Item)
+                        and t.raw == "."
+                        for t in tokens[1:i]):
+            return not any(
+                not isinstance(t, _Item) and t.raw == "import"
+                for t in tokens[i + 1:])
         return False
     if c == ":":
         return False
@@ -555,15 +677,25 @@ def _space_before(tokens, i, stack, lambda_colons=()):
             return False
         return True
     if c == "=":
-        return not _eq_nospace(tokens, i, stack)
+        return not _eq_nospace(tokens, i, stack, param_eqs)
     if p == "=":
-        return not _eq_nospace(tokens, i - 1, stack)
+        return not _eq_nospace(tokens, i - 1, stack,
+                               param_eqs)
     if c in ("(", "["):
         # Call/subscript/generic: glued to a name, ), ] or a
         # literal; a space after a keyword or operator word.
+        # ``def``/``class``/``struct``/``enum``/``test``/``ui``
+        # never stand directly before a bracket in block
+        # shape (a name or string intervenes), so a bracket
+        # right after one is a call/subscript on the
+        # contextual name and glues (``test(2)``,
+        # ``enum[0]``); an attribute name glues likewise
+        # (``a.test(1)``, ``a.match(1)``).
+        if i >= 2 and not isinstance(tokens[i - 2], _Item) \
+                and tokens[i - 2].raw == ".":
+            return False
         if prev.kind == "NAME":
             return p in _UNARY_PREV_NAMES or p in (
-                "def", "class", "struct", "enum", "test", "ui",
                 "match", "case", "return", "assert", "yield",
                 "except", "with", "raise", "del")
         if prev.kind in ("STRING", "NUMBER"):
@@ -599,7 +731,7 @@ def _space_before(tokens, i, stack, lambda_colons=()):
 
 
 def _render_tokens(tokens, stack=(), lo=0, hi=None,
-                   lambda_colons=None):
+                   lambda_colons=None, param_eqs=None):
     """Join tokens[lo:hi] with the spacing rules; ``stack`` is
     the bracket stack open before tokens[lo].  Lookback for
     spacing (ui properties, unary signs) sees the full list,
@@ -612,6 +744,8 @@ def _render_tokens(tokens, stack=(), lo=0, hi=None,
         hi = len(tokens)
     if lambda_colons is None:
         lambda_colons = _lambda_colons(tokens)
+    if param_eqs is None:
+        param_eqs = _lambda_param_eqs(tokens)
     out = []
     open_stack = list(stack)
     for i in range(lo, hi):
@@ -619,7 +753,7 @@ def _render_tokens(tokens, stack=(), lo=0, hi=None,
         if isinstance(tok, _Item):
             continue
         if out and _space_before(tokens, i, open_stack,
-                                 lambda_colons):
+                                 lambda_colons, param_eqs):
             out.append(" ")
         out.append(tok.raw)
         if tok.kind == "OP":
@@ -677,7 +811,7 @@ class _WrapContext:
                  "run_max_units", "estimate_cache",
                  "multiline_first", "multiline_last",
                  "multiline_last_tree", "suite_cache",
-                 "lambda_colons")
+                 "lambda_colons", "param_eqs")
 
     def __init__(self, tokens, item_depth=0):
         self.tokens = tokens
@@ -691,6 +825,7 @@ class _WrapContext:
         # the length model and the rendered text agree on the
         # space after a lambda colon inside ``[``.
         self.lambda_colons = _lambda_colons(tokens)
+        self.param_eqs = _lambda_param_eqs(tokens)
         self.nodes = []
         self.depths = []
         self.raw_prefix = [0]
@@ -722,7 +857,7 @@ class _WrapContext:
             # a range's flat length needs no rendering.
             space = 1 if index and _space_before(
                 tokens, index, open_stack,
-                self.lambda_colons) else 0
+                self.lambda_colons, self.param_eqs) else 0
             self.space_prefix.append(
                 self.space_prefix[-1] + space)
             if isinstance(tok, _Item):
@@ -1130,7 +1265,7 @@ class _WrapContext:
         if cached is None:
             cached = _render_tokens(
                 self.tokens, self.stack_at(lo), lo, hi,
-                self.lambda_colons)
+                self.lambda_colons, self.param_eqs)
             self.render_cache[key] = cached
         return cached
 
@@ -3769,7 +3904,8 @@ def _render_item_lines(item):
                 # author's segments unwrapped, like the
                 # single-line case above.
                 seg = [INDENT * seg_depth + _render_tokens(
-                    tokens, stack, a, b, ctx.lambda_colons)]
+                    tokens, stack, a, b, ctx.lambda_colons,
+                    ctx.param_eqs)]
                 last_depth = seg_depth
             else:
                 # A segment holding a multi-line string wraps
@@ -4083,6 +4219,20 @@ def _format_once(source):
                     prev.depth > 0 and any(
                         d == 0 and starter in _TOP_BLOCK_STARTERS
                         for d, starter in block_stack):
+                blanks = 1
+            # An inline top-level block ends on its own line
+            # (``def f() -> int: return 1``): the blank after
+            # a top-level block is owed there too, not only
+            # after an indented body.  A header-only line
+            # (ends with the colon) is not an ending -- its
+            # body follows.
+            if item.depth == 0 and prev is not None \
+                    and not prev.is_comment \
+                    and prev.depth == 0 \
+                    and prev.block_starter() \
+                    in _TOP_BLOCK_STARTERS \
+                    and prev.tokens \
+                    and prev.tokens[-1].raw != ":":
                 blanks = 1
         out_lines.extend([""] * blanks)
         out_lines.extend(_render_item(item))
