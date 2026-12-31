@@ -782,7 +782,10 @@ class NoPythonAstTest(unittest.TestCase):
         self.assertIn("no-ast ok", proc.stdout)
 
     def test_no_ast_reference_in_compiler_sources(self):
-        for name in ("onyx.py", "frontend.py"):
+        # packages.py is imported by onyx.py at startup, so it
+        # is a compiler source for this rule too (its top-level
+        # ``import inspect`` once pulled in ast transitively).
+        for name in ("onyx.py", "frontend.py", "packages.py"):
             with open(os.path.join(ROOT, name), encoding="utf-8") as f:
                 text = f.read()
             self.assertNotIn("import ast", text, name)

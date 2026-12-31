@@ -55,7 +55,23 @@ nothing else is advertised in the initialize result:
   count is declared a lower bound ("at least", data.at_least)
   instead of collecting thousands of errors before the cap,
   and a list the bound may have emptied still carries its
-  ONX-W8003 (shown 0) instead of reading as clean.
+  ONX-W8003 (shown 0) instead of reading as clean.  A broken
+  ui header or second ui block still collects the semantic
+  errors inside and beside it (the structural error is
+  seeded, never accepted); semantic validation that cannot
+  run behind another structural escape in a ui file -- the
+  entry file, or an imported module carrying a ui block --
+  is declared the same at_least way, on every file the
+  analysis publishes to.  One file open under two names
+  (a symlink spelling or two hardlink names) shows the
+  full distinct diagnostic set on each open URI, never a
+  share split by open order.  One cause reported by
+  several owners shows the copy a directory check keeps
+  (root main first, then entry paths alphabetically, never
+  open order), and contracts reconcile by identity and
+  rank (proven < unproven < broken), so a contract broken
+  through one importer does not also publish as unproven
+  through another.
   A document URI whose path cannot be a filesystem path
   (%00, a lone surrogate) is pathless, like untitled:: its
   diagnostics publish under the client's own URI and imports
@@ -245,6 +261,7 @@ LSP client in tests/test_lsp.py.  A real-editor run on Windows
 and Linux (acceptance criterion 4 of slice 5.3) is still owed;
 no editor support is claimed until that evidence exists.
 """
+import ast
 import bisect
 import codecs
 import collections
@@ -6693,11 +6710,11 @@ class LspServer:
                 en = (f"diagnostic list truncated: showing "
                       f"{shown} of at least {shown + dropped} "
                       f"diagnostics; at least {dropped} dropped "
-                      f"(diagnostic collection bound reached)")
+                      f"(diagnostic collection may be incomplete)")
                 ar = (f"قائمة التشخيصات اتقصّت: معروض {shown} "
                       f"من {shown + dropped} تشخيص على الأقل؛ "
                       f"{dropped} على الأقل اتحذف من العرض "
-                      f"(حد جمع التشخيصات اتوصل له)")
+                      f"(جمع التشخيصات ممكن يكون غير مكتمل)")
                 data = {"shown": shown, "dropped": dropped,
                         "at_least": True}
             else:
@@ -6711,9 +6728,9 @@ class LspServer:
         else:
             en = (f"diagnostic list may be truncated: showing "
                   f"{shown} diagnostics; diagnostic collection "
-                  f"bound reached, more may exist")
+                  f"may be incomplete, more may exist")
             ar = (f"قائمة التشخيصات ممكن تكون اتقصّت: معروض "
-                  f"{shown} تشخيص؛ حد جمع التشخيصات اتوصل له، "
+                  f"{shown} تشخيص؛ جمع التشخيصات ممكن يكون غير مكتمل، "
                   f"وممكن يكون فيه أكتر")
             data = {"shown": shown, "dropped": 0,
                     "at_least": True}
@@ -6729,27 +6746,55 @@ class LspServer:
 
     def _publish_union(self, uri, force=False):
         """Publish the union of every owner's diagnostics for
-        `uri`, deduplicated, in owner open order, capped per
-        published file: past DIAGNOSTIC_LIMIT the list shows
-        DIAGNOSTIC_LIMIT - 1 diagnostics (errors before
-        warnings) plus one ONX-W8003 on this URI -- the file
-        whose diagnostics were dropped.  The cap used to run
-        per entry analysis and stamp its W8003 on the entry
-        file, so a helper with sixty errors put a truncation
-        notice on every importer and repeated it per owner."""
+        `uri`, deduplicated, capped per published file: past
+        DIAGNOSTIC_LIMIT the list shows DIAGNOSTIC_LIMIT - 1
+        diagnostics (errors before warnings) plus one
+        ONX-W8003 on this URI -- the file whose diagnostics
+        were dropped.  The cap used to run per entry analysis
+        and stamp its W8003 on the entry file, so a helper
+        with sixty errors put a truncation notice on every
+        importer and repeated it per owner.
+
+        Which owner's wording of one cause is shown is
+        deterministic and check-consistent, never open
+        order: owners sort as a directory check absorbs
+        entries (the workspace root's main entry first,
+        then entry paths alphabetically; pathless owners
+        last by URI), so helper.bad vs bad, a duplicate
+        "in module helper", and an unproven-requires reason
+        from two importers resolve to the same copy check
+        keeps however the files were opened.  Contracts
+        reconcile by identity and rank as check does
+        (proven < unproven < broken): a broken contract
+        from one importer suppresses the same contract's
+        unproven warning from another instead of publishing
+        both, while a distinct contract (an ensures beside
+        the broken requires) is untouched; at equal rank
+        the contract's own file wins the unproven display
+        name (f, not helper.f), exactly as check prefers
+        the contract's own entry."""
         owners = self.diag_contributions.get(uri, {})
-        # Owners in open order, then any owner no longer (or
-        # never) open sorted by URI -- from the position
-        # index, not a scan of every open document per
-        # published union.
-        ordered = sorted(
-            owners,
-            key=lambda owner: (
-                (0, self._document_position[owner], "")
-                if owner in self._document_position
-                else (1, 0, owner)))
+
+        def owner_order(owner):
+            document = self.documents.get(owner)
+            path = document["path"] if document else \
+                uri_to_path(owner)
+            if not path:
+                return (2, "", owner)
+            main = 1
+            if self.root_path and os.path.basename(
+                    path).lower() in ("main.onx", "main.onyx") \
+                    and os.path.normpath(
+                        os.path.dirname(os.path.abspath(path))) \
+                    == os.path.normpath(
+                        os.path.abspath(self.root_path)):
+                main = 0
+            return (main, path, owner)
+
+        ordered = sorted(owners, key=owner_order)
         diagnostics = []
-        seen = set()
+        # identity -> (index, contract rank, owner)
+        seen = {}
         at_least = False
         for owner in ordered:
             owner_diagnostics, owner_at_least = owners[owner]
@@ -6762,13 +6807,42 @@ class LspServer:
                 # from its own analysis and 'syntax error in
                 # module "helper" (...): ...' from its
                 # importer's, and full-JSON dedup published
-                # both copies on the helper).  Diagnostics
-                # without a cause key (warnings, cycle member
-                # copies) dedup by their exact published form.
+                # both copies on the helper; a contract keys
+                # on the contract statement, so helper.f and
+                # f are one contract).  Diagnostics without
+                # a cause key (cycle member copies) dedup by
+                # their exact published form.
                 key = self._diag_identity(cause_key, diag)
-                if key not in seen:
-                    seen.add(key)
+                rank = 0
+                if cause_key is not None and cause_key.startswith(
+                        "('contract',"):
+                    try:
+                        parsed = ast.literal_eval(cause_key)
+                    except (SyntaxError, ValueError):
+                        parsed = None
+                    if isinstance(parsed, tuple) \
+                            and len(parsed) == 3 \
+                            and parsed[0] == "contract":
+                        # Identity ignores status; rank
+                        # decides which status is shown.
+                        key = ("contract", parsed[1])
+                        rank = {"proven": 0, "unproven": 1,
+                                "broken": 2}.get(parsed[2], 1)
+                old = seen.get(key)
+                if old is None:
+                    seen[key] = (len(diagnostics), rank, owner)
                     diagnostics.append(diag)
+                elif rank > old[1]:
+                    diagnostics[old[0]] = diag
+                    seen[key] = (old[0], rank, owner)
+                elif rank == 1 and old[1] == 1 \
+                        and owner == uri and old[2] != uri:
+                    # The contract's own file wins the
+                    # unproven display name however the files
+                    # were opened, exactly as check prefers
+                    # the contract's own entry.
+                    diagnostics[old[0]] = diag
+                    seen[key] = (old[0], rank, owner)
         if len(diagnostics) > DIAGNOSTIC_LIMIT or (
                 at_least
                 and len(diagnostics) == DIAGNOSTIC_LIMIT):
@@ -6977,6 +7051,27 @@ class LspServer:
         errors = []
         warnings = []
         compiler = None
+        # The collect-bound flag on the structural path:
+        # when construction raises (syntax, duplicate
+        # definition, missing import, a second ui block,
+        # NUL, doubled BOM) there is no compiler to read
+        # _collect_bound_reached from, and the flag rides
+        # the escaping error instead -- exactly the flag
+        # onx check reads there.  Dropping it published
+        # W8003 as an exact count ("49 of 1001; 952
+        # dropped") for a true total of at least 1002.
+        structural_collect_truncated = False
+        # Semantic validation skipped behind a structural
+        # escape in a ui file: declared through at_least
+        # (the ONX-W8003 may-be-truncated notice), exactly
+        # as check declares it in checks_skipped/summary.
+        structural_semantic_skipped = False
+        # (file identity, kind, line, col) -> contract key
+        # for contracts this analysis proved broken, so the
+        # broken error carries the contract identity and
+        # _publish_union can reconcile it against another
+        # owner's unproven warning for the same contract.
+        broken_contract_keys = {}
         contract_status = {}
         # Reached path key -> the path as reached, so the
         # stat snapshot names the spelling the analysis
@@ -7020,6 +7115,12 @@ class LspServer:
                         check_mode=True,
                         source_overrides=overrides)
                 except onyx.OnyxError as e:
+                    structural_collect_truncated = bool(
+                        getattr(e, "_onyx_collect_truncated",
+                                False))
+                    structural_semantic_skipped = bool(
+                        getattr(e, "_onyx_semantic_skipped",
+                                False))
                     collected = list(getattr(
                         e, "_onyx_collected_errors", []))
                     errors = collected + [e] \
@@ -7040,14 +7141,48 @@ class LspServer:
                             _path_key(module_path), module_path)
                     entries = onyx._check_contract_entries(
                         compiler, entry_path or document["uri"])
-                    for _key, status, diag in entries or []:
+                    for key, status, diag in entries or []:
+                        if status == "broken":
+                            broken_contract_keys[
+                                (key[0], key[1], key[3],
+                                 key[4])] = key
                         if status == "unproven" and diag is not None:
+                            # The check core's contract identity
+                            # (file identity + kind + text +
+                            # position), never the display name,
+                            # plus the status rank: the same
+                            # contract reached through an
+                            # importer is helper.f and as its
+                            # own entry is f, and full-JSON
+                            # dedup in _publish_union published
+                            # both copies -- double-counting
+                            # every unproven contract (and
+                            # inflating the truncation lower
+                            # bound) as soon as the helper
+                            # itself was opened; and a broken
+                            # copy from another importer must
+                            # suppress this warning, as check's
+                            # worst-status-wins does.
+                            diag._lsp_cause_key = repr(
+                                ("contract", key, status))
                             warnings.append(diag)
                     contract_status = self._contract_status_map(
                         compiler, entry_path)
                     try:
                         compiler.validate()
                     except onyx.OnyxError as e:
+                        structural_collect_truncated = \
+                            structural_collect_truncated or bool(
+                                getattr(
+                                    e,
+                                    "_onyx_collect_truncated",
+                                    False))
+                        structural_semantic_skipped = \
+                            structural_semantic_skipped or bool(
+                                getattr(
+                                    e,
+                                    "_onyx_semantic_skipped",
+                                    False))
                         compiler._collect_error(e)
                     errors = list(compiler.collected_errors)
         except Exception as e:  # noqa: BLE001 - report, never die
@@ -7058,6 +7193,11 @@ class LspServer:
                 "the source file)",
                 code="ONX-E9001", file=entry_path)]
             compiler = None
+            # The structural list was replaced whole by the
+            # internal-error diagnostic; its bound flag no
+            # longer describes what is published.
+            structural_collect_truncated = False
+            structural_semantic_skipped = False
         finally:
             onyx._diag_sink = saved_sink
         document["compiler"] = compiler
@@ -7079,6 +7219,16 @@ class LspServer:
         document["interface_fingerprint"] = \
             self._interface_fingerprint(
                 document, compiler, contract_status)
+
+        # The cycle-enumeration bound is read BEFORE dedup,
+        # exactly as in onx check: dedup may keep the
+        # unmarked copy of a cycle and drop the marked one,
+        # and the bound was hit either way.
+        cycle_enumeration_truncated = any(
+            getattr(error,
+                    "_check_cycle_enumeration_truncated",
+                    False)
+            for error in errors)
 
         # Deduplicate one cause reached twice, cap at the same
         # 50 diagnostics as check (errors before warnings, the
@@ -7157,8 +7307,26 @@ class LspServer:
         # the same helper failure reached as its own entry
         # and through an importer must key identically.
         for error in unique_errors:
-            error.diagnostic._lsp_cause_key = repr(
-                onyx._check_dedup_key(error))
+            diag = error.diagnostic
+            contract_key = None
+            if diag.code in ("ONX-E3001", "ONX-E3002"):
+                contract_key = broken_contract_keys.get((
+                    onyx._file_identity(
+                        diag.file or entry_path),
+                    "ensures" if diag.code == "ONX-E3001"
+                    else "requires",
+                    diag.line, diag.col))
+            if contract_key is not None:
+                # The contract identity with its broken
+                # rank, so _publish_union suppresses the
+                # same contract's unproven warning from
+                # another owner (check's worst status wins)
+                # instead of publishing both.
+                diag._lsp_cause_key = repr(
+                    ("contract", contract_key, "broken"))
+            else:
+                diag._lsp_cause_key = repr(
+                    onyx._check_dedup_key(error))
         def order(diag):
             return (diag.file or "", diag.line or 0, diag.col or 0,
                     diag.code, diag.message_en)
@@ -7172,15 +7340,18 @@ class LspServer:
         # enumeration is bounded too): past either bound any
         # total is a lower bound and says so, exactly as
         # onx check declares it, instead of an exact count
-        # it is not.
+        # it is not.  On the structural path the bound flag
+        # rides the escaping error (compiler is None there),
+        # so it is read from that capture too -- the same
+        # flag check's envelope reads, neither invented
+        # below the bound nor dropped past it.
         at_least = bool(
             compiler is not None
             and getattr(compiler, "_collect_bound_reached",
-                        False)) or any(
-            getattr(error,
-                    "_check_cycle_enumeration_truncated",
-                    False)
-            for error in unique_errors)
+                        False)) \
+            or structural_collect_truncated \
+            or structural_semantic_skipped \
+            or cycle_enumeration_truncated
 
         grouped = {document["uri"]: []}
         # One split (and at most one disk read) per source file
@@ -7191,8 +7362,36 @@ class LspServer:
         for diag in shown:
             uri, lsp_diag = self._to_lsp_diagnostic(
                 document, diag, source_cache)
-            grouped.setdefault(uri, []).append(
-                (getattr(diag, "_lsp_cause_key", None), lsp_diag))
+            # One file open under two names (a symlink
+            # spelling, two hardlink names) shows the full
+            # distinct diagnostic set on EACH open URI.
+            # Grouping onto the identity winner alone split
+            # the set by open order: with a.onx breaking
+            # helper.f's requires and alias.onx linked to
+            # helper.onx, opening a, alias, helper published
+            # [E3002, W8002] on alias and [W8002] alone on
+            # helper -- the broken contract vanished from
+            # one spelling of the very file it sits in, and
+            # reversing the open order reversed which
+            # spelling lost it; closing the carrier moved it
+            # to the other.  The winner still decides whose
+            # unsaved text is checked (the overrides map);
+            # it no longer decides who may see the result.
+            # The primary URI stays in the set, so a file
+            # nobody opened still publishes on its own URI,
+            # and the per-URI union dedupes by cause, so no
+            # diagnostic counts twice on one URI.
+            targets = {uri}
+            if diag.file:
+                identity = _file_identity(diag.file)
+                if identity is not None:
+                    targets.update(
+                        self._documents_by_identity.get(
+                            identity, ()))
+            for target in targets:
+                grouped.setdefault(target, []).append(
+                    (getattr(diag, "_lsp_cause_key", None),
+                     lsp_diag))
         # A syntax error can keep the compiler from reaching an
         # imported helper at all; a cheap line scan for import
         # statements still names it, so dependent re-checks

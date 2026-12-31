@@ -86,7 +86,7 @@ _RULES = [
     ("ONX-E3002", r"contract broken: requires"),
     ("ONX-W8002", r"contract is unproven|unproven \(.*runtime check kept"),
     ("ONX-W8001", r"no embedded tests in this file"),
-    ("ONX-W8003", r"diagnostic list truncated"),
+    ("ONX-W8003", r"diagnostic list (?:may be )?truncated"),
     ("ONX-E7201", r"embedded tests failed|embedded tests FAILED|no embedded tests"),
     ("ONX-E7301", r"program exited with"),
     ("ONX-E1002", r"no silent int-to-float"),
@@ -1387,7 +1387,11 @@ class Diagnostic:
         self.line = line
         self.col = col
         self.file = file
-        self.data = data or {}
+        # Structured data is a dict by contract; a
+        # structurally corrupt value (manufactured sink /
+        # caller bug) degrades to no data, never a raw
+        # exception from a later .get()/dict() read.
+        self.data = data if isinstance(data, dict) else {}
         self.fix_kind = fix_kind
         self.fix_en = fix_en or entry["fix"]["en"]
         self.fix_ar = fix_ar or entry["fix"]["ar"]
@@ -1457,7 +1461,8 @@ class Diagnostic:
         elif self.line is not None:
             span = _span_dict("", source_text, self.line, self.col or 1)
             span["file"] = None
-        data = dict(self.data)
+        data = dict(self.data) \
+            if isinstance(self.data, dict) else {}
         if span is None and self.file is not None \
                 and "file" in entry["data_keys"]:
             data.setdefault("file", self.file)
@@ -1545,7 +1550,9 @@ def make_diagnostic(message, line=None, col=None, fix_en=None, fix_ar=None,
     # cannot repeat whole in en/ar/detail/name per
     # diagnostic.  The exact subject name rides along
     # internally for the machine fix (see Diagnostic).
-    extracted = _extract_data(code, message_en, data)
+    extracted = _extract_data(
+        code, message_en,
+        data if isinstance(data, dict) else None)
     machine_name = extracted.get("name")
     if not isinstance(machine_name, str):
         machine_name = None
@@ -2051,7 +2058,8 @@ def _machine_edits(diag, source_text):
         # to manual (257-char parameter: manual, 256:
         # machine_applicable).
         name = getattr(diag, "_machine_name", None) \
-            or diag.data.get("name")
+            or (diag.data.get("name")
+                if isinstance(diag.data, dict) else None)
         if name:
             hits = []
             for i, src_line in enumerate(lines, 1):
@@ -2102,9 +2110,264 @@ def _machine_edits(diag, source_text):
     return []
 
 
+def truncation_messages(shown, total, at_least):
+    """(en, ar) for the ONX-W8003 truncation diagnostic.
+
+    ``shown`` counts real diagnostics displayed, the
+    truncation diagnostic itself excluded; ``total`` is
+    every diagnostic there is (a lower bound when
+    ``at_least``), so dropped is total - shown.  A bound
+    hit with nothing yet dropped from the display (the
+    unique total fits the cap, but collection stopped
+    early -- dedup can shrink a bounded enumeration far
+    below the cap) says the list *may* be truncated and
+    more may exist, exactly as LSP declares it, instead
+    of the empty claim "at least 0 dropped".
+    """
+    dropped = total - shown
+    if at_least and dropped == 0:
+        return (
+            f"diagnostic list may be truncated: showing "
+            f"{shown} diagnostics; diagnostic collection "
+            f"may be incomplete, more may exist",
+            f"قائمة التشخيصات ممكن تكون اتقصّت: معروض "
+            f"{shown} تشخيص؛ جمع التشخيصات ممكن يكون غير مكتمل، "
+            f"وممكن يكون فيه أكتر")
+    if at_least:
+        return (
+            f"diagnostic list truncated: showing "
+            f"{shown} of at least {total} diagnostics; "
+            f"at least {dropped} dropped (diagnostic "
+            f"collection may be incomplete)",
+            f"قائمة التشخيصات اتقصّت: معروض {shown} من "
+            f"{total} تشخيص على الأقل؛ {dropped} على "
+            f"الأقل اتحذف من العرض (جمع التشخيصات ممكن "
+            f"يكون غير مكتمل)")
+    return (
+        f"diagnostic list truncated: showing {shown} "
+        f"of {total} diagnostics; {dropped} dropped",
+        f"قائمة التشخيصات اتقصّت: معروض {shown} من "
+        f"{total} تشخيص؛ {dropped} اتحذف من العرض")
+
+
+def _valid_count(value):
+    return isinstance(value, int) \
+        and not isinstance(value, bool) and value >= 0
+
+
+def reconcile_truncation(truncations, real_shown):
+    """(dropped, at_least, unknown) for ONX-W8003 notices.
+
+    ``truncations`` are the ONX-W8003 diagnostics beside
+    ``real_shown`` real diagnostics.  One valid notice
+    reconciles to its own declaration exactly.  A
+    structurally corrupt ``data``, a missing/non-integer/
+    negative shown or dropped, a shown that contradicts
+    the real list, a non-boolean at_least, or several
+    notices that disagree make the declaration unknown:
+    dropped is then only the largest lower bound the
+    declarations' own dropped fields still state and
+    at_least is set, so no exact count is invented from
+    a corrupt declaration and no two contradictory
+    declarations survive (the caller keeps one notice
+    carrying this reconciled declaration).  A shown that
+    contradicts the real list is discarded as evidence,
+    never arithmetic: shown=10**9 beside 49 real
+    diagnostics used to imply "at least 999999962
+    dropped", a false lower bound manufactured from the
+    one field reality already refuted.  Identical
+    duplicate notices reconcile to that one declaration,
+    still exact.
+    """
+    dropped = 0
+    at_least = False
+    unknown = False
+    declarations = set()
+    for diag in truncations:
+        raw_data = getattr(diag, "data", None)
+        data = raw_data if isinstance(raw_data, dict) \
+            else None
+        if data is None:
+            unknown = True
+            declarations.add(None)
+            continue
+        shown = data.get("shown")
+        dropped_value = data.get("dropped")
+        flag = data.get("at_least", False)
+        declarations.add(
+            (shown if _valid_count(shown) else None,
+             dropped_value if _valid_count(dropped_value)
+             else None,
+             flag if isinstance(flag, bool) else None))
+        if not _valid_count(shown) \
+                or not _valid_count(dropped_value) \
+                or shown != real_shown \
+                or not isinstance(flag, bool):
+            unknown = True
+        if flag:
+            at_least = True
+        if _valid_count(dropped_value):
+            # The dropped field alone is the lower bound.
+            # When shown agrees with the real list this is
+            # the pair's own total minus shown, unchanged;
+            # when shown contradicts the real list, shown
+            # is the refuted field and must not raise (or
+            # erase) the bound -- see the docstring.
+            dropped = max(dropped, dropped_value)
+    if len(declarations) > 1:
+        unknown = True
+    return dropped, bool(at_least or unknown), unknown
+
+
+def normalize_summary_total(summary_total, shown_counts):
+    """A summary_total dict that never claims the impossible.
+
+    ``shown_counts`` are the real diagnostics shown, by
+    severity (the truncation notice excluded).  A valid
+    supplied total is returned as a copy, untouched in
+    value.  A structurally corrupt total (not a dict, a
+    missing/non-integer/negative per-severity value, a
+    missing or non-boolean ``at_least`` -- the declared
+    shape carries the flag always, so ``at_least=0`` or
+    ``""`` is corruption, not an exact declaration that
+    happens to be falsy) or one contradicting a shown
+    severity (a total below what is already shown) is
+    repaired to the shown counts as lower bounds and
+    declared at_least: the shown diagnostics certainly
+    exist, so that much is honest, and no exact total is
+    invented.  A corrupt ``shown_counts`` likewise
+    degrades to zero lower bounds declared at_least,
+    never a raw KeyError.  ``None`` (no truncation claim
+    at all) stays ``None``.
+    """
+    shown = {}
+    shown_unknown = not isinstance(shown_counts, dict)
+    for key in ("errors", "warnings", "notes"):
+        value = shown_counts.get(key) \
+            if isinstance(shown_counts, dict) else None
+        if _valid_count(value):
+            shown[key] = value
+        else:
+            shown[key] = 0
+            shown_unknown = True
+    if summary_total is None:
+        return None
+    if not isinstance(summary_total, dict):
+        return dict(shown, at_least=True)
+    total = {}
+    unknown = shown_unknown
+    for key in ("errors", "warnings", "notes"):
+        value = summary_total.get(key)
+        if _valid_count(value) and value >= shown[key]:
+            total[key] = value
+        else:
+            total[key] = shown[key]
+            unknown = True
+    flag = summary_total.get("at_least")
+    if not isinstance(flag, bool):
+        unknown = True
+    total["at_least"] = bool(flag or unknown)
+    return total
+
+
+def _valid_position(value):
+    return isinstance(value, int) \
+        and not isinstance(value, bool) and value >= 1
+
+
+def _safe_diagnostic(diag):
+    """A copy of ``diag`` whose fields the envelope can
+    always serialize, or ``None`` for a non-Diagnostic.
+
+    Manufactured corruption only (every real diagnostic
+    is built by make_diagnostic): an unregistered code
+    becomes ONX-E9001, a non-string message/fix/category
+    or an unknown severity falls back to the registry
+    entry, a non-position line/column or non-string file
+    becomes positionless, corrupt related entries drop,
+    and a machine fix whose edits do not parse as
+    (line, col, end_line, end_col, replacement) tuples
+    downgrades to manual -- the same downgrade a failed
+    verification gets, never a raw exception from
+    to_dict and never a machine edit nobody can apply.
+    A valid diagnostic copies through unchanged in every
+    serialized field; the caller's object is not edited.
+    """
+    if not isinstance(diag, Diagnostic):
+        return None
+    code = diag.code if isinstance(diag.code, str) \
+        and diag.code in REGISTRY else "ONX-E9001"
+    entry = REGISTRY[code]
+    message_en = diag.message_en \
+        if isinstance(diag.message_en, str) \
+        else entry["message"]["en"]
+    message_ar = diag.message_ar \
+        if isinstance(diag.message_ar, str) \
+        else entry["message"]["ar"]
+    line = diag.line if _valid_position(diag.line) else None
+    col = diag.col if _valid_position(diag.col) else None
+    file = diag.file if isinstance(diag.file, str) else None
+    related = []
+    if isinstance(diag.related, (list, tuple)):
+        for item in diag.related:
+            if not isinstance(item, (list, tuple)) \
+                    or len(item) not in (4, 5):
+                continue
+            r_line, r_col, label_en, label_ar = item[:4]
+            r_file = item[4] if len(item) == 5 else None
+            if _valid_position(r_line) \
+                    and _valid_position(r_col) \
+                    and isinstance(label_en, str) \
+                    and isinstance(label_ar, str) \
+                    and (r_file is None
+                         or isinstance(r_file, str)):
+                # A 4-tuple stays a 4-tuple: to_dict reads
+                # its missing file as the primary span's
+                # file, which a padded None would erase.
+                related.append(
+                    (r_line, r_col, label_en, label_ar)
+                    if len(item) == 4 else
+                    (r_line, r_col, label_en, label_ar,
+                     r_file))
+    safe = Diagnostic(
+        code, message_en, message_ar, line=line, col=col,
+        file=file,
+        data=dict(diag.data)
+        if isinstance(diag.data, dict) else {},
+        fix_en=diag.fix_en
+        if isinstance(diag.fix_en, str) else None,
+        fix_ar=diag.fix_ar
+        if isinstance(diag.fix_ar, str) else None,
+        related=related)
+    if diag.severity in ("error", "warning", "note"):
+        safe.severity = diag.severity
+    if isinstance(diag.category, str) and diag.category:
+        safe.category = diag.category
+    edits = []
+    edits_valid = isinstance(diag.edits, (list, tuple))
+    if edits_valid:
+        for item in diag.edits:
+            if isinstance(item, (list, tuple)) \
+                    and len(item) == 5 \
+                    and all(_valid_position(v)
+                            for v in item[:4]) \
+                    and isinstance(item[4], str):
+                edits.append(tuple(item))
+            else:
+                edits_valid = False
+                break
+    if diag.fix_kind == "machine_applicable" \
+            and edits_valid and edits:
+        safe.fix_kind = "machine_applicable"
+        safe.edits = edits
+        safe.source_sha256 = diag.source_sha256 \
+            if isinstance(diag.source_sha256, str) else None
+    return safe
+
+
 def envelope(command, tool_version, diagnostics, ok, contracts=None,
              checks_skipped=None, output=None, sources=None,
-             skipped_nested=None):
+             skipped_nested=None, summary_total=None):
     """The section-3.1 JSON envelope as a dict.
 
     ``sources`` maps display file -> source text for span offsets.
@@ -2130,39 +2393,251 @@ def envelope(command, tool_version, diagnostics, ok, contracts=None,
     the whole tree -- a declared cap, an unreadable
     directory, or the root package gate failing first --
     so ``total`` is a lower bound, not an exact count.
+    ``summary.errors``/``warnings``/``notes`` count the
+    diagnostics shown in this envelope (the ONX-W8003
+    truncation warning included in ``warnings``), exactly
+    as the text summary counts them.  When the list was
+    truncated the caller passes ``summary_total``
+    (``{"errors", "warnings", "notes", "at_least"}``) and
+    the summary gains ``truncated: true``, ``at_least``
+    and ``total``: the real diagnostics before the cap,
+    by severity, the truncation notice itself excluded,
+    so ``sum(total.values())`` is ONX-W8003's
+    shown + dropped.  ``at_least`` true means every
+    total is a lower bound, never an exact count (a
+    collection bound was hit, or the fallback below
+    could not know the dropped severities).  No
+    ``truncated`` field means nothing was truncated and
+    the shown counts are the totals -- a consumer
+    reading ``summary`` alone
+    never mistakes the shown count for a smaller total.
+    Defensive fallback: an envelope carrying ONX-W8003
+    never leaves without ``truncated``/``total``, even
+    if a caller forgot ``summary_total``.  The dropped
+    diagnostics' severities are then unknowable, so no
+    allocation is invented: ``total`` carries the shown
+    real diagnostics by severity as lower bounds with
+    ``at_least`` true (its sum may trail W8003's
+    shown + dropped, which stays the count of record).
+    A caller-supplied total beside a W8003 that already
+    declares a lower bound, or whose sum contradicts
+    W8003's shown + dropped, likewise never reads as
+    exact in the summary; a structurally corrupt total
+    or one contradicting a shown severity is repaired
+    to shown lower bounds (see normalize_summary_total),
+    never a raw exception and never exact.  Several
+    W8003 notices collapse to the one declared notice
+    carrying the reconciled declaration (see
+    reconcile_truncation), so two contradictory
+    truncation declarations never leave together; the
+    one kept notice always leaves reconciled whole --
+    message, data and warning severity rewritten from
+    its declaration -- so a single notice with valid
+    data but a tampered message or severity cannot
+    declare "nothing dropped" beside dropped counts.
+    The envelope has no cap of its own, by design: it
+    emits every diagnostic it is handed (the one W8003
+    collapse above aside), so the bound is the caller's
+    -- ``onx check`` caps at 50 including the notice
+    before calling, and a caller handing over 500
+    diagnostics gets 500, counted exactly.  Capping
+    here would silently truncate commands whose
+    declared output is not the check cap.  Structurally
+    corrupt internal inputs (a non-list diagnostics, a
+    non-Diagnostic item, corrupt fields, sources,
+    checks_skipped or skipped_nested) degrade declared,
+    never a raw exception: corrupt items drop and the
+    summary declares at_least lower bounds instead of
+    an exact-looking clean list (see _safe_diagnostic).
     """
+    if isinstance(checks_skipped, str):
+        checks_skipped = [checks_skipped]
+    elif isinstance(checks_skipped, (list, tuple)):
+        checks_skipped = [item for item in checks_skipped
+                          if isinstance(item, str)]
+    else:
+        checks_skipped = []
     if contracts is None and not checks_skipped:
         checks_skipped = ["contracts"]
-    sources = sources or {}
-    ordered = sorted(diagnostics, key=lambda d: d.sort_key())
-    summary = {"errors": 0, "warnings": 0, "notes": 0}
+    if not isinstance(sources, dict):
+        sources = {}
+    else:
+        sources = {name: text
+                   for name, text in sources.items()
+                   if isinstance(text, str)}
+    corrupt_items = not isinstance(diagnostics, (list, tuple))
+    safe_diagnostics = []
+    if not corrupt_items:
+        for diag in diagnostics:
+            safe = _safe_diagnostic(diag)
+            if safe is None:
+                corrupt_items = True
+            else:
+                safe_diagnostics.append(safe)
+    ordered = sorted(safe_diagnostics,
+                     key=lambda d: d.sort_key())
+    truncations = [diag for diag in ordered
+                   if diag.code == "ONX-W8003"]
+    real = [diag for diag in ordered
+            if diag.code != "ONX-W8003"]
+    shown_counts = {"errors": 0, "warnings": 0, "notes": 0}
+    for diag in real:
+        shown_counts[{"error": "errors",
+                      "warning": "warnings"}.get(
+                          diag.severity, "notes")] += 1
+    # The summary counts what this envelope shows: the
+    # real diagnostics plus the one truncation notice
+    # (several manufactured notices collapse to one
+    # below, so they count once here too).
+    summary = dict(shown_counts)
+    if truncations:
+        summary["warnings"] += 1
+    dropped = 0
+    w8003_at_least = False
+    if truncations:
+        # An unknown declaration already folds into
+        # w8003_at_least (see reconcile_truncation).
+        dropped, w8003_at_least, _unknown = \
+            reconcile_truncation(truncations, len(real))
+        if summary_total is None:
+            # Shown real diagnostics by severity, the
+            # truncation notice excluded: honest lower
+            # bounds when anything was dropped (see the
+            # docstring); exact only when W8003 itself
+            # declares nothing dropped and no bound.
+            summary_total = dict(
+                shown_counts,
+                at_least=bool(w8003_at_least or dropped > 0))
+    if corrupt_items and summary_total is None:
+        # A corrupt item dropped above: the shown counts
+        # are lower bounds, declared -- never an exact
+        # clean summary over a list that lost a member.
+        summary_total = dict(shown_counts, at_least=True)
+    if summary_total is not None:
+        summary_total = normalize_summary_total(
+            summary_total, shown_counts)
+        if corrupt_items:
+            summary_total = dict(
+                summary_total, at_least=True)
+        if truncations and (
+                w8003_at_least
+                or sum(summary_total[key] for key in
+                       ("errors", "warnings", "notes"))
+                != len(real) + dropped):
+            # Never let the summary claim exact totals
+            # beside a W8003 that declared a lower bound,
+            # or totals whose sum contradicts its
+            # shown + dropped either way.  (A sum trailing
+            # shown + dropped is the documented fallback:
+            # the per-severity totals stay lower bounds
+            # while W8003 keeps its own count.)
+            summary_total = dict(
+                summary_total, at_least=True)
+    if summary_total is not None:
+        summary["truncated"] = True
+        summary["at_least"] = bool(
+            summary_total.get("at_least", False))
+        summary["total"] = {
+            "errors": summary_total["errors"],
+            "warnings": summary_total["warnings"],
+            "notes": summary_total["notes"],
+        }
+    shown_diagnostics = []
+    truncation_shown = False
     for diag in ordered:
-        if diag.severity == "error":
-            summary["errors"] += 1
-        elif diag.severity == "warning":
-            summary["warnings"] += 1
-        else:
-            summary["notes"] += 1
+        if diag.code == "ONX-W8003":
+            if truncation_shown:
+                # One truncation notice, never two
+                # declarations (see reconcile_truncation).
+                continue
+            truncation_shown = True
+        item = diag.to_dict(sources.get(diag.file), sources)
+        if diag.code == "ONX-W8003":
+            # The kept notice carries the reconciled
+            # declaration whole -- message, data, severity
+            # and category rewritten from it -- not a
+            # corrupt, contradicted or merely tampered
+            # one; a valid notice rewrites to itself, and
+            # the caller's diagnostic is not edited.
+            en, ar = truncation_messages(
+                len(real), len(real) + dropped,
+                w8003_at_least)
+            item["severity"] = "warning"
+            item["category"] = REGISTRY["ONX-W8003"][
+                "category"]
+            # The notice has no span by declaration, and
+            # its fix is the registry's: a tampered span
+            # or fix title does not survive either.
+            item["span"] = None
+            item["fix"] = {
+                "kind": "manual",
+                "title": dict(
+                    REGISTRY["ONX-W8003"]["fix"]),
+                "edits": []}
+            item["message"] = {"en": en, "ar": ar}
+            # detail is reconciled when present, never
+            # added where the declaration carried none
+            # (the guard-rewritten sink notice carries
+            # shown/dropped alone until the CLI emitter
+            # stamps detail from the message).
+            item["data"] = {}
+            if isinstance(diag.data, dict) \
+                    and "detail" in diag.data:
+                item["data"]["detail"] = en
+            item["data"]["shown"] = len(real)
+            item["data"]["dropped"] = dropped
+            if w8003_at_least:
+                item["data"]["at_least"] = True
+        shown_diagnostics.append(item)
     doc = {
         "schema_version": SCHEMA_VERSION,
         "tool": {"name": "onx", "version": tool_version},
         "command": command,
         "ok": ok,
-        "diagnostics": [d.to_dict(sources.get(d.file), sources)
-                        for d in ordered],
+        "diagnostics": shown_diagnostics,
         "summary": summary,
-        "checks_skipped": list(checks_skipped or []),
+        "checks_skipped": list(checks_skipped),
     }
     if contracts is not None:
         doc["contracts"] = contracts
     if skipped_nested is not None:
-        doc["skipped_nested"] = {
-            "total": skipped_nested["total"],
-            "shown": list(skipped_nested["shown"]),
-            "truncated": bool(skipped_nested["truncated"]),
-            "incomplete": bool(
-                skipped_nested.get("incomplete", False)),
-        }
+        # A corrupt skipped_nested degrades to a declared
+        # incomplete lower bound, never a raw KeyError or
+        # a shown string exploded into characters.
+        if isinstance(skipped_nested, dict):
+            shown_nested = skipped_nested.get("shown")
+            shown_valid = isinstance(
+                shown_nested, (list, tuple)) and all(
+                    isinstance(item, str)
+                    for item in shown_nested)
+            shown_nested = list(shown_nested) \
+                if shown_valid else []
+            total_nested = skipped_nested.get("total")
+            total_valid = _valid_count(total_nested) \
+                and total_nested >= len(shown_nested)
+            if not total_valid:
+                total_nested = len(shown_nested)
+            truncated_nested = skipped_nested.get(
+                "truncated")
+            incomplete_nested = skipped_nested.get(
+                "incomplete", False)
+            corrupt_nested = not (
+                shown_valid and total_valid
+                and isinstance(truncated_nested, bool)
+                and isinstance(incomplete_nested, bool))
+            doc["skipped_nested"] = {
+                "total": total_nested,
+                "shown": shown_nested,
+                "truncated": bool(truncated_nested)
+                or corrupt_nested,
+                "incomplete": bool(incomplete_nested)
+                or corrupt_nested,
+            }
+        else:
+            doc["skipped_nested"] = {
+                "total": 0, "shown": [],
+                "truncated": True, "incomplete": True,
+            }
     if output is not None:
         doc["output"] = output
     return doc

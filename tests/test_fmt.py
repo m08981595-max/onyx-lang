@@ -17,8 +17,10 @@ and 5.1 reach VERIFIED_SUCCESS:
    comments are preserved in count and text.
 3. >=40 golden cases covering every section-5 rule, Arabic/RTL
    names, strings and comments included.
-4. A syntactically broken file is refused with its 5.0
-   diagnostic and --write leaves its bytes untouched.
+4. A file the frontend parser cannot parse is refused
+   with its 5.0 diagnostic and --write leaves its bytes
+   untouched; fmt does not run check (lambda and deep
+   nesting format, check rejects them -- declared).
 5. --check exits 0 on the formatted corpus; one changed space
    makes it exit 1 with a diff naming the line.
 """
@@ -4046,14 +4048,49 @@ class CliTest(unittest.TestCase):
                            "ui App:\n    window title=1\n"
                            "    bogus thing here\n"):
                 path = self.write(tmp, "bad.onx", source)
-                before = open(path, "rb").read()
+                with open(path, "rb") as f:
+                    before = f.read()
                 for mode in ("--write", "--check", "--diff"):
                     proc = self.run_onx("fmt", mode, path)
                     self.assertEqual(proc.returncode, 1,
                                      (source, mode, proc.stdout))
                 proc = self.run_onx("fmt", path)
                 self.assertEqual(proc.returncode, 1)
-                self.assertEqual(open(path, "rb").read(), before)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), before)
+
+    def test_fmt_scope_declared_lambda_and_deep_nesting(self):
+        # fmt validates at frontend level only and does not
+        # run check (declared in --help): a lambda and
+        # 200-deep if nesting format successfully, and
+        # check still rejects both -- fmt success must
+        # never read as check passing.
+        with tempfile.TemporaryDirectory() as tmp:
+            deep = "def main() -> None:\n" + "".join(
+                "    " * (i + 1) + "if True:\n"
+                for i in range(200)) + "    " * 201 + \
+                "print(1)\n"
+            for name, source in (
+                    ("lam.onx",
+                     "f = lambda x: x + 1\nprint(f(1))\n"),
+                    ("deep.onx", deep)):
+                path = self.write(tmp, name, source)
+                proc = self.run_onx("fmt", path)
+                self.assertEqual(proc.returncode, 0,
+                                 (name, proc.stderr))
+                self.assertTrue(proc.stdout.strip(), name)
+                proc = self.run_onx("check", path)
+                self.assertEqual(proc.returncode, 1,
+                                 (name, proc.stdout,
+                                  proc.stderr))
+            proc = self.run_onx("fmt", "--help")
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("fmt does not run check",
+                          proc.stdout)
+            self.assertIn("lambda", proc.stdout)
+            self.assertIn(
+                "fmt success does not mean check",
+                proc.stdout)
 
     def test_broken_file_json_diagnostic(self):
         with tempfile.TemporaryDirectory() as tmp:
