@@ -3,6 +3,11 @@
 def grade(score: int) -> str:
     requires score >= 0
     requires score <= 100
+    ensures result == (
+        "excellent" if score >= 90 else (
+            "very good" if score >= 75 else ("good" if score >= 60 else "needs work")
+        )
+    )
     if score >= 90:
         return "excellent"
     elif score >= 75:
@@ -13,23 +18,43 @@ def grade(score: int) -> str:
         return "needs work"
 
 def average(scores: list[int]) -> float:
+    # Accumulate as float: an int total overflows on extreme
+    # values whose average is perfectly representable, like
+    # average([i64::MAX, i64::MAX]).
     requires len(scores) > 0
-    total = 0
+    ensures len(scores) != 1 or result == float(scores[0])
+    total = 0.0
     for s in scores:
-        total += s
-    return total / len(scores)
+        total += float(s)
+    return total / float(len(scores))
 
 def add_score(mut scores: list[int], score: int) -> int:
+    requires score >= 0
+    requires score <= 100
     scores.append(score)
     return len(scores)
 
 test "grade boundaries":
+    assert grade(100) == "excellent"
     assert grade(90) == "excellent"
+    assert grade(89) == "very good"
     assert grade(75) == "very good"
+    assert grade(74) == "good"
+    assert grade(60) == "good"
     assert grade(59) == "needs work"
+    assert grade(0) == "needs work"
 
 test "average of a list":
     assert average([10, 20, 30]) == 20.0
+    assert average([7]) == 7.0
+    assert average([-10, 10]) == 0.0
+    # Extreme values average without an int overflow on the way.
+    assert average([9223372036854775807, 9223372036854775807]) > 9.0e18
+    added: list[int] = []
+    assert add_score(added, 95) == 1
+    assert add_score(added, 82) == 2
+    assert added[0] == 95
+    assert added[1] == 82
 
 names = ["Abdullah", "Onyx", "Rawi"]
 scores: list[int] = []
@@ -41,8 +66,11 @@ backup = scores.copy()
 for name in names:
     print(f"student: {name}")
 
+best = scores[0]
 for score in scores:
     print(f"score {score}: {grade(score)}")
+    if score > best:
+        best = score
 
 print(f"average = {average(scores)}")
-print(f"best = {scores[0]}, count = {len(scores)}")
+print(f"best = {best}, count = {len(scores)}, backup = {len(backup)}")

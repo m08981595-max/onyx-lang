@@ -189,6 +189,17 @@ VERSION = "0.1.0"
 # fix).  Package files keep their stricter 4 MiB cap in
 # packages.py.  Declared in --help, README.md and SPEC.md.
 SOURCE_FILE_LIMIT_BYTES = 16 * 1024 * 1024
+# Declared totals across every imported module of one compile
+# (SECURITY-AUDIT.md F7): the per-file cap alone let one entry
+# import an unbounded number of 16 MiB modules (a symlinked
+# module also bypasses the check <dir> file count), so the
+# compiler's retained source was unbounded.  The totals match
+# the package gate's declared 10000 files / 64 MiB across all
+# packages, so a locked-package program at its own cap still
+# compiles; past either total the import is refused explicitly
+# before the module that crosses it is parsed.
+IMPORTED_MODULE_COUNT_LIMIT = 10000
+IMPORTED_SOURCE_TOTAL_LIMIT_BYTES = 64 * 1024 * 1024
 BUILTINS = {"print", "len", "abs", "min", "max", "int", "float", "str",
             "bool", "range",
             # Milestone 3: error values, files, input, program args.
@@ -877,6 +888,278 @@ def _read_regular_bytes(path, max_bytes=SOURCE_FILE_LIMIT_BYTES):
         os.close(fd)
 
 
+# Descriptor-bound metadata repair, per platform capability.
+# POSIX utime/fchmod accept a descriptor; Windows (Python
+# 3.12 in CI) rejects a numeric fd in os.utime with
+# TypeError and has no os.fchmod at all (added in 3.13),
+# and os.open cannot open a directory there.  The Windows
+# forms below therefore act on a handle derived from the
+# already identity-checked descriptor (ReOpenFile on that
+# handle, never a path), and directories/links are opened
+# with CreateFileW backup-semantics + open-reparse-point
+# so the descriptor names the entry itself, never a
+# symlink target.  A path-based utime/chmod after an
+# identity check would let a victim swapped in at that
+# instant take the recorded times/mode, so there is no
+# path fallback: where neither form exists the repair
+# raises OSError and re-verification names the entry
+# restore_failed.  The capability flags are read once at
+# import (wrapping os.utime in a test must not demote the
+# repair); the Windows-simulation tests patch them plus
+# the _windows_* seams to exercise this flow on Linux.
+_FD_UTIME_SUPPORTED = os.utime in os.supports_fd
+_FD_LISTDIR_SUPPORTED = os.listdir in os.supports_fd
+_FCHMOD_SUPPORTED = hasattr(os, "fchmod")
+_WINDOWS_METADATA_OPEN = sys.platform == "win32"
+
+
+def _windows_handle_from_fd(fd):
+    """(ctypes, kernel32, handle) for a descriptor."""
+    if sys.platform != "win32":
+        raise OSError(
+            "descriptor-bound metadata repair is not "
+            "available on this platform; refusing a "
+            "path-based repair that could touch a "
+            "swapped victim")
+    import ctypes
+    import msvcrt
+    handle = msvcrt.get_osfhandle(fd)
+    if handle in (None, -1):
+        raise OSError("descriptor has no Windows handle")
+    return ctypes, ctypes.WinDLL(
+        "kernel32", use_last_error=True), handle
+
+
+def _windows_reopen_for_write_attributes(fd):
+    """(ctypes, kernel32, handle) reopened from ``fd``.
+
+    The descriptor was opened read-only (identity check),
+    which does not grant FILE_WRITE_ATTRIBUTES, the access
+    SetFileTime/SetFileInformationByHandle require.
+    ReOpenFile derives a new handle to the very same file
+    object from the checked descriptor -- no path is
+    resolved again, so a victim swapped onto the path
+    meanwhile is never touched.  Backup semantics lets a
+    directory handle reopen; open-reparse-point keeps a
+    symlink handle on the link itself.
+    """
+    ctypes, kernel32, handle = _windows_handle_from_fd(fd)
+    kernel32.ReOpenFile.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.ReOpenFile.restype = ctypes.c_void_p
+    # FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES (the
+    # fchmod form reads the current attributes back);
+    # share read/write/delete so holding the handle
+    # matches POSIX descriptor semantics (a rename is
+    # not blocked, identity is what binds the repair);
+    # FILE_FLAG_BACKUP_SEMANTICS |
+    # FILE_FLAG_OPEN_REPARSE_POINT.
+    reopened = kernel32.ReOpenFile(
+        handle, 0x0080 | 0x0100,
+        0x0001 | 0x0002 | 0x0004,
+        0x02000000 | 0x00200000)
+    if reopened in (None, 0, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return ctypes, kernel32, reopened
+
+
+def _windows_set_file_time(fd, atime_ns, mtime_ns):
+    """SetFileTime on the descriptor's own file object."""
+    ctypes, kernel32, handle = \
+        _windows_reopen_for_write_attributes(fd)
+    try:
+        def filetime(ns):
+            # 100ns ticks since 1601-01-01; recorded
+            # Windows times are exact multiples of 100ns.
+            ticks = ns // 100 + 116444736000000000
+            if ticks < 0 or ticks >= 2 ** 63:
+                raise OSError(
+                    "recorded time is outside the "
+                    "Windows FILETIME range")
+            return ctypes.c_int64(ticks)
+        kernel32.SetFileTime.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64)]
+        kernel32.SetFileTime.restype = ctypes.c_int
+        if not kernel32.SetFileTime(
+                handle, None,
+                ctypes.byref(filetime(atime_ns)),
+                ctypes.byref(filetime(mtime_ns))):
+            raise ctypes.WinError(
+                ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _windows_fchmod(fd, mode):
+    """Read-only bit on the descriptor's own file object.
+
+    Windows mode is the read-only attribute (the same
+    mapping os.chmod uses there: S_IWRITE clear means
+    read-only); every other attribute the entry carries
+    is preserved, and the basic-info times are zero,
+    which leaves them unchanged.
+    """
+    ctypes, kernel32, handle = \
+        _windows_reopen_for_write_attributes(fd)
+    try:
+        # Only attributes (offset 0) is read; the rest
+        # is buffer for the fields the call writes.
+        class ByHandleInfo(ctypes.Structure):
+            _fields_ = [
+                ("attributes", ctypes.c_uint32),
+                ("creation", ctypes.c_int64),
+                ("access", ctypes.c_int64),
+                ("write", ctypes.c_int64),
+                ("volume", ctypes.c_uint32),
+                ("size_high", ctypes.c_uint32),
+                ("size_low", ctypes.c_uint32),
+                ("links", ctypes.c_uint32),
+                ("index_high", ctypes.c_uint32),
+                ("index_low", ctypes.c_uint32)]
+
+        class BasicInfo(ctypes.Structure):
+            _fields_ = [
+                ("creation", ctypes.c_int64),
+                ("access", ctypes.c_int64),
+                ("write", ctypes.c_int64),
+                ("change", ctypes.c_int64),
+                ("attributes", ctypes.c_uint32)]
+
+        info = ByHandleInfo()
+        kernel32.GetFileInformationByHandle.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ByHandleInfo)]
+        kernel32.GetFileInformationByHandle.restype = \
+            ctypes.c_int
+        if not kernel32.GetFileInformationByHandle(
+                handle, ctypes.byref(info)):
+            raise ctypes.WinError(
+                ctypes.get_last_error())
+        attributes = info.attributes
+        if mode & stat.S_IWRITE:
+            attributes &= ~0x0001  # FILE_ATTRIBUTE_READONLY
+            if not attributes:
+                # Zero would mean "change nothing".
+                attributes = 0x0080  # FILE_ATTRIBUTE_NORMAL
+        else:
+            attributes = (attributes & ~0x0080) | 0x0001
+        basic = BasicInfo(0, 0, 0, 0, attributes)
+        kernel32.SetFileInformationByHandle.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.SetFileInformationByHandle.restype = \
+            ctypes.c_int
+        # FileBasicInfo = 0.
+        if not kernel32.SetFileInformationByHandle(
+                handle, 0, ctypes.byref(basic),
+                ctypes.sizeof(basic)):
+            raise ctypes.WinError(
+                ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _windows_open_for_metadata(path):
+    """Descriptor for a file, directory or link itself.
+
+    CreateFileW with FILE_FLAG_BACKUP_SEMANTICS (the only
+    way to open a directory handle on Windows) and
+    FILE_FLAG_OPEN_REPARSE_POINT (a symlink/junction
+    opens as itself, never its target), wrapped as a
+    descriptor so fstat identity checks and the bound
+    repairs above apply unchanged.  Write-attributes
+    access is requested up front so the repair cannot
+    fail on access the identity check already passed;
+    a read-only attribute does not block that access.
+    """
+    if sys.platform != "win32":
+        raise OSError(
+            "descriptor-bound metadata repair is not "
+            "available on this platform; refusing a "
+            "path-based repair that could touch a "
+            "swapped victim")
+    import ctypes
+    import msvcrt
+    kernel32 = ctypes.WinDLL(
+        "kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    # Extended-length spelling, as CPython's own path
+    # handling applies: a plain CreateFileW would fail
+    # past MAX_PATH where os.utime(path) succeeded.
+    # abspath is lexical only -- the final component is
+    # still opened as itself, never resolved.
+    spelling = os.path.abspath(path).replace("/", "\\")
+    if spelling.startswith("\\\\?\\") \
+            or spelling.startswith("\\\\.\\"):
+        pass
+    elif spelling.startswith("\\\\"):
+        spelling = "\\\\?\\UNC\\" + spelling[2:]
+    else:
+        spelling = "\\\\?\\" + spelling
+    # FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+    # share read/write/delete, OPEN_EXISTING,
+    # FILE_FLAG_BACKUP_SEMANTICS |
+    # FILE_FLAG_OPEN_REPARSE_POINT.
+    handle = kernel32.CreateFileW(
+        spelling, 0x0080 | 0x0100,
+        0x0001 | 0x0002 | 0x0004, None, 3,
+        0x02000000 | 0x00200000, None)
+    if handle in (None, 0, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(
+            handle, os.O_RDONLY
+            | getattr(os, "O_BINARY", 0))
+    except BaseException:
+        kernel32.CloseHandle(handle)
+        raise
+
+
+def _open_for_metadata(path):
+    """Descriptor naming ``path`` itself, for repair.
+
+    POSIX: O_NOFOLLOW, so a swapped-in link fails the
+    open instead of being followed to its target (a
+    directory opens the same way).  Windows: the
+    CreateFileW form above, since os.open follows links
+    there and cannot open a directory at all -- the
+    recreated project directory in a planted-dir-link
+    restore used to die on that open and the files
+    inside were never recreated.
+    """
+    if _WINDOWS_METADATA_OPEN:
+        return _windows_open_for_metadata(path)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
+        | getattr(os, "O_BINARY", 0) \
+        | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(path, flags)
+
+
+def _utime_bound(fd, atime_ns, mtime_ns):
+    """Recorded times onto the checked descriptor only."""
+    if _FD_UTIME_SUPPORTED:
+        os.utime(fd, ns=(atime_ns, mtime_ns))
+    else:
+        _windows_set_file_time(fd, atime_ns, mtime_ns)
+
+
+def _fchmod_bound(fd, mode):
+    """Recorded mode onto the checked descriptor only."""
+    if _FCHMOD_SUPPORTED:
+        os.fchmod(fd, mode)
+    else:
+        _windows_fchmod(fd, mode)
+
+
 def _open_verified_parent(path, expected_parent_inode=None):
     """(parent_fd, name) bound to the recorded parent.
 
@@ -1026,10 +1309,7 @@ def _chmod_recorded_inode(path, expected_inode, mode):
     recorded file itself; anything else raises and is
     left exactly as found.
     """
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
-        | getattr(os, "O_BINARY", 0) \
-        | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
+    fd = _open_for_metadata(path)
     try:
         info = os.fstat(fd)
         if expected_inode is not None and \
@@ -1038,7 +1318,7 @@ def _chmod_recorded_inode(path, expected_inode, mode):
             raise OSError(
                 f"{path} is a different file than the "
                 f"snapshot recorded; refusing to chmod it")
-        os.fchmod(fd, mode)
+        _fchmod_bound(fd, mode)
     finally:
         os.close(fd)
 
@@ -1256,6 +1536,14 @@ def _fix_for_ui_template(template):
 
     def has(needle):
         return _family_has(m, needle, boundary)
+    if has("bare expression statement does nothing"):
+        return ("assign the call's value, print it, or assert it",
+                "اسند قيمة النداء أو اطبعها أو اعمل assert عليها")
+    if has("may be used before it is assigned"):
+        return ("assign it on every path before this use, or "
+                "give it a value where it is declared",
+                "اسنده في كل مسار قبل الاستعمال ده، أو اديله "
+                "قيمة مكان إعلانه")
     if has("duplicate"):
         return ("remove one of them or rename it",
                 "شيل واحد منهم أو غيّر اسمه")
@@ -3509,7 +3797,8 @@ class _FrozenSourceOverrides(dict):
     `merged_over`."""
 
     def __init__(self, items=(), identity_texts=None,
-                 explicit_identities=None, **kwargs):
+                 explicit_identities=None,
+                 _merged_over_func=None, **kwargs):
         # Foreign code in the arguments (a mapping's
         # items(), a protocol getter) that throws --
         # SystemExit included -- answers a TypeError,
@@ -3517,6 +3806,7 @@ class _FrozenSourceOverrides(dict):
         # and MemoryError stay raw deliberately.
         try:
             _FrozenSourceOverrides._init_inner(self, items, identity_texts, explicit_identities,
+                _merged_over_func=_merged_over_func,
                 **kwargs)
         except TypeError:
             raise
@@ -3530,11 +3820,22 @@ class _FrozenSourceOverrides(dict):
                 from None
 
     def _init_inner(self, items=(), identity_texts=None,
-                 explicit_identities=None, **kwargs):
+                 explicit_identities=None,
+                 _merged_over_func=None, **kwargs):
         # Keyword entries are explicit entries, exactly
         # as dict and the LSP map take them;
-        # identity_texts and explicit_identities above
-        # are the reserved names.  A single map of this
+        # identity_texts, explicit_identities, and
+        # _merged_over_func above are the reserved
+        # names.  _merged_over_func is the snapshot
+        # shape's captured-function slot: only None or
+        # this type's own merged_over (by identity,
+        # unbound or bound to a map of this type) is
+        # accepted, and it is neither stored nor called
+        # -- this type's merge is always the honest one
+        # below, so carrying its own merged_over cannot
+        # dispatch merged_over into itself.  Any other
+        # captured function is refused outright, never
+        # silently ignored.  A single map of this
         # real type bequeaths its identity texts and
         # registrations unless they are passed
         # explicitly, so wrapping a frozen/adopted map
@@ -3547,6 +3848,21 @@ class _FrozenSourceOverrides(dict):
         # answering 999 over stored 333 is never
         # consulted.  A claimed protocol shape bequeaths
         # nothing here.
+        if _merged_over_func is not None and \
+                _merged_over_func is not \
+                _FrozenSourceOverrides.merged_over and \
+                not (type(_merged_over_func) is
+                     types.MethodType and
+                     _merged_over_func.__func__ is
+                     _FrozenSourceOverrides.merged_over and
+                     _real_isinstance(
+                         _merged_over_func.__self__,
+                         _FrozenSourceOverrides)):
+            raise TypeError(
+                "source override _merged_over_func must "
+                "be None or "
+                "_FrozenSourceOverrides.merged_over, not "
+                f"{_safe_type_name(_merged_over_func)}")
         if identity_texts is not None and \
                 not _real_isinstance(identity_texts, dict):
             raise TypeError(
@@ -7233,6 +7549,11 @@ class Compiler:
         """
         records = {}   # canonical path or "<main>" -> record
         order = []     # records in dependency order (imports first)
+        # Imported-module totals (F7): charged once per distinct
+        # module, count before its file is read and bytes before
+        # it is parsed, so crossing either declared total refuses
+        # that import instead of retaining unbounded source.
+        imported_totals = {"count": 0, "bytes": 0}
         # The import chain under resolution, with a memoized
         # key -> position index: checking "is this module
         # already in the chain" (and where the cycle starts)
@@ -7313,6 +7634,23 @@ class Compiler:
                     self.base_dir
                 is_main = True
             else:
+                imported_totals["count"] += 1
+                if imported_totals["count"] > \
+                        IMPORTED_MODULE_COUNT_LIMIT:
+                    raise err(
+                        importer_node,
+                        f'too many imported modules: over '
+                        f'{IMPORTED_MODULE_COUNT_LIMIT} distinct '
+                        f'modules in one program (at '
+                        f'"{modname}"); split the program or '
+                        f'import fewer modules / وحدات مستوردة '
+                        f'كتير زيادة: أكتر من '
+                        f'{IMPORTED_MODULE_COUNT_LIMIT} وحدة '
+                        f'مختلفة في برنامج واحد (عند '
+                        f'"{modname}")؛ قسّم البرنامج أو '
+                        f'استورد وحدات أقل',
+                        fix_en="import fewer modules",
+                        fix_ar="استورد وحدات أقل")
                 # Recorded before the read: an unreadable or
                 # unparseable helper was still reached through
                 # this import (see _attempted_module_files).
@@ -7408,8 +7746,29 @@ class Compiler:
                 # a string or as a stray character) instead of
                 # escaping as a UnicodeEncodeError that the LSP
                 # layer had to report as internal ONX-E9001.
+                source_bytes = source.encode(
+                    "utf-8", "surrogatepass")
+                imported_totals["bytes"] += len(source_bytes)
+                if imported_totals["bytes"] > \
+                        IMPORTED_SOURCE_TOTAL_LIMIT_BYTES:
+                    raise err(
+                        importer_node,
+                        f'imported modules total over '
+                        f'{IMPORTED_SOURCE_TOTAL_LIMIT_BYTES} '
+                        f'bytes of source in one program (at '
+                        f'"{modname}"); split the program or '
+                        f'shrink the imported modules / مجموع '
+                        f'الوحدات المستوردة عدّى '
+                        f'{IMPORTED_SOURCE_TOTAL_LIMIT_BYTES} '
+                        f'بايت مصدر في برنامج واحد (عند '
+                        f'"{modname}")؛ قسّم البرنامج أو '
+                        f'صغّر الوحدات المستوردة',
+                        fix_en="shrink or split the imported "
+                               "modules",
+                        fix_ar="صغّر الوحدات المستوردة أو "
+                               "قسّمها")
                 self._module_files[path] = hashlib.sha256(
-                    source.encode("utf-8", "surrogatepass")
+                    source_bytes
                 ).hexdigest()
                 try:
                     # forbid_ui: presence only, never the
@@ -8564,6 +8923,53 @@ class Compiler:
                        "bool, str, list[...], dict[K, V], result[T], "
                        "or a struct/enum name")
 
+    def _default_rust_value(self, t, _seen=()):
+        """A Rust expression of type `t` for a declaration with
+        no value yet (`x: int`), or None when none can be
+        written (an enum with no variants, a struct cycle --
+        both already rejected or unassignable elsewhere).
+
+        The value is never observable: definite-assignment
+        analysis rejects every read, mutation, mut pass and
+        return of the variable until a real assignment on
+        every reaching path, so this only keeps rustc's own
+        initialization analysis -- which does not prune
+        constant branches or know a literal range is non-empty
+        -- from rejecting a program ONYX has proven assigned.
+        It is not a language-level default: `x: int` then
+        reading x is still an error at the read's line.
+        """
+        if t == "int":
+            return "0"
+        if t == "float":
+            return "0.0"
+        if t == "bool":
+            return "false"
+        if t == "str":
+            return "String::new()"
+        if _is_list(t) or _is_dict(t):
+            return "Vec::new()"
+        if _is_result(t):
+            return "Err(String::new())"
+        if _is_enum(t):
+            variants = self.enums[_type_name(t)]["variants"]
+            if not variants:
+                return None
+            return f"{_type_name(t)}::{variants[0]}"
+        if _is_struct(t):
+            name = _type_name(t)
+            if name in _seen:
+                return None
+            fields = []
+            for fname, ftype in self.structs[name]["fields"]:
+                value = self._default_rust_value(
+                    ftype, _seen + (name,))
+                if value is None:
+                    return None
+                fields.append(f"{fname}: {value}")
+            return f"{name} {{ {', '.join(fields)} }}"
+        return None
+
     # -- type inference (pure, best-effort) ---------------------------------
     def infer(self, node, env):
         """env: name -> type. Returns a type string or 'unknown'."""
@@ -9388,6 +9794,129 @@ class Compiler:
             return call.args[0], ir.unparse(call.args[0])
         raise err(stmt, "a contract takes exactly one condition")
 
+    # -- discarded pure calls ---------------------------------------------
+    # A call statement whose value is thrown away is only a
+    # mistake worth rejecting when the call provably does
+    # nothing else: no console/input/file write, no exit, no
+    # mutation (a mut argument, a mutating method, a place
+    # assignment), no assert. Observation alone (args,
+    # file_exists, read_file) is not an effect here -- the
+    # returned value is the whole point of such a call, so
+    # discarding it still does nothing. Anything unknown is
+    # treated as an effect: this analysis only ever rejects
+    # what it proves pure, never the reverse. (The declared
+    # `touches` design in PLAN.md 5.7 is the future surface;
+    # this is the internal proof it will replace.)
+    _EFFECT_BUILTINS = frozenset(
+        {"print", "input", "write_file", "append_file", "exit"})
+    _PURE_BUILTINS = frozenset(
+        {"len", "abs", "min", "max", "int", "float", "str",
+         "bool", "range", "ok", "err", "args", "read_file",
+         "file_exists", "parse_int", "parse_float",
+         "checked_add", "checked_sub", "checked_mul",
+         "checked_div", "is_ok", "is_err", "ok_or"})
+    _MUTATING_METHODS = frozenset(
+        {"append", "insert", "pop", "remove_at", "sort",
+         "reverse", "remove"})
+
+    def _pure_functions(self):
+        """Names of user functions provably without effect.
+
+        Direct effects are scanned once per body; impurity
+        then propagates to callers (recursion included: a
+        recursive call is pure exactly when the function is,
+        so the greatest fixpoint is computed by starting from
+        the directly-effectful set and closing over callers).
+        """
+        cached = getattr(self, "_pure_function_names", None)
+        if cached is not None:
+            return cached
+        direct = set()
+        callers = {name: set() for name in self.functions}
+        for name, sig in self.functions.items():
+            for node in ir.walk(ir.Module(body=sig.node.body)):
+                if isinstance(node, ir.Assert):
+                    direct.add(name)
+                elif isinstance(node, (ir.Assign, ir.AugAssign,
+                                       ir.AnnAssign)):
+                    targets = (node.targets
+                               if isinstance(node, ir.Assign)
+                               else [node.target])
+                    if any(isinstance(t, (ir.Attribute,
+                                          ir.Subscript))
+                           for t in targets):
+                        direct.add(name)
+                elif isinstance(node, ir.Call):
+                    func = node.func
+                    if isinstance(func, ir.Attribute):
+                        if func.attr in self._MUTATING_METHODS:
+                            direct.add(name)
+                    elif isinstance(func, ir.Name):
+                        callee = func.id
+                        if callee in self.functions:
+                            callers[callee].add(name)
+                            if any(is_mut for _p, _t, is_mut
+                                   in self.functions[callee]
+                                   .params):
+                                direct.add(name)
+                        elif callee in self.structs:
+                            pass
+                        elif callee in (
+                                "requires", "ensures",
+                                "__onyx_requires__",
+                                "__onyx_ensures__"):
+                            # The contract statement itself; a
+                            # call inside its condition is walked
+                            # and judged on its own.
+                            pass
+                        elif callee in self._PURE_BUILTINS:
+                            pass
+                        else:
+                            # Effect builtin or unknown name:
+                            # never claim purity for it.
+                            direct.add(name)
+                    else:
+                        direct.add(name)
+        impure = set(direct)
+        stack = list(direct)
+        while stack:
+            for caller in callers.get(stack.pop(), ()):
+                if caller not in impure:
+                    impure.add(caller)
+                    stack.append(caller)
+        pure = set(self.functions) - impure
+        self._pure_function_names = pure
+        return pure
+
+    def _call_has_effect(self, node):
+        """True unless this one call is provably effect-free
+        (its arguments are judged separately by the walk in
+        _expr_is_pure)."""
+        func = node.func
+        if isinstance(func, ir.Attribute):
+            return func.attr in self._MUTATING_METHODS
+        if not isinstance(func, ir.Name):
+            return True
+        name = func.id
+        if name in self.functions:
+            sig = self.functions[name]
+            if any(is_mut for _p, _t, is_mut in sig.params):
+                return True
+            return name not in self._pure_functions()
+        if name in self.structs or name in self._PURE_BUILTINS:
+            return False
+        return True
+
+    def _expr_is_pure(self, node):
+        """True when evaluating the expression provably has no
+        effect beyond producing its value: every call inside
+        it is effect-free. Arithmetic/indexing may still fail
+        loudly at runtime with its line; that is not a silent
+        effect a discarded statement could be for."""
+        return not any(
+            isinstance(sub, ir.Call) and self._call_has_effect(sub)
+            for sub in ir.walk(node))
+
     def _gen_function(self, sig):
         contracts, body = self._split_contracts(sig.node.body, sig.name)
         initial_signs = {name: SIGN_UNKNOWN for name, _t, _m in sig.params}
@@ -9548,20 +10077,170 @@ class Compiler:
         return f"fn __onyx_test_{index}() {{\n" + "\n".join(lines) + "\n}"
 
 
-def _ends_with_return(body):
-    if not body:
+def _for_guaranteed_once(stmt):
+    """True when a for loop provably runs at least once: a
+    literal range with end past start (positive literal step,
+    as generation requires) or a non-empty list/dict literal.
+    Anything computed may be empty, so it is not guaranteed."""
+    if isinstance(stmt.iter, ir.Call) and isinstance(
+            stmt.iter.func, ir.Name) and stmt.iter.func.id == "range":
+        args = [_int_literal(a) for a in stmt.iter.args]
+        if not all(a is not None for a in args):
+            return False
+        if len(args) == 1:
+            return args[0] > 0
+        if len(args) == 2:
+            return args[1] > args[0]
+        if len(args) == 3:
+            return args[2] > 0 and args[1] > args[0]
         return False
-    last = body[-1]
-    if isinstance(last, ir.Return):
-        return True
-    if isinstance(last, ir.If) and last.orelse:
-        return _ends_with_return(last.body) and _ends_with_return(last.orelse)
-    if isinstance(last, ir.Match) and last.body:
-        return all(_ends_with_return(case.body) for case in last.body)
-    if (isinstance(last, ir.While) and isinstance(last.test, ir.Constant)
-            and last.test.value is True):
-        return any(isinstance(s, ir.Return) for s in ir.walk(last))
+    if isinstance(stmt.iter, ir.List):
+        return bool(stmt.iter.elts)
+    if isinstance(stmt.iter, ir.Dict):
+        return bool(stmt.iter.keys)
     return False
+
+
+def _block_outcomes(body):
+    """How control can leave a statement sequence.
+
+    Returns a subset of {"fall", "return", "break", "continue",
+    "exit"}: "fall" means execution can reach the statement
+    after the sequence. A statement that cannot fall through
+    makes the rest of the sequence unreachable, so later
+    statements contribute nothing -- `return 1` followed by
+    dead code still returns on every path, and `break`
+    followed by `return 1` inside a loop never returns at all.
+    Constant if/while conditions prune the dead branch.
+    "fall" may over-approximate (a guaranteed for whose body
+    can fall or continue is said to fall past the loop even
+    if a later iteration would in fact return): every caller
+    -- return-path, dead-code and definite-assignment merges
+    -- is conservative in that direction.
+    """
+    outcomes = set()
+    for stmt in body:
+        stmt_outcomes = _stmt_outcomes(stmt)
+        outcomes |= stmt_outcomes - {"fall"}
+        if "fall" not in stmt_outcomes:
+            return outcomes
+    outcomes.add("fall")
+    return outcomes
+
+
+def _stmt_outcomes(stmt):
+    if isinstance(stmt, ir.Return):
+        return {"return"}
+    if isinstance(stmt, ir.Break):
+        return {"break"}
+    if isinstance(stmt, ir.Continue):
+        return {"continue"}
+    if (isinstance(stmt, ir.Expr) and isinstance(stmt.value, ir.Call)
+            and isinstance(stmt.value.func, ir.Name)
+            and stmt.value.func.id == "exit"):
+        return {"exit"}
+    if isinstance(stmt, ir.If):
+        const = stmt.test.value if isinstance(
+            stmt.test, ir.Constant) and isinstance(
+            stmt.test.value, bool) else None
+        if const is True:
+            return _block_outcomes(stmt.body)
+        if const is False:
+            if stmt.orelse:
+                return _block_outcomes(stmt.orelse)
+            return {"fall"}
+        outcomes = _block_outcomes(stmt.body)
+        if stmt.orelse:
+            outcomes |= _block_outcomes(stmt.orelse)
+        else:
+            outcomes.add("fall")
+        return outcomes
+    if isinstance(stmt, ir.Match) and stmt.body:
+        # Exhaustiveness is checked during generation; a
+        # non-exhaustive match is rejected there even if this
+        # analysis sees no fall-through.
+        outcomes = set()
+        for case in stmt.body:
+            outcomes |= _block_outcomes(case.body)
+        return outcomes
+    if isinstance(stmt, ir.While) and isinstance(stmt.test, ir.Constant) \
+            and stmt.test.value is True:
+        # The body repeats until it returns or breaks: falling
+        # through the body or continuing just iterates again, so
+        # only a reachable break lets control reach past the loop.
+        # A return that is merely present in the body (behind a
+        # break, or inside an inner loop that may not run) does
+        # not make the function return on every path.
+        body_outcomes = _block_outcomes(stmt.body)
+        outcomes = set()
+        if "return" in body_outcomes:
+            outcomes.add("return")
+        if "exit" in body_outcomes:
+            outcomes.add("exit")
+        if "break" in body_outcomes:
+            outcomes.add("fall")
+        return outcomes
+    if isinstance(stmt, ir.While) and isinstance(stmt.test, ir.Constant) \
+            and stmt.test.value is False:
+        return {"fall"}
+    if isinstance(stmt, ir.For) and _for_guaranteed_once(stmt):
+        # At least one iteration runs: control reaches past the
+        # loop only by breaking, or by an iteration falling
+        # through / continuing past the last element. A body
+        # that always returns or exits never falls past it.
+        body_outcomes = _block_outcomes(stmt.body)
+        outcomes = set()
+        if "return" in body_outcomes:
+            outcomes.add("return")
+        if "exit" in body_outcomes:
+            outcomes.add("exit")
+        if body_outcomes & {"break", "fall", "continue"}:
+            outcomes.add("fall")
+        return outcomes
+    if isinstance(stmt, (ir.While, ir.For)):
+        # The loop may run zero times or finish/break, so control
+        # can always reach past it; a return inside is one way
+        # out, never the only way.
+        outcomes = {"fall"}
+        body_outcomes = _block_outcomes(stmt.body)
+        if "return" in body_outcomes:
+            outcomes.add("return")
+        if "exit" in body_outcomes:
+            outcomes.add("exit")
+        return outcomes
+    return {"fall"}
+
+
+def _ends_with_return(body):
+    """True when no path falls off the end of the function and a
+    return (or exit, which likewise never falls through) is
+    actually reachable (a bare infinite loop, or an unreachable
+    return behind `continue`, does not satisfy a declared
+    return type)."""
+    outcomes = _block_outcomes(body)
+    return "fall" not in outcomes and bool(
+        outcomes & {"return", "exit"})
+
+
+def _merge_assigned(branches):
+    """Definite assignment after a branch construct.
+
+    `branches` is [(assigned_set, falls_through)] for the live
+    branches only (a constant-dead branch is not passed in).
+    A variable is assigned afterwards only if every path that
+    can reach there assigned it: the meet of the falling
+    branches. A branch that returns/breaks/continues/exits
+    never reaches there, so its not assigning does not block
+    the others. With no falling branch what follows is dead;
+    the meet of all live branch ends still checks it without
+    inventing an assignment no branch made.
+    """
+    falling = [assigned for assigned, falls in branches if falls]
+    sets = falling or [assigned for assigned, _falls in branches]
+    merged = sets[0]
+    for other in sets[1:]:
+        merged = merged & other
+    return merged
 
 
 class Ctx:
@@ -9993,26 +10672,18 @@ class Ctx:
         return lines
 
     def _always_exits(self, stmt):
-        if isinstance(stmt, (ir.Return, ir.Break, ir.Continue)):
-            return True
-        if (isinstance(stmt, ir.Expr) and isinstance(stmt.value, ir.Call)
-                and isinstance(stmt.value.func, ir.Name)
-                and stmt.value.func.id == "exit"):
-            return True
-        if isinstance(stmt, ir.If) and stmt.orelse:
-            return (self._block_exits(stmt.body)
-                    and self._block_exits(stmt.orelse))
-        if isinstance(stmt, ir.Match) and stmt.body:
-            return all(self._block_exits(case.body)
-                       for case in stmt.body)
-        return False
-
-    def _block_exits(self, stmts):
-        return any(self._always_exits(s) for s in stmts)
+        # No fall-through path: what follows is dead code (still
+        # type-checked, but it discharges no live obligation).
+        # The shared outcome analysis covers return/break/
+        # continue/exit, constant branches, an if/match whose
+        # every live branch exits, and a while True with no
+        # reachable break.
+        return "fall" not in _stmt_outcomes(stmt)
 
     def _gen_loop_body(self, body, depth, loop_var=None,
                        loop_var_type=None, loop_node=None,
-                       guaranteed_once=False, never_runs=False):
+                       guaranteed_once=False, never_runs=False,
+                       infinite=False):
         """Generate a loop body with result-obligation fixpoint.
 
         The body may run zero times, so the entry state flows past
@@ -10022,6 +10693,17 @@ class Ctx:
         the body until the entry state stabilizes; only the last
         pass's lines are kept.  Break states flow past the loop,
         where handling after the loop can still discharge them.
+
+        Definite assignment past the loop is the meet over the
+        paths that can actually reach there: the zero-iteration
+        entry (unless guaranteed_once), normal completion at a
+        body end / continue (unless infinite, where only a
+        break leaves), and every break. Assignment only ever
+        grows the assigned set along a path, so the body entry
+        state is the right state for reads inside the body (the
+        first iteration is the least assigned), and a body-end
+        set computed from it under-approximates later
+        iterations -- the meet stays sound.
         """
         before_assigned = self._assigned_snapshot()
         scope_before = self._scope_snapshot()
@@ -10069,35 +10751,61 @@ class Ctx:
                 self.loop_depth -= 1
                 self._loop_exits.pop()
             body_end = self._pending_snapshot()
+            body_end_assigned = self._assigned_snapshot()
+            continue_pending = [s for s, _a in collector["continue"]]
             if loop_var is not None:
-                for state in [body_end] + collector["continue"]:
+                for state in [body_end] + continue_pending:
                     if loop_var in state:
                         raise self._unhandled_error(
                             loop_var, state[loop_var])
             next_entry = self._pending_union(
-                pending_before, body_end, *collector["continue"])
+                pending_before, body_end, *continue_pending)
             if loop_var is not None:
                 next_entry.pop(loop_var, None)
             if set(next_entry) == set(entry):
                 entry = next_entry
                 break
             entry = next_entry
+        break_pending = [s for s, _a in collector["break"]]
+        # Assigned past the loop: meet of the fall-through
+        # paths (see docstring). No fall-through path at all
+        # (while True that only returns) keeps the entry state:
+        # what follows is dead and stays checked as before.
+        fall_sets = []
+        if not guaranteed_once:
+            fall_sets.append(before_assigned)
+        if not infinite:
+            completion = [a for _s, a in collector["continue"]]
+            if "fall" in _block_outcomes(body):
+                completion.append(body_end_assigned)
+            if completion:
+                merged = completion[0]
+                for other in completion[1:]:
+                    merged = merged & other
+                fall_sets.append(merged)
+        fall_sets.extend(a for _s, a in collector["break"])
+        if fall_sets:
+            after_assigned = fall_sets[0]
+            for other in fall_sets[1:]:
+                after_assigned = after_assigned & other
+        else:
+            after_assigned = before_assigned
         self._scope_restore(scope_before)
-        self._assigned_restore(before_assigned)
+        self._assigned_restore(after_assigned)
         # Past the loop: every break state and the state at the
         # loop head after iterations; plus the zero-iteration
         # entry state unless the loop is guaranteed to run at
         # least once (while True, range(3), a non-empty literal).
         head_state = self._pending_union(
-            body_end, *collector["continue"])
+            body_end, *continue_pending)
         if loop_var is not None:
             head_state.pop(loop_var, None)
         if guaranteed_once:
             self.result_pending = self._pending_union(
-                head_state, *collector["break"])
+                head_state, *break_pending)
         else:
             self.result_pending = self._pending_union(
-                entry, *collector["break"])
+                entry, *break_pending)
         return lines
 
     # -- helpers --------------------------------------------------------------
@@ -10201,19 +10909,31 @@ class Ctx:
             return f"(match {code} {{ {arms} }})"
         return code
 
-    def format_value(self, code, t):
-        """Code producing the declared display form of any printable
-        value (Claude fix 4): scalars/enum as before; a list/dict
-        in CPython repr form ([1, 'a'], {'a': 1}, insertion order,
-        elements in repr form recursively); a struct as
-        Name(field=value, ...) with values in repr form -- ONYX
-        has no Python counterpart for a struct, so this form is
-        declared in SPEC.md, not claimed as Python's.  A result
-        is never printable (decision 5) and void has no value;
-        callers reject those before calling here."""
+    def _gen_format_operand(self, node, depth, later_nodes=()):
+        """(display_code, type) for print/str()/f-string: the
+        operand is only read, so it borrows instead of cloning
+        (print(s) / print(xs) / print(p) each cloned the whole
+        value before; adversarial milestone-4 review).  A later
+        argument that may mutate the operand's root snapshot-
+        clones it first, listed, because Python evaluated this
+        argument's value before that mutation.  The operand
+        still evaluates exactly once: the borrowed temp is the
+        single binding every field/element borrows from."""
+        lets, ref, t, owned = self._gen_borrowed_operand(
+            node, depth, later_nodes=later_nodes)
         if t in SCALARS or _is_enum(t):
-            return self.format_scalar(code, t)
-        return self._format_repr(f"&({code})", t, 0)
+            # ref is the scalar value temp; str/str_ref ref is
+            # &String/&str, which Display prints as itself.
+            display = owned if owned is not None and t == "str" \
+                else self.format_scalar(ref, t)
+            return ("{ " + " ".join(lets) + " "
+                    + display + " }"), t
+        if _is_result(t) or t in ("void", "unknown"):
+            # Caller raises its own unprintable error; the code
+            # is never emitted.
+            return ref, t
+        return ("{ " + " ".join(lets) + " "
+                + self._format_repr(ref, t, 0) + " }"), t
 
     def _format_repr(self, ref, t, depth):
         """Rust String expression: repr form of the value behind
@@ -10280,6 +11000,25 @@ class Ctx:
                                     f"case ok(v) / case err(e) / "
                                     f"قيمة الخطأ لا تُتجاهل؛ عالِجها "
                                     f"بـmatch ok/err")
+                if _t != "void" and self.c._expr_is_pure(stmt.value):
+                    # A pure call thrown away does nothing at
+                    # all: the same silent mistake as a bare
+                    # expression, one call deep. A call with an
+                    # effect (print, mut, file write, assert
+                    # inside) may still discard its value.
+                    raise err(
+                        stmt,
+                        f"a bare expression statement does nothing: "
+                        f"this call returns {disp_type(_t)} and has "
+                        f"no effect, so its value would be thrown "
+                        f"away; assign it, print it, or assert it / "
+                        f"النداء ده بيرجع {disp_type(_t)} ومالوش "
+                        f"أثر، فالقيمة هتترمي؛ اسندها أو اطبعها أو "
+                        f"اعمل assert عليها",
+                        fix_en="assign the call's value, print it, "
+                               "or assert it",
+                        fix_ar="اسند قيمة النداء أو اطبعها أو اعمل "
+                               "assert عليها")
                 return [f"{pad}{code};"]
             raise err(stmt, "a bare expression statement does nothing; "
                             "assign it, print it, or assert it")
@@ -10300,7 +11039,7 @@ class Ctx:
             lines = [f"{pad}while {cond} {{"]
             lines.extend(self._gen_loop_body(
                 stmt.body, depth, guaranteed_once=const is True,
-                never_runs=const is False))
+                never_runs=const is False, infinite=const is True))
             lines.append(f"{pad}}}")
             return lines
         if isinstance(stmt, ir.For):
@@ -10340,7 +11079,8 @@ class Ctx:
                 kind = "break" if isinstance(stmt, ir.Break) \
                     else "continue"
                 self._loop_exits[-1][kind].append(
-                    self._pending_snapshot())
+                    (self._pending_snapshot(),
+                     self._assigned_snapshot()))
             return [pad + ("break;" if isinstance(stmt, ir.Break) else "continue;")]
         if isinstance(stmt, ir.Pass):
             return []
@@ -10814,7 +11554,16 @@ class Ctx:
                 return borrowed
         self.env[name] = [declared, depth, name, "local", stmt.value is not None]
         if stmt.value is None:
-            return [f"{pad}let mut {name}: {rust_type(declared)};"]
+            # Declared, not assigned: the assigned flag stays
+            # False and every read is rejected until assignment
+            # on every reaching path. The generated default
+            # (see _default_rust_value) is unobservable and only
+            # stops rustc rejecting what ONYX proved assigned.
+            default = self.c._default_rust_value(declared)
+            if default is None:
+                return [f"{pad}let mut {name}: {rust_type(declared)};"]
+            return [f"{pad}let mut {name}: {rust_type(declared)}"
+                    f" = {default};"]
         code, t = self.gen_typed_value(stmt.value, depth, declared)
         self._check_list_value(stmt, stmt.value, t)
         if t == "void":
@@ -10840,14 +11589,27 @@ class Ctx:
         self._check_not_iterating(stmt, name, "mutate", "تعديل")
         pad = "    " * (depth + 1)
         if entry[0] == "str" and isinstance(stmt.op, ir.Add):
-            code, t = self.gen_expr(stmt.value, depth)
-            if t not in ("str", "str_ref"):
-                raise err(stmt, "can only append a string to a string")
-            rhs = self._fresh_temp()
+            # Borrow the RHS: s += t cloned t and s += "x"
+            # allocated a temp String per evaluation before.
+            # Only s += s itself snapshot-clones (listed): the
+            # push cannot borrow the string it grows.
+            if self._root_name(stmt.value) == name:
+                code, t = self.gen_expr(stmt.value, depth)
+                if t not in ("str", "str_ref"):
+                    raise err(stmt,
+                              "can only append a string to a string")
+                rhs = self._fresh_temp()
+                lets = [f"let {rhs} = {code};"]
+                ref = f"&*{rhs}"
+            else:
+                lets, refs = self._gen_str_operands(
+                    [stmt.value], depth,
+                    ["can only append a string to a string"])
+                ref = refs[0]
             if len(entry) > 3 and entry[3] == "poisoned":
                 entry[3] = "local"
-            return [f"{pad}{{ let {rhs} = {code}; "
-                    f"{entry[2]}.push_str(&*{rhs}); }}"]
+            return [f"{pad}{{ {' '.join(lets)} "
+                    f"{entry[2]}.push_str({ref}); }}"]
         fake = ir.BinOp(left=ir.Name(id=name, ctx=ir.Load()), op=stmt.op,
                          right=stmt.value)
         fake.lineno = stmt.lineno
@@ -11263,12 +12025,29 @@ class Ctx:
                     f"{val}.push_str(&*{rhs});",
                     f"{place} = {val};"])
                 return [f"{pad}{{ {body} }}"]
-            code, t = gen_rhs()
-            if t not in ("str", "str_ref"):
-                raise err(stmt, "can only append a string to a string")
-            body = " ".join(temps + [
-                f"let {rhs} = {code};",
-                f"{place}.push_str(&*{rhs});"])
+            if self._root_name(stmt.value) == root:
+                # bx.name += bx.sep: snapshot-clone the RHS
+                # (listed field read); the push cannot borrow
+                # a place of the root it mutates through a temp.
+                code, t = gen_rhs()
+                if t not in ("str", "str_ref"):
+                    raise err(stmt,
+                              "can only append a string to a string")
+                body = " ".join(temps + [
+                    f"let {rhs} = {code};",
+                    f"{place}.push_str(&*{rhs});"])
+            else:
+                # Borrow the RHS (bx.name += t cloned t before);
+                # gen_rhs carries the index-CSE scope.
+                try:
+                    lets, refs = self._gen_str_operands(
+                        [stmt.value], depth,
+                        ["can only append a string to a string"])
+                finally:
+                    if cse_key is not None:
+                        self._index_cse.pop(cse_key, None)
+                body = " ".join(temps + lets + [
+                    f"{place}.push_str({refs[0]});"])
             return [f"{pad}{{ {body} }}"]
         old = self._fresh_temp()
         rhs = self._fresh_temp()
@@ -11293,7 +12072,27 @@ class Ctx:
     # -- match ---------------------------------------------------------------
     def _gen_match(self, stmt, depth):
         pad = "    " * (depth + 1)
-        code, t = self.gen_expr(stmt.subject, depth)
+        # A str subject, or a result of a scalar/str, only
+        # reads through the match: borrow it instead of
+        # cloning it first (match s cloned s, match r cloned
+        # the whole result).  Bindings borrow too (str_ref, or
+        # a copied scalar through an & pattern) and materialize
+        # listed where they escape.  A composite result keeps
+        # the cloned subject: its binding owns a copy it may
+        # mutate, as before.
+        inferred = self.c.infer(
+            stmt.subject, {k: v[0] for k, v in self.env.items()})
+        borrowed = inferred in ("str", "str_ref") or (
+            _is_result(inferred)
+            and (_result_inner(inferred) in
+                 ("int", "float", "bool", "str")
+                 or _is_enum(_result_inner(inferred))))
+        match_lets = []
+        if borrowed:
+            match_lets, code, t, _owned = \
+                self._gen_borrowed_operand(stmt.subject, depth)
+        else:
+            code, t = self.gen_expr(stmt.subject, depth)
         if t == "void" or t == "unknown":
             raise err(stmt, "match needs a value: an enum, a result, "
                             "or a scalar")
@@ -11322,6 +12121,8 @@ class Ctx:
             v = stmt.subject.value
             const_key = f"lit:{v!r}" if isinstance(v, str) \
                 else f"lit:{v}"
+        saved_borrowed = getattr(self, "_match_borrowed", False)
+        self._match_borrowed = borrowed
         pre_match_env = dict(self.env)
         binding_names = set()
         arms = []
@@ -11444,6 +12245,11 @@ class Ctx:
                     # every path through the case.
                     self.result_pending[bname] = case
             case_scope = self._scope_snapshot()
+            deref_binding = (
+                borrowed and binding is not None
+                and "ok" in case_keys
+                and (binding[1] in ("int", "float", "bool")
+                     or _is_enum(binding[1])))
             if case_dead:
                 self._dead += 1
                 try:
@@ -11453,7 +12259,14 @@ class Ctx:
             else:
                 lines = self.gen_block(case.body, depth + 2)
                 case_end_states.append(self._pending_snapshot())
-            after_sets.append(self._assigned_snapshot())
+            if not case_dead:
+                # A constant-dead case never runs, and a case
+                # that exits never reaches past the match:
+                # neither blocks definite assignment from the
+                # cases that fall through.
+                after_sets.append(
+                    (self._assigned_snapshot(),
+                     "fall" in _block_outcomes(case.body)))
             self._scope_restore(case_scope)
             if binding is not None:
                 if saved is not None:
@@ -11463,6 +12276,10 @@ class Ctx:
                                             binding[0], "match"]
             arm_pad = "    " * (depth + 2)
             arms.append(f"{arm_pad}{' | '.join(rust_patterns)} => {{")
+            if deref_binding:
+                arms.append(
+                    f"{arm_pad}    let {binding[0]} = "
+                    f"*{binding[0]};")
             arms.extend(lines)
             arms.append(f"{arm_pad}}}")
         # After the match, an obligation is pending if it is
@@ -11503,14 +12320,16 @@ class Ctx:
                             f"wildcard case _: as the last case, "
                             f"because literals cannot cover every "
                             f"value")
+        self._match_borrowed = saved_borrowed
         if t == "str":
             code = f"({code}).as_str()"
         if after_sets:
-            merged = after_sets[0]
-            for other in after_sets[1:]:
-                merged = merged & other
-            self._assigned_restore(merged)
-        return [f"{pad}match {code} {{"] + arms + [f"{pad}}}"]
+            self._assigned_restore(_merge_assigned(after_sets))
+        lines = [f"{pad}match {code} {{"] + arms + [f"{pad}}}"]
+        if match_lets:
+            lines = ([f"{pad}{{ {' '.join(match_lets)}"] + lines
+                     + [f"{pad}}}"])
+        return lines
 
     def _match_already_exhaustive(self, t, covered):
         if _is_enum(t):
@@ -11551,6 +12370,16 @@ class Ctx:
             rust_ctor = "Ok" if func.id == "ok" else "Err"
             if inner == "_":
                 return f"{rust_ctor}(_)", func.id, None
+            if getattr(self, "_match_borrowed", False):
+                if bind_type == "str":
+                    # &String binding, read as str_ref.
+                    return (f"{rust_ctor}({inner})", func.id,
+                            (inner, "str_ref"))
+                # Scalar/enum: binding is &T under match
+                # ergonomics; the arm copies it through the
+                # reference (let v = *v) before the body.
+                return (f"{rust_ctor}({inner})", func.id,
+                        (inner, bind_type))
             return f"{rust_ctor}(mut {inner})", func.id, (inner, bind_type)
         if isinstance(pattern, ir.Attribute):
             if not _is_enum(subject_type):
@@ -11890,10 +12719,16 @@ class Ctx:
                 lines.extend(inner)
                 after_else = self._assigned_snapshot()
                 pending_else = self._pending_snapshot()
-                # Assigned-ness stays conservative (rustc definite
-                # assignment does not prune constant branches);
-                # only the obligation state uses the constant.
-                self._assigned_restore(after_body & after_else)
+                branches = []
+                if const is not False:
+                    branches.append(
+                        (after_body,
+                         "fall" in _block_outcomes(stmt.body)))
+                if const is not True:
+                    branches.append(
+                        (after_else,
+                         "fall" in _block_outcomes(stmt.orelse)))
+                self._assigned_restore(_merge_assigned(branches))
                 if const is True:
                     self.result_pending = pending_body
                 elif const is False:
@@ -11917,7 +12752,16 @@ class Ctx:
             after_else = self._assigned_snapshot()
             pending_else = self._pending_snapshot()
             self._scope_restore(scope_before)
-            self._assigned_restore(after_body & after_else)
+            branches = []
+            if const is not False:
+                branches.append(
+                    (after_body,
+                     "fall" in _block_outcomes(stmt.body)))
+            if const is not True:
+                branches.append(
+                    (after_else,
+                     "fall" in _block_outcomes(stmt.orelse)))
+            self._assigned_restore(_merge_assigned(branches))
             if const is True:
                 self.result_pending = pending_body
             elif const is False:
@@ -11927,14 +12771,19 @@ class Ctx:
                     pending_body, pending_else)
         else:
             if const is True:
-                self._assigned_restore(before)
+                # The body always runs; no skip path exists.
+                self._assigned_restore(_merge_assigned(
+                    [(after_body,
+                      "fall" in _block_outcomes(stmt.body))]))
                 self.result_pending = pending_body
             elif const is False:
                 self._assigned_restore(before)
                 self.result_pending = dict(pending_before)
             else:
+                # No else: the skip path keeps the entry state,
+                # so an assignment in the body alone is not
+                # definite afterwards.
                 self._assigned_restore(before)
-                # No else: the skip path keeps entry obligations.
                 self.result_pending = self._pending_union(
                     pending_body, pending_before)
         lines.append(f"{pad}}}")
@@ -11943,14 +12792,17 @@ class Ctx:
     def _borrowed_struct_iter_ok(self, stmt, var, elem):
         """True when `for var in xs` over list[struct] may
         borrow each element instead of cloning it: every read
-        of var in the body is a scalar field read (var.x with
-        an int/float/bool/enum field, all Copy through the
-        reference), so the owned copy the cloned lowering
-        makes -- including cloning every String field -- is
-        never observed.  Any other mention (the whole struct
-        escaping, a String/container field, a nested binding
-        of the same name, a nested function) keeps the cloned
-        lowering with its listed copy site."""
+        of var in the body is a field read (var.x, var.name,
+        var.items[0], len(var.name), var.name.upper()), so the
+        owned copy the cloned lowering makes -- including
+        cloning every String field, measured 2.9x against
+        hand-written Rust when only len(var.name) was read --
+        is never observed.  A field value that itself escapes
+        still clones that field alone, listed, through the
+        ordinary place-read path.  Any other mention (the
+        whole struct escaping, a nested binding of the same
+        name, a nested function) keeps the cloned lowering
+        with its listed copy site."""
         if not _is_struct(elem):
             return False
         fields = dict(self.c.structs[_type_name(elem)]["fields"])
@@ -11978,9 +12830,7 @@ class Ctx:
                 if not isinstance(par, ir.Attribute) \
                         or par.value is not node:
                     return False
-                ftype = fields.get(par.attr)
-                if ftype not in ("int", "float", "bool") \
-                        and not _is_enum(ftype or ""):
+                if par.attr not in fields:
                     return False
             if isinstance(node, ir.arg) and node.arg == var:
                 return False
@@ -12011,39 +12861,96 @@ class Ctx:
         else:
             # keys()/values() are iteration views, not list
             # values: only the direct for-head expression may
-            # produce one.  Mark exactly that node while it is
-            # generated; a keys()/values() nested inside it
-            # (d.keys().copy(), rows[len(d.keys())]) or anywhere
-            # else is rejected in _gen_method_call, because a
-            # stored view would silently snapshot where CPython
-            # keeps a live view (vs = d.values(); d["b"] = ...
-            # then iterating vs, or len(ks) after inserting).
-            previous_view = self._dict_view_node
-            if (isinstance(stmt.iter, ir.Call)
+            # produce one, and it is generated here directly
+            # over the dict -- collecting a Vec first (the old
+            # lowering) allocated the whole view and cloned
+            # every string key/value before the first iteration,
+            # measured 4.7x against hand-written Rust for
+            # len(k) over dict keys.  A keys()/values() nested
+            # inside the head or anywhere else is still rejected
+            # in _gen_method_call, because a stored view would
+            # silently snapshot where CPython keeps a live view
+            # (vs = d.values(); d["b"] = ... then iterating vs,
+            # or len(ks) after inserting).
+            dict_part = None
+            dict_kind = "dict key read"
+            pre_lines = []
+            split_root = (self._root_name(stmt.iter.func.value)
+                          if self._is_split_call(stmt.iter)
+                          else None)
+            split_snapshot = (
+                split_root is not None and stmt.iter.args
+                and split_root in self._mutated_roots(
+                    stmt.iter.args[0]))
+            if self._is_split_call(stmt.iter) and (
+                    split_snapshot
+                    or not self._body_writes_root(
+                        stmt.body, split_root)):
+                # Transient borrowed split: parts borrow the
+                # source (or its snapshot temp, bound in
+                # pre_lines in this block) for the loop only.
+                # A body that writes the source keeps the owned
+                # lowering below, exactly as Python's already-
+                # materialized parts would behave.
+                lets, parts = self._gen_transient_split(
+                    stmt.iter, depth)
+                pre_lines = [f"{pad}{let}" for let in lets]
+                code, t, is_ref = f"&({parts})", "list_str_ref", True
+            elif (isinstance(stmt.iter, ir.Call)
                     and isinstance(stmt.iter.func, ir.Attribute)
                     and stmt.iter.func.attr in ("keys", "values")):
-                self._dict_view_node = id(stmt.iter)
-            try:
+                method = stmt.iter.func.attr
+                if stmt.iter.args or stmt.iter.keywords:
+                    raise err(stmt.iter,
+                              f"{method}() takes no arguments")
+                code, t, is_ref = self.gen_borrow(
+                    stmt.iter.func.value, depth)
+                if not _is_dict(t):
+                    raise err(stmt.iter,
+                              f"{method}() needs a dict, got "
+                              f"{disp_type(t)}")
+                dict_part = "0" if method == "keys" else "1"
+                dict_kind = f"dict {method} read"
+            else:
                 code, t, is_ref = self.gen_borrow(stmt.iter, depth)
-            finally:
-                self._dict_view_node = previous_view
-            if _is_dict(t):
-                # Keys in insertion order; borrowed iteration
-                # clones each key only when the key type needs it.
-                var_type = _dict_kv(t)[0]
-                if is_ref:
-                    if _needs_clone(var_type):
-                        self.c.note_copy(stmt,
-                                         "dict key read", var_type)
-                        header = (f"for {var} in ({code}).iter()"
-                                  f".map(|__p| __p.0.clone()) {{")
-                    else:
-                        header = (f"for {var} in ({code}).iter()"
-                                  f".map(|__p| __p.0) {{")
+                if _is_dict(t):
+                    dict_part = "0"
+            if dict_part is not None:
+                # Keys/values in insertion order, borrowed: a
+                # string element is a &str loop variable (it
+                # materializes, listed, only where it escapes),
+                # a scalar copies through the reference, and a
+                # struct value borrows when the body only reads
+                # its fields.  Any other composite element is
+                # an owned copy per element, listed -- never a
+                # collected Vec of the whole view.
+                elem = _dict_kv(t)[int(dict_part)]
+                if elem == "str":
+                    var_type = "str_ref"
+                    lines = [f"{pad}for __p in ({code}).iter() {{",
+                             f"{pad}    let {var}: &str = "
+                             f"__p.{dict_part}.as_str();"]
+                elif elem in ("int", "float", "bool") \
+                        or _is_enum(elem):
+                    var_type = elem
+                    lines = [f"{pad}for __p in ({code}).iter() {{",
+                             f"{pad}    let {var}: "
+                             f"{rust_type(elem)} = __p.{dict_part};"]
+                elif is_ref and self._borrowed_struct_iter_ok(
+                        stmt, var, elem):
+                    var_type = elem
+                    lines = [f"{pad}for __p in ({code}).iter() {{",
+                             f"{pad}    let {var} = "
+                             f"&__p.{dict_part};"]
+                elif is_ref:
+                    var_type = elem
+                    self.c.note_copy(stmt, dict_kind, elem)
+                    lines = [f"{pad}for {var} in ({code}).iter()"
+                             f".map(|__p| __p.{dict_part}.clone()) {{"]
                 else:
-                    header = (f"for {var} in ({code}).into_iter()"
-                              f".map(|__p| __p.0) {{")
-                lines = [f"{pad}{header}"]
+                    var_type = elem
+                    lines = [f"{pad}for {var} in ({code}).into_iter()"
+                             f".map(|__p| __p.{dict_part}) {{"]
             elif _is_list(t):
                 elem = _list_elem(t)
                 if elem == "str":
@@ -12069,7 +12976,7 @@ class Ctx:
                     # the loop variable cannot change the list.
                     # Borrowed iteration clones each element (listed
                     # in the copy report), never the whole list --
-                    # unless the body only reads scalar fields of
+                    # unless the body only reads fields of
                     # a struct element, where the copy (String
                     # fields included) is never observed and the
                     # element borrows instead, with no copy site.
@@ -12088,6 +12995,8 @@ class Ctx:
             else:
                 raise err(stmt, f"for can iterate over range(...), a "
                                 f"list, or dict keys, not {disp_type(t)}")
+            if pre_lines:
+                lines = pre_lines + lines
             self._check_poison_rebind(
                 stmt, var, poison_type, var_type)
             self.env[var] = [var_type, depth + 1, var, "loop"]
@@ -12106,10 +13015,7 @@ class Ctx:
                 root = self._root_name(stmt.iter.func.value)
             if root is not None:
                 self.iterating.append(root)
-            guaranteed = (
-                (isinstance(stmt.iter, ir.List) and bool(stmt.iter.elts))
-                or (isinstance(stmt.iter, ir.Dict)
-                    and bool(stmt.iter.keys)))
+            guaranteed = _for_guaranteed_once(stmt)
             try:
                 lines.extend(self._gen_loop_body(
                     stmt.body, depth, loop_var=var,
@@ -12124,13 +13030,7 @@ class Ctx:
         self._check_poison_rebind(stmt, var, poison_type, var_type)
         lines = [f"{pad}{header}"]
         self.env[var] = [var_type, depth + 1, var, "loop"]
-        range_args = [_int_literal(a) for a in stmt.iter.args]
-        guaranteed = False
-        if all(a is not None for a in range_args):
-            if len(range_args) == 1:
-                guaranteed = range_args[0] > 0
-            elif len(range_args) >= 2:
-                guaranteed = range_args[1] > range_args[0]
+        guaranteed = _for_guaranteed_once(stmt)
         lines.extend(self._gen_loop_body(
             stmt.body, depth, loop_var=var,
             loop_var_type=var_type, loop_node=stmt,
@@ -12664,17 +13564,63 @@ class Ctx:
             raise err(node, "chained comparisons (a < b < c) are not supported in v0.1; "
                             "write a < b and b < c")
         op = node.ops[0]
-        lc, lt = self.gen_expr(node.left, depth)
-        rc, rt = self.gen_expr(node.comparators[0], depth)
+        # Both operands are only read: borrow them (snapshot-
+        # cloning the left, listed, only when the right may
+        # mutate its root).  The old gen_expr path cloned every
+        # string/container operand -- s == t cloned both,
+        # "a" in xs cloned the whole list -- a listed allocation
+        # per evaluation in exactly the loops milestone 4 is
+        # about (see _gen_borrowed_operand).
+        llets, lref, lt, _lowned = self._gen_borrowed_operand(
+            node.left, depth, later_nodes=[node.comparators[0]])
+        if isinstance(op, (ir.In, ir.NotIn)) and \
+                self._is_split_call(node.comparators[0]):
+            # "a" in s.split(","): borrowed parts scanned by
+            # &str, no per-part String to search through.
+            if lt not in ("str", "str_ref"):
+                self.coerce(node.left, lref, lt, "str")
+            slets, sparts = self._gen_transient_split(
+                node.comparators[0], depth)
+            needle = lref if lt == "str_ref" \
+                else f"({lref}).as_str()"
+            neg = "!" if isinstance(op, ir.NotIn) else ""
+            lets = llets + slets
+            return (f"({{ {' '.join(lets)} {neg}{sparts}.iter()"
+                    f".any(|__e| *__e == {needle}) }})"), "bool"
+        rlets, rref, rt, _rowned = self._gen_borrowed_operand(
+            node.comparators[0], depth)
+        lets = llets + rlets
+
+        def wrap(expr):
+            return f"({{ {' '.join(lets)} {expr} }})"
+
+        def needle_ref(elem):
+            # &elem expression for contains/dict_contains from
+            # the borrowed left operand.
+            if lt == elem:
+                if _needs_clone(lt) or lt == "str_ref":
+                    return lref
+                return f"&{lref}"
+            if lt == "str_ref" and elem == "str":
+                # A borrowed needle searches owned elements
+                # through Borrow<str>: no materialized String,
+                # no copy site (a literal needle used to
+                # allocate one and list it as an implicit read).
+                return lref
+            # Every other mismatch is coerce's own error.
+            self.coerce(node.left, lref, lt, elem)
+            raise AssertionError("unreachable")
+
         if isinstance(op, (ir.In, ir.NotIn)):
             neg = "!" if isinstance(op, ir.NotIn) else ""
             if _is_dict(rt):
                 key_type, _v = _dict_kv(rt)
-                lc = self.coerce(node.left, lc, lt, key_type)
-                return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
-                        f"{neg}__onyx_dict_contains(&__onyx_r, &__onyx_l) }})"), "bool"
-            if _is_list(rt):
-                elem = _list_elem(rt)
+                return wrap(
+                    f"{neg}__onyx_dict_contains({rref}, "
+                    f"{needle_ref(key_type)})"), "bool"
+            if _is_list(rt) or rt == "list_str_ref":
+                elem = "str_ref" if rt == "list_str_ref" \
+                    else _list_elem(rt)
                 if _is_dict(elem) or _is_result(elem):
                     raise err(node, f"in on a {disp_type(rt)} is not "
                                     f"supported; loop and compare "
@@ -12683,12 +13629,29 @@ class Ctx:
                     raise err(node, "in on a list[float] is not supported "
                                     "(NaN identity semantics); loop and "
                                     "compare with == explicitly")
-                lc = self.coerce(node.left, lc, lt, elem)
-                return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
-                        f"{neg}__onyx_r.contains(&__onyx_l) }})"), "bool"
+                if elem == "str_ref":
+                    # Borrowed split parts: compare as &str.
+                    if lt not in ("str", "str_ref"):
+                        self.coerce(node.left, lref, lt, "str")
+                    needle = lref if lt == "str_ref" \
+                        else f"({lref}).as_str()"
+                    return wrap(
+                        f"{neg}({rref}).contains(&{needle})"), "bool"
+                if elem == "str" and lt == "str_ref":
+                    # slice::contains takes &String, so a
+                    # borrowed needle scans by &str instead of
+                    # materializing a String to search with.
+                    return wrap(
+                        f"{neg}({rref}).iter().any("
+                        f"|__e| __e.as_str() == {lref})"), "bool"
+                return wrap(
+                    f"{neg}({rref}).contains({needle_ref(elem)})"), \
+                    "bool"
             if rt in ("str", "str_ref") and lt in ("str", "str_ref"):
-                return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
-                        f"{neg}__onyx_r.contains(&*__onyx_l) }})"), "bool"
+                needle = lref if lt == "str_ref" \
+                    else f"({lref}).as_str()"
+                return wrap(
+                    f"{neg}({rref}).contains({needle})"), "bool"
             raise err(node, "in works on a list, a dict (keys) or a string")
         if isinstance(op, (ir.Is, ir.IsNot)):
             raise err(node, "is/is not are not supported; use == / !=")
@@ -12698,10 +13661,10 @@ class Ctx:
             if lt != rt:
                 # Exact int/float comparison (no lossy conversion).
                 if lt == "int":
-                    cmp_code = "__onyx_cmp_int_float(__onyx_l, __onyx_r)"
+                    cmp_code = (f"__onyx_cmp_int_float({lref}, {rref})")
                 else:
-                    cmp_code = ("({ let __c = __onyx_cmp_int_float(__onyx_r, __onyx_l); "
-                                "if __c == 2 { 2 } else { -__c } })")
+                    cmp_code = (f"({{ let __c = __onyx_cmp_int_float({rref}, {lref}); "
+                                f"if __c == 2 {{ 2 }} else {{ -__c }} }})")
                 # cmp == 2 means NaN: == and ordering are False, != is True.
                 if isinstance(op, ir.NotEq):
                     expr = f"__c == 2 || __c != 0"
@@ -12709,23 +13672,22 @@ class Ctx:
                     expr = f"__c == 0"
                 else:
                     expr = f"__c != 2 && __c {sym} 0"
-                return (f"({{ let __onyx_l = {lc}; let __onyx_r = {rc}; "
-                        f"let __c = {cmp_code}; "
-                        f"{expr} }})"), "bool"
-            return f"({lc} {sym} {rc})", "bool"
+                return wrap(f"let __c = {cmp_code}; {expr}"), "bool"
+            return wrap(f"({lref} {sym} {rref})"), "bool"
         if lt in ("str", "str_ref") and rt in ("str", "str_ref"):
-            lref = lc if lt == "str_ref" else f"({lc}).as_str()"
-            rref = rc if rt == "str_ref" else f"({rc}).as_str()"
-            return f"({lref} {sym} {rref})", "bool"
+            lstr = lref if lt == "str_ref" else f"({lref}).as_str()"
+            rstr = rref if rt == "str_ref" else f"({rref}).as_str()"
+            return wrap(f"({lstr} {sym} {rstr})"), "bool"
         if lt == "bool" and rt == "bool" and isinstance(op, (ir.Eq, ir.NotEq)):
-            return f"({lc} {sym} {rc})", "bool"
+            return wrap(f"({lref} {sym} {rref})"), "bool"
         if lt == rt and (_is_enum(lt) or _is_struct(lt)) and \
                 isinstance(op, (ir.Eq, ir.NotEq)):
-            return f"({lc} {sym} {rc})", "bool"
+            return wrap(f"({lref} {sym} {rref})"), "bool"
         if _is_result(lt) or _is_result(rt):
             raise err(node, "a result cannot be compared; match it "
                             "with case ok(v) / case err(e) first")
-        if _is_list(lt) or _is_dict(lt) or _is_list(rt) or _is_dict(rt):
+        if _is_list(lt) or _is_dict(lt) or _is_list(rt) or _is_dict(rt) \
+                or lt == "list_str_ref" or rt == "list_str_ref":
             raise err(node, f"comparing a {disp_type(lt)} with a "
                             f"{disp_type(rt)} is not supported; "
                             f"compare lengths or elements explicitly")
@@ -12733,7 +13695,7 @@ class Ctx:
 
     def _gen_fstring(self, node, depth):
         fmt_parts, args = [], []
-        for part in node.values:
+        for part_index, part in enumerate(node.values):
             if isinstance(part, ir.Constant) and isinstance(part.value, str):
                 if any(0xD800 <= ord(c) <= 0xDFFF for c in part.value):
                     raise err(node, "lone surrogate in string literal is not supported",
@@ -12743,7 +13705,11 @@ class Ctx:
                 if part.format_spec is not None or part.conversion != -1:
                     raise err(node, "f-string format specs/conversions are not "
                                     "supported in v0.1; use a plain {expr}")
-                code, t = self.gen_expr(part.value, depth)
+                later = [q.value for q in
+                         node.values[part_index + 1:]
+                         if isinstance(q, ir.FormattedValue)]
+                code, t = self._gen_format_operand(
+                    part.value, depth, later_nodes=later)
                 if _is_result(t) or t in ("void", "unknown"):
                     advice_en, advice_ar, fix_en, fix_ar = \
                         _unprintable_advice(t)
@@ -12753,7 +13719,7 @@ class Ctx:
                                     f"{advice_ar}",
                               fix_en=fix_en, fix_ar=fix_ar)
                 fmt_parts.append("{}")
-                args.append(self.format_value(code, t))
+                args.append(code)
             else:
                 raise err(node, "unsupported f-string part")
         if args:
@@ -12834,6 +13800,14 @@ class Ctx:
             if _needs_clone(t):
                 return f"&({entry[2]})", t, True
             return entry[2], t, False
+        if isinstance(node, ir.Attribute) and \
+                isinstance(node.value, ir.Name) and \
+                node.value.id in self.c.enums and \
+                node.value.id not in self.env:
+            # Enum.variant is a scalar value, not a place:
+            # generate it owned (print(Kind.top), k == Kind.top).
+            code, t = self.gen_expr(node, depth)
+            return code, t, False
         place_t = self._place_type(node, depth)
         if place_t is not None:
             # A place chain (bx.name, pts[j].x, rows[i].items,
@@ -12929,10 +13903,155 @@ class Ctx:
             refs.append(f"(&*{temp})")
         return lets, refs
 
+    def _gen_borrowed_operand(self, node, depth, later_nodes=()):
+        """Evaluate one read-only operand into a temp, borrowed.
+
+        Returns (lets, ref, type, owned): ref is a &T expression for a
+        clone-needing type or str, the &str itself for str_ref,
+        and the plain value temp for a scalar.  Comparison, `in`,
+        print/str()/f-string formatting and int()/float() parsing
+        only read their operand, so cloning it first (the old
+        gen_expr path: s == t cloned both strings, "a" in xs
+        cloned the whole list, print(s) cloned s) was a listed
+        but pure-waste allocation per evaluation -- measured
+        73x / 24x / 8x against hand-written Rust in loops
+        (adversarial milestone-4 review, 2026-12-31).  When a
+        later operand may mutate this operand's root, Python
+        obtained the value before that mutation, so the operand
+        is snapshot-cloned into an owned temp instead -- a
+        listed copy, exactly as _gen_str_operands does -- and
+        the borrow is never held across a mut call."""
+        later = set()
+        for other in later_nodes:
+            later |= self._mutated_roots(other)
+        root = self._root_name(node)
+        temp = self._fresh_temp()
+        if root is not None and root in self.env and root in later:
+            code, t = self.gen_expr(node, depth)
+            lets = [f"let {temp} = {code};"]
+            if _needs_clone(t) or t == "list_str_ref":
+                return lets, f"&{temp}", t, temp
+            return lets, temp, t, None
+        code, t, is_ref = self.gen_borrow(node, depth)
+        lets = [f"let {temp} = {code};"]
+        if is_ref:
+            return lets, temp, t, None
+        if _needs_clone(t) or t == "list_str_ref":
+            # Fresh owned value: borrow the binding.  owned
+            # names the temp so a caller whose result escapes
+            # the block (print of a fresh string) can move it
+            # instead of returning a reference to a dying temp.
+            return lets, f"&{temp}", t, temp
+        return lets, temp, t, None
+
+    def _is_split_call(self, node):
+        return (isinstance(node, ir.Call) and not node.keywords
+                and isinstance(node.func, ir.Attribute)
+                and node.func.attr == "split")
+
+    def _gen_transient_split(self, call, depth):
+        """(lets, parts_temp) for a split consumed immediately
+        (for head, index, join argument, `in`): the parts are
+        borrowed &str slices, no per-part allocation -- the
+        owned lowering allocated a String per part even when
+        the parts died in the same expression (measured 2.6x
+        against hand-written Rust for a direct split loop).
+        The lets bind receiver/separator/parts in the caller's
+        scope, so a fresh or snapshot-cloned source temp lives
+        exactly as long as the parts borrow it.  Receiver and
+        separator evaluate through _gen_str_operands exactly as
+        the owned method call evaluates them (source order,
+        snapshot clone listed when the separator may mutate
+        the receiver root, same type/arity errors and the
+        same empty-separator failure)."""
+        if len(call.args) > 1:
+            raise err(call, "split() takes no argument "
+                            "(whitespace) or one separator")
+        target = call.func.value
+        if not call.args:
+            lets, refs = self._gen_str_operands(
+                [target], depth, ["split() needs a string, got {t}"])
+            body = f"__onyx_split_ws_ref({refs[0]})"
+        else:
+            lets, refs = self._gen_str_operands(
+                [target, call.args[0]], depth,
+                ["split() needs a string, got {t}",
+                 "split(sep) needs a string separator"])
+            body = (f"__onyx_split_ref({refs[0]}, {refs[1]}, "
+                    f"{call.lineno})")
+        parts = self._fresh_temp()
+        lets.append(f"let {parts} = {body};")
+        return lets, parts
+
+    def _body_writes_root(self, body, root):
+        """Conservative: may any statement in body write root
+        (assignment/augmented/for/match binding, a mut argument,
+        a mutating method)?  Used to keep a transient borrowed
+        split out of a loop body that writes its source: the
+        owned parts Python made would not see that write, so
+        such a loop keeps the owned lowering instead of being
+        rejected or silently borrowing the changed text."""
+        if root is None:
+            return False
+        for stmt in body:
+            for node in ir.walk(stmt):
+                if isinstance(node, ir.Name) and node.id == root \
+                        and not isinstance(node.ctx, ir.Load):
+                    return True
+                if isinstance(node, ir.arg) and node.arg == root:
+                    return True
+                if isinstance(node, ir.alias) and (
+                        node.asname or node.name.split(".")[0]) == root:
+                    return True
+                if isinstance(node, ir.ExceptHandler) \
+                        and node.name == root:
+                    return True
+                if isinstance(node, ir.MatchCase):
+                    for sub in ir.walk(node.pattern):
+                        if isinstance(sub, ir.Name) \
+                                and sub.id == root:
+                            return True
+            if root in self._mutated_roots(stmt):
+                return True
+        return False
+
+    def _gen_key_ref(self, node, depth, key_type):
+        """(lets, &key ref) for a dict lookup/removal key: the
+        key is only compared, so it borrows (d[s] cloned s and
+        d["hello"] allocated a String per lookup before)."""
+        lets, ref, ktype, _owned = self._gen_borrowed_operand(
+            node, depth)
+        if ktype == key_type:
+            if _needs_clone(ktype) or ktype == "str_ref":
+                return lets, ref
+            return lets, f"&{ref}"
+        if ktype == "str_ref" and key_type == "str":
+            return lets, ref
+        self.coerce(node, ref, ktype, key_type)
+        raise AssertionError("unreachable")
+
     def _gen_index(self, node, depth):
         if isinstance(node.slice, ir.Slice):
             raise err(node, "slicing is not supported; use split, "
                             "a loop, or list methods")
+        if self._is_split_call(node.value):
+            # s.split(",")[i]: borrowed parts, only the chosen
+            # part materializes (listed element read), instead
+            # of allocating every part to keep one.  Receiver,
+            # separator and the empty-separator failure run
+            # before the index, as in the owned lowering.
+            lets, parts = self._gen_transient_split(
+                node.value, depth)
+            icode, it = self.gen_expr(node.slice, depth)
+            if it != "int":
+                raise err(node, "a list index must be int")
+            self.c.note_copy(node, "list element read", "str")
+            idx = self._fresh_temp()
+            body = " ".join(lets + [
+                f"let {idx} = __onyx_index_usize("
+                f"{parts}.len(), {icode}, {node.lineno});",
+                f"{parts}[{idx}].to_string()"])
+            return f"{{ {body} }}", "str"
         # Python order: the base chain (its indices, bounds
         # checked), then the index/key, then the lookup.  For a
         # place base the chain indices go into temps first and
@@ -12968,15 +14087,13 @@ class Ctx:
             base_ref = f"&{base_temp}"
         if _is_dict(t):
             key_type, val_type = _dict_kv(t)
-            kcode, ktype = self.gen_expr(node.slice, depth)
-            kcode = self.coerce(node.slice, kcode, ktype, key_type)
+            klets, kref = self._gen_key_ref(
+                node.slice, depth, key_type)
             if _needs_clone(val_type):
                 self.c.note_copy(node, "dict value read",
                                  val_type)
-            key = self._fresh_temp()
-            body = " ".join(prefix + [
-                f"let {key} = {kcode};",
-                f"__onyx_dict_get({base_ref}, &{key})"])
+            body = " ".join(prefix + klets + [
+                f"__onyx_dict_get({base_ref}, {kref})"])
             return f"{{ {body} }}", f"result<{val_type}>"
         icode, it = self.gen_expr(node.slice, depth)
         if it != "int":
@@ -13025,8 +14142,9 @@ class Ctx:
             return self._gen_io_builtin(node, name, depth)
         if name == "print":
             codes = []
-            for a in node.args:
-                code, t = self.gen_expr(a, depth)
+            for i, a in enumerate(node.args):
+                code, t = self._gen_format_operand(
+                    a, depth, later_nodes=node.args[i + 1:])
                 if _is_result(t) or t in ("void", "unknown"):
                     advice_en, advice_ar, fix_en, fix_ar = \
                         _unprintable_advice(t)
@@ -13035,7 +14153,7 @@ class Ctx:
                                     f"print ما يقدرش يطبع "
                                     f"{disp_type(t)}؛ {advice_ar}",
                               fix_en=fix_en, fix_ar=fix_ar)
-                codes.append(self.format_value(code, t))
+                codes.append(code)
             fmt = " ".join(["{}"] * len(codes))
             if codes:
                 return f'println!({rust_str_literal(fmt)}, {", ".join(codes)})', "void"
@@ -13209,12 +14327,20 @@ class Ctx:
         if len(node.args) != want:
             raise err(node, f"{name}(...) takes {want} "
                             f"argument(s) in a contract")
+        if name in ("is_ok", "is_err"):
+            # Only a tag read: borrow the result instead of
+            # cloning it at every contract injection.
+            lets, ref, t, _owned = self._gen_borrowed_operand(
+                node.args[0], depth)
+            if not _is_result(t):
+                raise err(node, f"{name}(...) needs a result value, "
+                                f"got {disp_type(t)}")
+            return ("{ " + " ".join(lets)
+                    + f" ({ref}).{name}() }}"), "bool"
         code, t = self.gen_expr(node.args[0], depth)
         if not _is_result(t):
             raise err(node, f"{name}(...) needs a result value, "
                             f"got {disp_type(t)}")
-        if name in ("is_ok", "is_err"):
-            return f"({code}).{name}()", "bool"
         inner = _result_inner(t)
         fcode, ft = self.gen_typed_value(node.args[1], depth, inner)
         fcode = self.coerce(node.args[1], fcode, ft, inner)
@@ -13500,7 +14626,22 @@ class Ctx:
                 # an ASCII fast path (see __onyx_char_count).
                 return f"__onyx_char_count(&({code}))", "int"
             raise err(node, f"len needs a list, dict or string, got {disp_type(t)}")
-        code, t = self.gen_expr(node.args[0], depth)
+        if name == "str":
+            code, t = self._gen_format_operand(node.args[0], depth)
+            if not _is_result(t) and t not in ("void", "unknown"):
+                return f'format!("{{}}", {code})', "str"
+            advice_en, advice_ar, fix_en, fix_ar = \
+                _unprintable_advice(t)
+            raise err(node, f"cannot convert {disp_type(t)} to str; "
+                            f"{advice_en} / ما ينفعش تحويل "
+                            f"{disp_type(t)} لـstr؛ {advice_ar}",
+                      fix_en=fix_en, fix_ar=fix_ar)
+        # abs/int/float/bool only read their operand: borrow it
+        # (int(s) cloned the string before parsing it).
+        lets, code, t, _owned = self._gen_borrowed_operand(
+            node.args[0], depth)
+        if lets:
+            code = "{ " + " ".join(lets) + f" {code} }}"
         if name == "abs":
             if t == "int":
                 return f"__onyx_abs({code}, {node.lineno})", t
@@ -13525,15 +14666,6 @@ class Ctx:
             if t in ("str", "str_ref"):
                 return f"__onyx_parse_float(&({code}), {node.lineno})", "float"
             raise err(node, f"cannot convert {disp_type(t)} to float")
-        if name == "str":
-            if not _is_result(t) and t not in ("void", "unknown"):
-                return f'format!("{{}}", {self.format_value(code, t)})', "str"
-            advice_en, advice_ar, fix_en, fix_ar = \
-                _unprintable_advice(t)
-            raise err(node, f"cannot convert {disp_type(t)} to str; "
-                            f"{advice_en} / ما ينفعش تحويل "
-                            f"{disp_type(t)} لـstr؛ {advice_ar}",
-                      fix_en=fix_en, fix_ar=fix_ar)
         if name == "bool":
             if t == "bool":
                 return code, "bool"
@@ -13684,6 +14816,14 @@ class Ctx:
                 lets, refs = self._gen_str_operands(
                     [target], depth, [receiver_msg],
                     later_nodes=node.args)
+                if self._is_split_call(node.args[0]):
+                    # ";".join(s.split(",")): borrowed parts
+                    # joined immediately, no per-part String.
+                    slets, sparts = self._gen_transient_split(
+                        node.args[0], depth)
+                    body = " ".join(lets + slets + [
+                        f"{sparts}.join({refs[0]})"])
+                    return f"({{ {body} }})", "str"
                 acode, at, _aref = self.gen_borrow(
                     node.args[0], depth)
                 if at not in ("list_str", "list_str_ref"):
@@ -13738,13 +14878,21 @@ class Ctx:
             # removal -- Python's order for a method call.
             temps = []
             place = self._place_code(node, target, depth, temps)
-            kcode, ktype = self.gen_expr(node.args[0], depth)
-            kcode = self.coerce(node.args[0], kcode, ktype,
-                                key_type)
-            key = self._fresh_temp()
-            body = " ".join(temps + [
-                f"let {key} = {kcode};",
-                f"__onyx_dict_remove(&mut {place}, &{key})"])
+            if self._root_name(node.args[0]) == \
+                    self._root_name(target):
+                # The key borrows a place of the root being
+                # mutated: snapshot-clone it, listed, as the
+                # old owned key did.
+                kcode, ktype = self.gen_expr(node.args[0], depth)
+                kcode = self.coerce(node.args[0], kcode, ktype,
+                                    key_type)
+                key = self._fresh_temp()
+                klets, kref = [f"let {key} = {kcode};"], f"&{key}"
+            else:
+                klets, kref = self._gen_key_ref(
+                    node.args[0], depth, key_type)
+            body = " ".join(temps + klets + [
+                f"__onyx_dict_remove(&mut {place}, {kref})"])
             return f"{{ {body} }}", f"result<{val_type}>"
         if not _is_list(target_type):
             raise err(node, f"{method}() needs a list, got "
@@ -15075,20 +16223,20 @@ fn __onyx_dict_insert<K: PartialEq, V>(d: &mut Vec<(K, V)>, k: K, v: V) {
     }
     d.push((k, v));
 }
-fn __onyx_dict_get<K: PartialEq, V: Clone>(
-    d: &Vec<(K, V)>, k: &K) -> Result<V, String> {
+fn __onyx_dict_get<K: std::borrow::Borrow<Q>, Q: PartialEq + ?Sized, V: Clone>(
+    d: &Vec<(K, V)>, k: &Q) -> Result<V, String> {
     for pair in d.iter() {
-        if &pair.0 == k {
+        if pair.0.borrow() == k {
             return Ok(pair.1.clone());
         }
     }
     Err("key not found in dict".to_string())
 }
-fn __onyx_dict_remove<K: PartialEq, V>(
-    d: &mut Vec<(K, V)>, k: &K) -> Result<V, String> {
+fn __onyx_dict_remove<K: std::borrow::Borrow<Q>, Q: PartialEq + ?Sized, V>(
+    d: &mut Vec<(K, V)>, k: &Q) -> Result<V, String> {
     let mut found: Option<usize> = None;
     for (i, pair) in d.iter().enumerate() {
-        if &pair.0 == k {
+        if pair.0.borrow() == k {
             found = Some(i);
             break;
         }
@@ -15098,8 +16246,9 @@ fn __onyx_dict_remove<K: PartialEq, V>(
         None => Err("key not found in dict".to_string()),
     }
 }
-fn __onyx_dict_contains<K: PartialEq, V>(d: &Vec<(K, V)>, k: &K) -> bool {
-    d.iter().any(|pair| &pair.0 == k)
+fn __onyx_dict_contains<K: std::borrow::Borrow<Q>, Q: PartialEq + ?Sized, V>(
+    d: &Vec<(K, V)>, k: &Q) -> bool {
+    d.iter().any(|pair| pair.0.borrow() == k)
 }
 #[inline(always)]
 fn __onyx_index_usize(len: usize, index: i64, line: i64) -> usize {
@@ -17426,6 +18575,10 @@ class JsGen:
                 compiler._collect_error(error)
         self.reachable = []
         self.loop_depth = 0
+        self._depth = 0
+        # Assigned sets at break/continue, per enclosing loop,
+        # for definite assignment past the loop (mirrors Ctx).
+        self._loop_assigned = []
         seen = set()
 
         def visit_stmts(stmts):
@@ -17503,6 +18656,64 @@ class JsGen:
                             "console", "document", "state", "render")):
             raise self._err(node, offset, f'"{name}" is a reserved name in ONYX')
 
+    # Block scope, mirroring Ctx: a local entry is
+    # [type, assigned, kind, depth].  A variable created inside
+    # an if/while/for block ends with the block -- using it
+    # after (or in a sibling branch) is the same
+    # created-inside-a-block error as ordinary ONYX, and a
+    # sibling branch / a later statement may declare its own
+    # variable of the same name with its own type.  Without
+    # this the JS generator used Python-like function scope:
+    # it accepted if/else-created locals after the block,
+    # rejected sibling-branch locals of different types, and
+    # hoisted a for-body local twice (`let x, x;`) when the
+    # name was declared again after the loop.
+    def _depth_of(self, entry):
+        return entry[3] if len(entry) > 3 else 0
+
+    def _visible(self, locals_, name):
+        entry = locals_.get(name)
+        if entry is not None and \
+                self._depth_of(entry) <= getattr(self, "_depth", 0):
+            return entry
+        return None
+
+    def _hoist_name(self, name):
+        if name not in self._hoist:
+            self._hoist.append(name)
+
+    def _scope_restore(self, locals_, snapshot):
+        # Mirror Ctx._scope_restore: names created (or
+        # redeclared) inside the block become invisible at
+        # every later depth; a pre-existing entry keeps the
+        # assigned flag the block computed for it.
+        for name in list(locals_):
+            if name not in snapshot:
+                entry = list(locals_[name])
+                while len(entry) < 4:
+                    entry.append(None if len(entry) == 2 else 0)
+                entry[3] = 9999
+                locals_[name] = entry
+        for name, entry in snapshot.items():
+            if locals_.get(name) is not entry:
+                current = locals_.get(name)
+                restored = list(entry)
+                if current is not None:
+                    restored[1] = current[1]
+                locals_[name] = restored
+
+    def _assigned_restore(self, locals_, assigned):
+        for name, entry in locals_.items():
+            entry[1] = name in assigned
+
+    def _block_error(self, node, offset, name):
+        return self._err(
+            node, offset,
+            f'variable "{self.c._display_name(name)}" was created '
+            f'inside a block and is not visible here; declare it '
+            f'before the block, e.g. '
+            f'{self.c._display_name(name)}: int')
+
     def gen_program(self):
         parts = []
         collect = getattr(self.c, "collect_errors", False)
@@ -17529,6 +18740,8 @@ class JsGen:
             if collect:
                 self.c._check_collect_bound()
             self.in_function = False
+            self._depth = 0
+            self._loop_assigned = []
             self._hoist = []
             try:
                 lines = self._gen_stmts(action["stmts"], {}, [], action["line_offset"], "void")
@@ -17545,12 +18758,14 @@ class JsGen:
 
     def _gen_function(self, sig):
         self.in_function = True
+        self._depth = 0
+        self._loop_assigned = []
         contracts, body = self.c._split_contracts(sig.node.body, sig.name)
         for pname, _t, _m in sig.params:
             if pname in self.states:
                 raise OnyxError(f'parameter "{pname}" shadows a ui state; '
                                 f'use a different name', sig.node.lineno)
-        locals_ = {name: [t, True] for name, t, _m in sig.params}
+        locals_ = {name: [t, True, None, 0] for name, t, _m in sig.params}
         lines, ensures = [], []
         for contract_index, (kind, stmt) in enumerate(contracts):
             cond, text = self.c._contract_parts(stmt)
@@ -17577,7 +18792,7 @@ class JsGen:
                 ensures.append((cond, text, stmt))
         ensures_js = []
         for cond, text, stmt in ensures:
-            env = dict(locals_); env["result"] = [sig.ret, True]
+            env = dict(locals_); env["result"] = [sig.ret, True, None, 0]
             code, t = self._gen_expr_t(cond, env, 0)
             if t != "bool":
                 raise self._err(stmt, 0, "an ensures condition must be bool")
@@ -17616,19 +18831,20 @@ class JsGen:
                 isinstance(stmt.targets[0], ir.Name):
             name = stmt.targets[0].id
             env = {key: entry[0]
-                   for key, entry in locals_.items()}
+                   for key, entry in locals_.items()
+                   if self._depth_of(entry) <= self._depth}
             env.update(self.state_types)
             intended = self.c.infer(stmt.value, env)
         else:
             return
         if intended not in ("int", "float", "bool", "str"):
             return
-        if name in locals_ or name in self.states or \
+        if self._visible(locals_, name) is not None or \
+                name in self.states or \
                 name in self.c.functions or _is_reserved_ui(name):
             return
-        locals_[name] = [intended, True, "poisoned"]
-        if name not in self._hoist:
-            self._hoist.append(name)
+        locals_[name] = [intended, True, "poisoned", self._depth]
+        self._hoist_name(name)
 
     def _gen_stmts(self, stmts, locals_, ensures, offset, ret_type):
         """Generate JS statements; in collect mode each
@@ -17655,7 +18871,11 @@ class JsGen:
                                for k, v in locals_.items()}
                 snap_hoist = list(getattr(self, "_hoist", []))
                 snap_loop = self.loop_depth
+                snap_depth = self._depth
                 snap_in_function = self.in_function
+                snap_loop_assigned = [
+                    (len(s["break"]), len(s["continue"]))
+                    for s in getattr(self, "_loop_assigned", [])]
                 try:
                     lines.extend(self._gen_stmt(
                         stmt, locals_, ensures, offset, ret_type))
@@ -17664,7 +18884,15 @@ class JsGen:
                     locals_.update(snap_locals)
                     self._hoist = snap_hoist
                     self.loop_depth = snap_loop
+                    self._depth = snap_depth
                     self.in_function = snap_in_function
+                    del self._loop_assigned[
+                        len(snap_loop_assigned):]
+                    for collector, (breaks, continues) in zip(
+                            self._loop_assigned,
+                            snap_loop_assigned):
+                        del collector["break"][breaks:]
+                        del collector["continue"][continues:]
                     if not Ctx._is_poisoned_undefined(
                             e, poisoned):
                         self.c._collect_error(e)
@@ -17690,39 +18918,43 @@ class JsGen:
                 raise self._err(stmt, offset, "only simple assignment is supported in ui actions/functions")
             name = stmt.targets[0].id
             self._check_js_name(stmt, offset, name)
-            if name in locals_ and len(locals_[name]) > 2 and locals_[name][2] == "loop":
+            visible = self._visible(locals_, name)
+            if visible is not None and len(visible) > 2 and visible[2] == "loop":
                 raise self._err(stmt, offset, f'loop variable "{name}" cannot '
                                 f'be reassigned; use a new variable')
             code, t = self._gen_expr_t(stmt.value, locals_, offset)
             if t == "void" or t.startswith("list_"):
                 raise self._err(stmt, offset, f"cannot assign a {disp_type(t)} in ui code")
-            if name in self.states and name not in locals_:
+            if name in self.states and visible is None:
                 if getattr(self, "in_function", False):
                     raise self._err(stmt, offset, f'local "{name}" shadows a '
                                     f'ui state; use a different name')
                 self._check_assign_type(stmt, offset, name, self.state_types[name], t)
                 return [f"state.{name} = {code};"]
-            if name in locals_:
-                self._check_assign_type(stmt, offset, name, locals_[name][0], t)
-                locals_[name] = [t, True]
+            if visible is not None:
+                self._check_assign_type(stmt, offset, name, visible[0], t)
+                visible[1] = True
+                if len(visible) > 2 and visible[2] == "poisoned":
+                    visible[2] = None
                 return [f"{name} = {code};"]
-            if getattr(self, "in_function", False) and name in self.states:
-                raise self._err(stmt, offset, f'local "{name}" shadows a ui '
-                                f'state; use a different name')
-            locals_[name] = [t, True]
-            self._hoist.append(name)
+            # A name created inside an earlier block is invisible
+            # here: this assignment declares a new variable, with
+            # its own type, exactly like ordinary ONYX.
+            locals_[name] = [t, True, None, self._depth]
+            self._hoist_name(name)
             return [f"{name} = {code};"]
         if isinstance(stmt, ir.AnnAssign) and isinstance(stmt.target, ir.Name):
             name = stmt.target.id
             self._check_js_name(stmt, offset, name)
             declared = self.c._annotation(stmt.annotation, stmt)
-            if name in locals_ and len(locals_[name]) > 2 and locals_[name][2] == "loop":
+            visible = self._visible(locals_, name)
+            if visible is not None and len(visible) > 2 and visible[2] == "loop":
                 raise self._err(stmt, offset, f'loop variable "{name}" cannot '
                                 f'be reassigned; use a new variable')
-            if name in locals_ and locals_[name][0] != declared:
+            if visible is not None and visible[0] != declared:
                 raise self._err(stmt, offset, f'variable "{name}" is already '
-                                f'{disp_type(locals_[name][0])}, cannot redeclare as {disp_type(declared)}')
-            if name in self.states and name not in locals_:
+                                f'{disp_type(visible[0])}, cannot redeclare as {disp_type(declared)}')
+            if name in self.states and visible is None:
                 if getattr(self, "in_function", False):
                     raise self._err(stmt, offset, f'local "{name}" shadows a '
                                     f'ui state; use a different name')
@@ -17731,36 +18963,40 @@ class JsGen:
                                     f'{disp_type(self.state_types[name])}, cannot '
                                     f'redeclare as {disp_type(declared)}')
             if stmt.value is None:
-                if name in self.states and name not in locals_:
-                    if getattr(self, "in_function", False):
-                        raise self._err(stmt, offset, f'local "{name}" shadows '
-                                        f'a ui state; use a different name')
+                if name in self.states and visible is None:
                     return []
-                if name in locals_:
-                    raise self._err(stmt, offset, f'variable "{name}" is '
-                                    f'already declared')
-                locals_[name] = [declared, False]
-                self._hoist.append(name)
+                if visible is not None:
+                    # Redeclaring the same type with no value is a
+                    # no-op, exactly like ordinary ONYX
+                    # (x = 1; x: int), not an error.
+                    return []
+                locals_[name] = [declared, False, None, self._depth]
+                self._hoist_name(name)
                 return []
             code, t = self._gen_expr_t(stmt.value, locals_, offset)
             self._check_assign_type(stmt, offset, name, declared, t)
-            if name in self.states:
+            if name in self.states and visible is None:
                 return [f"state.{name} = {code};"]
-            if name in locals_:
-                locals_[name] = [declared, True]
+            if visible is not None:
+                visible[1] = True
+                if len(visible) > 2 and visible[2] == "poisoned":
+                    visible[2] = None
                 return [f"{name} = {code};"]
-            locals_[name] = [declared, True]
-            self._hoist.append(name)
+            locals_[name] = [declared, True, None, self._depth]
+            self._hoist_name(name)
             return [f"{name} = {code};"]
         if isinstance(stmt, ir.AugAssign) and isinstance(stmt.target, ir.Name):
             name = stmt.target.id
-            if name in locals_ and len(locals_[name]) > 2 and locals_[name][2] == "loop":
+            visible = self._visible(locals_, name)
+            if visible is not None and len(visible) > 2 and visible[2] == "loop":
                 raise self._err(stmt, offset, f'loop variable "{name}" cannot '
                                 f'be reassigned; use a new variable')
-            if name in self.states and name not in locals_:
+            if name in self.states and visible is None:
                 expected = self.state_types[name]
+            elif visible is not None:
+                expected = visible[0]
             elif name in locals_:
-                expected = locals_[name][0]
+                raise self._block_error(stmt, offset, name)
             else:
                 raise self._err(stmt, offset, f'undefined variable '
                                               f'"{self.c._display_name(name)}" in ui code')
@@ -17772,9 +19008,11 @@ class JsGen:
             fake.left.col_offset = getattr(stmt, "col_offset", 0)
             code, t = self._gen_expr_t(fake, locals_, offset)
             self._check_assign_type(stmt, offset, name, expected, t)
-            if name in locals_:
-                locals_[name] = [expected, True]
-            target = f"state.{name}" if name in self.states else name
+            if visible is not None:
+                visible[1] = True
+                if len(visible) > 2 and visible[2] == "poisoned":
+                    visible[2] = None
+            target = f"state.{name}" if visible is None else name
             return [f"{target} = {code};"]
         if isinstance(stmt, ir.Return):
             if stmt.value is None:
@@ -17812,23 +19050,68 @@ class JsGen:
                     self.c._collect_error(e)
                 cond = "true"
             kw = "if" if isinstance(stmt, ir.If) else "while"
+            const = stmt.test.value if isinstance(
+                stmt.test, ir.Constant) and isinstance(
+                stmt.test.value, bool) else None
             before = {n for n, v in locals_.items() if v[1]}
-            before_keys = set(locals_)
+            scope_before = dict(locals_)
             lines = [f"{kw} ({cond}) {{"]
+            collector = None
             if isinstance(stmt, ir.While):
                 self.loop_depth += 1
-            lines += ["  " + ln for ln in self._gen_stmts(stmt.body, locals_, ensures, offset, ret_type)]
-            if isinstance(stmt, ir.While):
-                self.loop_depth -= 1
+                collector = {"break": [], "continue": []}
+                self._loop_assigned.append(collector)
+            self._depth += 1
+            try:
+                lines += ["  " + ln for ln in self._gen_stmts(stmt.body, locals_, ensures, offset, ret_type)]
+            finally:
+                self._depth -= 1
+                if isinstance(stmt, ir.While):
+                    self.loop_depth -= 1
+                    self._loop_assigned.pop()
             after_body = {n for n, v in locals_.items() if v[1]}
-            for n, v in locals_.items():
-                v[1] = n in before
+            self._scope_restore(locals_, scope_before)
+            # Definite assignment mirrors Ctx: only live
+            # branches that fall through count; a while that
+            # may run zero times (or never, when False) keeps
+            # the entry state, and while True leaves only by
+            # break.
+            if isinstance(stmt, ir.While):
+                if const is True and collector["break"]:
+                    merged = collector["break"][0]
+                    for other in collector["break"][1:]:
+                        merged = merged & other
+                    self._assigned_restore(locals_, merged)
+                else:
+                    self._assigned_restore(locals_, before)
+            elif stmt.orelse:
+                self._assigned_restore(locals_, before)
+            elif const is True:
+                self._assigned_restore(locals_, _merge_assigned(
+                    [(after_body,
+                      "fall" in _block_outcomes(stmt.body))]))
+            else:
+                self._assigned_restore(locals_, before)
             if isinstance(stmt, ir.If) and stmt.orelse:
                 lines.append("} else {")
-                lines += ["  " + ln for ln in self._gen_stmts(stmt.orelse, locals_, ensures, offset, ret_type)]
+                self._depth += 1
+                try:
+                    lines += ["  " + ln for ln in self._gen_stmts(stmt.orelse, locals_, ensures, offset, ret_type)]
+                finally:
+                    self._depth -= 1
                 after_else = {n for n, v in locals_.items() if v[1]}
-                for n, v in locals_.items():
-                    v[1] = n in (after_body & after_else)
+                self._scope_restore(locals_, scope_before)
+                branches = []
+                if const is not False:
+                    branches.append(
+                        (after_body,
+                         "fall" in _block_outcomes(stmt.body)))
+                if const is not True:
+                    branches.append(
+                        (after_else,
+                         "fall" in _block_outcomes(stmt.orelse)))
+                self._assigned_restore(
+                    locals_, _merge_assigned(branches))
             if isinstance(stmt, ir.While) and stmt.orelse:
                 raise self._err(stmt, offset, "while/else is not supported in ui code")
             lines.append("}")
@@ -17842,7 +19125,7 @@ class JsGen:
                 raise self._err(stmt, offset, "ui code supports for over range(...)")
             var = stmt.target.id
             self._check_js_name(stmt, offset, var)
-            poisoned_local = locals_.get(var)
+            poisoned_local = self._visible(locals_, var)
             if var in self.states or (
                     poisoned_local is not None and not (
                         len(poisoned_local) > 2
@@ -17876,18 +19159,61 @@ class JsGen:
                     raise self._err(stmt, offset, "range step must be a positive int literal")
                 start, end, step = args[0], args[1], str(step_node.value)
             env = {n: list(v) for n, v in locals_.items()}
-            env[var] = ["int", True, "loop"]
+            env[var] = ["int", True, "loop", self._depth + 1]
             before = {n for n, v in locals_.items() if v[1]}
+            scope_before = dict(locals_)
             self.range_counter = getattr(self, "range_counter", 0) + 1
             end_name = f"__onyx_end_{self.range_counter}"
             lines = [f"{{ const __onyx_start_{self.range_counter} = {start};",
                      f"const {end_name} = {end};",
                      f"for (let {var} = __onyx_start_{self.range_counter}; {var} < {end_name}; {var} += {step}) {{"]
             self.loop_depth += 1
-            lines += ["  " + ln for ln in self._gen_stmts(stmt.body, env, ensures, offset, ret_type)]
-            self.loop_depth -= 1
-            for n, v in locals_.items():
-                v[1] = n in before
+            self._depth += 1
+            collector = {"break": [], "continue": []}
+            self._loop_assigned.append(collector)
+            try:
+                lines += ["  " + ln for ln in self._gen_stmts(stmt.body, env, ensures, offset, ret_type)]
+            finally:
+                self._depth -= 1
+                self.loop_depth -= 1
+                self._loop_assigned.pop()
+            after_body = {n for n, v in env.items() if v[1]}
+            # Names created in the loop body (the loop variable
+            # included) end with the loop: keep them as
+            # invisible entries so a later use reports
+            # created-inside-a-block and a later declaration
+            # starts fresh, instead of leaking or vanishing.
+            for n, entry in env.items():
+                prior = scope_before.get(n)
+                if prior is None or \
+                        self._depth_of(prior) > self._depth:
+                    kept = list(entry)
+                    while len(kept) < 4:
+                        kept.append(None if len(kept) == 2 else 0)
+                    kept[3] = 9999
+                    locals_[n] = kept
+            # Past the loop: meet of zero-iteration (unless the
+            # range is a non-empty literal), completion at a
+            # body end / continue, and every break -- as Ctx.
+            fall_sets = []
+            if not _for_guaranteed_once(stmt):
+                fall_sets.append(before)
+            completion = list(collector["continue"])
+            if "fall" in _block_outcomes(stmt.body):
+                completion.append(after_body)
+            if completion:
+                merged = completion[0]
+                for other in completion[1:]:
+                    merged = merged & other
+                fall_sets.append(merged)
+            fall_sets.extend(collector["break"])
+            if fall_sets:
+                after = fall_sets[0]
+                for other in fall_sets[1:]:
+                    after = after & other
+            else:
+                after = before
+            self._assigned_restore(locals_, after)
             lines.append("} }")
             return lines
         if isinstance(stmt, ir.Assert):
@@ -17904,11 +19230,28 @@ class JsGen:
             if self.loop_depth == 0:
                 kw = "break" if isinstance(stmt, ir.Break) else "continue"
                 raise self._err(stmt, offset, f'"{kw}" outside a loop')
+            if getattr(self, "_loop_assigned", None):
+                kind = "break" if isinstance(stmt, ir.Break) \
+                    else "continue"
+                self._loop_assigned[-1][kind].append(
+                    {n for n, v in locals_.items() if v[1]})
             return ["break;" if isinstance(stmt, ir.Break) else "continue;"]
         if isinstance(stmt, ir.Pass):
             return []
         if isinstance(stmt, ir.Expr) and isinstance(stmt.value, ir.Call):
-            return [self._gen_expr_t(stmt.value, locals_, offset)[0] + ";"]
+            code, t = self._gen_expr_t(stmt.value, locals_, offset)
+            if t not in ("void", None) and \
+                    self.c._expr_is_pure(stmt.value):
+                raise self._err(
+                    stmt, offset,
+                    f"a bare expression statement does nothing: "
+                    f"this call returns {disp_type(t)} and has "
+                    f"no effect, so its value would be thrown "
+                    f"away; assign it, print it, or assert it / "
+                    f"النداء ده بيرجع {disp_type(t)} ومالوش "
+                    f"أثر، فالقيمة هتترمي؛ اسندها أو اطبعها أو "
+                    f"اعمل assert عليها")
+            return [code + ";"]
         raise self._err(stmt, offset,
                         f"unsupported in ui actions/functions in v0.1: {_friendly(stmt)}")
 
@@ -17921,7 +19264,7 @@ class JsGen:
 
     def _gen_expr(self, node, locals_, offset):
         if isinstance(locals_, set):
-            locals_ = {name: ["unknown", True] for name in locals_}
+            locals_ = {name: ["unknown", True, None, 0] for name in locals_}
         code, t = self._gen_expr_t(node, locals_, offset)
         return self._format(code, t) if t in ("bool", "float") else code
 
@@ -17947,14 +19290,17 @@ class JsGen:
                 return json.dumps(v, ensure_ascii=False), "str"
             raise self._err(node, offset, f"unsupported literal in ui code: {v!r}")
         if isinstance(node, ir.Name):
-            if node.id in self.states:
+            visible = self._visible(locals_, node.id)
+            if node.id in self.states and visible is None:
                 return f"state.{node.id}", self.state_types[node.id]
-            if node.id in locals_:
-                if not locals_[node.id][1]:
+            if visible is not None:
+                if not visible[1]:
                     raise self._err(node, offset, f'variable "{node.id}" may be '
                                     f'used before it is assigned; assign it '
                                     f'on every path first')
-                return node.id, locals_[node.id][0]
+                return node.id, visible[0]
+            if node.id in locals_:
+                raise self._block_error(node, offset, node.id)
             raise self._err(node, offset, f'undefined name '
                                           f'"{self.c._display_name(node.id)}" in ui code '
                                           f'(declare it with state, or assign it first)')
@@ -18072,6 +19418,42 @@ class JsGen:
                     self._check_assign_type(arg, offset, pname, ptype, t)
                     codes.append(code)
                 return f"{name}({', '.join(codes)})", sig.ret
+            # Name/arity errors come before argument errors,
+            # exactly like ordinary ONYX: nosuch(missing) is an
+            # unknown function, int(missing, 2) is an arity
+            # error, and float(True) is a conversion error --
+            # never "unknown function \"float\"".
+            if name in ("len", "int", "float", "str", "bool",
+                        "abs") and len(node.args) != 1:
+                raise self._err(
+                    node, offset,
+                    f"{name} takes exactly one argument in v0.1")
+            if name in ("min", "max") and len(node.args) != 2:
+                raise self._err(
+                    node, offset,
+                    f"{name} takes exactly two arguments in v0.1")
+            if name == "range":
+                raise self._err(
+                    node, offset,
+                    "range(...) is only supported as a for loop "
+                    "in ui code")
+            if name in BUILTINS and name not in (
+                    "print", "len", "int", "float", "str",
+                    "bool", "abs", "min", "max"):
+                raise self._err(
+                    node, offset,
+                    f'"{name}" is not supported in ui code in v0.1')
+            if name not in ("print", "len", "int", "float",
+                            "str", "bool", "abs", "min", "max"):
+                if name in locals_ or name in self.states:
+                    raise self._err(
+                        node, offset,
+                        f'"{self.c._display_name(name)}" is a '
+                        f'variable, not a function')
+                raise self._err(
+                    node, offset,
+                    f'unknown function '
+                    f'"{self.c._display_name(name)}" in ui code')
             args = [self._gen_expr_t(a, locals_, offset) for a in node.args]
             for _c, _t in args:
                 self._no_void(node, offset, _t)
@@ -18092,12 +19474,18 @@ class JsGen:
                     return f"({code} ? 1 : 0)", "int"
                 if t == "str":
                     return f"__onyxParseInt({code}, {line})", "int"
+                raise self._err(
+                    node, offset,
+                    f"cannot convert {disp_type(t)} to int")
             if name == "float" and len(args) == 1:
                 code, t = args[0]
                 if t in ("int", "float"):
                     return f"Number({code})", "float"
                 if t == "str":
                     return f"__onyxParseFloat({code}, {line})", "float"
+                raise self._err(
+                    node, offset,
+                    f"cannot convert {disp_type(t)} to float")
             if name == "str" and len(args) == 1:
                 return self._format(args[0][0], args[0][1]), "str"
             if name == "bool" and len(args) == 1:
@@ -18106,14 +19494,28 @@ class JsGen:
                     return code, "bool"
                 if t in ("int", "float"):
                     return f"({code} !== 0)", "bool"
-            if name == "abs" and len(args) == 1 and args[0][1] in ("int", "float"):
+                raise self._err(
+                    node, offset,
+                    f"cannot convert {disp_type(t)} to bool in v0.1")
+            if name == "abs" and len(args) == 1:
+                if args[0][1] not in ("int", "float"):
+                    raise self._err(
+                        node, offset,
+                        f"abs needs a number, got "
+                        f"{disp_type(args[0][1])}")
                 code = f"Math.abs({args[0][0]})"
                 if args[0][1] == "int":
                     code = f"__onyxCheckInt({code}, {line})"
                 return code, args[0][1]
             if name in ("min", "max") and len(args) == 2:
+                if {args[0][1], args[1][1]} == {"int", "float"}:
+                    raise self._err(
+                        node, offset,
+                        "no silent int-to-float conversion: write "
+                        "a float literal like 2.0 or float(...) / "
+                        "لا تحويل صامت من int إلى float")
                 if args[0][1] != args[1][1] or args[0][1] not in ("int", "float"):
-                    raise self._err(node, offset, f"{name} needs two numbers of the same type")
+                    raise self._err(node, offset, f"{name} needs numbers in v0.1")
                 if args[0][1] == "float":
                     return f"__onyxF{name.capitalize()}({args[0][0]}, {args[1][0]})", "float"
                 return f"Math.{name}({args[0][0]}, {args[1][0]})", args[0][1]
@@ -18138,8 +19540,19 @@ class JsGen:
 
 
 def _html_escape(s):
+    # CR goes out as a character reference: a raw CR (or CRLF)
+    # in the file is normalized to LF by the HTML input
+    # stream before parsing, silently changing the text,
+    # while &#13; reaches the DOM as the CR the programmer
+    # wrote.  A raw NUL is replaced with U+FFFD by the HTML
+    # parser and cannot be represented in markup at all
+    # (&#0; is also U+FFFD), so text containing NUL is routed
+    # through textContent/document.title below, where the
+    # exact string survives; the &#xfffd; here is only the
+    # pre-script fallback.
     return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-             .replace('"', "&quot;"))
+             .replace('"', "&quot;")
+             .replace("\r", "&#13;").replace("\x00", "&#xfffd;"))
 
 
 def generate_ui_html(compiler, _collect_semantic=False):
@@ -18164,7 +19577,12 @@ def generate_ui_html(compiler, _collect_semantic=False):
     counters = {"text": 0, "button": 0}
 
     def is_dynamic(expr):
-        return not (isinstance(expr, ir.Constant) and isinstance(expr.value, str))
+        # A constant string containing NUL is bound like a
+        # dynamic text: markup cannot carry NUL exactly (see
+        # _html_escape), textContent can.
+        return not (isinstance(expr, ir.Constant)
+                    and isinstance(expr.value, str)
+                    and "\x00" not in expr.value)
 
     def render_element(el):
         kind, props = el["kind"], el["props"]
@@ -18213,8 +19631,15 @@ def generate_ui_html(compiler, _collect_semantic=False):
             buttons.append((el_id, props["on_click"]))
             style_class = props.get("style", "primary")
             font = f' style="font-size:{props["size"]}px"' if "size" in props else ""
+            label = str(el["expr"].value)
+            if "\x00" in label:
+                # Same NUL routing as dynamic text: the exact
+                # label is set through textContent in render().
+                bound.append((el_id, json.dumps(
+                    label, ensure_ascii=False)))
+            label_html = _html_escape(label)
             return (f'<button id="{el_id}" class="onx-btn onx-btn-{style_class}"'
-                    f'{font}>{_html_escape(str(el["expr"].value))}</button>')
+                    f'{font}>{label_html}</button>')
         raise _ui_error(f'unknown ui element "{kind}"', el["line"],
                         el.get("col", 1))
 
@@ -18253,10 +19678,26 @@ def generate_ui_html(compiler, _collect_semantic=False):
     state_js = json.dumps(ui["states"], ensure_ascii=False)
     render_lines = [f'  document.getElementById({json.dumps(el_id)}).textContent = String({expr});'
                     for el_id, expr in bound]
+    # An action that throws after mutating state must not
+    # leave the screen silently stale: render() still runs
+    # so the display reflects the state, then the action's
+    # own error is rethrown (a render error never masks it).
     listener_lines = [
         f'document.getElementById({json.dumps(el_id)}).addEventListener("click", '
-        f'function () {{ __action_{action}(); render(); }});'
+        f'function () {{ let __onyxError = null; let __onyxThrew = false; '
+        f'try {{ __action_{action}(); }} '
+        f'catch (e) {{ __onyxError = e; __onyxThrew = true; }} '
+        f'try {{ render(); }} '
+        f'catch (e) {{ if (!__onyxThrew) {{ throw e; }} }} '
+        f'if (__onyxThrew) {{ throw __onyxError; }} }});'
         for el_id, action in buttons]
+    title_lines = []
+    if "\x00" in ui["title"]:
+        # Markup cannot carry a NUL in <title> exactly; set
+        # the exact title through the DOM instead.
+        title_lines = [
+            f"document.title = "
+            f"{json.dumps(ui['title'], ensure_ascii=False)};"]
     script = "\n".join([
         '"use strict";',
         f"const state = {state_js};",
@@ -18266,6 +19707,7 @@ def generate_ui_html(compiler, _collect_semantic=False):
         *render_lines,
         "}",
         *listener_lines,
+        *title_lines,
         "render();",
     ]).replace("</", "<\\/").replace("<!--", "\\u003c!--").replace("<script", "\\u003cscript")
 
@@ -18385,6 +19827,13 @@ RUSTC_OUTPUT_LIMIT_BYTES = 8 * 1024 * 1024
 TEST_RUNNER_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
 TEST_RUNNER_FILE_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 TEST_RUNNER_WORK_DIR_LIMIT_BYTES = 256 * 1024 * 1024
+# The byte quota alone is blind to empty files: a test loop
+# creating empty files/directories exhausts inodes and makes
+# the parent's quota scan (and the temp cleanup) unbounded
+# while writing zero bytes (SECURITY-AUDIT.md F5).  Entries
+# in the work directory are therefore capped too, counted
+# streaming by the same parent monitor.
+TEST_RUNNER_WORK_DIR_ENTRY_LIMIT = 10000
 # Declared rustc wall-clock cap (SECURITY-AUDIT.md F3): a
 # generated file that makes rustc spin must fail the build
 # explicitly instead of hanging it forever.  Generous next to
@@ -18572,40 +20021,76 @@ def _windows_job(proc, resource_limits):
         return None, ()
 
 
-def _dir_size_capped(root, cap):
-    """Total regular-file bytes under root, stopping past cap.
+def _work_dir_usage(root, byte_cap, entry_cap):
+    """(regular-file bytes, entries) under root, early-stopped.
 
-    Symlinks are not followed: a link planted in the work
-    directory pointing outside it names bytes the quota does
-    not own (per-file and wall limits still apply).  Races
-    with the child creating/deleting files are ignored --
-    this is a quota monitor, not an audit."""
+    Stops as soon as either cap is crossed, so the parent's
+    scan stays bounded however hostile the tree is: entries
+    are counted streaming (never a materialized listing of a
+    flooded directory) and each directory pushed on the stack
+    was itself a counted entry, so the stack is bounded by
+    the entry cap too.  Symlinks are not followed: a link
+    planted in the work directory pointing outside it names
+    bytes the quota does not own (per-file and wall limits
+    still apply).  Races with the child creating/deleting
+    files are ignored -- this is a quota monitor, not an
+    audit."""
     total = 0
+    entries = 0
     stack = [root]
     while stack:
         current = stack.pop()
         try:
             with os.scandir(current) as it:
-                entries = list(it)
+                for entry in it:
+                    entries += 1
+                    if entry_cap and entries > entry_cap:
+                        return total, entries
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(
+                                follow_symlinks=False):
+                            total += entry.stat(
+                                follow_symlinks=False).st_size
+                            if byte_cap and total > byte_cap:
+                                return total, entries
+                    except OSError:
+                        continue
         except OSError:
             continue
-        for entry in entries:
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    stack.append(entry.path)
-                elif entry.is_file(follow_symlinks=False):
-                    total += entry.stat(
-                        follow_symlinks=False).st_size
-                    if total > cap:
-                        return total
-            except OSError:
-                continue
-    return total
+    return total, entries
+
+
+def _dir_size_capped(root, cap):
+    """Total regular-file bytes under root, stopping past cap."""
+    return _work_dir_usage(root, cap, 0)[0]
+
+
+def _test_runner_env():
+    """The embedded-test runner's environment: an allowlist.
+
+    The language has no environment builtin, so no legitimate
+    test can depend on an inherited variable -- but an
+    inherited one is still readable through the file API
+    (``read_file("/proc/self/environ")`` on POSIX), which
+    would hand CI tokens and other secrets in the builder's
+    environment to test code and into the build log
+    (SECURITY-AUDIT.md F6).  Only variables the runner image
+    itself may need (Windows system/temp dirs, locale, time
+    zone) pass through; everything else is dropped.  This is
+    secret hygiene, not a sandbox: absolute-path file access
+    is unchanged and declared."""
+    allowed = {"systemroot", "windir", "temp", "tmp",
+               "tmpdir", "lang", "lc_all", "lc_ctype", "tz"}
+    return {key: value for key, value in os.environ.items()
+            if key.lower() in allowed}
 
 
 def _run_capped(argv, cwd=None, stdin=None, timeout=None,
                 output_limit=TEST_RUNNER_OUTPUT_LIMIT_BYTES,
-                marker_prefix=None, resource_limits=None):
+                marker_prefix=None, resource_limits=None,
+                env=None):
     """Run a child, streaming both pipes with a hard output cap.
 
     Parent memory stays bounded by the cap per stream however much
@@ -18626,15 +20111,21 @@ def _run_capped(argv, cwd=None, stdin=None, timeout=None,
     ``memory_bytes``, ``file_size_bytes`` and ``cpu_seconds``
     via rlimits (POSIX, through an exec shim) or a Job Object
     (Windows; no per-file size limit exists there), plus
-    ``work_dir_bytes``, a parent-monitored quota on the
-    child's working directory.  Which limits the platform
-    actually applied is reported in the result.
+    ``work_dir_bytes`` and ``work_dir_entries``,
+    parent-monitored quotas on the child's working
+    directory (bytes and entry count; either alone is
+    blind to one flood shape).  ``env``, when given, is the
+    child's whole environment instead of the inherited one.
+    Which limits the platform actually applied is reported
+    in the result.
     """
     limits = resource_limits or {}
     applied = []
     report_read = None
     popen_argv = list(argv)
     popen_kwargs = {}
+    if env is not None:
+        popen_kwargs["env"] = env
     if limits and os.name == "posix" and sys.executable:
         report_read, report_write = os.pipe()
         popen_argv = [
@@ -18691,7 +20182,8 @@ def _run_capped(argv, cwd=None, stdin=None, timeout=None,
             if letter in letters:
                 applied.append(name)
     work_dir_limit = limits.get("work_dir_bytes") or 0
-    if work_dir_limit and cwd:
+    work_dir_entry_limit = limits.get("work_dir_entries") or 0
+    if (work_dir_limit or work_dir_entry_limit) and cwd:
         applied.append("work_dir")
 
     def kill_tree():
@@ -18808,12 +20300,18 @@ def _run_capped(argv, cwd=None, stdin=None, timeout=None,
             timed_out = True
             kill_tree()
             break
-        if work_dir_limit and cwd \
+        if (work_dir_limit or work_dir_entry_limit) and cwd \
                 and time.monotonic() >= next_scan:
             next_scan = time.monotonic() + 0.2
-            if _dir_size_capped(cwd, work_dir_limit) \
-                    > work_dir_limit:
+            used_bytes, used_entries = _work_dir_usage(
+                cwd, work_dir_limit, work_dir_entry_limit)
+            if work_dir_limit and used_bytes > work_dir_limit:
                 limit_exceeded = "work_dir"
+                kill_tree()
+                break
+            if work_dir_entry_limit \
+                    and used_entries > work_dir_entry_limit:
+                limit_exceeded = "work_dir_entries"
                 kill_tree()
                 break
         overflow_event.wait(0.01)
@@ -19423,6 +20921,7 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
             timeout=limit,
             output_limit=TEST_RUNNER_OUTPUT_LIMIT_BYTES,
             marker_prefix=marker_prefix,
+            env=_test_runner_env(),
             resource_limits={
                 "memory_bytes":
                     TEST_RUNNER_MEMORY_LIMIT_BYTES,
@@ -19432,7 +20931,9 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
                     max(1, int(limit) + (1 if limit % 1
                                          else 0)),
                 "work_dir_bytes":
-                    TEST_RUNNER_WORK_DIR_LIMIT_BYTES})
+                    TEST_RUNNER_WORK_DIR_LIMIT_BYTES,
+                "work_dir_entries":
+                    TEST_RUNNER_WORK_DIR_ENTRY_LIMIT})
     # Restore before reporting anything: a test that rewrote
     # the source, a module or a protected manifest/lock/
     # package file by absolute path must not leave it
@@ -19514,6 +21015,13 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
                       f"limit on its temporary working directory "
                       f"and was stopped (a test is writing "
                       f"without bound)")
+        elif limit_exceeded == "work_dir_entries":
+            reason = (f"the test runner exceeded the declared "
+                      f"{TEST_RUNNER_WORK_DIR_ENTRY_LIMIT}-entry "
+                      f"limit on its temporary working "
+                      f"directory and was stopped (a test is "
+                      f"creating files or directories without "
+                      f"bound)")
         elif limit_exceeded == "file_size":
             reason = (f"the test runner exceeded the declared "
                       f"{TEST_RUNNER_FILE_SIZE_LIMIT_BYTES}-byte "
@@ -19675,12 +21183,23 @@ SNAPSHOT_PATH_CHARS_LIMIT = 128 * 1024 * 1024
 # xattrs used to sit past the capture bound, be detected
 # by ctime, and still be claimed restored with the
 # tamper left behind.  Captured names/values charge the
-# component budget.  Past this bound (or where the
-# platform cannot list xattrs at all) the component is
-# marked xattrs-unobservable: detection still binds via
-# ctime, but a changed entry touching it is named
+# component budget.  Past this bound -- or unreadable on
+# a platform that has xattrs -- the component is marked
+# xattrs-unobservable: detection still binds via ctime,
+# but a changed entry touching it is named
 # restore_failed, never claimed restored -- the declared
-# limit covers detection, not a restore claim.
+# limit covers detection, not a restore claim.  A
+# platform with no listxattr at all (Windows) is the
+# different, declared case packages._xattrs_of already
+# states: extended attributes (alternate data streams
+# included) are outside the snapshot identity there,
+# exactly as ACL ownership and permission bits past the
+# read-only attribute are, so they neither compare nor
+# block a restored claim for what the identity does
+# bind.  Marking every Windows component unobservable
+# instead made "restored" unreachable there for any
+# changed entry, however exact the bytes, mode, times
+# and identity put back were.
 SNAPSHOT_XATTR_MAX_NAMES = 1024
 SNAPSHOT_XATTR_MAX_BYTES = 1024 * 1024
 
@@ -19704,10 +21223,11 @@ class _ComponentNode:
     ``identity`` its own (st_dev, st_ino, permission
     bits, ctime, mtime, atime, st_uid, st_gid) from
     lstat, or None when it did not exist, and ``xattrs``
-    its captured extended attributes (None when
-    unobservable here, with ``xattrs_unobservable`` set
-    -- see SNAPSHOT_XATTR_MAX_NAMES for the declared
-    limit and the no-restore-claim rule):
+    its captured extended attributes (None when the
+    platform has none to capture, or unobservable here
+    with ``xattrs_unobservable`` set -- see
+    SNAPSHOT_XATTR_MAX_NAMES for the declared limit
+    and the no-restore-claim rule):
     link state alone cannot see a parent directory
     chmodded 755 -> 777, or replaced by a fresh
     directory with the same file moved back into it,
@@ -19784,20 +21304,41 @@ def _charge_path_string(cache, text):
     cache["path_string_ids"].add(id(text))
 
 
+def _platform_has_xattrs():
+    """This platform can list extended attributes at all.
+
+    False on Windows: xattrs/ADS are then outside the
+    snapshot identity (declared limit, see
+    SNAPSHOT_XATTR_MAX_NAMES), not a per-component
+    capture failure.  listxattr alone decides: where
+    it exists but getxattr does not, the platform has
+    xattrs this capture cannot read, so
+    _snapshot_xattrs reports them unobservable and a
+    changed entry is never claimed restored -- the
+    two must not disagree on that partial absence.
+    """
+    return callable(getattr(os, "listxattr", None))
+
+
 def _snapshot_xattrs(path):
     """(xattrs dict or None, unobservable) for a snapshot.
 
     The snapshot's own capture, wider than
     packages._xattrs_of (see SNAPSHOT_XATTR_MAX_NAMES):
     what is captured here is what a restore can put
-    back and claim; anything past the bound, unreadable,
-    or unlistable on this platform is unobservable and
-    blocks a restored claim for a changed entry, never
-    silently passes as verified.
+    back and claim; anything past the bound or
+    unreadable on a platform that has xattrs is
+    unobservable and blocks a restored claim for a
+    changed entry, never silently passes as verified.
+    Where the platform has no listxattr at all the
+    capture is None and _path_components records the
+    declared outside-identity limit instead of a
+    capture failure.
     """
     listxattr = getattr(os, "listxattr", None)
     getxattr = getattr(os, "getxattr", None)
-    if listxattr is None or getxattr is None:
+    if not callable(listxattr) \
+            or not callable(getxattr):
         return None, True
     try:
         names = listxattr(path, follow_symlinks=False)
@@ -19870,10 +21411,16 @@ def _path_components(path, cache=None):
                             component_st.st_gid)
             except OSError:
                 identity = None
-            if identity is not None:
+            if identity is not None \
+                    and _platform_has_xattrs():
                 xattrs, xattrs_unobservable = \
                     _snapshot_xattrs(prefix)
             else:
+                # Missing component, or a platform with
+                # no xattrs to capture (Windows): None
+                # is the declared outside-identity
+                # limit, not a capture failure, so it
+                # does not block a restored claim.
                 xattrs, xattrs_unobservable = None, False
             if xattrs:
                 # Retained xattr names/values charge the
@@ -20911,9 +22458,9 @@ def _snapshot_entry_intact(entry, match_cache=None,
     _entry_strict).  Declared limit: on
     Windows ctime is creation time, compared exactly
     as recorded, so a mode round-trip there may move
-    neither time; xattrs unobservable there are not
-    compared and block a restored claim for a changed
-    entry -- see SNAPSHOT_XATTR_MAX_NAMES).
+    neither time; xattrs/ADS there are outside the
+    identity and are not compared -- see
+    SNAPSHOT_XATTR_MAX_NAMES).
     ``allow_new_inode`` is only the restore
     re-verification of a file that had a single link:
     its content, mode, links and xattrs restored under
@@ -21159,9 +22706,10 @@ def _restore_xattrs(target, recorded, follow_symlinks=True):
     ``target`` is a path or an open descriptor (descriptor
     form only for regular files/directories, where it
     binds the repair to the verified inode).  A recorded
-    None is unobservable metadata (declared limit) and
-    is left alone -- and blocks a restored claim for a
-    changed entry (see _restore_snapshot); anything else
+    None is metadata outside the identity or
+    unobservable at capture (declared limits, see
+    SNAPSHOT_XATTR_MAX_NAMES) and is left alone;
+    anything else
     must end exactly as recorded -- planted names
     removed, changed values reset -- or raise, so
     re-verification can name the entry not restored
@@ -21177,7 +22725,8 @@ def _restore_xattrs(target, recorded, follow_symlinks=True):
         # names through the descriptor directly.
         listxattr = getattr(os, "listxattr", None)
         getxattr = getattr(os, "getxattr", None)
-        if listxattr is None or getxattr is None:
+        if not callable(listxattr) \
+                or not callable(getxattr):
             raise OSError("xattrs are not observable here")
         names = listxattr(target)
         if len(names) > SNAPSHOT_XATTR_MAX_NAMES:
@@ -21222,14 +22771,24 @@ def _restore_metadata(path, identity, xattrs,
     exactly as found, never repaired onto.  (The
     docstring used to claim this check while the code
     compared mode only and the recorded dev/ino sat
-    unused.)  A symlink is repaired only through an
-    O_PATH descriptor's /proc/self/fd path, bound to
-    the verified link inode, so a victim link swapped
-    in at the repair instant is never touched and then
-    refused afterwards; where that is unavailable, or
+    unused.)  A symlink is repaired only descriptor-
+    bound -- through an O_PATH descriptor's
+    /proc/self/fd path on Linux, through a reparse-point
+    handle on Windows -- bound to the verified link
+    inode, so a victim link swapped in at the repair
+    instant is never touched and then refused
+    afterwards; where neither form is available, or
     symlink xattrs would have to change, this raises
     without touching anything (declared platform
     limit) and the entry is named restore_failed.
+    Files and directories likewise repair through the
+    descriptor (see _open_for_metadata/_utime_bound/
+    _fchmod_bound): Windows rejects a numeric fd in
+    os.utime, has no os.fchmod in Python 3.12, and
+    cannot os.open a directory, so the handle forms
+    there are what keep the identity binding instead
+    of a path-based repair a swapped victim could
+    take.
     Ownership is put back first (chown clears setuid
     bits); where it cannot be (not the owner, no
     privilege) this raises and re-verification names
@@ -21294,53 +22853,83 @@ def _restore_metadata(path, identity, xattrs,
         # pins the link inode, and /proc/self/fd/<fd>
         # lchown/utime act on that inode even if the
         # path is swapped for a victim link meanwhile.
+        # Windows has neither O_PATH nor /proc: there a
+        # reparse-point handle names the link itself and
+        # SetFileTime on a handle reopened from it is
+        # bound the same way (ownership has no Windows
+        # form here and raises, named restore_failed).
         o_path = getattr(os, "O_PATH", None)
-        if o_path is None or not os.path.isdir(
+        if o_path is not None and os.path.isdir(
                 "/proc/self/fd"):
+            fd = os.open(
+                path,
+                o_path | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISLNK(info.st_mode) or (
+                        expected_inode[1] and info.st_ino
+                        and (info.st_dev, info.st_ino)
+                        != expected_inode):
+                    raise OSError(
+                        f"{path} is a different symlink "
+                        f"than the snapshot recorded; "
+                        f"refusing to repair its "
+                        f"metadata")
+                proc_path = f"/proc/self/fd/{fd}"
+                if needs_owner:
+                    os.lchown(proc_path, uid, gid)
+                if needs_times:
+                    # follow_symlinks=True on the proc
+                    # fd path sets the link's own times
+                    # (the fd names the link inode),
+                    # never the target's -- verified
+                    # on Linux.
+                    os.utime(proc_path,
+                             ns=(atime, mtime),
+                             follow_symlinks=True)
+                info = os.fstat(fd)
+                if (info.st_uid, info.st_gid) != \
+                        (uid if uid is not None
+                         else info.st_uid,
+                         gid if gid is not None
+                         else info.st_gid) or \
+                        info.st_mtime_ns != mtime:
+                    raise OSError(
+                        f"symlink metadata of {path} "
+                        f"could not be restored exactly")
+            finally:
+                os.close(fd)
+            return
+        if not _WINDOWS_METADATA_OPEN:
             raise OSError(
                 f"symlink metadata of {path} cannot be "
                 f"restored descriptor-bound on this "
                 f"platform; refusing a path-based repair "
                 f"that could touch a swapped victim")
-        fd = os.open(
-            path, o_path | getattr(os, "O_NOFOLLOW", 0))
+        if needs_owner:
+            raise OSError(
+                "symlink ownership cannot be restored "
+                "on this platform")
+        fd = _open_for_metadata(path)
         try:
             info = os.fstat(fd)
-            if not stat.S_ISLNK(info.st_mode) or (
-                    expected_inode[1] and info.st_ino
-                    and (info.st_dev, info.st_ino)
-                    != expected_inode):
+            if expected_inode[1] and info.st_ino and \
+                    (info.st_dev, info.st_ino) != \
+                    expected_inode:
                 raise OSError(
-                    f"{path} is a different symlink than "
-                    f"the snapshot recorded; refusing to "
-                    f"repair its metadata")
-            proc_path = f"/proc/self/fd/{fd}"
-            if needs_owner:
-                os.lchown(proc_path, uid, gid)
+                    f"{path} is a different symlink "
+                    f"than the snapshot recorded; "
+                    f"refusing to repair its metadata")
             if needs_times:
-                # follow_symlinks=True on the proc fd
-                # path sets the link's own times (the
-                # fd names the link inode), never the
-                # target's -- verified on Linux.
-                os.utime(proc_path, ns=(atime, mtime),
-                         follow_symlinks=True)
-            info = os.fstat(fd)
-            if (info.st_uid, info.st_gid) != \
-                    (uid if uid is not None
-                     else info.st_uid,
-                     gid if gid is not None
-                     else info.st_gid) or \
-                    info.st_mtime_ns != mtime:
+                _utime_bound(fd, atime, mtime)
+            if os.fstat(fd).st_mtime_ns != mtime:
                 raise OSError(
                     f"symlink metadata of {path} could "
                     f"not be restored exactly")
         finally:
             os.close(fd)
         return
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
-        | getattr(os, "O_BINARY", 0) \
-        | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
+    fd = _open_for_metadata(path)
     try:
         info = os.fstat(fd)
         if expected_inode[1] and info.st_ino and \
@@ -21352,16 +22941,16 @@ def _restore_metadata(path, identity, xattrs,
                 f"its metadata")
         if uid is not None and \
                 (info.st_uid, info.st_gid) != (uid, gid):
-            if not hasattr(os, "fchown"):
+            if not callable(getattr(os, "fchown", None)):
                 raise OSError(
                     "ownership cannot be restored on "
                     "this platform")
             os.fchown(fd, uid, gid)
             info = os.fstat(fd)
         if stat.S_IMODE(info.st_mode) != mode:
-            os.fchmod(fd, mode)
+            _fchmod_bound(fd, mode)
         _restore_xattrs(fd, xattrs)
-        os.utime(fd, ns=(atime, mtime))
+        _utime_bound(fd, atime, mtime)
     finally:
         os.close(fd)
 
@@ -21401,7 +22990,11 @@ def _refuse_unrecorded_victim(prefix,
     the tamper, declared).  A sole regular file at a
     plain file's or parent directory's place, and any
     directory, still refuse for every entry: their
-    contents are not the snapshot's to destroy.
+    contents are not the snapshot's to destroy.  (A
+    planted Windows junction lstats as a directory
+    and refuses here too; only _unlink_bound, for a
+    plain entry, removes the junction link itself
+    before this check -- see there.)
     """
     if current_st is None:
         try:
@@ -21481,6 +23074,30 @@ def _unlink_bound(path, parent_identity=None,
                     path + " was swapped for a "
                     "different entry during restore; "
                     "refusing to unlink it")
+        # A Windows junction is a directory reparse
+        # point whose lstat reports a plain directory
+        # (S_IFDIR), never S_IFLNK: judged by
+        # _refuse_unrecorded_victim it would refuse as
+        # a directory, strict and non-strict alike, so
+        # the junction check must run before it, not
+        # after.  For a plain (non-strict) entry a
+        # planted junction is a planted link:
+        # RemoveDirectory (os.rmdir) removes the link
+        # itself and never its target, so it is removed
+        # here -- after the expected-inode check above
+        # judged this exact entry.  A protected
+        # (strict) entry refuses it exactly like a
+        # planted symlink: the victim check below
+        # raises and leaves it untouched.  The
+        # exception lives only in this unlink, not in
+        # _refuse_unrecorded_victim, so a caller that
+        # merely checks cannot pass a junction and then
+        # write inside it.
+        isjunction = getattr(os.path, "isjunction", None)
+        if not strict and isjunction is not None \
+                and isjunction(path):
+            os.rmdir(path)
+            return False
         detached = _refuse_unrecorded_victim(
             path, recorded_identity, strict=strict,
             allow_regular=allow_regular)
@@ -21592,28 +23209,59 @@ def _restore_component(prefix, recorded_state, recorded_is_dir,
                     | getattr(os, "O_NOFOLLOW", 0),
                     dir_fd=parent_fd)
             else:
+                # No dir_fd (Windows): mkdir by path is
+                # the declared platform limit, but the
+                # created directory is then bound by a
+                # handle that names it itself -- os.open
+                # cannot open a directory on Windows, and
+                # that PermissionError used to abort the
+                # whole parent restore, so a planted
+                # directory link over the project left an
+                # empty recreated directory and neither
+                # file inside it was ever restored.
                 os.mkdir(prefix)
-                fd = os.open(
-                    prefix,
-                    os.O_RDONLY
-                    | getattr(os, "O_NONBLOCK", 0)
-                    | getattr(os, "O_BINARY", 0)
-                    | getattr(os, "O_NOFOLLOW", 0))
+                fd = _open_for_metadata(prefix)
             try:
                 info = os.fstat(fd)
                 created_inode = (info.st_dev, info.st_ino)
                 fresh = stat.S_ISDIR(info.st_mode)
-                if fresh:
+                if fresh and _FD_LISTDIR_SUPPORTED:
                     try:
                         fresh = not os.listdir(fd)
                     except OSError:
                         fresh = False
-                if fresh and hasattr(os, "listxattr"):
+                elif fresh:
+                    # listdir takes no descriptor here
+                    # (Windows): the listing is read by
+                    # path only between two identity
+                    # checks against the created inode,
+                    # and every repair below stays on
+                    # the descriptor, so a directory
+                    # swapped onto the path in that
+                    # window is at most misjudged empty
+                    # -- never touched (the declared
+                    # fresh-victim limit above).
+                    try:
+                        before = os.lstat(prefix)
+                        fresh = (before.st_dev,
+                                 before.st_ino) == \
+                            created_inode and \
+                            not os.listdir(prefix)
+                        after = os.lstat(prefix)
+                        fresh = fresh and \
+                            (after.st_dev,
+                             after.st_ino) == \
+                            created_inode
+                    except OSError:
+                        fresh = False
+                if fresh and callable(
+                        getattr(os, "listxattr", None)):
                     try:
                         fresh = not os.listxattr(fd)
                     except OSError:
                         pass
-                if fresh and hasattr(os, "getuid"):
+                if fresh and callable(
+                        getattr(os, "getuid", None)):
                     fresh = info.st_uid == os.getuid()
                 if fresh:
                     # Rename updates ctime but not mtime:
@@ -21639,21 +23287,21 @@ def _restore_component(prefix, recorded_state, recorded_is_dir,
                             if uid is not None and \
                                     (info.st_uid,
                                      info.st_gid) != (uid, gid) \
-                                    and hasattr(os, "fchown"):
+                                    and callable(getattr(
+                                        os, "fchown", None)):
                                 os.fchown(fd, uid, gid)
                             if stat.S_IMODE(info.st_mode) != \
                                     recorded_identity[2]:
-                                os.fchmod(
+                                _fchmod_bound(
                                     fd, recorded_identity[2])
                             _restore_xattrs(
                                 fd, recorded_xattrs)
-                            os.utime(
-                                fd,
-                                ns=(recorded_identity[5],
-                                    recorded_identity[4]))
+                            _utime_bound(
+                                fd, recorded_identity[5],
+                                recorded_identity[4])
                         elif stat.S_IMODE(info.st_mode) != \
                                 recorded_identity[2]:
-                            os.fchmod(
+                            _fchmod_bound(
                                 fd, recorded_identity[2])
                     except OSError:
                         pass  # re-verification names it
@@ -21838,7 +23486,7 @@ def _restore_component(prefix, recorded_state, recorded_is_dir,
         fresh = created_target == recorded_state[1] and \
             created_st.st_mtime_ns >= \
             creation_start_ns - 1_000_000_000
-        if fresh and hasattr(os, "getuid"):
+        if fresh and callable(getattr(os, "getuid", None)):
             fresh = created_st.st_uid == os.getuid()
         if fresh:
             current_xattrs, _unobservable = \
@@ -21934,9 +23582,12 @@ def _restore_snapshot(snapshot, parent_times=True,
     cannot be restored fails re-verification, and a
     changed entry whose file/parent/protected-ancestor
     xattrs were unobservable at snapshot time (past the
-    declared capture bound, or unlistable here) is
-    named restore_failed even when its bytes came back,
-    because the xattr state cannot be proven restored.
+    declared capture bound, or unreadable on a platform
+    that has xattrs) is named restore_failed even when
+    its bytes came back, because the xattr state cannot
+    be proven restored; on a platform with no xattrs at
+    all they are outside the identity instead (see
+    SNAPSHOT_XATTR_MAX_NAMES).
     ``time_exempt``/``parent_times`` are the final
     install check's time rules (see _components_match).
     """
@@ -23131,21 +24782,20 @@ def _stage_install(private_tmp, output,
                     shutil.copyfileobj(src, dst)
                 mode = stat.S_IMODE(
                     os.stat(private_tmp).st_mode)
-                if hasattr(os, "fchmod"):
-                    sfd = os.open(
-                        staging_name, os.O_RDONLY
-                        | getattr(os, "O_NOFOLLOW", 0),
-                        dir_fd=dir_fd)
-                    try:
-                        info = os.fstat(sfd)
-                        if (info.st_dev, info.st_ino) != \
-                                staging_identity:
-                            raise OSError(
-                                "staging file was swapped "
-                                "during install; refusing")
-                        os.fchmod(sfd, mode)
-                    finally:
-                        os.close(sfd)
+                sfd = os.open(
+                    staging_name, os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=dir_fd)
+                try:
+                    info = os.fstat(sfd)
+                    if (info.st_dev, info.st_ino) != \
+                            staging_identity:
+                        raise OSError(
+                            "staging file was swapped "
+                            "during install; refusing")
+                    _fchmod_bound(sfd, mode)
+                finally:
+                    os.close(sfd)
                 os.replace(staging_name, out_name,
                            src_dir_fd=dir_fd,
                            dst_dir_fd=dir_fd)
@@ -24645,7 +26295,8 @@ def _fmt_first_difference(original, formatted):
     return min(len(before), len(after)) + 1
 
 
-def _fmt_write(path, formatted):
+def _fmt_write(path, formatted, expected=None,
+               expected_id=None):
     """Write formatted text, preserving what a plain atomic
     replace would silently break: a hardlinked file is written
     in place (same inode, every name sees the new text, xattrs
@@ -24653,7 +26304,17 @@ def _fmt_write(path, formatted):
     behind its owner's back, and xattrs are copied onto the
     atomic replacement where the OS supports them.  Declared
     residue of the atomic path: the inode changes and ACLs /
-    ownership / timestamps may not survive it."""
+    ownership / timestamps may not survive it.
+
+    ``expected``/``expected_id`` are the bytes and the
+    (device, inode) cmd_fmt read: formatting a large file
+    takes long enough for an editor to save a newer version
+    (or for the path's symlink to be repointed at another
+    file), and writing the formatted old text over either
+    silently destroyed the newer work.  Identity and bytes
+    are re-checked before the write and again immediately
+    before the atomic replace / in-place overwrite; a change
+    refuses with nothing written, and the user reruns fmt."""
     target = os.path.realpath(path)
     info = os.stat(target)
     if not stat.S_IMODE(info.st_mode) & 0o222:
@@ -24663,13 +26324,76 @@ def _fmt_write(path, formatted):
             code="ONX-E7001", file=path, data={"file": path},
             scrub_paths=[path])
     data = formatted.encode("utf-8")
-    if info.st_nlink > 1:
+
+    def refuse_changed():
+        raise OnyxError(
+            f"cannot format {_path_slot(path)}: the file "
+            f"changed while formatting; nothing was written, "
+            f"run onx fmt --write again",
+            code="ONX-E7001", file=path, data={"file": path},
+            scrub_paths=[path])
+
+    def check_unchanged():
+        if expected is None and expected_id is None:
+            return
+        try:
+            now = os.stat(os.path.realpath(path))
+        except OSError:
+            refuse_changed()
+        if expected_id is not None and \
+                (now.st_dev, now.st_ino) != expected_id:
+            refuse_changed()
+        if expected is not None and \
+                _read_regular_bytes(target) != expected:
+            refuse_changed()
+
+    def write_in_place():
+        check_unchanged()
         with open(target, "r+b") as f:
+            # Re-verify on the open file itself: a swap
+            # between the check and the open must not turn
+            # this into an overwrite of a different file.
+            opened = os.fstat(f.fileno())
+            if expected_id is not None and \
+                    (opened.st_dev, opened.st_ino) \
+                    != expected_id:
+                refuse_changed()
+            if expected is not None:
+                f.seek(0)
+                if f.read() != expected:
+                    refuse_changed()
             f.seek(0)
-            f.write(data)
-            f.truncate()
-            f.flush()
-            os.fsync(f.fileno())
+            try:
+                f.write(data)
+                f.truncate()
+                f.flush()
+                os.fsync(f.fileno())
+            except BaseException:
+                # In place is the only way to keep every hard
+                # link on the same inode, so a failed write
+                # (ENOSPC mid-write, fsync failure) would
+                # otherwise leave a hybrid of new prefix and
+                # old tail behind an honest error.  Best
+                # effort: put the verified original bytes
+                # back on the same open inode, then re-raise
+                # the original failure.  Nothing here runs
+                # when the change check refused above -- an
+                # editor's newer bytes are never overwritten
+                # by a restore.
+                if expected is not None:
+                    try:
+                        f.seek(0)
+                        f.write(expected)
+                        f.truncate()
+                        f.flush()
+                        os.fsync(f.fileno())
+                    except Exception:
+                        pass
+                raise
+
+    check_unchanged()
+    if info.st_nlink > 1:
+        write_in_place()
         return
     directory = os.path.dirname(target) or "."
     fd, tmp = tempfile.mkstemp(
@@ -24687,7 +26411,7 @@ def _fmt_write(path, formatted):
             os.chmod(tmp, stat.S_IMODE(info.st_mode))
         except OSError:
             pass
-        if hasattr(os, "listxattr"):
+        if callable(getattr(os, "listxattr", None)):
             try:
                 for name in os.listxattr(target):
                     os.setxattr(tmp, name,
@@ -24696,13 +26420,9 @@ def _fmt_write(path, formatted):
                 # xattrs exist but cannot be carried over:
                 # write in place rather than drop them silently.
                 os.unlink(tmp)
-                with open(target, "r+b") as f:
-                    f.seek(0)
-                    f.write(data)
-                    f.truncate()
-                    f.flush()
-                    os.fsync(f.fileno())
+                write_in_place()
                 return
+        check_unchanged()
         os.replace(tmp, target)
     except BaseException:
         try:
@@ -24713,6 +26433,11 @@ def _fmt_write(path, formatted):
 
 
 def cmd_fmt(path, mode="print"):
+    try:
+        _stat = os.stat(path)
+        source_id = (_stat.st_dev, _stat.st_ino)
+    except OSError:
+        source_id = None
     raw = _read_regular_bytes(path)
     if raw is None:
         # Missing / non-regular / unreadable: read_source raises
@@ -24769,7 +26494,8 @@ def cmd_fmt(path, mode="print"):
         return 0
     if mode == "write":
         if formatted != original:
-            _fmt_write(path, formatted)
+            _fmt_write(path, formatted, expected=raw,
+                       expected_id=source_id)
         return 0
     # check / diff: a unified diff naming the changed lines.
     diff = _fmt_diff(original, formatted, path)
@@ -25171,7 +26897,8 @@ def _check_one_entry(path, fast, package_modules=None):
     result = {"path": path, "errors": [], "contracts": None,
               "reached": {_file_identity(path)},
               "verifier_ran": False, "collect_truncated": False,
-              "semantic_skipped": False, "snapshot": None}
+              "semantic_skipped": False, "snapshot": None,
+              "module_files": []}
     saved_sink, _diag_sink = _diag_sink, None
     compiler = None
     try:
@@ -25212,6 +26939,21 @@ def _check_one_entry(path, fast, package_modules=None):
             else CHECK_CONTRACT_BUDGET_SECONDS,
             skip_contracts=fast, collect_errors=True,
             check_mode=True, package_modules=package_modules)
+        # Held package bytes are bound by the protected
+        # snapshot; only disk-resolved local modules can
+        # gain an ambiguous alternate-extension sibling.
+        held = set()
+        if isinstance(package_modules, dict):
+            overrides = package_modules.get("source_overrides")
+            if overrides:
+                try:
+                    held = {os.path.realpath(item)
+                            for item in overrides}
+                except TypeError:
+                    held = set()
+        result["module_files"] = [
+            item for item in compiler._module_files
+            if os.path.realpath(item) not in held]
         result["reached"].update(
             _file_identity(p) for p in
             list(compiler._module_files)
@@ -25807,12 +27549,28 @@ def cmd_check(path, fast=False, deny_warnings=False):
     verifier_missing = False
     collect_truncated = False
     semantic_skipped = False
+    module_files = []
+    # Tree state bound at the walk / entry start, re-judged
+    # before the verdict and in the success guard: the
+    # per-entry snapshots bind the files that were read,
+    # but a broken .onx file ADDED to a checked directory
+    # during the (seconds-long) entry checks, a manifest
+    # planted beside a plain entry, or an import-shadow
+    # sibling (helper.onx beside the loaded helper.onyx,
+    # ambiguous on a fresh check) used to leave rc=0
+    # "check ok" beside a tree the verdict never judged.
+    tree_state = None
+    entry_manifest = None
+    entry_manifest_state = None
 
     def absorb(result):
         nonlocal verifier_ran, verifier_missing, collect_truncated
         nonlocal semantic_skipped
         if result.get("snapshot"):
             check_snapshots.append(result["snapshot"])
+        for module_path in result.get("module_files") or []:
+            if module_path not in module_files:
+                module_files.append(module_path)
         if result.get("collect_truncated"):
             collect_truncated = True
         if result.get("semantic_skipped"):
@@ -25864,6 +27622,10 @@ def cmd_check(path, fast=False, deny_warnings=False):
             _diag_sink["path"] = path
         package_modules = None
         package_failed = False
+        root_manifest = os.path.join(path, "onx.toml")
+        root_manifest_state = (
+            _file_identity(root_manifest)
+            if os.path.lexists(root_manifest) else None)
         if os.path.lexists(os.path.join(path, "onx.toml")):
             try:
                 # The directory is the project, whatever
@@ -25895,6 +27657,19 @@ def cmd_check(path, fast=False, deny_warnings=False):
                 incomplete=nested_incomplete)
             canonical_files = {
                 _file_identity(item): item for item in files}
+            tree_state = {
+                "files": [(item, _file_identity(item))
+                          for item in files],
+                "skipped": sorted(skipped_nested),
+                "invalid": sorted(invalid_nested),
+                "incomplete": bool(nested_incomplete),
+                "walk_errors": [str(item)
+                                for item in walk_errors],
+                "exclude_installed":
+                    package_modules is not None,
+                "manifest": root_manifest,
+                "manifest_state": root_manifest_state,
+            }
         for walk_error in walk_errors:
             errors.append((walk_error, path))
         if walk_errors:
@@ -25986,7 +27761,103 @@ def cmd_check(path, fast=False, deny_warnings=False):
                         item, fast,
                         package_modules=context_for(item)))
     else:
+        # The package gate reads a manifest beside the
+        # REAL entry file only; bind its absence/identity
+        # so one planted during compilation is stale,
+        # never a success beside an unjudged project.
+        entry_manifest = os.path.join(
+            os.path.dirname(os.path.realpath(path)),
+            "onx.toml")
+        entry_manifest_state = (
+            _file_identity(entry_manifest)
+            if os.path.lexists(entry_manifest) else None)
         absorb(_check_one_entry(path, fast))
+
+    def moved_paths():
+        """Paths whose arrival/change the verdict missed."""
+        moved = []
+        def note(item):
+            if item and item not in moved:
+                moved.append(item)
+        if tree_state is not None:
+            manifest = tree_state["manifest"]
+            now_state = (_file_identity(manifest)
+                         if os.path.lexists(manifest)
+                         else None)
+            if now_state != tree_state["manifest_state"]:
+                note(manifest)
+            skipped_now, invalid_now, incomplete_now = [], [], []
+            files_now, walk_errors_now = _check_dir_files(
+                path,
+                exclude_installed=tree_state[
+                    "exclude_installed"],
+                skipped=skipped_now,
+                invalid_nested=invalid_now,
+                incomplete=incomplete_now)
+            before = dict(tree_state["files"])
+            after = {item: _file_identity(item)
+                     for item in files_now}
+            for item in sorted(set(before) | set(after)):
+                if before.get(item) != after.get(item):
+                    note(item)
+            for item in sorted(
+                    set(tree_state["skipped"])
+                    ^ set(skipped_now)):
+                note(item)
+            for item in sorted(
+                    set(tree_state["invalid"])
+                    ^ set(invalid_now)):
+                note(item)
+            if bool(incomplete_now) != tree_state["incomplete"] \
+                    or [str(item) for item in walk_errors_now] \
+                    != tree_state["walk_errors"]:
+                for item in walk_errors_now:
+                    note(getattr(item.diagnostic, "file", None)
+                         or path)
+                if not walk_errors_now:
+                    note(path)
+        if entry_manifest is not None:
+            now_state = (_file_identity(entry_manifest)
+                         if os.path.lexists(entry_manifest)
+                         else None)
+            if now_state != entry_manifest_state:
+                note(entry_manifest)
+        for module_path in module_files:
+            # A loaded local module whose alternate-extension
+            # sibling now also exists is ambiguous on a fresh
+            # check; success means the pair was not there at
+            # load, so its arrival during check is stale.
+            # Stdlib/package modules are bound by their own
+            # snapshots and held bytes, not this rule.
+            if _is_stdlib_path(module_path) or ".onx" in \
+                    module_path.replace("\\", "/").split("/"):
+                continue
+            if module_path.endswith(".onx"):
+                sibling = module_path[:-4] + ".onyx"
+            elif module_path.endswith(".onyx"):
+                sibling = module_path[:-5] + ".onx"
+            else:
+                continue
+            if os.path.lexists(sibling):
+                note(sibling)
+        return moved
+
+    if not errors:
+        moved = moved_paths()
+        if moved:
+            errors.append((OnyxError(
+                "the checked tree changed during check: "
+                "a source file, nested project, manifest, "
+                "or import-shadow sibling arrived or moved "
+                "after it was enumerated (stale: "
+                + _display_path_list(moved)
+                + "); check does not bless a tree it did "
+                "not judge -- check again / الشجرة "
+                "المفحوصة اتغيّرت أثناء الفحص؛ الفحص مش "
+                "هيبارك شجرة ما حكمش عليها",
+                code="ONX-E7402", file=path,
+                data={"file": path},
+                scrub_paths=list(moved)), path))
 
     if directory_package_modules:
         changed = _snapshot_changed_paths(
@@ -26263,6 +28134,9 @@ def cmd_check(path, fast=False, deny_warnings=False):
             for display in _snapshot_changed_paths(snap):
                 if display not in changed:
                     changed.append(display)
+        for display in moved_paths():
+            if display not in changed:
+                changed.append(display)
         if not changed:
             return None
         return _display_path_list(changed), changed
@@ -26380,11 +28254,17 @@ usage:
       Run embedded tests first (mandatory, no skip flag), then build.
       One .onx source/module file may be at most 16 MiB
       (16777216 bytes); larger is refused explicitly before
-      it is read.  The test runner is resource-capped:
+      it is read, and one program may import at most 10000
+      distinct modules totalling 64 MiB of source.  The test
+      runner does not inherit your environment (the language
+      has no environment builtin; only system/temp/locale
+      variables pass), so secrets in it cannot reach test
+      code.  The test runner is resource-capped:
       1 GiB memory, 64 MiB per written file (not applied on
       Windows, where Job Objects have no per-file limit --
       declared in a warning when it happens), 256 MiB total
-      in its temporary working directory, CPU time and wall
+      and 10000 entries in its temporary working directory,
+      CPU time and wall
       time 120 seconds, output 1 MiB per stream; exceeding
       a cap stops the runner (whole process tree) and fails
       the build explicitly.  rustc itself is stopped after
@@ -26468,7 +28348,13 @@ usage:
       program is logically correct beyond its contracts.
       A protected tree that is stale/corrupt at the
       verification gate, or changes during check, is
-      refused (rc!=0, named stale), never "check ok".
+      refused (rc!=0, named stale), never "check ok":
+      that includes a source file, broken link, nested
+      project or manifest arriving in a checked
+      directory after it was enumerated, a manifest
+      planted beside a plain entry file, and an
+      alternate-extension sibling arriving beside a
+      loaded local module (ambiguous on a fresh check).
       A
       directory checks main.onx plus every .onx file not
       reached through its imports (every file when there is
@@ -27225,9 +29111,30 @@ def _emit_json_envelope(command, rc, output=None):
     UnicodeEncodeError and no envelope was emitted at all.
     Lone surrogates (a filename that is not valid UTF-8) become
     U+FFFD via _json_safe, so stdout is always valid JSON.
+    A structurally corrupt sink (manufactured corruption,
+    as the check guard already degrades) never crashes
+    this last line either: a non-dict sink, a non-list
+    diagnostics, non-Diagnostic items, corrupt related /
+    scrub_paths / file / path / output / checks_skipped /
+    skipped_nested fields degrade declared through
+    diagnostics.envelope, and the payload dumps with
+    allow_nan=False so no NaN/Infinity token can leave.
     """
-    sink = _diag_sink or {"diagnostics": [], "contracts": None}
+    sink = _diag_sink if isinstance(_diag_sink, dict) \
+        else {"diagnostics": [], "contracts": None}
     entry = sink.get("path")
+    if not isinstance(entry, str):
+        entry = None
+    raw_diags = sink.get("diagnostics")
+    sink_diags = list(raw_diags) \
+        if isinstance(raw_diags, (list, tuple)) else []
+    corrupt_diags = [item for item in sink_diags
+                     if not isinstance(
+                         item, diagnostics.Diagnostic)]
+    if not isinstance(raw_diags, (list, tuple)):
+        corrupt_diags.append(raw_diags)
+    real_diags = [item for item in sink_diags
+                  if isinstance(item, diagnostics.Diagnostic)]
     # A nameless entry (``./``, ``../``, ``/``) has no entry
     # directory of its own: dirname(abspath("./")) is the
     # caller's cwd (or its parent), and using it as a scrub
@@ -27246,7 +29153,7 @@ def _emit_json_envelope(command, rc, output=None):
         roots.append((entry_dir, ""))
 
     def display_of(path):
-        if not path:
+        if not isinstance(path, str) or not path:
             return None
         written = _as_written_path(path)
         if written is not None:
@@ -27278,6 +29185,8 @@ def _emit_json_envelope(command, rc, output=None):
 
     add_known(known_base, entry, display_of(entry))
     output_path = sink.get("output")
+    if not isinstance(output_path, str):
+        output_path = None
     if output_path:
         add_known(known_base, output_path, display_of(output_path))
         # A nameless output (``-o ./``, ``-o ../``, ``-o /``)
@@ -27318,7 +29227,13 @@ def _emit_json_envelope(command, rc, output=None):
         return sources.get(display)
 
     machine_candidates = []
-    for diag in sink["diagnostics"]:
+    for diag in real_diags:
+        if not isinstance(diag.file, str):
+            diag.file = None
+        if not diagnostics._valid_position(diag.line):
+            diag.line = None
+        if not diagnostics._valid_position(diag.col):
+            diag.col = None
         if diag.file is None and diag.line is not None:
             diag.file = entry
         real_file = diag.file
@@ -27328,13 +29243,26 @@ def _emit_json_envelope(command, rc, output=None):
         # entry file (a requires call site in main while the
         # contract is in an imported module), resolved here to
         # the entry display form and its source, never to the
-        # primary span's file.
+        # primary span's file.  A corrupt related entry
+        # drops, as in diagnostics._safe_diagnostic.
         related = []
-        for entry_r in diag.related:
+        raw_related = diag.related \
+            if isinstance(diag.related, (list, tuple)) else []
+        for entry_r in raw_related:
+            if not isinstance(entry_r, (list, tuple)) \
+                    or len(entry_r) not in (4, 5):
+                continue
             r_line, r_col, label_en, label_ar = entry_r[:4]
+            if not diagnostics._valid_position(r_line) \
+                    or not diagnostics._valid_position(r_col) \
+                    or not isinstance(label_en, str) \
+                    or not isinstance(label_ar, str):
+                continue
             r_real = entry_r[4] if len(entry_r) > 4 else real_file
             if r_real is None:
                 r_real = entry
+            if not isinstance(r_real, str):
+                continue
             r_display = display_of(r_real)
             if r_real and r_display:
                 load_source(r_real, r_display)
@@ -27350,9 +29278,14 @@ def _emit_json_envelope(command, rc, output=None):
         add_known(diag_known, real_file, display)
         # Quoted compiler path slots the template marked (see
         # _path_slot): each becomes its quoted display form.
+        scrub_paths = [marked for marked in
+                       getattr(diag, "scrub_paths", [])
+                       if isinstance(marked, str)] \
+            if isinstance(getattr(diag, "scrub_paths", []),
+                          (list, tuple)) else []
         quoted_known = [
             (marked, display_of(marked))
-            for marked in getattr(diag, "scrub_paths", [])]
+            for marked in scrub_paths]
         # A capped path slot (see _display_path_list)
         # scrubs by its capped inner text to the capped
         # display form, so truncating a long path for
@@ -27363,18 +29296,16 @@ def _emit_json_envelope(command, rc, output=None):
         quoted_known += [
             (_capped_path_text(marked),
              _capped_path_text(display_of(marked)))
-            for marked in getattr(diag, "scrub_paths", [])
+            for marked in scrub_paths
             if marked
             and _capped_path_text(marked) != str(marked)
             and display_of(marked)]
-        diag.message_en = _scrub_paths(
-            diag.message_en, roots, diag_known, quoted_known)
-        diag.message_ar = _scrub_paths(
-            diag.message_ar, roots, diag_known, quoted_known)
-        diag.fix_en = _scrub_paths(
-            diag.fix_en, roots, diag_known, quoted_known)
-        diag.fix_ar = _scrub_paths(
-            diag.fix_ar, roots, diag_known, quoted_known)
+        for attr in ("message_en", "message_ar",
+                     "fix_en", "fix_ar"):
+            value = getattr(diag, attr, None)
+            setattr(diag, attr, _scrub_paths(
+                value, roots, diag_known, quoted_known)
+                if isinstance(value, str) else value)
         if not isinstance(diag.data, dict):
             diag.data = {}
         for key, value in list(diag.data.items()):
@@ -27382,7 +29313,11 @@ def _emit_json_envelope(command, rc, output=None):
                 diag.data[key] = _scrub_paths(
                     value, roots, diag_known, quoted_known)
         if "detail" in diag.data:
-            diag.data["detail"] = diag.message_en
+            if isinstance(diag.message_en, str) \
+                    and diag.message_en:
+                diag.data["detail"] = diag.message_en
+            else:
+                del diag.data["detail"]
         if "file" in diag.data and display:
             diag.data["file"] = display
         if real_file and diag.line is not None:
@@ -27390,9 +29325,17 @@ def _emit_json_envelope(command, rc, output=None):
             if loaded is not None:
                 text, raw = loaded
                 diag.enrich(display, text, raw)
-                if diag.fix_kind == "machine_applicable":
+                if diag.fix_kind == "machine_applicable" \
+                        and diagnostics._valid_edits(
+                            diag.edits) is not None:
                     machine_candidates.append(
                         (diag, real_file, text))
+                elif diag.fix_kind == "machine_applicable":
+                    # A preset machine fix enrich did not
+                    # prove, with edits nobody can apply:
+                    # manual, as a failed verification gets.
+                    diag.fix_kind = "manual"
+                    diag.edits = []
     # Machine-fix verification is bounded and declared
     # (MACHINE_FIX_VERIFY_LIMIT / _SECONDS, in --help):
     # a candidate whose entry still has other errors is
@@ -27415,14 +29358,15 @@ def _emit_json_envelope(command, rc, output=None):
 
     def entry_key(diag):
         path = diag_entries.get(id(diag)) or entry
-        return os.path.realpath(path) if path else None
+        return os.path.realpath(path) \
+            if isinstance(path, str) and path else None
 
     candidate_keys = {
         id(diag): (diag.code, os.path.realpath(real_file),
                    diag.line, diag.col, diag.message_en,
                    tuple(diag.edits))
         for diag, real_file, _text in machine_candidates}
-    error_diags = [d for d in sink["diagnostics"]
+    error_diags = [d for d in real_diags
                    if d.severity == "error"]
     for diag, real_file, text in machine_candidates:
         blocked = any(
@@ -27452,8 +29396,15 @@ def _emit_json_envelope(command, rc, output=None):
     if checks_skipped is None:
         checks_skipped = [] if contracts is not None \
             else ["contracts"]
+    elif isinstance(checks_skipped, str):
+        # One declared name, never its characters.
+        checks_skipped = [checks_skipped]
+    elif isinstance(checks_skipped, (list, tuple)):
+        checks_skipped = [item for item in checks_skipped
+                          if isinstance(item, str)]
     else:
-        checks_skipped = list(checks_skipped)
+        checks_skipped = [] if contracts is not None \
+            else ["contracts"]
     if verify_state["skipped"] \
             and "machine_fix_verification" not in checks_skipped:
         # Declared, never silent: some candidate fixes
@@ -27462,27 +29413,35 @@ def _emit_json_envelope(command, rc, output=None):
         # declared verification budget ran out).
         checks_skipped.append("machine_fix_verification")
     skipped_nested = sink.get("skipped_nested")
-    if skipped_nested is not None:
+    if isinstance(skipped_nested, dict) \
+            and isinstance(skipped_nested.get("shown"),
+                           (list, tuple)) \
+            and all(isinstance(item, str)
+                    for item in skipped_nested["shown"]):
         # Same deterministic display form as diagnostic
         # spans: a nested path spelled absolute reduces
         # exactly like a span file under the entry tree.
+        # A corrupt shape passes through untouched:
+        # diagnostics.envelope degrades it declared.
         skipped_nested = {
-            "total": skipped_nested["total"],
+            "total": skipped_nested.get("total"),
             "shown": [display_of(item)
                       for item in skipped_nested["shown"]],
-            "truncated": skipped_nested["truncated"],
+            "truncated": skipped_nested.get("truncated"),
             "incomplete": skipped_nested.get(
                 "incomplete", False),
         }
     doc = diagnostics.envelope(
-        command, VERSION, sink["diagnostics"], ok=(rc == 0),
+        command, VERSION, real_diags + corrupt_diags,
+        ok=(rc == 0),
         contracts=contracts, checks_skipped=checks_skipped,
         output=output, skipped_nested=skipped_nested,
         summary_total=sink.get("summary_total"),
         sources={name: text for name, (text, _raw)
                  in sources.items()})
     payload = json.dumps(_json_safe(doc), ensure_ascii=False,
-                         indent=2, sort_keys=False) + "\n"
+                         indent=2, sort_keys=False,
+                         allow_nan=False) + "\n"
     buffer = getattr(sys.stdout, "buffer", None)
     if buffer is not None:
         buffer.write(payload.encode("utf-8"))
@@ -28074,5 +30033,43 @@ def _main_inner(argv, json_mode):
     return rc, None
 
 
+def _cli_entry(argv):
+    """Process entry: a broken pipe or a full/closed stdout
+    or stderr ends the command with a plain error and exit
+    1, never a traceback (``fmt --help | head -c0``, the JSON
+    envelope to a closed pipe) and never Python's shutdown
+    exit 120 for a small output that only fails when the
+    buffered stream flushes at exit.  The streams are
+    flushed here, inside the guard, and on failure both
+    descriptors are pointed at devnull so interpreter
+    shutdown cannot fail flushing them again.  Library
+    callers of main() keep the raw exception."""
+    try:
+        rc = main(argv)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        return rc
+    except (OSError, ValueError) as e:
+        if isinstance(e, ValueError) \
+                and "closed" not in str(e):
+            raise
+        try:
+            print(f"error: {e}", file=sys.stderr)
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            for fd in (1, 2):
+                try:
+                    os.dup2(devnull, fd)
+                except OSError:
+                    pass
+            os.close(devnull)
+        except OSError:
+            pass
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(_cli_entry(sys.argv[1:]))
