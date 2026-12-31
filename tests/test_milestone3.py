@@ -4489,5 +4489,132 @@ class TestStudyTasksProgram(unittest.TestCase):
                 self.assertNotIn(b"panic", bad.stderr)
 
 
+def _failure_annotation(result):
+    """One aggregated ::error annotation naming every failing
+    test, or "" when the run succeeded.
+
+    Same shape as the ui_js bridge (tests/test_windows_
+    benchmark.py _failure_excerpt): every FAIL:/ERROR: header
+    first -- capped at 40 with the overflow counted out loud,
+    never truncated silently -- then a bounded tail excerpt of
+    the tracebacks, all escaped into one workflow-command line.
+    Windows CI run #86 failed this step with only "Process
+    completed with exit code 1" in the public annotations and
+    the step log behind admin auth, so the red run named no
+    test at all; this line is readable through the public
+    annotations API without auth.  Aggregated into a single
+    annotation because GitHub keeps at most 10 annotations per
+    type per step and silently drops the rest."""
+    entries = ([("FAIL", test, tb) for test, tb in result.failures]
+               + [("ERROR", test, tb)
+                  for test, tb in result.errors])
+    if not entries:
+        return ""
+    headers = [f"{kind}: {test.id()}"
+               for kind, test, _tb in entries]
+    shown = headers[:40]
+    lines = list(shown)
+    if len(headers) > len(shown):
+        lines.append(f"... and {len(headers) - len(shown)} "
+                     "more FAIL/ERROR headers")
+    lines.append("--- tail ---")
+    tail = "\n".join(tb.strip() for _kind, _test, tb in entries)
+    if len(tail) > 1500:
+        tail = "...[truncated]...\n" + tail[-1500:]
+    lines.append(tail)
+    message = "\n".join(lines)
+    escaped = (message.replace("%", "%25")
+                      .replace("\r", "%0D")
+                      .replace("\n", "%0A"))
+    return "::error title=ONYX Milestone 3 tests::" + escaped
+
+
+class FailureAnnotationTest(unittest.TestCase):
+    """Permanent guard for the ::error failure annotation
+    above (CI run #86 named no failing test from outside)."""
+
+    def _result_with(self, failures, errors):
+        result = unittest.TestResult()
+        def _named(name):
+            def _test():
+                pass
+            _test.__name__ = name
+            _test.__qualname__ = name
+            return unittest.FunctionTestCase(_test)
+
+        for name in failures:
+            result.addFailure(
+                _named(name),
+                (AssertionError, AssertionError("boom %\n"),
+                 None))
+        for name in errors:
+            result.addError(
+                _named(name),
+                (RuntimeError, RuntimeError("bang"), None))
+        return result
+
+    def test_annotation_names_every_failure_and_error(self):
+        result = self._result_with(["test_alpha", "test_beta"],
+                                   ["test_gamma"])
+        line = _failure_annotation(result)
+        self.assertTrue(line.startswith(
+            "::error title=ONYX Milestone 3 tests::"))
+        self.assertNotIn("\n", line)
+        for name in ("test_alpha", "test_beta", "test_gamma"):
+            self.assertIn(name, line)
+        self.assertIn("FAIL:", line)
+        self.assertIn("ERROR:", line)
+        # Workflow-command escaping: the raw % and newline from
+        # the traceback never reach the annotation unescaped.
+        self.assertIn("%25", line)
+        self.assertIn("%0A", line)
+
+    def test_annotation_empty_on_success_and_caps_headers(self):
+        self.assertEqual(
+            _failure_annotation(unittest.TestResult()), "")
+        result = self._result_with(
+            [f"test_{i}" for i in range(45)], [])
+        line = _failure_annotation(result)
+        self.assertIn("... and 5 more FAIL/ERROR headers", line)
+        self.assertIn("test_0", line)
+        self.assertIn("test_39", line)
+
+    def test_main_prints_annotation_only_on_failure(self):
+        import contextlib
+        import io
+        from unittest import mock
+
+        class _Program:
+            def __init__(self, result):
+                self.result = result
+
+        failing = self._result_with(["test_alpha"], [])
+        out = io.StringIO()
+        with mock.patch.object(
+                unittest, "main",
+                return_value=_Program(failing)), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(_main(), 1)
+        self.assertIn("::error", out.getvalue())
+        self.assertIn("test_alpha", out.getvalue())
+
+        out = io.StringIO()
+        with mock.patch.object(
+                unittest, "main",
+                return_value=_Program(unittest.TestResult())), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(_main(), 0)
+        self.assertNotIn("::error", out.getvalue())
+
+
+def _main():
+    program = unittest.main(exit=False)
+    annotation = _failure_annotation(program.result)
+    if annotation:
+        print(annotation, flush=True)
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(_main())
