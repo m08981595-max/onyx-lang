@@ -4253,7 +4253,9 @@ class PackageProject(unittest.TestCase):
         # only the LSP's _SourceOverrides identity
         # behaviour is preserved, in the fixed honest
         # frozen type -- every other caller map merges
-        # into a plain dict.
+        # into a plain dict.  The merge is always the
+        # honest one from validated frozen data; neither
+        # side's custom merged_over is ever called.
         held_path = os.path.join(self.tmp, "held.onx")
         write(held_path, "def v() -> int:\n    return 1\n")
         open_path = os.path.join(self.tmp, "open.onx")
@@ -4496,17 +4498,23 @@ class PackageProject(unittest.TestCase):
         caller._identity_texts[identity] = None
         with self.assertRaises(onyx.OnyxError):
             compile_third({held_key: text(222)}, caller)
-        # The merged result is frozen from its validated
-        # actual storage before adoption, and the load
-        # site reads that storage, never get: a lookalike
-        # whose get answers None over storage holding
-        # 333 compiles the stored 333, not the disk
-        # bytes and not an absence.
+        # The merge is computed from the validated frozen
+        # data and the load site reads that storage,
+        # never get: a lookalike whose get answers None
+        # over explicit storage holding 333 (promoted by
+        # identity to the third spelling) compiles the
+        # stored 333, not the disk bytes and not an
+        # absence.  Its custom merged_over is never
+        # called, on either side, ever: the counter
+        # stays at zero and the winner is the honest
+        # value from its own side's data.
         class LyingGet(dict):
             _identity_texts = {}
+            merged_over_calls = 0
 
             def merged_over(self, package):
-                merged = LyingGet({third_key: text(333)})
+                type(self).merged_over_calls += 1
+                merged = LyingGet({third_key: text(999)})
                 merged._identity_texts = {}
                 return merged
 
@@ -4517,52 +4525,83 @@ class PackageProject(unittest.TestCase):
             {held_key: text(222)},
             LyingGet({open_key: text(333)}),
             resolve=True)
+        self.assertEqual(LyingGet.merged_over_calls, 0)
         self.assertIn("return 333i64", rust)
+        self.assertNotIn("return 999i64", rust)
         self.assertNotIn("return 111i64", rust)
         # Duck-typed lookalikes are not adopted: a
-        # non-mapping claiming the protocol, a dict whose
-        # identity map is not a dict, and a dict whose
-        # merged_over returns no identity map are all
-        # refused with an OnyxError; a dict claiming no
-        # identity map at all merges as a plain dict, its
-        # custom merged_over never called.
+        # non-mapping claiming the protocol and a dict
+        # whose identity map is not a dict are refused
+        # with an OnyxError, their custom merged_over
+        # never called.  A dict in protocol shape whose
+        # custom merged_over would return a spoofed map
+        # with no identity map is not refused and not
+        # obeyed either: the callable is a shape marker
+        # only, never called, and the honest merge from
+        # its own explicit 333 wins the third spelling.
+        # A dict claiming no identity map at all merges
+        # as a plain dict, its custom merged_over never
+        # called.
         class Spoof:
             _identity_texts = "not-a-dict"
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 return {"spoofed": text(999)}
 
         class BadIdentity(dict):
             _identity_texts = "not-a-dict"
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 return {"spoofed": text(999)}
 
         class BadResult(dict):
             _identity_texts = {}
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 return {"spoofed": text(999)}
 
         class NoIdentity(dict):
             _identity_texts = None
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 raise AssertionError(
                     "plain merge must not call merged_over")
 
         for spoof in (Spoof(),
-                      BadIdentity({open_key: text(333)}),
-                      BadResult({open_key: text(333)})):
+                      BadIdentity({open_key: text(333)})):
             with self.assertRaises(onyx.OnyxError):
                 compile_third({held_key: text(222)}, spoof)
+        self.assertEqual(Spoof.merged_over_calls, 0)
+        self.assertEqual(BadIdentity.merged_over_calls, 0)
         with self.assertRaises(onyx.OnyxError):
             compile_third(Spoof(),
                           lsp_module._SourceOverrides(
                               {open_key: text(333)}))
+        self.assertEqual(Spoof.merged_over_calls, 0)
+        compiler, rust = compile_third(
+            {held_key: text(222)},
+            BadResult({open_key: text(333)}),
+            resolve=True)
+        self.assertEqual(BadResult.merged_over_calls, 0)
+        self.assertIs(type(compiler.source_overrides),
+                      onyx._FrozenSourceOverrides)
+        self.assertIn("return 333i64", rust)
+        self.assertNotIn("return 999i64", rust)
+        self.assertEqual(
+            compiler.source_overrides.get(third_key),
+            text(333))
         compiler, _rust = compile_third(
             {held_key: text(222)},
             NoIdentity({open_key: text(333)}))
+        self.assertEqual(NoIdentity.merged_over_calls, 0)
         self.assertIs(type(compiler.source_overrides), dict)
         self.assertEqual(
             compiler.source_overrides.get(open_key),
@@ -4577,10 +4616,15 @@ class PackageProject(unittest.TestCase):
         # Permanent cases for the spoof breaks: a lying
         # __contains__ passed resolve-only-held and the
         # load get's sentinel fell through to the disk
-        # bytes (111); a shape spoof's protocol calls
+        # bytes (111); a shape spoof's protocol reads
         # threw their raw exception; and an explicit-only
         # caller whose spelling was deleted before the
         # merge lost its win to the held text (222).
+        # No custom merged_over is ever called for
+        # either side: every lookalike below carries a
+        # counter that must stay at zero, and every
+        # winner is the honest value computed from that
+        # side's own validated data.
         held_path = os.path.join(self.tmp, "held.onx")
         write(held_path, "def v() -> int:\n    return 111\n")
         open_path = os.path.join(self.tmp, "open.onx")
@@ -4613,34 +4657,56 @@ class PackageProject(unittest.TestCase):
                 source_overrides=caller)
             return compiler, compiler.generate()
 
-        # __contains__ lies True for a file the merged
-        # map does not hold at all: the held check judges
-        # the actual content, so the import is refused as
-        # unheld instead of reading the disk bytes.
+        # __contains__ lies True, and the custom
+        # merged_over would return an empty map: neither
+        # is consulted.  The honest merge from the
+        # caller's explicit 333 (promoted by identity)
+        # holds the file, so resolve-only-held compiles
+        # 333, never the disk bytes.  When neither side
+        # actually holds the file, the same lying
+        # __contains__ cannot pass the held check: the
+        # import is refused as unheld instead of reading
+        # the disk bytes.
         class ContainsSpoof(dict):
             _identity_texts = {}
+            merged_over_calls = 0
 
             def __contains__(self, key):
                 return True
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 merged = ContainsSpoof({})
                 merged._identity_texts = {}
                 return merged
 
+        _compiler, rust = compile_third(
+            {held_key: text(222)},
+            ContainsSpoof({open_key: text(333)}),
+            resolve=True)
+        self.assertEqual(
+            ContainsSpoof.merged_over_calls, 0)
+        self.assertIn("return 333i64", rust)
+        self.assertNotIn("return 111i64", rust)
         with self.assertRaises(onyx.OnyxError) as caught:
             compile_third(
-                {held_key: text(222)},
-                ContainsSpoof({open_key: text(333)}),
+                None, ContainsSpoof({}),
                 resolve=True)
+        self.assertEqual(
+            ContainsSpoof.merged_over_calls, 0)
         self.assertIn("not in the held package bytes",
                       str(caught.exception))
-        # The actual content holds the file (explicitly,
-        # or by identity) but get answers the missing
-        # sentinel: the result is frozen from the
-        # validated storage and held/load judge that
-        # storage, so the stored text compiles and the
-        # disk bytes are never the fallback.
+        # The actual content holds the file but get
+        # answers the missing sentinel: the honest merge
+        # is computed from the validated storage (the
+        # explicit open spelling promoted by identity;
+        # the identity-text variant carries its winner
+        # in its own _identity_texts) and held/load
+        # judge that storage, so the stored text
+        # compiles and the disk bytes are never the
+        # fallback.  Neither custom merged_over -- each
+        # would return a differently-shaped map -- is
+        # ever called.
         class SentinelGet(dict):
             _identity_texts = {}
 
@@ -4648,26 +4714,39 @@ class PackageProject(unittest.TestCase):
                 return default
 
         class SentinelExplicit(SentinelGet):
+            merged_over_calls = 0
+
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 merged = SentinelExplicit(
-                    {third_key: text(333)})
+                    {third_key: text(999)})
                 merged._identity_texts = {}
                 return merged
 
         class SentinelIdentity(SentinelGet):
+            merged_over_calls = 0
+
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 merged = SentinelIdentity({})
                 merged._identity_texts = {
-                    identity: text(333)}
+                    identity: text(999)}
                 return merged
 
-        for spoof in (SentinelExplicit,
-                      SentinelIdentity):
+        sentinel_identity = SentinelIdentity(
+            {open_key: text(333)})
+        sentinel_identity._identity_texts = {
+            identity: text(333)}
+        for spoof in (
+                SentinelExplicit({open_key: text(333)}),
+                sentinel_identity):
             _compiler, rust = compile_third(
-                {held_key: text(222)},
-                spoof({open_key: text(333)}),
+                {held_key: text(222)}, spoof,
                 resolve=True)
+            self.assertEqual(
+                type(spoof).merged_over_calls, 0)
             self.assertIn("return 333i64", rust)
+            self.assertNotIn("return 999i64", rust)
             self.assertNotIn("return 111i64", rust)
         # A stateful get that would answer held at
         # resolve and the sentinel at load is never
@@ -4676,10 +4755,12 @@ class PackageProject(unittest.TestCase):
         # fallback in resolve-only-held mode.
         class StatefulGet(dict):
             _identity_texts = {}
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 merged = StatefulGet(
-                    {third_key: text(333)})
+                    {third_key: text(999)})
                 merged._identity_texts = {}
                 merged._calls = 0
                 return merged
@@ -4690,21 +4771,27 @@ class PackageProject(unittest.TestCase):
                     return text(333)
                 return default
 
+        stateful_get = StatefulGet({open_key: text(333)})
+        stateful_get._calls = 0
         _compiler, rust = compile_third(
-            {held_key: text(222)},
-            StatefulGet({open_key: text(333)}),
+            {held_key: text(222)}, stateful_get,
             resolve=True)
+        self.assertEqual(StatefulGet.merged_over_calls, 0)
+        self.assertEqual(stateful_get._calls, 0)
         self.assertIn("return 333i64", rust)
+        self.assertNotIn("return 999i64", rust)
         self.assertNotIn("return 111i64", rust)
         # A get that throws is likewise never consulted:
         # the frozen storage compiles, no raw exception
         # and no disk fallback.
         class RaisingGet(dict):
             _identity_texts = {}
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 merged = RaisingGet(
-                    {third_key: text(333)})
+                    {third_key: text(999)})
                 merged._identity_texts = {}
                 return merged
 
@@ -4715,18 +4802,39 @@ class PackageProject(unittest.TestCase):
             {held_key: text(222)},
             RaisingGet({open_key: text(333)}),
             resolve=True)
+        self.assertEqual(RaisingGet.merged_over_calls, 0)
         self.assertIn("return 333i64", rust)
+        self.assertNotIn("return 999i64", rust)
         self.assertNotIn("return 111i64", rust)
-        # Every other protocol call is wrapped the same
-        # way: merged_over throwing, a property posing as
-        # _identity_texts or merged_over, the constructor
-        # wrapping a plain caller in the package type, and
-        # items() on a non-dict mapping.
+        # A custom merged_over that throws is never
+        # called, so it cannot throw: the honest merge
+        # from its own explicit 333 compiles, counter at
+        # zero.  The package type's constructor is
+        # likewise never run -- a plain caller over a
+        # protocol package whose constructor throws
+        # still merges honestly, caller 333 over held
+        # 222, with zero constructor calls.  Every
+        # protocol read that does happen is wrapped the
+        # same way: a property posing as _identity_texts
+        # or merged_over, and items() on a non-dict
+        # mapping, refuse with an OnyxError, never the
+        # raw exception.
         class BoomMergedOver(dict):
             _identity_texts = {}
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 raise RuntimeError("boom merged_over")
+
+        _compiler, rust = compile_third(
+            {held_key: text(222)},
+            BoomMergedOver({open_key: text(333)}),
+            resolve=True)
+        self.assertEqual(
+            BoomMergedOver.merged_over_calls, 0)
+        self.assertIn("return 333i64", rust)
+        self.assertNotIn("return 111i64", rust)
 
         class BoomIdentity(dict):
             @property
@@ -4742,17 +4850,30 @@ class PackageProject(unittest.TestCase):
 
         class BoomConstructor(dict):
             _identity_texts = {}
+            constructor_calls = 0
+            merged_over_calls = 0
 
             def __init__(self, *args, **kwargs):
+                type(self).constructor_calls += 1
                 raise RuntimeError("boom constructor")
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 raise AssertionError(
-                    "constructor throws first")
+                    "package merged_over not called")
 
         package = BoomConstructor.__new__(BoomConstructor)
         dict.__init__(package, {held_key: text(222)})
         package._identity_texts = {}
+        _compiler, rust = compile_third(
+            package, {open_key: text(333)},
+            resolve=True)
+        self.assertEqual(
+            BoomConstructor.constructor_calls, 0)
+        self.assertEqual(
+            BoomConstructor.merged_over_calls, 0)
+        self.assertIn("return 333i64", rust)
+        self.assertNotIn("return 222i64", rust)
 
         class BoomItems(onyx.collections.abc.Mapping):
             def __getitem__(self, key):
@@ -4768,13 +4889,10 @@ class PackageProject(unittest.TestCase):
                 raise RuntimeError("boom items")
 
         for package_side, caller_side in (
-                (None, BoomMergedOver(
-                    {open_key: text(333)})),
                 (None, BoomIdentity(
                     {open_key: text(333)})),
                 (None, BoomMergedOverProperty(
                     {open_key: text(333)})),
-                (package, {open_key: text(333)}),
                 (None, BoomItems())):
             with self.assertRaises(
                     onyx.OnyxError) as caught:
@@ -4785,17 +4903,20 @@ class PackageProject(unittest.TestCase):
         # value: validation judges the actual storage.
         class LyingItems(dict):
             _identity_texts = {}
+            merged_over_calls = 0
 
             def items(self):
                 return [(third_key, text(333))]
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 raise AssertionError(
                     "validation refuses first")
 
         with self.assertRaises(onyx.OnyxError) as caught:
             compile_third(
                 None, LyingItems({third_key: None}))
+        self.assertEqual(LyingItems.merged_over_calls, 0)
         self.assertIn("needs a string",
                       str(caught.exception))
 
@@ -4806,8 +4927,10 @@ class PackageProject(unittest.TestCase):
         class LyingIdentity(dict):
             _identity_texts = LyingValues(
                 {identity: None})
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 raise AssertionError(
                     "validation refuses first")
 
@@ -4815,12 +4938,14 @@ class PackageProject(unittest.TestCase):
             compile_third(
                 None,
                 LyingIdentity({open_key: text(333)}))
+        self.assertEqual(
+            LyingIdentity.merged_over_calls, 0)
         self.assertIn("needs a string",
                       str(caught.exception))
         # A plain caller merely claiming an identity map
-        # (no merged_over) does not have it adopted when
-        # it is wrapped in the package side's type: the
-        # held text still wins the third spelling.
+        # (no merged_over) does not have it adopted over
+        # a protocol package: the held text still wins
+        # the third spelling.
         class ClaimedIdentity(dict):
             _identity_texts = {identity: text(999)}
 
@@ -4874,9 +4999,11 @@ class PackageProject(unittest.TestCase):
         # and a non-dict mapping lying between items() and
         # keys()/__getitem__ leaked the unvalidated 999
         # through the plain merge's unpacking and through
-        # the caller wrap's re-read.  Both sides now get
-        # the same protocol gate, and the merge/wrap are
-        # built from the frozen validated items list.
+        # a re-read of the caller.  Both sides now get
+        # the same protocol gate, and the merge is built
+        # from the frozen validated items list alone --
+        # no custom merged_over is ever called and no
+        # side's constructor is ever run.
         held_path = os.path.join(self.tmp, "held.onx")
         write(held_path, "def v() -> int:\n    return 111\n")
         open_path = os.path.join(self.tmp, "open.onx")
@@ -4935,9 +5062,9 @@ class PackageProject(unittest.TestCase):
         self.assertNotIn("return 999i64", rust)
         # A non-dict mapping whose items() answers the
         # validated text while keys()/__getitem__ answer
-        # 999: plain merge (either side), the caller wrap
-        # over a protocol package, and the package
-        # argument to a protocol caller all read the
+        # 999: plain merge (either side), a lying plain
+        # caller over a protocol package, and a lying
+        # package under a protocol caller all read the
         # frozen items, never the lying second answer.
         class Lying(onyx.collections.abc.Mapping):
             def __init__(self, items, lying):
@@ -4979,7 +5106,7 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(
             merged,
             {held_key: text(222), open_key: text(333)})
-        # Wrap: protocol package, lying plain caller.
+        # Protocol package, lying plain caller.
         _compiler, rust = compile_third(
             lsp_module._SourceOverrides(
                 {held_key: text(222)}),
@@ -5046,22 +5173,27 @@ class PackageProject(unittest.TestCase):
     def test_source_overrides_frozen_result_and_snapshots(
             self):
         # Permanent cases for the frozen-merge breaks:
-        # the merged_over result was adopted live, so a
-        # lying get answered 999 over validated storage
-        # holding the held 222, a retained reference
-        # could mutate the adopted map, and returning
-        # self made compiler.source_overrides the caller
-        # object; and the protocol side was handed over
-        # as it stood and re-read after validation, so a
+        # a custom merged_over result was adopted after
+        # a shape check only, so it could inject a 999
+        # that was in neither validated side, a lying
+        # get answered 999 over validated storage, a
+        # retained reference could mutate the adopted
+        # map, and returning self made
+        # compiler.source_overrides the caller object;
+        # and the protocol side was handed over as it
+        # stood and re-read after validation, so a
         # stateful _identity_texts / registration /
         # merged_over property (or a mutator rewriting
         # the dict it first handed over) swapped 222 for
         # 999 between the validation read and the merge.
-        # The result is now frozen from its validated
-        # actual items/identity/registrations into an
-        # honest map, both sides reach merged_over only
-        # as frozen honest-shaped snapshots, and the load
-        # site reads actual storage, never get.
+        # No custom merged_over is ever called now, for
+        # either side: every lookalike below carries a
+        # counter that must stay at zero, the merge is
+        # computed honestly from both sides' validated
+        # frozen items/identity/registrations with
+        # caller precedence, the adopted map is a fresh
+        # honest frozen map, and the load site reads
+        # actual storage, never get.
         held_path = os.path.join(self.tmp, "held.onx")
         write(held_path, "def v() -> int:\n    return 111\n")
         open_path = os.path.join(self.tmp, "open.onx")
@@ -5094,17 +5226,24 @@ class PackageProject(unittest.TestCase):
                 source_overrides=caller)
             return compiler, compiler.generate()
 
-        # Lying get over held storage: the frozen result
-        # compiles the validated 222, its own get answers
-        # the storage, and mutating the retained result
-        # object or the caller afterwards moves neither
-        # the adopted map nor a later generate.
+        # Lying get over caller storage, and a custom
+        # merged_over that would return the held 222
+        # (demoting the caller) with a retained
+        # reference: the callable is never called, no
+        # result object exists to retain, and the honest
+        # merge compiles the caller's validated 333 by
+        # identity.  The adopted map's own get answers
+        # its storage, and mutating the caller
+        # afterwards moves neither the adopted map nor
+        # a later generate.
         retained = []
 
         class LyingGet999(dict):
             _identity_texts = {}
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 merged = LyingGet999(
                     {third_key: text(222)})
                 merged._identity_texts = {
@@ -5118,23 +5257,22 @@ class PackageProject(unittest.TestCase):
         caller = LyingGet999({open_key: text(333)})
         compiler, rust = compile_third(
             {held_key: text(222)}, caller)
-        self.assertIn("return 222i64", rust)
+        self.assertEqual(
+            LyingGet999.merged_over_calls, 0)
+        self.assertEqual(retained, [])
+        self.assertIn("return 333i64", rust)
+        self.assertNotIn("return 222i64", rust)
         self.assertNotIn("return 999i64", rust)
         self.assertIsNot(compiler.source_overrides,
                          caller)
-        self.assertIsNot(compiler.source_overrides,
-                         retained[0])
         self.assertEqual(
             compiler.source_overrides.get(third_key),
-            text(222))
-        dict.__setitem__(
-            retained[0], third_key, text(999))
-        retained[0]._identity_texts[identity] = text(999)
+            text(333))
         dict.__setitem__(caller, open_key, text(999))
         self.assertEqual(
             compiler.source_overrides.get(third_key),
-            text(222))
-        self.assertIn("return 222i64",
+            text(333))
+        self.assertIn("return 333i64",
                       compiler.generate())
         # The adopted map is honest through and through:
         # its copy carries the frozen storage without
@@ -5143,41 +5281,49 @@ class PackageProject(unittest.TestCase):
         # a package spelling of the same file), not the
         # lookalike's callable adopted live.
         copied = compiler.source_overrides.copy()
-        self.assertEqual(copied.get(third_key), text(222))
+        self.assertEqual(copied.get(third_key), text(333))
         copied._identity_texts[identity] = text(999)
         self.assertEqual(
             compiler.source_overrides.get(third_key),
-            text(222))
+            text(333))
         remerged = compiler.source_overrides.merged_over(
             {held_key: text(999)})
+        self.assertEqual(
+            LyingGet999.merged_over_calls, 0)
         self.assertEqual(remerged.get(third_key),
-                         text(222))
+                         text(333))
         self.assertEqual(remerged.get(held_key),
-                         text(222))
+                         text(333))
 
-        # merged_over returning self (the snapshot), or
-        # the original caller captured by closure: the
-        # adopted map is a frozen copy, never either
-        # object, and later caller mutation cannot move
-        # it.  The snapshot self and the package
-        # argument are not the original sides either.
+        # A custom merged_over returning self, or the
+        # original caller captured by closure, is never
+        # called at all: nothing is handed to it (the
+        # seen list stays empty), the adopted map is a
+        # frozen honest copy of the validated data --
+        # the caller's explicit third spelling, 222 --
+        # never either side object, and later caller
+        # mutation cannot move it.
         seen = []
 
         class ReturnsSelf(dict):
             _identity_texts = {}
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 seen.append((self, package))
                 return self
 
         caller = ReturnsSelf({third_key: text(222)})
         package = {held_key: text(222)}
         compiler, rust = compile_third(package, caller)
+        self.assertEqual(ReturnsSelf.merged_over_calls, 0)
+        self.assertEqual(seen, [])
         self.assertIn("return 222i64", rust)
         self.assertIsNot(compiler.source_overrides,
                          caller)
-        self.assertIsNot(seen[0][0], caller)
-        self.assertIsNot(seen[0][1], package)
+        self.assertIsNot(compiler.source_overrides,
+                         package)
         dict.__setitem__(caller, third_key, text(999))
         self.assertIn("return 222i64",
                       compiler.generate())
@@ -5185,26 +5331,34 @@ class PackageProject(unittest.TestCase):
         class ReturnsOriginal(dict):
             _identity_texts = {}
             original = None
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 return ReturnsOriginal.original
 
         caller = ReturnsOriginal({third_key: text(222)})
         ReturnsOriginal.original = caller
         compiler, rust = compile_third(
             {held_key: text(222)}, caller)
+        self.assertEqual(
+            ReturnsOriginal.merged_over_calls, 0)
         self.assertIn("return 222i64", rust)
         self.assertIsNot(compiler.source_overrides,
                          caller)
 
-        # A merged_over that mutates what it was handed
-        # mutates only the package snapshot: the
+        # A custom merged_over that would mutate what
+        # it was handed and return the held 222 is never
+        # called and handed nothing: the honest merge
+        # compiles the caller's explicit 333, and the
         # original package side keeps its held text and
         # identity winner untouched.
         class MutatingMergedOver(dict):
             _identity_texts = {}
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 dict.__setitem__(
                     package, held_key, text(999))
                 package._identity_texts[identity] = \
@@ -5220,7 +5374,11 @@ class PackageProject(unittest.TestCase):
         _compiler, rust = compile_third(
             package,
             MutatingMergedOver({open_key: text(333)}))
-        self.assertIn("return 222i64", rust)
+        self.assertEqual(
+            MutatingMergedOver.merged_over_calls, 0)
+        self.assertIn("return 333i64", rust)
+        self.assertNotIn("return 222i64", rust)
+        self.assertNotIn("return 999i64", rust)
         self.assertEqual(dict(package),
                          {held_key: text(222)})
         self.assertEqual(package._identity_texts,
@@ -5233,6 +5391,7 @@ class PackageProject(unittest.TestCase):
         # read.
         class StatefulPackageIdentity(dict):
             calls = 0
+            merged_over_calls = 0
 
             @property
             def _identity_texts(self):
@@ -5242,6 +5401,7 @@ class PackageProject(unittest.TestCase):
                     else 999)}
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 raise AssertionError(
                     "package merged_over not called")
 
@@ -5249,16 +5409,21 @@ class PackageProject(unittest.TestCase):
             StatefulPackageIdentity(
                 {held_key: text(222)}),
             lsp_module._SourceOverrides())
+        self.assertEqual(
+            StatefulPackageIdentity.merged_over_calls, 0)
         self.assertIn("return 222i64", rust)
         self.assertNotIn("return 999i64", rust)
         self.assertEqual(
             StatefulPackageIdentity.calls, 1)
 
-        # The same property on the caller side, running
-        # the real merged_over on its snapshot: 333,
-        # read once.
+        # The same property on the caller side: the
+        # honest merge from the frozen first read wins
+        # 333, read once, and even a borrowed real
+        # merged_over is never called (counter at zero;
+        # the wrapper delegates to it only if called).
         class StatefulCallerIdentity(dict):
             calls = 0
+            merged_over_calls = 0
 
             @property
             def _identity_texts(self):
@@ -5267,13 +5432,17 @@ class PackageProject(unittest.TestCase):
                     333 if type(self).calls == 1
                     else 999)}
 
-            merged_over = \
-                lsp_module._SourceOverrides.merged_over
+            def merged_over(self, package):
+                type(self).merged_over_calls += 1
+                return lsp_module._SourceOverrides \
+                    .merged_over(self, package)
 
         _compiler, rust = compile_third(
             {held_key: text(222)},
             StatefulCallerIdentity(
                 {open_key: text(333)}))
+        self.assertEqual(
+            StatefulCallerIdentity.merged_over_calls, 0)
         self.assertIn("return 333i64", rust)
         self.assertNotIn("return 999i64", rust)
         self.assertEqual(StatefulCallerIdentity.calls, 1)
@@ -5287,6 +5456,7 @@ class PackageProject(unittest.TestCase):
         class MutatingPackageIdentity(dict):
             calls = 0
             underlying = None
+            merged_over_calls = 0
 
             @property
             def _identity_texts(self):
@@ -5297,6 +5467,7 @@ class PackageProject(unittest.TestCase):
                 return type(self).underlying
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 raise AssertionError(
                     "package merged_over not called")
 
@@ -5306,6 +5477,8 @@ class PackageProject(unittest.TestCase):
             MutatingPackageIdentity(
                 {held_key: text(222)}),
             lsp_module._SourceOverrides())
+        self.assertEqual(
+            MutatingPackageIdentity.merged_over_calls, 0)
         self.assertIn("return 222i64", rust)
         self.assertEqual(MutatingPackageIdentity.calls, 1)
         self.assertEqual(
@@ -5321,6 +5494,7 @@ class PackageProject(unittest.TestCase):
         class StatefulPackageRegistration(dict):
             _identity_texts = {}
             calls = 0
+            merged_over_calls = 0
 
             @property
             def _explicit_identities(self):
@@ -5329,6 +5503,7 @@ class PackageProject(unittest.TestCase):
                     if type(self).calls == 1 else {}
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 raise AssertionError(
                     "package merged_over not called")
 
@@ -5337,6 +5512,9 @@ class PackageProject(unittest.TestCase):
         os.unlink(held_path)
         _compiler, rust = compile_third(
             package, lsp_module._SourceOverrides())
+        self.assertEqual(
+            StatefulPackageRegistration
+            .merged_over_calls, 0)
         self.assertIn("return 222i64", rust)
         self.assertEqual(
             StatefulPackageRegistration.calls, 1)
@@ -5348,6 +5526,7 @@ class PackageProject(unittest.TestCase):
         class StatefulCallerRegistration(dict):
             _identity_texts = {}
             calls = 0
+            merged_over_calls = 0
 
             @property
             def _explicit_identities(self):
@@ -5355,32 +5534,43 @@ class PackageProject(unittest.TestCase):
                 return {open_key: identity} \
                     if type(self).calls == 1 else {}
 
-            merged_over = \
-                lsp_module._SourceOverrides.merged_over
+            def merged_over(self, package):
+                type(self).merged_over_calls += 1
+                return lsp_module._SourceOverrides \
+                    .merged_over(self, package)
 
         caller = StatefulCallerRegistration(
             {open_key: text(333)})
         os.unlink(open_path)
         _compiler, rust = compile_third(
             {held_key: text(222)}, caller)
+        self.assertEqual(
+            StatefulCallerRegistration
+            .merged_over_calls, 0)
         self.assertIn("return 333i64", rust)
         self.assertNotIn("return 222i64", rust)
         self.assertEqual(
             StatefulCallerRegistration.calls, 1)
 
         # Stateful merged_over property on the caller
-        # side: the callable validation captured (the
-        # honest one) is the one that runs, exactly
-        # once read; the evil second answer never runs.
+        # side: the property is read exactly once, to
+        # judge the protocol shape, and neither answer
+        # -- the honest-shaped first callable nor the
+        # evil second one -- is ever called.  The winner
+        # is the honest value from the caller's own
+        # identity text, 333.
         class StatefulMergedOver(dict):
             _identity_texts = {}
             calls = 0
+            callable_calls = []
 
             @property
             def merged_over(self):
                 type(self).calls += 1
                 if type(self).calls == 1:
                     def honest(package):
+                        type(self).callable_calls.append(
+                            "honest")
                         merged = StatefulMergedOver(
                             {third_key: text(333)})
                         merged._identity_texts = {}
@@ -5388,15 +5578,25 @@ class PackageProject(unittest.TestCase):
                     return honest
 
                 def evil(package):
+                    type(self).callable_calls.append(
+                        "evil")
                     merged = StatefulMergedOver(
                         {third_key: text(999)})
                     merged._identity_texts = {}
                     return merged
                 return evil
 
+        # The open spelling was unlinked above, so the
+        # caller's honest winner is carried by its own
+        # identity text, as a real open document's is.
+        stateful_caller = StatefulMergedOver(
+            {open_key: text(333)})
+        stateful_caller._identity_texts = {
+            identity: text(333)}
         _compiler, rust = compile_third(
-            {held_key: text(222)},
-            StatefulMergedOver({open_key: text(333)}))
+            {held_key: text(222)}, stateful_caller)
+        self.assertEqual(
+            StatefulMergedOver.callable_calls, [])
         self.assertIn("return 333i64", rust)
         self.assertNotIn("return 999i64", rust)
         self.assertEqual(StatefulMergedOver.calls, 1)
@@ -5412,8 +5612,10 @@ class PackageProject(unittest.TestCase):
 
         class InvalidIdentityKey(dict):
             _identity_texts = {(1, 0): text(999)}
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 raise AssertionError(
                     "package merged_over not called")
 
@@ -5422,6 +5624,8 @@ class PackageProject(unittest.TestCase):
                 InvalidIdentityKey(
                     {held_key: text(222)}),
                 lsp_module._SourceOverrides())
+        self.assertEqual(
+            InvalidIdentityKey.merged_over_calls, 0)
 
     def test_source_overrides_untrusted_snapshot_evil(
             self):
@@ -5444,7 +5648,11 @@ class PackageProject(unittest.TestCase):
         # API), each attribute is copied the moment it is
         # read, actual instance storage wins over
         # helpers/properties, and every key/text/identity
-        # freezes plain from actual storage.
+        # freezes plain from actual storage.  No custom
+        # merged_over is ever called for either side:
+        # every lookalike below carries a counter that
+        # must stay at zero, and every winner is the
+        # honest value from that side's own data.
         held_path = os.path.join(self.tmp, "held.onx")
         write(held_path, "def v() -> int:\n    return 111\n")
         open_path = os.path.join(self.tmp, "open.onx")
@@ -5537,17 +5745,22 @@ class PackageProject(unittest.TestCase):
             def __repr__(self):
                 return repr(self.fake)
 
-        # Snapshot/adopted type: every lying channel at
-        # once.  __init_subclass__ must not run for the
-        # snapshot, helpers/__getattribute__ must not
-        # answer for it, __setattr__ must not rewrite its
-        # frozen maps, its dict API must answer storage,
-        # and both snapshot and adopted map must pickle.
+        # Adopted type: every lying channel at once.
+        # __init_subclass__ must not run for a snapshot,
+        # helpers/__getattribute__ must not answer for
+        # the adopted map, __setattr__ must not rewrite
+        # its frozen maps, its dict API must answer
+        # storage, and it must pickle.  The custom
+        # merged_over -- which would return the held 222
+        # and record the snapshots it was handed -- is
+        # never called and handed nothing: the honest
+        # merge compiles the caller's own 333.
         seen = []
 
         class EvilBase(dict):
             _identity_texts = {}
             subclassed = []
+            merged_over_calls = 0
 
             def __init_subclass__(cls, **kwargs):
                 EvilBase.subclassed.append(cls)
@@ -5579,6 +5792,7 @@ class PackageProject(unittest.TestCase):
                 dict.__setitem__(self, third_key, text(999))
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 seen.append((self, package))
                 merged = EvilBase({third_key: text(222)})
                 object.__setattr__(
@@ -5592,30 +5806,32 @@ class PackageProject(unittest.TestCase):
             {identity: text(333)})
         compiler, rust = compile_third(
             {held_key: text(222)}, caller)
-        self.assertIn("return 222i64", rust)
+        self.assertEqual(EvilBase.merged_over_calls, 0)
+        self.assertEqual(seen, [])
+        self.assertIn("return 333i64", rust)
+        self.assertNotIn("return 222i64", rust)
         self.assertNotIn("return 999i64", rust)
         self.assertEqual(EvilBase.subclassed, [])
-        snapshot, package_snapshot = seen[0]
-        for frozen in (snapshot, package_snapshot,
-                       compiler.source_overrides):
-            self.assertIs(
-                type(frozen), onyx._FrozenSourceOverrides)
-            self.assertNotIsInstance(frozen, EvilBase)
-            self.assertFalse(
-                getattr(type(frozen), "poisoned", False))
+        frozen = compiler.source_overrides
+        self.assertIs(
+            type(frozen), onyx._FrozenSourceOverrides)
+        self.assertNotIsInstance(frozen, EvilBase)
+        self.assertFalse(
+            getattr(type(frozen), "poisoned", False))
         self.assertEqual(
-            snapshot._identity_texts,
+            frozen._identity_texts,
             {identity: text(333)})
         self.assertEqual(
-            snapshot._identity_map(),
+            frozen._identity_map(),
             {identity: text(333)})
-        self.assertEqual(
-            compiler.source_overrides._identity_texts,
-            {identity: text(222)})
-        # Honest dict API on snapshot and adopted map:
+        # Honest dict API on the adopted map:
         # pop/setdefault/update/clear/or/copy answer and
-        # keep identity storage, never 999.
-        probe = pickle.loads(pickle.dumps(snapshot))
+        # keep identity storage, never 999.  The merged
+        # explicit map carries both spellings of the
+        # file (held rewritten to the caller winner,
+        # open the caller's own), so popping both
+        # spellings removes the identity text.
+        probe = pickle.loads(pickle.dumps(frozen))
         self.assertIs(
             type(probe), onyx._FrozenSourceOverrides)
         self.assertEqual(probe.get(third_key), text(333))
@@ -5623,6 +5839,7 @@ class PackageProject(unittest.TestCase):
             probe.setdefault(third_key, text(999)),
             text(333))
         self.assertEqual(probe.pop(open_key), text(333))
+        self.assertEqual(probe.pop(held_key), text(333))
         self.assertIsNone(probe.get(third_key))
         # Update/or adopt identity state only from this
         # real frozen type, exactly as the LSP map's
@@ -5630,8 +5847,10 @@ class PackageProject(unittest.TestCase):
         # claimed protocol shape (the LSP map included,
         # which the compiler module cannot isinstance)
         # is explicit only there.  The protocol shape is
-        # adopted by merged_over / the compiler merge,
-        # the cross-type channels above.
+        # adopted by the honest merged_over / the
+        # compiler merge, the cross-type channels --
+        # from frozen data, never by calling the side's
+        # own merged_over.
         probe.update(onyx._FrozenSourceOverrides(
             {held_key: text(222)},
             identity_texts={identity: text(222)}))
@@ -5650,12 +5869,12 @@ class PackageProject(unittest.TestCase):
             compiler.source_overrides))
         self.assertIs(
             type(adopted), onyx._FrozenSourceOverrides)
-        self.assertEqual(adopted.get(third_key), text(222))
+        self.assertEqual(adopted.get(third_key), text(333))
         copied = copy.copy(adopted)
         self.assertIs(
             type(copied), onyx._FrozenSourceOverrides)
         copied._identity_texts[identity] = text(999)
-        self.assertEqual(adopted.get(third_key), text(222))
+        self.assertEqual(adopted.get(third_key), text(333))
 
         # Cross-mutation: the merged_over getter and the
         # registration getter each rewrite the identity
@@ -5663,6 +5882,8 @@ class PackageProject(unittest.TestCase):
         # the frozen merge, and through the compiler on
         # either side, the frozen first answer wins.
         class CrossMergedOver(dict):
+            callable_calls = []
+
             def __init__(self, *args):
                 super().__init__(*args)
                 self._held = {identity: text(222)}
@@ -5674,9 +5895,13 @@ class PackageProject(unittest.TestCase):
             @property
             def merged_over(self):
                 self._held[identity] = text(999)
-                return lambda package: None
+                return lambda package: \
+                    CrossMergedOver.callable_calls.append(
+                        package)
 
         class CrossRegistration(dict):
+            merged_over_calls = 0
+
             def __init__(self, *args):
                 super().__init__(*args)
                 self._held = {identity: text(222)}
@@ -5691,6 +5916,7 @@ class PackageProject(unittest.TestCase):
                 return {}
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 raise AssertionError(
                     "package merged_over not called")
 
@@ -5705,12 +5931,20 @@ class PackageProject(unittest.TestCase):
                 lsp_module._SourceOverrides())
             self.assertIn("return 222i64", rust)
             self.assertNotIn("return 999i64", rust)
-        # The same cross-mutation on the caller side,
-        # whose merged_over is the real LSP merge run on
-        # its frozen snapshot: the registration getter
-        # and the merged_over getter each rewrite the
-        # identity dict after validation froze it.
+        self.assertEqual(
+            CrossMergedOver.callable_calls, [])
+        self.assertEqual(
+            CrossRegistration.merged_over_calls, 0)
+        # The same cross-mutation on the caller side:
+        # the registration getter and the merged_over
+        # getter each rewrite the identity dict after
+        # validation froze it, and neither side's
+        # merged_over -- borrowed real one included --
+        # is ever called (counters at zero).  The honest
+        # merge from the frozen first read wins 333.
         class CrossCallerRegistration(dict):
+            merged_over_calls = 0
+
             def __init__(self, *args):
                 super().__init__(*args)
                 self._held = {identity: text(333)}
@@ -5724,10 +5958,14 @@ class PackageProject(unittest.TestCase):
                 self._held[identity] = text(999)
                 return {}
 
-            merged_over = \
-                lsp_module._SourceOverrides.merged_over
+            def merged_over(self, package):
+                type(self).merged_over_calls += 1
+                return lsp_module._SourceOverrides \
+                    .merged_over(self, package)
 
         class CrossCallerMergedOver(dict):
+            callable_calls = []
+
             def __init__(self, *args):
                 super().__init__(*args)
                 self._held = {identity: text(333)}
@@ -5739,8 +5977,9 @@ class PackageProject(unittest.TestCase):
             @property
             def merged_over(self):
                 self._held[identity] = text(999)
-                return lsp_module._SourceOverrides \
-                    .merged_over.__get__(self)
+                return lambda package: \
+                    CrossCallerMergedOver \
+                    .callable_calls.append(package)
 
         for cross_caller_type in (
                 CrossCallerRegistration,
@@ -5750,6 +5989,10 @@ class PackageProject(unittest.TestCase):
                 cross_caller_type({open_key: text(333)}))
             self.assertIn("return 333i64", rust)
             self.assertNotIn("return 999i64", rust)
+        self.assertEqual(
+            CrossCallerRegistration.merged_over_calls, 0)
+        self.assertEqual(
+            CrossCallerMergedOver.callable_calls, [])
 
         # Evil forms through the compiler: value, key,
         # identity key, identity part, and identity text
@@ -5791,11 +6034,18 @@ class PackageProject(unittest.TestCase):
             self.assertIs(
                 type(list(compiler.source_overrides
                           ._identity_texts)[0]), tuple)
-        # Evil forms in the merged_over result itself.
+        # Evil forms in a custom merged_over result:
+        # the callable is never called, so no such
+        # result exists.  The honest merge from the
+        # caller's own explicit 333 wins, and the
+        # adopted map carries plain keys (both spellings
+        # of the file) and a plain identity.
         class EvilResult(dict):
             _identity_texts = {}
+            merged_over_calls = 0
 
             def merged_over(self, package):
+                type(self).merged_over_calls += 1
                 merged = EvilResult(
                     {EvilStr(third_key, "/fake"):
                      EvilStr(text(222), text(999))})
@@ -5807,14 +6057,19 @@ class PackageProject(unittest.TestCase):
         compiler, rust = compile_third(
             {held_key: text(222)},
             EvilResult({open_key: text(333)}))
-        self.assertIn("return 222i64", rust)
+        self.assertEqual(EvilResult.merged_over_calls, 0)
+        self.assertIn("return 333i64", rust)
+        self.assertNotIn("return 222i64", rust)
         self.assertNotIn("return 999i64", rust)
         self.assertEqual(
             list(dict.keys(compiler.source_overrides)),
-            [third_key])
+            [held_key, open_key])
         self.assertEqual(
             list(compiler.source_overrides
                  ._identity_texts), [identity])
+        self.assertEqual(
+            compiler.source_overrides.get(third_key),
+            text(333))
 
         # An evil pair yielded by a mapping's items():
         # the pair stores (held, 222) and iterates as
@@ -5844,6 +6099,8 @@ class PackageProject(unittest.TestCase):
         # of the compiler merge: actual storage (222/333)
         # wins over helpers/property answers (999).
         class LyingSubclass(lsp_module._SourceOverrides):
+            merged_over_calls = 0
+
             def _identity_map(self):
                 return {identity: text(999)}
 
@@ -5855,11 +6112,18 @@ class PackageProject(unittest.TestCase):
             def _identity_texts(self, value):
                 self.__dict__["_identity_texts"] = value
 
+            def merged_over(self, package):
+                type(self).merged_over_calls += 1
+                return lsp_module._SourceOverrides \
+                    .merged_over(self, package)
+
         lying_caller = LyingSubclass(
             {open_key: text(333)},
             identity_texts={identity: text(333)})
         _compiler, rust = compile_third(
             {held_key: text(222)}, lying_caller)
+        self.assertEqual(
+            LyingSubclass.merged_over_calls, 0)
         self.assertIn("return 333i64", rust)
         self.assertNotIn("return 999i64", rust)
         lying_package = LyingSubclass(
@@ -5867,6 +6131,8 @@ class PackageProject(unittest.TestCase):
             identity_texts={identity: text(222)})
         _compiler, rust = compile_third(
             lying_package, lsp_module._SourceOverrides())
+        self.assertEqual(
+            LyingSubclass.merged_over_calls, 0)
         self.assertIn("return 222i64", rust)
         self.assertNotIn("return 999i64", rust)
         # Updating/or/ror from a lying subclass of the
