@@ -414,13 +414,49 @@ class TestReportAndUi(VerifierTestCase):
         self.assertNotIn("unproven", report, report)
 
     def test_unproven_contract_check_kept_in_js(self):
-        with open(os.path.join(ROOT, "examples", "counter.onx"),
-                  encoding="utf-8") as f:
-            source = f.read()
+        # No upper bound on n, so ensures result == n + 1 is
+        # unproven (overflow is possible for some input satisfying
+        # requires) and its runtime check must stay in the JS,
+        # next to the unproven requires check.  This used to read
+        # examples/counter.onx, but counter gained the JS-exact
+        # bound requires n < 9007199254740991 (2026-12-31), which
+        # makes its ensures proven and its check correctly
+        # deleted -- the stale premise failed Windows CI run 85
+        # (step 8, test_verifier.py) and locally alike.
+        source = (
+            "def inc(n: int) -> int:\n"
+            "    requires n >= 0\n"
+            "    ensures result == n + 1\n"
+            "    return n + 1\n"
+            "\n"
+            "ui App:\n"
+            "    window title=\"t\"\n"
+            "    state count = 0\n"
+            "    column:\n"
+            "        text f\"{count}\"\n"
+            "        button \"go\" on_click=go\n"
+            "    action go:\n"
+            "        count = inc(count)\n")
         compiler = onyx.Compiler(source)
         html = onyx.generate_ui_html(compiler)
         self.assertIn("contract violated: requires n >= 0", html)
-        self.assertIn("contract violated: ensures result == n + 1", html)
+        self.assertIn("contract violated: ensures result == n + 1",
+                      html)
+        report = "\n".join(compiler.contract_report)
+        self.assertIn("inc ensures result == n + 1 (line 3): "
+                      "unproven", report)
+        # The counter example itself, permanent case for the
+        # other side: with the 2^53 bound its ensures is proven,
+        # so only the two requires checks remain in its JS.
+        with open(os.path.join(ROOT, "examples", "counter.onx"),
+                  encoding="utf-8") as f:
+            counter = f.read()
+        compiler = onyx.Compiler(counter)
+        html = onyx.generate_ui_html(compiler)
+        self.assertIn("contract violated: requires n >= 0", html)
+        self.assertIn("contract violated: requires "
+                      "n < 9007199254740991", html)
+        self.assertNotIn("contract violated: ensures", html)
 
 
 class TestMilestone2ReviewBreaks(VerifierTestCase):
