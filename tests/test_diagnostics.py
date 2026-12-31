@@ -427,6 +427,16 @@ class GoldenTest(unittest.TestCase):
                     diag = envelope["diagnostics"][-1]
                     self.assertEqual(diag["data"]["shown"], 49)
                     self.assertEqual(diag["data"]["dropped"], 2)
+                    # 51 real errors: shown counts in
+                    # summary, the real total beside them.
+                    self.assertEqual(
+                        envelope["summary"],
+                        {"errors": 49, "warnings": 1,
+                         "notes": 0, "truncated": True,
+                         "at_least": False,
+                         "total": {"errors": 51,
+                                   "warnings": 0,
+                                   "notes": 0}})
                     self.assertEqual(rc, 1)
                     self.assertFalse(envelope["ok"])
                     continue

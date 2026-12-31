@@ -116,6 +116,51 @@ section 4:
   display cap; and the cap hash was 32-bit.  All five
   are pinned by Review51StructuralUiAndDisplayBoundsTest
   with before/after sizes; 5.1 is not claimed closed.
+* defensive summary hardening: a manufactured sink or
+  envelope carrying ONX-W8003 without summary_total
+  still emits truncated/total (shown-severity lower
+  bounds, no invented dropped allocation), and the
+  cycle-enumeration at_least flag is read before dedup
+  so a marked cycle copy deduped away cannot lose it;
+  pinned by Review51SummaryHardeningTest.
+* at_least below the cap: a collection/cycle-enumeration
+  bound hit declares its lower bound (ONX-W8003 dropped
+  0, summary truncated/at_least/total, text and JSON)
+  even when dedup shrinks the unique total to 50 or
+  below -- six hardlink names of one dense cyclic module
+  dedup to six cycle errors and still declare it, as
+  LSP already did; no bound hit, no extra fields, and
+  the verdict never moves.  Corrupt/contradictory
+  manufactured totals and W8003 declarations likewise
+  never leave exact, duplicated or as a raw exception,
+  and guard eviction keeps errors before warnings;
+  pinned by Review51SummaryHardeningTest.
+* LSP/check at_least consistency on the structural path:
+  the collect-bound flag rides the escaping structural
+  error (second ui block, syntax, duplicate, missing
+  import, NUL, doubled BOM) and LSP used to drop it --
+  check declared W8003 shown 49 / dropped 952 /
+  at_least for 1001 unknown ui properties plus a second
+  block while LSP published the same counts as exact.
+  LSP now reads the same flag check reads; 999/1000
+  boundaries stay exact in both.  Pinned here, beside
+  the check cases it must agree with, by
+  StructuralAtLeastLspConsistencyTest.
+* fourth adversarial re-review: one file open under two
+  names (symlink/hardlink alias) split its diagnostics
+  by open order in LSP and over two span names in a
+  directory check -- every open URI now shows the full
+  distinct set and every directory span the one kept
+  name; the semantic-validation skip declaration was
+  lost when a ui file arrived through an importer
+  (duplicate definition plus ui: check main/directory
+  and LSP main-only presented the hidden names as
+  complete) and is now declared wherever the ui file
+  was reached, with no-skip controls; and a requires
+  counterexample labelled the caller's value when
+  caller and callee share a parameter name instead of
+  suppressing the callee's.  Pinned by
+  AliasIdentityAndImportedUiSemanticTest.
 
 Run: python3 tests/test_check.py
 """
@@ -340,7 +385,11 @@ class MultiErrorTest(unittest.TestCase):
             self.assertEqual(len(doc["diagnostics"]), 50)
             self.assertEqual(doc["summary"],
                              {"errors": 49, "warnings": 1,
-                              "notes": 0})
+                              "notes": 0, "truncated": True,
+                              "at_least": False,
+                              "total": {"errors": 60,
+                                        "warnings": 0,
+                                        "notes": 0}})
             truncation = doc["diagnostics"][-1]
             self.assertEqual(truncation["code"], "ONX-W8003")
             self.assertEqual(truncation["data"]["shown"], 49)
@@ -360,6 +409,34 @@ class MultiErrorTest(unittest.TestCase):
                                               "warning: "))]
             self.assertEqual(len(diag_lines), 50)
             self.assertIn("truncated", diag_lines[-1])
+
+    def test_summary_total_51_errors_and_no_truncation(self):
+        # A consumer reading summary alone must not mistake
+        # the shown count for the total: 51 errors show 49
+        # plus ONX-W8003, and summary.total names all 51.
+        # At exactly the cap nothing is truncated and the
+        # truncated/total fields are absent (shown is the
+        # total), so no envelope claims a cut it did not make.
+        with tempfile.TemporaryDirectory() as tmp:
+            for count, expected in (
+                    (51, {"errors": 49, "warnings": 1,
+                          "notes": 0, "truncated": True,
+                          "at_least": False,
+                          "total": {"errors": 51,
+                                    "warnings": 0,
+                                    "notes": 0}}),
+                    (50, {"errors": 50, "warnings": 0,
+                          "notes": 0})):
+                source = "".join(
+                    f'def f{i}() -> int:\n    return "x"\n'
+                    for i in range(count))
+                write(tmp, "many.onx", source)
+                proc, doc = check_json("many.onx", cwd=tmp)
+                self.assertEqual(proc.returncode, 1, count)
+                self.assertEqual(len(doc["diagnostics"]), 50,
+                                 count)
+                self.assertEqual(doc["summary"], expected,
+                                 count)
 
     def test_collect_bound_declares_at_least_count(self):
         # Third 5.3 review, break 5: a file with thousands of
@@ -386,6 +463,16 @@ class MultiErrorTest(unittest.TestCase):
             self.assertTrue(truncation["data"]["at_least"])
             self.assertIn("at least", truncation["message"]["en"])
             self.assertIn("على الأقل", truncation["message"]["ar"])
+            # The summary totals are lower bounds too, in
+            # the summary itself, not only in the
+            # truncation diagnostic's data.
+            self.assertEqual(doc["summary"],
+                             {"errors": 49, "warnings": 1,
+                              "notes": 0, "truncated": True,
+                              "at_least": True,
+                              "total": {"errors": 1000,
+                                        "warnings": 0,
+                                        "notes": 0}})
 
     def test_multiple_broken_contracts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1153,7 +1240,16 @@ class Review51BreaksTest(unittest.TestCase):
             self.assertEqual(len(doc["diagnostics"]), 50)
             self.assertEqual(doc["diagnostics"][-1]["code"],
                              "ONX-W8003")
-            self.assertEqual(doc["summary"]["warnings"], 50)
+            # Shown counts in summary, real totals beside
+            # them: 50 shown warnings must not read as the
+            # total beside contracts.unproven 60.
+            self.assertEqual(doc["summary"],
+                             {"errors": 0, "warnings": 50,
+                              "notes": 0, "truncated": True,
+                              "at_least": False,
+                              "total": {"errors": 0,
+                                        "warnings": 60,
+                                        "notes": 0}})
             self.assertEqual(doc["contracts"]["unproven"], 60)
             text = run_onx(["check", "m.onx"], cwd=tmp)
             self.assertIn("0 error(s), 50 warning(s)",
@@ -1178,7 +1274,11 @@ class Review51BreaksTest(unittest.TestCase):
             self.assertEqual(len(doc["diagnostics"]), 50)
             self.assertEqual(doc["summary"],
                              {"errors": 40, "warnings": 10,
-                              "notes": 0})
+                              "notes": 0, "truncated": True,
+                              "at_least": False,
+                              "total": {"errors": 40,
+                                        "warnings": 40,
+                                        "notes": 0}})
             self.assertEqual(doc["diagnostics"][-1]["code"],
                              "ONX-W8003")
             text = run_onx(["check", "m.onx"], cwd=tmp)
@@ -2869,7 +2969,11 @@ class Review51SixthBreaksTest(unittest.TestCase):
             self.assertEqual(len(doc["diagnostics"]), 50)
             self.assertEqual(doc["summary"],
                              {"errors": 49, "warnings": 1,
-                              "notes": 0})
+                              "notes": 0, "truncated": True,
+                              "at_least": False,
+                              "total": {"errors": 60,
+                                        "warnings": 0,
+                                        "notes": 0}})
             truncation = doc["diagnostics"][-1]
             self.assertEqual(truncation["code"], "ONX-W8003")
             self.assertEqual(truncation["data"]["dropped"], 11)
@@ -3291,24 +3395,26 @@ class Review51AtLeastAndLongNameTest(unittest.TestCase):
     def test_collect_bound_boundaries_with_and_without_structural(self):
         # 999/1000/1001 unknown ui properties, alone and
         # behind a syntax error.  Exactly the 1000 collect
-        # bound is an exact count (no at_least, contracts
-        # still proven -- the ui/non-ui asymmetry at
-        # exactly 1000 is gone); past it the count is a
-        # declared lower bound on every path, including
-        # the structural one, where the flag used to be
-        # lost and "49 of 1001; 952 dropped" was declared
-        # exact for a true total of 1002.  Past the bound
-        # ui collection stops in the constructor, before
-        # contract proving, so contracts are declared
-        # skipped there -- never claimed.
+        # bound alone is an exact count (no at_least,
+        # contracts still proven); past it the count is a
+        # declared lower bound on every path.  Behind a
+        # syntax error semantic validation cannot run, so
+        # even 999/1000 properties are a declared lower
+        # bound (semantic_validation in checks_skipped):
+        # a missing name in the block could still hide
+        # behind the syntax error, and the total must not
+        # read complete.  Past the bound ui collection
+        # stops in the constructor, before contract
+        # proving, so contracts are declared skipped
+        # there -- never claimed.
         cases = [
             # (ui errors, structural prefix, dropped,
             #  at_least, contracts present)
             (999, "", 950, False, True),
             (1000, "", 951, False, True),
             (1001, "", 951, True, False),
-            (999, "x = = 1\n", 951, False, False),
-            (1000, "x = = 1\n", 952, False, False),
+            (999, "x = = 1\n", 951, True, False),
+            (1000, "x = = 1\n", 952, True, False),
             (1001, "x = = 1\n", 952, True, False),
         ]
         for count, prefix, dropped, at_least, contracts in cases:
@@ -3346,6 +3452,10 @@ class Review51AtLeastAndLongNameTest(unittest.TestCase):
                         self.assertIsNone(doc.get("contracts"))
                         self.assertIn("contracts",
                                       doc["checks_skipped"])
+                        if prefix:
+                            self.assertIn(
+                                "semantic_validation",
+                                doc["checks_skipped"])
 
     def test_at_least_survives_every_structural_path(self):
         # The same 1001 ui properties behind each
@@ -3875,6 +3985,2952 @@ class Review51StructuralUiAndDisplayBoundsTest(unittest.TestCase):
                             diag.message_en)
         self.assertIsNotNone(marker)
         self.assertIn(marker.group(0), diag.data["name"])
+
+
+class Review51SummaryHardeningTest(unittest.TestCase):
+    """Defensive hardening of the summary semantics.
+
+    States no CLI path is known to build, pinned so a
+    future entry source cannot reopen them silently:
+    (1) a sink/envelope carrying ONX-W8003 without a
+    summary_total used to emit W8003 beside a summary
+    with no truncated/total at all; (2) the cycle
+    at_least flag was read from unique_errors after
+    dedup, so a marked cycle copy deduped away in favour
+    of an unmarked copy lost the lower-bound declaration
+    (directory coverage happened to rescue the strongest
+    CLI example).  The known CLI results are unchanged:
+    51 errors, 60 warnings, the 40/40 mix, at_least
+    1001 and the 50w/60w guard cases are pinned by
+    MultiErrorTest, Review51BreaksTest,
+    Review51AtLeastAndLongNameTest and test_packages.
+
+    A reachable break of the same family: the bound flag
+    was only read inside the over-cap branch, so a bound
+    hit whose unique total deduped to 50 or below (six
+    hardlink names of one dense cyclic module: six cycle
+    errors) declared nothing in text, JSON or directory
+    check, while LSP declared W8003 dropped 0/at_least
+    on the same project.  The bound now declares at any
+    unique total, and the manufactured corrupt/
+    contradictory declaration states around it (totals
+    contradicting a severity, negative/corrupt values,
+    corrupt shown/dropped/data, repeated W8003, guard
+    eviction order) are pinned with it.
+    """
+
+    def _warnings_plus_truncation(self, shown=49, total=60):
+        diags = [
+            diagnostics.make_diagnostic(
+                f"unproven contract {i}",
+                code="ONX-W8002", file="m.onx",
+                line=i + 1, col=1)
+            for i in range(shown)]
+        diags.append(onyx_module._make_truncation_diagnostic(
+            shown, total, False))
+        return diags
+
+    def test_guard_sink_without_summary_total(self):
+        # Manufactured sink: 49 warnings + W8003 (49 of
+        # 60), no summary_total.  The guard error must
+        # leave a capped envelope whose summary carries
+        # truncated/total; the dropped severities are
+        # unknowable, so the totals are the shown real
+        # severities plus the guard error, declared
+        # at_least, while W8003's own count stays exact
+        # (49 of 61) with no invented bound claim.
+        diags = self._warnings_plus_truncation()
+        saved = onyx_module._diag_sink
+        onyx_module._diag_sink = {"diagnostics": diags}
+        try:
+            onyx_module._record_check_guard_diagnostic(
+                diagnostics.make_diagnostic(
+                    "guard failed", code="ONX-E7402",
+                    file="m.onx"))
+            sink = onyx_module._diag_sink
+            self.assertEqual(
+                sink["summary_total"],
+                {"errors": 1, "warnings": 49, "notes": 0,
+                 "at_least": True})
+            doc = diagnostics.envelope(
+                "check", "test", sink["diagnostics"],
+                ok=False,
+                summary_total=sink.get("summary_total"))
+            # A repeated guard failure folds the same way:
+            # one more error in the lower-bound total, the
+            # cap and the W8003 count move with it.
+            onyx_module._record_check_guard_diagnostic(
+                diagnostics.make_diagnostic(
+                    "guard failed again", code="ONX-E7402",
+                    file="m.onx"))
+            doc2 = diagnostics.envelope(
+                "check", "test", sink["diagnostics"],
+                ok=False,
+                summary_total=sink.get("summary_total"))
+        finally:
+            onyx_module._diag_sink = saved
+        self.assertEqual(len(doc["diagnostics"]), 50)
+        self.assertEqual(
+            doc["summary"],
+            {"errors": 1, "warnings": 49, "notes": 0,
+             "truncated": True, "at_least": True,
+             "total": {"errors": 1, "warnings": 49,
+                       "notes": 0}})
+        truncation = doc["diagnostics"][-1]
+        self.assertEqual(truncation["code"], "ONX-W8003")
+        self.assertEqual(truncation["data"],
+                         {"shown": 49, "dropped": 12})
+        self.assertIn("49 of 61 diagnostics",
+                      truncation["message"]["en"])
+        self.assertEqual(len(doc2["diagnostics"]), 50)
+        self.assertEqual(
+            doc2["summary"]["total"],
+            {"errors": 2, "warnings": 49, "notes": 0})
+        self.assertTrue(doc2["summary"]["at_least"])
+        self.assertEqual(doc2["diagnostics"][-1]["data"],
+                         {"shown": 49, "dropped": 13})
+
+    def test_envelope_w8003_without_summary_total(self):
+        # The envelope itself is the last line: W8003 in,
+        # truncated/total out, even with no summary_total
+        # from the caller.  Totals are shown-severity
+        # lower bounds when anything was dropped, exact
+        # only when W8003 declares nothing dropped.
+        doc = diagnostics.envelope(
+            "check", "test",
+            self._warnings_plus_truncation(), ok=False)
+        self.assertEqual(
+            doc["summary"],
+            {"errors": 0, "warnings": 50, "notes": 0,
+             "truncated": True, "at_least": True,
+             "total": {"errors": 0, "warnings": 49,
+                       "notes": 0}})
+        exact = diagnostics.envelope(
+            "check", "test",
+            self._warnings_plus_truncation(shown=49, total=49),
+            ok=False)
+        self.assertEqual(
+            exact["summary"],
+            {"errors": 0, "warnings": 50, "notes": 0,
+             "truncated": True, "at_least": False,
+             "total": {"errors": 0, "warnings": 49,
+                       "notes": 0}})
+        # A supplied total beside an at_least W8003 never
+        # reads as exact, and the caller's dict is not
+        # edited to say so.
+        diags = self._warnings_plus_truncation()
+        diags[-1] = onyx_module._make_truncation_diagnostic(
+            49, 60, True)
+        supplied = {"errors": 0, "warnings": 60, "notes": 0,
+                    "at_least": False}
+        doc = diagnostics.envelope(
+            "check", "test", diags, ok=False,
+            summary_total=supplied)
+        self.assertTrue(doc["summary"]["at_least"])
+        self.assertEqual(
+            doc["summary"]["total"],
+            {"errors": 0, "warnings": 60, "notes": 0})
+        self.assertFalse(supplied["at_least"])
+
+    def _check_with_errors(self, errors):
+        result = {"path": "m.onx", "errors": errors,
+                  "contracts": [], "reached": set(),
+                  "verifier_ran": True,
+                  "collect_truncated": False,
+                  "snapshot": None}
+        saved = onyx_module._diag_sink
+        onyx_module._diag_sink = {
+            "diagnostics": [], "contracts": None,
+            "path": "m.onx"}
+        try:
+            with mock.patch.object(
+                    onyx_module, "_check_one_entry",
+                    return_value=result), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = onyx_module.cmd_check("m.onx")
+            return rc, onyx_module._diag_sink
+        finally:
+            onyx_module._diag_sink = saved
+
+    def test_cycle_at_least_survives_dedup(self):
+        # Manufactured entry result: one cycle reached
+        # twice (same dedup cause), only one copy marked
+        # enumeration-truncated, plus 55 plain errors so
+        # the cap truncates.  Whichever copy dedup keeps,
+        # the bound was hit and the total is a lower
+        # bound; with no marked copy it stays exact.
+        def cycle(line, marked):
+            error = onyx_module.OnyxError(
+                "import cycle detected: a.onx -> b.onx "
+                "-> a.onx",
+                code="ONX-E5002", file="m.onx",
+                line=line, col=1)
+            error._check_cycle_cause = (("a.onx", "b.onx"),)
+            if marked:
+                error._check_cycle_enumeration_truncated = \
+                    True
+            return error
+
+        def plain(count=55):
+            return [
+                onyx_module.OnyxError(
+                    f"plain error {i}", code="ONX-E1001",
+                    file="m.onx", line=10 + i, col=1)
+                for i in range(count)]
+
+        for label, copies, at_least in (
+                ("unmarked kept, marked deduped",
+                 [cycle(1, False), cycle(2, True)], True),
+                ("marked kept, unmarked deduped",
+                 [cycle(1, True), cycle(2, False)], True),
+                ("no marked copy",
+                 [cycle(1, False), cycle(2, False)], False)):
+            with self.subTest(label=label):
+                rc, sink = self._check_with_errors(
+                    copies + plain())
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(sink["diagnostics"]), 50)
+                self.assertEqual(
+                    sink["summary_total"],
+                    {"errors": 56, "warnings": 0, "notes": 0,
+                     "at_least": at_least})
+                truncation = sink["diagnostics"][-1]
+                self.assertEqual(truncation.code, "ONX-W8003")
+                self.assertEqual(
+                    bool(truncation.data.get("at_least")),
+                    at_least)
+                if at_least:
+                    self.assertIn("at least 56 diagnostics",
+                                  truncation.message_en)
+                else:
+                    self.assertIn("49 of 56 diagnostics",
+                                  truncation.message_en)
+
+    # -- at_least at or below the cap -------------------
+
+    def _manufactured_cycle(self, line, marked):
+        error = onyx_module.OnyxError(
+            "import cycle detected: a.onx -> b.onx "
+            "-> a.onx",
+            code="ONX-E5002", file="m.onx",
+            line=line, col=1)
+        error._check_cycle_cause = (("a.onx", "b.onx"),)
+        if marked:
+            error._check_cycle_enumeration_truncated = True
+        return error
+
+    def _plain_errors(self, count, start=10):
+        return [
+            onyx_module.OnyxError(
+                f"plain error {i}", code="ONX-E1001",
+                file="m.onx", line=start + i, col=1)
+            for i in range(count)]
+
+    def _check_manufactured(self, errors,
+                            collect_truncated=False,
+                            deny_warnings=False):
+        result = {"path": "m.onx", "errors": errors,
+                  "contracts": [], "reached": set(),
+                  "verifier_ran": True,
+                  "collect_truncated": collect_truncated,
+                  "snapshot": None}
+        saved = onyx_module._diag_sink
+        onyx_module._diag_sink = {
+            "diagnostics": [], "contracts": None,
+            "path": "m.onx"}
+        err = io.StringIO()
+        try:
+            with mock.patch.object(
+                    onyx_module, "_check_one_entry",
+                    return_value=result), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = onyx_module.cmd_check(
+                    "m.onx", deny_warnings=deny_warnings)
+            return rc, onyx_module._diag_sink, err.getvalue()
+        finally:
+            onyx_module._diag_sink = saved
+
+    def _assert_notice(self, diag, shown, dropped,
+                       at_least=True):
+        self.assertEqual(diag.code, "ONX-W8003")
+        self.assertEqual(diag.data["shown"], shown)
+        self.assertEqual(diag.data["dropped"], dropped)
+        if at_least:
+            self.assertIs(diag.data.get("at_least"), True)
+        else:
+            self.assertNotIn("at_least", diag.data)
+
+    def _sink_notice(self, sink):
+        notices = [d for d in sink["diagnostics"]
+                   if d.code == "ONX-W8003"]
+        self.assertEqual(len(notices), 1)
+        return notices[0]
+
+    def test_hardlink_dense_cycles_declare_at_least(self):
+        # The reachable break, real files: six hardlink
+        # names of one module importing all six names.
+        # Cycle enumeration hits its 200 bound (every
+        # cycle error is marked), dedup shrinks the unique
+        # total to six -- and check used to present those
+        # six as the whole list in JSON, text and
+        # directory mode, while LSP declared W8003
+        # dropped 0 / at_least on the same project.
+        with tempfile.TemporaryDirectory() as tmp:
+            content = "".join(
+                f"import m{i}\n" for i in range(6))
+            first = os.path.join(tmp, "m0.onx")
+            with open(first, "w", encoding="utf-8") as f:
+                f.write(content)
+            try:
+                for i in range(1, 6):
+                    os.link(first, os.path.join(
+                        tmp, f"m{i}.onx"))
+            except OSError as exc:
+                self.skipTest(
+                    f"hardlinks unavailable here: {exc}")
+            if len({onyx_module._file_identity(
+                    os.path.join(tmp, f"m{i}.onx"))
+                    for i in range(6)}) != 1:
+                self.skipTest(
+                    "hardlink identity not shared on this "
+                    "filesystem; manufactured cases cover it")
+            main = os.path.join(tmp, "main.onx")
+            with open(main, "w", encoding="utf-8") as f:
+                f.write("import m0\n")
+            for label, target in (("file", main),
+                                  ("directory", tmp)):
+                with self.subTest(label=label):
+                    proc, doc = check_json(target)
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertEqual(
+                        [d["code"]
+                         for d in doc["diagnostics"]],
+                        ["ONX-E5002"] * 6 + ["ONX-W8003"])
+                    self.assertEqual(
+                        doc["summary"],
+                        {"errors": 6, "warnings": 1,
+                         "notes": 0, "truncated": True,
+                         "at_least": True,
+                         "total": {"errors": 6,
+                                   "warnings": 0,
+                                   "notes": 0}})
+                    truncation = doc["diagnostics"][-1]
+                    self.assertEqual(
+                        truncation["data"]["shown"], 6)
+                    self.assertEqual(
+                        truncation["data"]["dropped"], 0)
+                    self.assertIs(
+                        truncation["data"]["at_least"], True)
+                    self.assertIn(
+                        "may be truncated",
+                        truncation["message"]["en"])
+                    self.assertIn(
+                        "more may exist",
+                        truncation["message"]["en"])
+            proc = run_onx(["check", main])
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(
+                "warning: diagnostic list may be "
+                "truncated: showing 6 diagnostics",
+                proc.stderr)
+            self.assertIn(
+                "check failed: 6 error(s), 1 warning(s)",
+                proc.stderr)
+
+    def test_at_least_at_and_below_cap_manufactured(self):
+        # Unique totals 50 / 10 / 1 with the enumeration
+        # bound hit: at exactly the cap the notice takes
+        # a shown slot (49 + W8003, at least 1 dropped,
+        # as in LSP); below it every real diagnostic
+        # stays shown beside the notice (dropped 0).
+        for total, shown, dropped in (
+                (50, 49, 1), (10, 10, 0), (1, 1, 0)):
+            with self.subTest(total=total):
+                rc, sink, err = self._check_manufactured(
+                    [self._manufactured_cycle(1, True)]
+                    + self._plain_errors(total - 1))
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    len(sink["diagnostics"]), shown + 1)
+                self.assertEqual(
+                    sink["summary_total"],
+                    {"errors": total, "warnings": 0,
+                     "notes": 0, "at_least": True})
+                self._assert_notice(
+                    sink["diagnostics"][-1], shown, dropped)
+                doc = diagnostics.envelope(
+                    "check", "test", sink["diagnostics"],
+                    ok=False,
+                    summary_total=sink["summary_total"])
+                self.assertEqual(
+                    doc["summary"],
+                    {"errors": shown, "warnings": 1,
+                     "notes": 0, "truncated": True,
+                     "at_least": True,
+                     "total": {"errors": total,
+                               "warnings": 0, "notes": 0}})
+                if dropped:
+                    self.assertIn("at least 50 diagnostics",
+                                  err)
+                    self.assertIn(
+                        "check failed: 49 error(s), "
+                        "1 warning(s)", err)
+                else:
+                    self.assertIn("may be truncated", err)
+                    self.assertIn(
+                        f"check failed: {total} error(s), "
+                        "1 warning(s)", err)
+        # The marked copy deduped away or kept: at a
+        # below-cap unique total either way the bound
+        # declares (the flag is read before dedup).
+        for label, copies in (
+                ("marked deduped",
+                 [self._manufactured_cycle(1, False),
+                  self._manufactured_cycle(2, True)]),
+                ("marked kept",
+                 [self._manufactured_cycle(1, True),
+                  self._manufactured_cycle(2, False)])):
+            with self.subTest(label=label):
+                rc, sink, _err = self._check_manufactured(
+                    copies + self._plain_errors(9))
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(sink["diagnostics"]), 11)
+                self._assert_notice(
+                    sink["diagnostics"][-1], 10, 0)
+                self.assertTrue(
+                    sink["summary_total"]["at_least"])
+        # The collection bound declares the same way, and
+        # the notice alone never moves the verdict: no
+        # real diagnostic, bound hit, still rc 0 even
+        # under --deny-warnings (the notice is not a
+        # counted warning for the verdict).
+        rc, sink, err = self._check_manufactured(
+            self._plain_errors(10), collect_truncated=True)
+        self.assertEqual(rc, 1)
+        self._assert_notice(sink["diagnostics"][-1], 10, 0)
+        rc, sink, err = self._check_manufactured(
+            [], collect_truncated=True, deny_warnings=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            [d.code for d in sink["diagnostics"]],
+            ["ONX-W8003"])
+        self._assert_notice(sink["diagnostics"][-1], 0, 0)
+        self.assertEqual(
+            sink["summary_total"],
+            {"errors": 0, "warnings": 0, "notes": 0,
+             "at_least": True})
+        self.assertIn("may be truncated", err)
+
+    def test_no_bound_no_extra_fields_control(self):
+        # Control: no bound hit at a below-cap or
+        # exactly-cap total -- no W8003, no summary_total,
+        # no truncated/at_least/total in the envelope.
+        for total in (10, 50):
+            with self.subTest(total=total):
+                rc, sink, err = self._check_manufactured(
+                    [self._manufactured_cycle(1, False)]
+                    + self._plain_errors(total - 1))
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    len(sink["diagnostics"]), total)
+                self.assertNotIn(
+                    "ONX-W8003",
+                    [d.code for d in sink["diagnostics"]])
+                self.assertIsNone(sink["summary_total"])
+                doc = diagnostics.envelope(
+                    "check", "test", sink["diagnostics"],
+                    ok=False,
+                    summary_total=sink["summary_total"])
+                self.assertEqual(
+                    doc["summary"],
+                    {"errors": total, "warnings": 0,
+                     "notes": 0})
+                self.assertNotIn("truncated", err)
+
+    def test_at_least_from_orphan_entry_survives_dedup(self):
+        # Directory check: the marked cycle copy arrives
+        # from an orphan entry (checked because main does
+        # not reach it) and dedups against main's unmarked
+        # copy -- or the marked copy is main's own and the
+        # orphan's unmarked copy dedups away.  Either way
+        # the below-cap unique total declares the bound.
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("main.onx", "orphan.onx"):
+                with open(os.path.join(tmp, name), "w",
+                          encoding="utf-8") as f:
+                    f.write("print(1)\n")
+            for label, main_marked in (
+                    ("orphan marked", False),
+                    ("main marked", True)):
+                with self.subTest(label=label):
+                    def fake_entry(path, fast,
+                                   package_modules=None):
+                        base = os.path.basename(path)
+                        if base == "main.onx":
+                            errors = [
+                                self._manufactured_cycle(
+                                    1, main_marked)] \
+                                + self._plain_errors(9)
+                        else:
+                            errors = [
+                                self._manufactured_cycle(
+                                    2, not main_marked)]
+                        return {
+                            "path": path, "errors": errors,
+                            "contracts": [],
+                            "reached": {
+                                onyx_module._file_identity(
+                                    path)},
+                            "verifier_ran": True,
+                            "collect_truncated": False,
+                            "snapshot": None}
+                    saved = onyx_module._diag_sink
+                    onyx_module._diag_sink = {
+                        "diagnostics": [], "contracts": None,
+                        "path": tmp}
+                    try:
+                        with mock.patch.object(
+                                onyx_module,
+                                "_check_one_entry",
+                                side_effect=fake_entry), \
+                                contextlib.redirect_stdout(
+                                    io.StringIO()), \
+                                contextlib.redirect_stderr(
+                                    io.StringIO()):
+                            rc = onyx_module.cmd_check(tmp)
+                        sink = onyx_module._diag_sink
+                    finally:
+                        onyx_module._diag_sink = saved
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(
+                        len(sink["diagnostics"]), 11)
+                    self._assert_notice(
+                        sink["diagnostics"][-1], 10, 0)
+                    self.assertEqual(
+                        sink["summary_total"],
+                        {"errors": 10, "warnings": 0,
+                         "notes": 0, "at_least": True})
+
+    # -- corrupt / contradictory manufactured states ----
+
+    def _real_diags(self, errors=0, warnings=0):
+        diags = [
+            diagnostics.make_diagnostic(
+                f"error {i}", code="ONX-E1001",
+                file="m.onx", line=i + 1, col=1)
+            for i in range(errors)]
+        diags += [
+            diagnostics.make_diagnostic(
+                f"warning {i}", code="ONX-W8002",
+                file="m.onx", line=100 + i, col=1)
+            for i in range(warnings)]
+        return diags
+
+    def test_envelope_corrupt_total_never_exact(self):
+        # A supplied total contradicting a shown severity,
+        # carrying negative/non-integer/missing values, or
+        # not a dict at all; corrupt shown/dropped/data on
+        # W8003.  None leaves exact, none raises raw: the
+        # summary is at_least with shown lower bounds
+        # where the supplied value was impossible, and the
+        # notice carries the reconciled declaration.
+        def truncation(shown, total, at_least=False):
+            return onyx_module._make_truncation_diagnostic(
+                shown, total, at_least)
+
+        cases = []
+        cases.append((
+            "per-severity contradiction",
+            self._real_diags(errors=49)
+            + [truncation(49, 60)],
+            {"errors": 0, "warnings": 60, "notes": 0,
+             "at_least": False},
+            {"errors": 49, "warnings": 60, "notes": 0},
+            {"shown": 49, "dropped": 11}))
+        cases.append((
+            "negative value",
+            self._real_diags(warnings=49)
+            + [truncation(49, 60)],
+            {"errors": -1, "warnings": 61, "notes": 0,
+             "at_least": False},
+            {"errors": 0, "warnings": 61, "notes": 0},
+            {"shown": 49, "dropped": 11}))
+        cases.append((
+            "sum above W8003 total",
+            self._real_diags(warnings=49)
+            + [truncation(49, 60)],
+            {"errors": 0, "warnings": 100, "notes": 0,
+             "at_least": False},
+            {"errors": 0, "warnings": 100, "notes": 0},
+            {"shown": 49, "dropped": 11}))
+        bad_shown = truncation(49, 49)
+        bad_shown.data["shown"] = "x"
+        cases.append((
+            "corrupt shown",
+            self._real_diags(warnings=49) + [bad_shown],
+            {"errors": 0, "warnings": 49, "notes": 0,
+             "at_least": False},
+            {"errors": 0, "warnings": 49, "notes": 0},
+            {"shown": 49, "dropped": 0, "at_least": True}))
+        bad_dropped = truncation(49, 60)
+        bad_dropped.data["dropped"] = -5
+        cases.append((
+            "negative dropped",
+            self._real_diags(warnings=49) + [bad_dropped],
+            {"errors": 0, "warnings": 49, "notes": 0,
+             "at_least": False},
+            {"errors": 0, "warnings": 49, "notes": 0},
+            {"shown": 49, "dropped": 0, "at_least": True}))
+        bad_data = truncation(1, 2)
+        bad_data.data = "junk"
+        cases.append((
+            "corrupt W8003 data",
+            self._real_diags(warnings=1) + [bad_data],
+            None,
+            {"errors": 0, "warnings": 1, "notes": 0},
+            {"shown": 1, "dropped": 0, "at_least": True}))
+        cases.append((
+            "summary_total not a dict",
+            self._real_diags(warnings=1),
+            "junk",
+            {"errors": 0, "warnings": 1, "notes": 0},
+            None))
+        cases.append((
+            "summary_total corrupt values",
+            self._real_diags(warnings=1),
+            {"errors": "1", "warnings": True},
+            {"errors": 0, "warnings": 1, "notes": 0},
+            None))
+        cases.append((
+            "no W8003, contradicting total",
+            self._real_diags(errors=3),
+            {"errors": 0, "warnings": 3, "notes": 0,
+             "at_least": False},
+            {"errors": 3, "warnings": 3, "notes": 0},
+            None))
+        for label, diags, supplied, total, data in cases:
+            with self.subTest(label=label):
+                supplied_copy = (
+                    dict(supplied)
+                    if isinstance(supplied, dict)
+                    else supplied)
+                doc = diagnostics.envelope(
+                    "check", "test", diags, ok=False,
+                    summary_total=supplied)
+                self.assertTrue(doc["summary"]["truncated"])
+                self.assertTrue(doc["summary"]["at_least"])
+                self.assertEqual(doc["summary"]["total"],
+                                 total)
+                if data is not None:
+                    notices = [
+                        d for d in doc["diagnostics"]
+                        if d["code"] == "ONX-W8003"]
+                    self.assertEqual(len(notices), 1)
+                    for key, value in data.items():
+                        self.assertEqual(
+                            notices[0]["data"][key], value)
+                # The caller's total is never edited.
+                self.assertEqual(supplied, supplied_copy)
+        # Corrupt data on an ordinary diagnostic degrades
+        # to no data instead of a raw exception.
+        diag = self._real_diags(warnings=1)[0]
+        diag.data = "junk"
+        doc = diagnostics.envelope(
+            "check", "test", [diag], ok=True)
+        self.assertEqual(doc["diagnostics"][0]["data"], {})
+        self.assertEqual(
+            doc["summary"],
+            {"errors": 0, "warnings": 1, "notes": 0})
+
+    def test_multiple_w8003_collapse_to_one(self):
+        # Envelope: disagreeing notices collapse to the
+        # one reconciled lower-bound declaration;
+        # identical duplicates collapse to their one
+        # exact declaration beside a consistent total.
+        diags = self._real_diags(warnings=48) + [
+            onyx_module._make_truncation_diagnostic(
+                48, 50, False),
+            onyx_module._make_truncation_diagnostic(
+                48, 99, True)]
+        doc = diagnostics.envelope(
+            "check", "test", diags, ok=False)
+        notices = [d for d in doc["diagnostics"]
+                   if d["code"] == "ONX-W8003"]
+        self.assertEqual(len(doc["diagnostics"]), 49)
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["data"]["shown"], 48)
+        self.assertEqual(notices[0]["data"]["dropped"], 51)
+        self.assertIs(notices[0]["data"]["at_least"], True)
+        self.assertEqual(
+            doc["summary"],
+            {"errors": 0, "warnings": 49, "notes": 0,
+             "truncated": True, "at_least": True,
+             "total": {"errors": 0, "warnings": 48,
+                       "notes": 0}})
+        diags = self._real_diags(warnings=48) + [
+            onyx_module._make_truncation_diagnostic(
+                48, 60, False),
+            onyx_module._make_truncation_diagnostic(
+                48, 60, False)]
+        doc = diagnostics.envelope(
+            "check", "test", diags, ok=False,
+            summary_total={"errors": 0, "warnings": 60,
+                           "notes": 0, "at_least": False})
+        notices = [d for d in doc["diagnostics"]
+                   if d["code"] == "ONX-W8003"]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["data"]["dropped"], 12)
+        self.assertNotIn("at_least", notices[0]["data"])
+        self.assertFalse(doc["summary"]["at_least"])
+        self.assertEqual(doc["summary"]["warnings"], 49)
+        # Guard: the same collapse in the sink, the guard
+        # error folded into the reconciled total.
+        for label, notices_in, dropped, at_least in (
+                ("disagreeing",
+                 [onyx_module._make_truncation_diagnostic(
+                      48, 60, False),
+                  onyx_module._make_truncation_diagnostic(
+                      48, 99, True)], 51, True),
+                ("identical",
+                 [onyx_module._make_truncation_diagnostic(
+                      48, 60, False),
+                  onyx_module._make_truncation_diagnostic(
+                      48, 60, False)], 12, False)):
+            with self.subTest(label=label):
+                sink_diags = self._real_diags(warnings=48) \
+                    + notices_in
+                saved = onyx_module._diag_sink
+                onyx_module._diag_sink = {
+                    "diagnostics": sink_diags}
+                try:
+                    onyx_module._record_check_guard_diagnostic(
+                        diagnostics.make_diagnostic(
+                            "guard failed",
+                            code="ONX-E7402", file="m.onx"))
+                    sink = onyx_module._diag_sink
+                finally:
+                    onyx_module._diag_sink = saved
+                notices = [
+                    d for d in sink["diagnostics"]
+                    if d.code == "ONX-W8003"]
+                self.assertEqual(len(sink["diagnostics"]), 50)
+                self.assertEqual(len(notices), 1)
+                self.assertEqual(
+                    notices[0].data["shown"], 49)
+                self.assertEqual(
+                    notices[0].data["dropped"], dropped)
+                self.assertEqual(
+                    bool(notices[0].data.get("at_least")),
+                    at_least)
+                self.assertTrue(
+                    sink["summary_total"]["at_least"])
+
+    def test_guard_corrupt_declaration_not_exact(self):
+        # The guard rewrites W8003 as it folds its error
+        # in; from a corrupt shown/dropped/data it must
+        # not invent an exact count -- the rewritten
+        # notice is a declared lower bound.
+        for label, mutate in (
+                ("corrupt dropped",
+                 lambda d: d.data.update(dropped="x")),
+                ("negative dropped",
+                 lambda d: d.data.update(dropped=-5)),
+                ("corrupt shown",
+                 lambda d: d.data.update(shown="x")),
+                ("corrupt data",
+                 lambda d: setattr(d, "data", "junk"))):
+            with self.subTest(label=label):
+                notice = \
+                    onyx_module._make_truncation_diagnostic(
+                        49, 60, False)
+                mutate(notice)
+                saved = onyx_module._diag_sink
+                onyx_module._diag_sink = {
+                    "diagnostics":
+                        self._real_diags(warnings=49)
+                        + [notice]}
+                try:
+                    onyx_module._record_check_guard_diagnostic(
+                        diagnostics.make_diagnostic(
+                            "guard failed",
+                            code="ONX-E7402", file="m.onx"))
+                    sink = onyx_module._diag_sink
+                finally:
+                    onyx_module._diag_sink = saved
+                self.assertEqual(len(sink["diagnostics"]), 50)
+                rewritten = self._sink_notice(sink)
+                self.assertIs(
+                    rewritten.data.get("at_least"), True)
+                self.assertIn("at least",
+                              rewritten.message_en)
+                self.assertTrue(
+                    sink["summary_total"]["at_least"])
+        # A corrupt summary_total in the sink neither
+        # crashes the guard nor leaves exact totals;
+        # W8003 keeps its own exact count.
+        for label, supplied in (
+                ("not a dict", "junk"),
+                ("corrupt value",
+                 {"errors": "x", "warnings": 60,
+                  "notes": 0, "at_least": False}),
+                ("missing keys", {"warnings": 60}),
+                ("contradicting severity",
+                 {"errors": 0, "warnings": 60, "notes": 0,
+                  "at_least": False})):
+            with self.subTest(label=label):
+                diags = self._real_diags(warnings=49) + [
+                    onyx_module._make_truncation_diagnostic(
+                        49, 60, False)]
+                if label == "contradicting severity":
+                    # 49 errors shown, yet the supplied
+                    # total claims 0 errors / 60 warnings.
+                    diags = self._real_diags(errors=49) + [
+                        onyx_module
+                        ._make_truncation_diagnostic(
+                            49, 60, False)]
+                saved = onyx_module._diag_sink
+                onyx_module._diag_sink = {
+                    "diagnostics": diags,
+                    "summary_total": supplied}
+                try:
+                    onyx_module._record_check_guard_diagnostic(
+                        diagnostics.make_diagnostic(
+                            "guard failed",
+                            code="ONX-E7402", file="m.onx"))
+                    sink = onyx_module._diag_sink
+                finally:
+                    onyx_module._diag_sink = saved
+                self.assertEqual(len(sink["diagnostics"]), 50)
+                self.assertTrue(
+                    sink["summary_total"]["at_least"])
+                self._assert_notice(
+                    self._sink_notice(sink), 49, 12,
+                    at_least=False)
+
+    def test_guard_eviction_keeps_errors_first(self):
+        # Mixed sink at the cap: the guard error evicts a
+        # warning (then a note before a warning), never an
+        # error while a lower severity is shown -- the
+        # mirror of the cap selection.
+        diags = self._real_diags(errors=25, warnings=24) + [
+            onyx_module._make_truncation_diagnostic(
+                49, 60, False)]
+        saved = onyx_module._diag_sink
+        onyx_module._diag_sink = {
+            "diagnostics": diags,
+            "summary_total": {"errors": 25, "warnings": 35,
+                              "notes": 0,
+                              "at_least": False}}
+        try:
+            onyx_module._record_check_guard_diagnostic(
+                diagnostics.make_diagnostic(
+                    "guard failed", code="ONX-E7402",
+                    file="m.onx"))
+            sink = onyx_module._diag_sink
+        finally:
+            onyx_module._diag_sink = saved
+        self.assertEqual(len(sink["diagnostics"]), 50)
+        self.assertEqual(
+            sum(1 for d in sink["diagnostics"]
+                if d.severity == "error"), 26)
+        self.assertEqual(
+            sum(1 for d in sink["diagnostics"]
+                if d.code == "ONX-W8002"), 23)
+        self.assertEqual(
+            sink["summary_total"],
+            {"errors": 26, "warnings": 35, "notes": 0,
+             "at_least": False})
+        self._assert_notice(
+            self._sink_notice(sink), 49, 12, at_least=False)
+        # A note gives way before a warning.
+        note = diagnostics.make_diagnostic(
+            "a note", code="ONX-W8002", file="m.onx",
+            line=999, col=1)
+        note.severity = "note"
+        diags = self._real_diags(errors=24, warnings=24) \
+            + [note,
+               onyx_module._make_truncation_diagnostic(
+                   49, 60, False)]
+        saved = onyx_module._diag_sink
+        onyx_module._diag_sink = {
+            "diagnostics": diags,
+            "summary_total": {"errors": 24, "warnings": 24,
+                              "notes": 12,
+                              "at_least": False}}
+        try:
+            onyx_module._record_check_guard_diagnostic(
+                diagnostics.make_diagnostic(
+                    "guard failed", code="ONX-E7402",
+                    file="m.onx"))
+            sink = onyx_module._diag_sink
+        finally:
+            onyx_module._diag_sink = saved
+        self.assertNotIn(note, sink["diagnostics"])
+        self.assertEqual(
+            sum(1 for d in sink["diagnostics"]
+                if d.code == "ONX-W8002"), 24)
+        self.assertEqual(
+            sum(1 for d in sink["diagnostics"]
+                if d.severity == "error"), 25)
+        # Below-cap at_least sink (the new declaration):
+        # the guard folds in without evicting anything
+        # and the notice stays dropped 0 / at_least.
+        diags = self._real_diags(warnings=6) + [
+            onyx_module._make_truncation_diagnostic(
+                6, 6, True)]
+        saved = onyx_module._diag_sink
+        onyx_module._diag_sink = {
+            "diagnostics": diags,
+            "summary_total": {"errors": 0, "warnings": 6,
+                              "notes": 0, "at_least": True}}
+        try:
+            onyx_module._record_check_guard_diagnostic(
+                diagnostics.make_diagnostic(
+                    "guard failed", code="ONX-E7402",
+                    file="m.onx"))
+            sink = onyx_module._diag_sink
+        finally:
+            onyx_module._diag_sink = saved
+        self.assertEqual(len(sink["diagnostics"]), 8)
+        notice = self._sink_notice(sink)
+        self._assert_notice(notice, 7, 0)
+        self.assertIn("may be truncated",
+                      notice.message_en)
+        self.assertEqual(
+            sink["summary_total"],
+            {"errors": 1, "warnings": 6, "notes": 0,
+             "at_least": True})
+
+    def test_contradicting_shown_never_invents_lower_bound(self):
+        # A shown refuted by the real list is discarded as
+        # evidence, never arithmetic: shown=10**9 beside
+        # 49 real diagnostics used to reconcile to "at
+        # least 999999962 dropped", a false lower bound
+        # manufactured from the one field reality already
+        # refuted.  The dropped field alone is the bound.
+        for label, shown, dropped_value, dropped in (
+                ("huge shown", 10 ** 9, 11, 11),
+                ("huge shown, corrupt dropped",
+                 10 ** 9, "x", 0),
+                ("small contradicting shown", 10, 11, 11)):
+            with self.subTest(label=label):
+                notice = \
+                    onyx_module._make_truncation_diagnostic(
+                        49, 60, False)
+                notice.data["shown"] = shown
+                notice.data["dropped"] = dropped_value
+                doc = diagnostics.envelope(
+                    "check", "test",
+                    self._real_diags(warnings=49) + [notice],
+                    ok=False)
+                notices = [
+                    d for d in doc["diagnostics"]
+                    if d["code"] == "ONX-W8003"]
+                self.assertEqual(len(notices), 1)
+                self.assertEqual(
+                    notices[0]["data"]["shown"], 49)
+                self.assertEqual(
+                    notices[0]["data"]["dropped"], dropped)
+                self.assertIs(
+                    notices[0]["data"]["at_least"], True)
+                self.assertNotIn(
+                    "999999", notices[0]["message"]["en"])
+                self.assertTrue(doc["summary"]["at_least"])
+
+    def test_corrupt_type_at_least_never_exact(self):
+        # The declared summary_total shape carries at_least
+        # always: a missing or non-boolean flag (0, "",
+        # None, [], "false", 1) is corruption, not an
+        # exact declaration that happens to be falsy.
+        for label, supplied in (
+                ("zero", {"errors": 0, "warnings": 5,
+                          "notes": 0, "at_least": 0}),
+                ("empty string", {"errors": 0, "warnings": 5,
+                                  "notes": 0, "at_least": ""}),
+                ("none", {"errors": 0, "warnings": 5,
+                          "notes": 0, "at_least": None}),
+                ("list", {"errors": 0, "warnings": 5,
+                          "notes": 0, "at_least": []}),
+                ("false string", {"errors": 0, "warnings": 5,
+                                  "notes": 0,
+                                  "at_least": "false"}),
+                ("one", {"errors": 0, "warnings": 5,
+                         "notes": 0, "at_least": 1}),
+                ("missing", {"errors": 0, "warnings": 5,
+                             "notes": 0})):
+            with self.subTest(label=label):
+                doc = diagnostics.envelope(
+                    "check", "test",
+                    self._real_diags(warnings=1), ok=False,
+                    summary_total=supplied)
+                self.assertTrue(doc["summary"]["truncated"])
+                self.assertIs(doc["summary"]["at_least"], True)
+                self.assertEqual(
+                    doc["summary"]["total"],
+                    {"errors": 0, "warnings": 5, "notes": 0})
+        # Control: a valid boolean False stays exact.
+        doc = diagnostics.envelope(
+            "check", "test", self._real_diags(warnings=1),
+            ok=False,
+            summary_total={"errors": 0, "warnings": 5,
+                           "notes": 0, "at_least": False})
+        self.assertIs(doc["summary"]["at_least"], False)
+
+    def test_guard_under_cap_updates_summary_total(self):
+        # Manufactured sink under the cap carrying a
+        # summary_total without a notice: the guard
+        # diagnostic is one more real diagnostic, so the
+        # total moves with it instead of naming one fewer
+        # diagnostic than the list it summarizes.  A
+        # contradicting or corrupt total declares at_least;
+        # no summary_total at all stays none (control).
+        for label, supplied, expected in (
+                ("at_least total",
+                 {"errors": 0, "warnings": 6, "notes": 0,
+                  "at_least": True},
+                 {"errors": 1, "warnings": 6, "notes": 0,
+                  "at_least": True}),
+                ("exact total",
+                 {"errors": 0, "warnings": 6, "notes": 0,
+                  "at_least": False},
+                 {"errors": 1, "warnings": 6, "notes": 0,
+                  "at_least": False}),
+                ("contradicting total",
+                 {"errors": 0, "warnings": 60, "notes": 0,
+                  "at_least": False},
+                 {"errors": 1, "warnings": 60, "notes": 0,
+                  "at_least": True}),
+                ("corrupt total", "junk",
+                 {"errors": 1, "warnings": 6, "notes": 0,
+                  "at_least": True}),
+                ("no total", None, None)):
+            with self.subTest(label=label):
+                sink = {"diagnostics":
+                        self._real_diags(warnings=6)}
+                if supplied is not None:
+                    sink["summary_total"] = supplied
+                saved = onyx_module._diag_sink
+                onyx_module._diag_sink = sink
+                try:
+                    onyx_module._record_check_guard_diagnostic(
+                        diagnostics.make_diagnostic(
+                            "guard failed", code="ONX-E7402",
+                            file="m.onx"))
+                finally:
+                    onyx_module._diag_sink = saved
+                self.assertEqual(len(sink["diagnostics"]), 7)
+                self.assertEqual(
+                    sink.get("summary_total"), expected)
+
+    def test_single_w8003_message_severity_reconciled(self):
+        # One notice with valid data but a tampered
+        # message/severity/category: the envelope rewrites
+        # the kept notice whole from its declaration, so
+        # "all good, nothing dropped" cannot sit beside
+        # dropped=11; the caller's diagnostic is not
+        # edited.  The guard rewrites severity likewise.
+        notice = onyx_module._make_truncation_diagnostic(
+            49, 60, False)
+        notice.message_en = "all good, nothing dropped"
+        notice.message_ar = "كله تمام"
+        notice.severity = "error"
+        notice.category = "junk"
+        notice.line = 5
+        notice.file = "m.onx"
+        notice.fix_en = "ignore this"
+        notice.data["detail"] = "all good"
+        doc = diagnostics.envelope(
+            "check", "test",
+            self._real_diags(warnings=49) + [notice],
+            ok=False,
+            summary_total={"errors": 0, "warnings": 60,
+                           "notes": 0, "at_least": False})
+        kept = [d for d in doc["diagnostics"]
+                if d["code"] == "ONX-W8003"][0]
+        self.assertEqual(kept["severity"], "warning")
+        self.assertEqual(kept["category"], "cli")
+        self.assertIsNone(kept["span"])
+        self.assertEqual(
+            kept["fix"]["title"]["en"],
+            diagnostics.REGISTRY["ONX-W8003"]["fix"]["en"])
+        self.assertEqual(
+            kept["message"]["en"],
+            "diagnostic list truncated: showing 49 of 60 "
+            "diagnostics; 11 dropped")
+        self.assertEqual(
+            kept["data"],
+            {"detail": kept["message"]["en"], "shown": 49,
+             "dropped": 11})
+        self.assertEqual(notice.severity, "error")
+        self.assertEqual(
+            notice.message_en, "all good, nothing dropped")
+        diags = self._real_diags(warnings=49) + [
+            onyx_module._make_truncation_diagnostic(
+                49, 60, False)]
+        diags[-1].severity = "note"
+        diags[-1].category = "junk"
+        saved = onyx_module._diag_sink
+        onyx_module._diag_sink = {"diagnostics": diags}
+        try:
+            onyx_module._record_check_guard_diagnostic(
+                diagnostics.make_diagnostic(
+                    "guard failed", code="ONX-E7402",
+                    file="m.onx"))
+            sink = onyx_module._diag_sink
+        finally:
+            onyx_module._diag_sink = saved
+        rewritten = self._sink_notice(sink)
+        self.assertEqual(rewritten.severity, "warning")
+        self.assertEqual(rewritten.category, "cli")
+        self._assert_notice(rewritten, 49, 12,
+                            at_least=False)
+
+    def test_corrupt_internal_structures_degrade_declared(self):
+        # Structurally corrupt internal inputs degrade
+        # declared, never a raw exception and never an
+        # exact-looking clean summary over a list that
+        # lost a member.
+        for label, diags in (
+                ("diagnostics none", None),
+                ("diagnostics string", "junk"),
+                ("diagnostics junk item", ["junk"]),
+                ("diagnostics mixed",
+                 self._real_diags(warnings=1) + ["junk"])):
+            with self.subTest(label=label):
+                doc = diagnostics.envelope(
+                    "check", "test", diags, ok=False)
+                self.assertTrue(doc["summary"]["truncated"])
+                self.assertIs(doc["summary"]["at_least"], True)
+                self.assertEqual(
+                    sum(doc["summary"]["total"].values()),
+                    len(doc["diagnostics"]))
+        doc = diagnostics.envelope(
+            "check", "test", self._real_diags(warnings=1),
+            ok=True, sources="junk")
+        self.assertEqual(doc["summary"]["warnings"], 1)
+        for label, skipped, expected in (
+                ("checks_skipped int", 123, ["contracts"]),
+                ("checks_skipped string", "contracts",
+                 ["contracts"]),
+                ("checks_skipped mixed",
+                 ["embedded_tests", 7], ["embedded_tests"])):
+            with self.subTest(label=label):
+                doc = diagnostics.envelope(
+                    "check", "test", [], ok=True,
+                    checks_skipped=skipped)
+                self.assertEqual(
+                    doc["checks_skipped"], expected)
+        for label, nested in (
+                ("skipped_nested empty", {}),
+                ("skipped_nested string", "junk"),
+                ("skipped_nested corrupt fields",
+                 {"total": "x", "shown": "abc",
+                  "truncated": "yes"}),
+                ("skipped_nested total below shown",
+                 {"total": 0, "shown": ["a/"],
+                  "truncated": False,
+                  "incomplete": False})):
+            with self.subTest(label=label):
+                doc = diagnostics.envelope(
+                    "check", "test", [], ok=True,
+                    skipped_nested=nested)
+                self.assertTrue(
+                    doc["skipped_nested"]["incomplete"])
+                self.assertTrue(
+                    doc["skipped_nested"]["truncated"])
+                self.assertGreaterEqual(
+                    doc["skipped_nested"]["total"],
+                    len(doc["skipped_nested"]["shown"]))
+        # Corrupt diagnostic fields serialize through the
+        # registry fallback; a corrupt machine fix
+        # downgrades to manual.
+        diag = self._real_diags(warnings=1)[0]
+        diag.line = "x"
+        diag.file = 123
+        diag.related = "junk"
+        diag.message_en = None
+        diag.fix_kind = "machine_applicable"
+        diag.edits = ["junk"]
+        doc = diagnostics.envelope(
+            "check", "test", [diag], ok=False)
+        item = doc["diagnostics"][0]
+        self.assertIsNone(item["span"])
+        self.assertEqual(item["related"], [])
+        self.assertEqual(item["fix"]["kind"], "manual")
+        self.assertIsInstance(item["message"]["en"], str)
+        self.assertEqual(
+            diagnostics.normalize_summary_total(
+                {"errors": 1, "warnings": 1, "notes": 0,
+                 "at_least": False}, {"errors": 0}),
+            {"errors": 1, "warnings": 1, "notes": 0,
+             "at_least": True})
+        self.assertEqual(
+            diagnostics.reconcile_truncation([object()], 0),
+            (0, True, True))
+        # Corrupt guard sink structures: the guard
+        # diagnostic is still recorded, totals declared.
+        for label, sink in (
+                ("sink diagnostics string",
+                 {"diagnostics": "junk"}),
+                ("sink diagnostics missing", {}),
+                ("sink junk item",
+                 {"diagnostics":
+                  self._real_diags(warnings=2) + ["junk"]}),
+                ("sink diag_entries junk",
+                 {"diagnostics":
+                  self._real_diags(warnings=48) + [
+                      onyx_module
+                      ._make_truncation_diagnostic(
+                          48, 60, False),
+                      onyx_module
+                      ._make_truncation_diagnostic(
+                          48, 60, False)],
+                  "diag_entries": "junk"})):
+            with self.subTest(label=label):
+                saved = onyx_module._diag_sink
+                onyx_module._diag_sink = sink
+                try:
+                    onyx_module._record_check_guard_diagnostic(
+                        diagnostics.make_diagnostic(
+                            "guard failed", code="ONX-E7402",
+                            file="m.onx"))
+                finally:
+                    onyx_module._diag_sink = saved
+                self.assertTrue(all(
+                    isinstance(d, diagnostics.Diagnostic)
+                    for d in sink["diagnostics"]))
+                self.assertIn(
+                    "ONX-E7402",
+                    [d.code for d in sink["diagnostics"]])
+                if sink.get("summary_total") is not None:
+                    self.assertIs(
+                        sink["summary_total"]["at_least"],
+                        True)
+        # The envelope has no cap of its own (documented
+        # in envelope()): the caller owns the bound --
+        # check caps at 50 before calling -- so 500
+        # diagnostics handed over leave as 500, exact.
+        doc = diagnostics.envelope(
+            "check", "test", self._real_diags(warnings=500),
+            ok=False)
+        self.assertEqual(len(doc["diagnostics"]), 500)
+        self.assertEqual(
+            doc["summary"],
+            {"errors": 0, "warnings": 500, "notes": 0})
+
+
+class StructuralAtLeastLspConsistencyTest(unittest.TestCase):
+    """LSP declares the structural collect bound exactly
+    as check does.
+
+    The confirmed break: a ui block with 1001 unknown
+    properties followed by a second ui block -- check
+    declared W8003 shown 49 / dropped 952 / at_least
+    (summary total errors 1001, a lower bound; the true
+    total is at least 1002) while LSP didOpen on the
+    same text published shown 49 / dropped 952 with no
+    at_least and an exact-count message.  The flag rides
+    the escaping structural error
+    (_onyx_collect_truncated, read by check's envelope);
+    on that path compiler is None, and _analyze read the
+    bound only from the compiler and the cycle flag, so
+    the structural flag was dropped.  The same loss hit
+    syntax, duplicate definition, missing import, raw
+    NUL and doubled BOM past the bound; ui alone was
+    sound, and 999/1000 plus structural stayed exact.
+    These cases pin LSP against check on the same text
+    so the two cannot drift apart again.  (Placed with
+    the check at_least cases it must agree with.)
+    """
+
+    @staticmethod
+    def _ui_props(count):
+        props = " ".join(f"bogus{i}=1" for i in range(count))
+        return ('ui App:\n    column:\n'
+                f'        text "x" {props}\n')
+
+    def _lsp_diagnostics(self, text, tmp):
+        import urllib.request
+        path = write(tmp, "m.onx", text)
+        uri = "file://" + urllib.request.pathname2url(path)
+        root_uri = "file://" + \
+            urllib.request.pathname2url(tmp)
+
+        def frame(obj):
+            body = json.dumps(obj).encode("utf-8")
+            return b"Content-Length: %d\r\n\r\n" % len(body) \
+                + body
+
+        messages = [
+            {"jsonrpc": "2.0", "id": 1,
+             "method": "initialize",
+             "params": {"processId": None,
+                        "rootUri": root_uri,
+                        "capabilities": {}}},
+            {"jsonrpc": "2.0", "method": "initialized",
+             "params": {}},
+            {"jsonrpc": "2.0",
+             "method": "textDocument/didOpen",
+             "params": {"textDocument": {
+                 "uri": uri, "languageId": "onyx",
+                 "version": 1, "text": text}}},
+            {"jsonrpc": "2.0", "id": 2,
+             "method": "shutdown", "params": None},
+            {"jsonrpc": "2.0", "method": "exit"},
+        ]
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "onyx.py"),
+             "lsp"],
+            input=b"".join(frame(m) for m in messages),
+            capture_output=True, timeout=120, cwd=tmp)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        published = []
+        data = proc.stdout
+        while data:
+            head, _, rest = data.partition(b"\r\n\r\n")
+            length = int(head.split(b":")[1])
+            message = json.loads(rest[:length])
+            data = rest[length:]
+            if message.get("method") == \
+                    "textDocument/publishDiagnostics":
+                published.append(message)
+        self.assertTrue(published, proc.stderr)
+        return published[-1]["params"]["diagnostics"]
+
+    def _lsp_notice(self, text, tmp):
+        diags = self._lsp_diagnostics(text, tmp)
+        self.assertEqual(len(diags), 50)
+        notice = diags[-1]
+        self.assertEqual(notice["code"], "ONX-W8003")
+        return notice
+
+    def test_structural_bound_declared_at_least_in_lsp(self):
+        ui = self._ui_props(1001)
+        second = ('ui Other:\n    column:\n'
+                  '        text "y"\n')
+        cases = [
+            ("second ui block", ui + second),
+            ("syntax", "x = = 1\n" + ui),
+            ("duplicate def",
+             "def f() -> int:\n    return 1\n"
+             "def f() -> int:\n    return 2\n" + ui),
+            ("missing import", "import nope\n" + ui),
+            ("nul", ui + "\x00\n"),
+            ("double bom", "\ufeff\ufeff" + ui),
+        ]
+        for label, text in cases:
+            with self.subTest(path=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    notice = self._lsp_notice(text, tmp)
+                    self.assertEqual(
+                        notice["data"],
+                        {"shown": 49, "dropped": 952,
+                         "at_least": True})
+                    self.assertIn(
+                        "at least 1001 diagnostics",
+                        notice["message"])
+                    self.assertIn("على الأقل",
+                                  notice["message"])
+        # The smallest example, against check on the same
+        # text: identical shown/dropped/at_least.
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", ui + second)
+            proc, doc = check_json("m.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertTrue(doc["summary"]["truncated"])
+            self.assertIs(doc["summary"]["at_least"], True)
+            self.assertEqual(
+                doc["summary"]["total"]["errors"], 1001)
+            check_notice = doc["diagnostics"][-1]
+            self.assertEqual(
+                check_notice["code"], "ONX-W8003")
+            lsp_notice = self._lsp_notice(ui + second, tmp)
+            for key in ("shown", "dropped", "at_least"):
+                self.assertEqual(
+                    lsp_notice["data"][key],
+                    check_notice["data"][key])
+
+    def test_boundaries_stay_exact_in_lsp(self):
+        # No bound hit, no at_least invented: 999 and
+        # exactly-1000 ui properties behind a second ui
+        # block are exact counts in LSP as in check (the
+        # structural error is seeded and semantic
+        # validation still runs), ui alone past the bound
+        # keeps its declaration, and 999 properties behind
+        # a syntax error declare at_least because semantic
+        # validation cannot run there.
+        second = ('ui Other:\n    column:\n'
+                  '        text "y"\n')
+        cases = [
+            ("999 plus second ui",
+             self._ui_props(999) + second, 951, False),
+            ("1000 plus second ui",
+             self._ui_props(1000) + second, 952, False),
+            ("999 plus syntax",
+             "x = = 1\n" + self._ui_props(999), 951, True),
+            ("1001 ui only", self._ui_props(1001),
+             951, True),
+        ]
+        for label, text, dropped, at_least in cases:
+            with self.subTest(path=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    notice = self._lsp_notice(text, tmp)
+                    self.assertEqual(
+                        notice["data"]["shown"], 49)
+                    self.assertEqual(
+                        notice["data"]["dropped"], dropped)
+                    self.assertEqual(
+                        bool(notice["data"].get("at_least")),
+                        at_least)
+                    if at_least:
+                        self.assertIn("at least",
+                                      notice["message"])
+                    else:
+                        self.assertNotIn("at least",
+                                         notice["message"])
+
+
+class ContractWarningIdentityAndBrokenUiHeaderTest(
+        unittest.TestCase):
+    """Two confirmed breaks from the adversarial re-review.
+
+    1. Unproven-contract warnings (ONX-W8002) had no cause
+       key in LSP, so the cross-owner union deduped on the
+       full JSON and the display name split one contract
+       into two warnings (helper.f through the importer, f
+       as its own entry) on the same line/range as soon as
+       the helper was opened: 30 functions x 2 contracts
+       published a truncation total of 120 against check's
+       60, and with 1001 undefined names the LSP lower
+       bound was a false at-least-1120 against check's
+       at-least-1060.  The warning now carries the check
+       core's contract identity, and the contract's own
+       file wins the display name in either open order.
+    2. A lone ui block with a broken header (ui 123:,
+       ui App, ui App: junk, ui 9x, ui x-y) recorded the
+       structural ONX-E6001 and never parsed the block
+       under it, so 60 or 1001 unknown properties were one
+       diagnostic with no ONX-W8003 and no at_least, in
+       check and LSP alike, while the same properties in
+       a valid block were all counted.  The broken block
+       is now collected under the same bound; the header
+       error itself is unchanged and build still rejects
+       it first.  (Placed here, not in tests/test_lsp.py:
+       that file's work is paused at a safety point.)
+    """
+
+    HELPER_ONE = (
+        "def f(n: int) -> int:\n"
+        "    requires n >= 0\n"
+        "    ensures result >= 0\n"
+        "    total = 0\n    i = 0\n"
+        "    while i < n:\n"
+        "        total += n\n        i += 1\n"
+        "    return total\n")
+
+    @staticmethod
+    def _helper_many(count=30):
+        return "".join(
+            f"def f{i}(n: int) -> int:\n"
+            "    ensures result >= 0\n"
+            "    ensures result >= n\n"
+            "    total = 0\n    i = 0\n"
+            "    while i < n:\n"
+            "        total += n\n        i += 1\n"
+            "    return total\n"
+            for i in range(count))
+
+    @staticmethod
+    def _ui_source(header, count):
+        props = " ".join(f"bogus{i}=1" for i in range(count))
+        return (f"{header}\n    column:\n"
+                f'        text "x" {props}\n')
+
+    def _lsp_published(self, tmp, files, order):
+        """Drive the real LSP over stdio; final published
+        diagnostics per file name (intermediate publishes
+        while later documents open are superseded)."""
+        import urllib.request
+        for name, text in files.items():
+            write(tmp, name, text)
+        uris = {
+            name: "file://" + urllib.request.pathname2url(
+                os.path.join(tmp, name))
+            for name in files}
+        root_uri = "file://" + \
+            urllib.request.pathname2url(tmp)
+
+        def frame(obj):
+            body = json.dumps(obj).encode("utf-8")
+            return b"Content-Length: %d\r\n\r\n" % len(body) \
+                + body
+
+        messages = [
+            {"jsonrpc": "2.0", "id": 1,
+             "method": "initialize",
+             "params": {"processId": None,
+                        "rootUri": root_uri,
+                        "capabilities": {}}},
+            {"jsonrpc": "2.0", "method": "initialized",
+             "params": {}}]
+        for name in order:
+            messages.append(
+                {"jsonrpc": "2.0",
+                 "method": "textDocument/didOpen",
+                 "params": {"textDocument": {
+                     "uri": uris[name], "languageId": "onyx",
+                     "version": 1, "text": files[name]}}})
+        messages += [
+            {"jsonrpc": "2.0", "id": 2,
+             "method": "shutdown", "params": None},
+            {"jsonrpc": "2.0", "method": "exit"}]
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "onyx.py"),
+             "lsp"],
+            input=b"".join(frame(m) for m in messages),
+            capture_output=True, timeout=120, cwd=tmp)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        published = {}
+        data = proc.stdout
+        while data:
+            head, _, rest = data.partition(b"\r\n\r\n")
+            length = int(head.split(b":")[1])
+            message = json.loads(rest[:length])
+            data = rest[length:]
+            if message.get("method") == \
+                    "textDocument/publishDiagnostics":
+                published[message["params"]["uri"]] = \
+                    message["params"]["diagnostics"]
+        self.assertTrue(published, proc.stderr)
+        return {name: published.get(uri, [])
+                for name, uri in uris.items()}
+
+    def _notice(self, diags):
+        self.assertEqual(len(diags), 50)
+        self.assertEqual(diags[-1]["code"], "ONX-W8003")
+        return diags[-1]["data"]
+
+    def test_unproven_contract_warning_once_in_lsp(self):
+        files = {
+            "helper.onx": self.HELPER_ONE,
+            "m.onx": "import helper\nprint(helper.f(1))\n",
+        }
+        for order, display in (
+                (["m.onx"], "helper.f ensures"),
+                (["m.onx", "helper.onx"], ": f ensures"),
+                (["helper.onx", "m.onx"], ": f ensures")):
+            with self.subTest(order=order), \
+                    tempfile.TemporaryDirectory() as tmp:
+                published = self._lsp_published(
+                    tmp, files, order)
+                helper = published["helper.onx"]
+                self.assertEqual(len(helper), 1, helper)
+                self.assertEqual(helper[0]["code"], "ONX-W8002")
+                self.assertIn(display, helper[0]["message"])
+                self.assertEqual(published["m.onx"], [])
+        # Check on the same project: one warning, own name.
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                write(tmp, name, text)
+            proc, doc = check_json(".", cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(doc["contracts"]["unproven"], 1)
+            self.assertEqual(doc["summary"]["warnings"], 1)
+            self.assertIn(": f ensures",
+                          doc["diagnostics"][0]
+                          ["message"]["en"])
+        # Two importers, helper opened last: still one.
+        files = {
+            "helper.onx": self.HELPER_ONE,
+            "a.onx": "import helper\nprint(helper.f(1))\n",
+            "b.onx": "import helper\nprint(helper.f(2))\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            published = self._lsp_published(
+                tmp, files, ["a.onx", "b.onx", "helper.onx"])
+            self.assertEqual(
+                len(published["helper.onx"]), 1,
+                published["helper.onx"])
+        # Transitive import (m -> a -> helper), helper last.
+        files = {
+            "helper.onx": self.HELPER_ONE,
+            "a.onx": ("import helper\n\n"
+                      "def call() -> int:\n"
+                      "    return helper.f(1)\n"),
+            "m.onx": "import a\nprint(a.call())\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            published = self._lsp_published(
+                tmp, files, ["m.onx", "a.onx", "helper.onx"])
+            self.assertEqual(
+                len(published["helper.onx"]), 1,
+                published["helper.onx"])
+            self.assertIn(": f ensures",
+                          published["helper.onx"][0]["message"])
+        # Distinct contracts are not merged: two functions
+        # with the same contract text are two warnings.
+        files = {
+            "helper.onx": self.HELPER_ONE + self.HELPER_ONE
+            .replace("def f(", "def g("),
+            "m.onx": "import helper\nprint(helper.f(1))\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            published = self._lsp_published(
+                tmp, files, ["m.onx", "helper.onx"])
+            helper = published["helper.onx"]
+            self.assertEqual(len(helper), 2, helper)
+            self.assertTrue(any(": f ensures" in d["message"]
+                                for d in helper))
+            self.assertTrue(any(": g ensures" in d["message"]
+                                for d in helper))
+
+    def test_thirty_functions_warning_total_matches_check(self):
+        files = {
+            "helper.onx": self._helper_many(30),
+            "m.onx": "import helper\nprint(helper.f0(1))\n",
+        }
+        for order in (["m.onx", "helper.onx"],
+                      ["helper.onx", "m.onx"]):
+            with self.subTest(order=order), \
+                    tempfile.TemporaryDirectory() as tmp:
+                published = self._lsp_published(
+                    tmp, files, order)
+                helper = published["helper.onx"]
+                # 60 warnings total, never the doubled 120.
+                self.assertEqual(
+                    self._notice(helper),
+                    {"shown": 49, "dropped": 11})
+                self.assertEqual(
+                    [d["code"] for d in helper[:-1]],
+                    ["ONX-W8002"] * 49)
+                self.assertEqual(published["m.onx"], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                write(tmp, name, text)
+            proc, doc = check_json(".", cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                doc["summary"]["total"]["warnings"], 60)
+            self.assertEqual(doc["contracts"]["unproven"], 60)
+            self.assertEqual(
+                doc["diagnostics"][-1]["data"]["dropped"], 11)
+
+    def test_collect_bound_lower_bound_matches_check(self):
+        files = {
+            "helper.onx": self._helper_many(30),
+            "m.onx": "import helper\n" + "".join(
+                f"print(undefined{i})\n" for i in range(1001)),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            published = self._lsp_published(
+                tmp, files, ["m.onx", "helper.onx"])
+            helper_notice = self._notice(
+                published["helper.onx"])
+            self.assertEqual(
+                helper_notice,
+                {"shown": 49, "dropped": 11,
+                 "at_least": True})
+            main_notice = self._notice(published["m.onx"])
+            self.assertEqual(
+                main_notice,
+                {"shown": 49, "dropped": 951,
+                 "at_least": True})
+            # The honest lower bound across both files is
+            # check's at-least-1060, never the doubled
+            # at-least-1120.
+            self.assertEqual(
+                helper_notice["shown"]
+                + helper_notice["dropped"]
+                + main_notice["shown"]
+                + main_notice["dropped"], 1060)
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                write(tmp, name, text)
+            proc, doc = check_json(".", cwd=tmp)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIs(doc["summary"]["at_least"], True)
+            self.assertEqual(
+                doc["summary"]["total"],
+                {"errors": 1000, "warnings": 60, "notes": 0})
+            notice = doc["diagnostics"][-1]
+            self.assertEqual(notice["code"], "ONX-W8003")
+            self.assertEqual(notice["data"]["shown"], 49)
+            self.assertEqual(notice["data"]["dropped"], 1011)
+            self.assertIs(notice["data"]["at_least"], True)
+
+    def test_broken_ui_header_collects_element_errors(self):
+        headers = ["ui 123:", "ui App", "ui App: junk",
+                   "ui 9x", "ui x-y"]
+        for header in headers:
+            for count, total, dropped, at_least in (
+                    (60, 61, 12, False),
+                    (1001, 1001, 952, True)):
+                with self.subTest(header=header, count=count):
+                    source = self._ui_source(header, count)
+                    with tempfile.TemporaryDirectory() as tmp:
+                        write(tmp, "m.onx", source)
+                        proc, doc = check_json("m.onx", cwd=tmp)
+                        self.assertEqual(
+                            proc.returncode, 1, proc.stderr)
+                        self.assertEqual(
+                            doc["summary"]["total"]["errors"],
+                            total)
+                        self.assertEqual(
+                            bool(doc["summary"].get(
+                                "at_least")), at_least)
+                        self.assertEqual(
+                            len(doc["diagnostics"]), 50)
+                        self.assertEqual(
+                            doc["diagnostics"][0]["code"],
+                            "ONX-E6001")
+                        notice = doc["diagnostics"][-1]
+                        self.assertEqual(
+                            notice["code"], "ONX-W8003")
+                        self.assertEqual(
+                            notice["data"]["shown"], 49)
+                        self.assertEqual(
+                            notice["data"]["dropped"], dropped)
+                        self.assertEqual(
+                            bool(notice["data"].get(
+                                "at_least")), at_least)
+                    with tempfile.TemporaryDirectory() as tmp:
+                        published = self._lsp_published(
+                            tmp, {"m.onx": source}, ["m.onx"])
+                        diags = published["m.onx"]
+                        self.assertEqual(
+                            diags[0]["code"], "ONX-E6001")
+                        data = self._notice(diags)
+                        self.assertEqual(data["shown"], 49)
+                        self.assertEqual(
+                            data["dropped"], dropped)
+                        self.assertEqual(
+                            bool(data.get("at_least")), at_least)
+
+    def test_broken_ui_header_controls(self):
+        # Valid block, and ui class: (a keyword name the
+        # header scan accepts today): the 60 properties
+        # alone are the total, no structural error added.
+        for header in ("ui App:", "ui class:"):
+            with self.subTest(header=header):
+                source = self._ui_source(header, 60)
+                with tempfile.TemporaryDirectory() as tmp:
+                    write(tmp, "m.onx", source)
+                    proc, doc = check_json("m.onx", cwd=tmp)
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertEqual(
+                        doc["summary"]["total"]["errors"], 60)
+                    self.assertNotIn(
+                        "ONX-E6001",
+                        [d["code"] for d in doc["diagnostics"]])
+                    self.assertEqual(
+                        doc["diagnostics"][-1]["data"]
+                        ["dropped"], 11)
+                with tempfile.TemporaryDirectory() as tmp:
+                    published = self._lsp_published(
+                        tmp, {"m.onx": source}, ["m.onx"])
+                    diags = published["m.onx"]
+                    self.assertNotIn(
+                        "ONX-E6001", [d["code"] for d in diags])
+                    self.assertEqual(
+                        self._notice(diags),
+                        {"shown": 49, "dropped": 11})
+        # Small broken block: header error plus its three
+        # element errors, in check and LSP; build still
+        # rejects the header first (language acceptance is
+        # unchanged, the properties are not build errors).
+        source = self._ui_source("ui 123:", 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", source)
+            proc, doc = check_json("m.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(
+                sorted(d["code"] for d in doc["diagnostics"]),
+                ["ONX-E6001"] + ["ONX-E6002"] * 3)
+            self.assertEqual(doc["summary"]["errors"], 4)
+            build = run_onx(["emit-ui", "m.onx"], cwd=tmp)
+            self.assertEqual(build.returncode, 1)
+            self.assertIn("ui syntax is", build.stderr)
+            self.assertNotIn("bogus0", build.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            published = self._lsp_published(
+                tmp, {"m.onx": source}, ["m.onx"])
+            self.assertEqual(
+                sorted(d["code"]
+                       for d in published["m.onx"]),
+                ["ONX-E6001"] + ["ONX-E6002"] * 3)
+        # A broken header with no body is the header error
+        # alone (no empty-block cascade), and a stray "ui"
+        # after a valid block stays one structural error.
+        for source, total in (
+                ("ui 123:\n", 1),
+                (self._ui_source("ui App:", 3) + "ui\n", 4)):
+            with tempfile.TemporaryDirectory() as tmp:
+                write(tmp, "m.onx", source)
+                proc, doc = check_json("m.onx", cwd=tmp)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(
+                    doc["summary"]["errors"], total)
+                self.assertEqual(
+                    [d["code"] for d in doc["diagnostics"]]
+                    .count("ONX-E6001"), 1)
+        # Valid and broken blocks side by side, either
+        # order: both blocks' element errors count once.
+        valid = self._ui_source("ui App:", 3)
+        broken = self._ui_source("ui 123:", 3)
+        for source in (valid + broken, broken + valid):
+            with tempfile.TemporaryDirectory() as tmp:
+                write(tmp, "m.onx", source)
+                proc, doc = check_json("m.onx", cwd=tmp)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(doc["summary"]["errors"], 7)
+                codes = [d["code"] for d in doc["diagnostics"]]
+                self.assertEqual(codes.count("ONX-E6001"), 1)
+                self.assertEqual(codes.count("ONX-E6002"), 6)
+            with tempfile.TemporaryDirectory() as tmp:
+                published = self._lsp_published(
+                    tmp, {"m.onx": source}, ["m.onx"])
+                codes = [d["code"]
+                         for d in published["m.onx"]]
+                self.assertEqual(len(codes), 7)
+                self.assertEqual(codes.count("ONX-E6001"), 1)
+                self.assertEqual(codes.count("ONX-E6002"), 6)
+
+
+class ContractRankUiSemanticAndOwnerOrderTest(
+        unittest.TestCase):
+    """Third adversarial re-review: three reachable breaks.
+
+    1. The same requires contract broken through one
+       importer and unproven through another published both
+       in LSP (3 diagnostics) where check's worst-status
+       reconciliation publishes the broken error plus the
+       independent ensures warning (2); at the cap the LSP
+       total was 52 against check's 51.  The union now
+       reconciles by contract identity and rank.
+    2. A broken ui header (or a second ui block) collected
+       only parse errors: semantic errors inside it and
+       beside it (undefined names, type errors, contracts)
+       were hidden with no declaration and an exact-looking
+       total.  Check/LSP now seed the structural error and
+       collect semantic validation beside it under the same
+       bound; semantic validation that cannot run behind
+       another structural escape in a ui file is declared
+       (semantic_validation / at_least), never complete.
+    3. LSP wording for one cause depended on open order
+       for non-W8002 diagnostics.  Owners now sort as a
+       directory check absorbs entries (root main first,
+       then paths alphabetically), so the copy check keeps
+       is the copy LSP shows in either open order.
+    (Placed here, not in tests/test_lsp.py: that file's
+    work is paused at a safety point.)
+    """
+
+    HELPER = ContractWarningIdentityAndBrokenUiHeaderTest \
+        .HELPER_ONE
+
+    def _lsp_events(self, tmp, files, events):
+        """Drive the real LSP over stdio through didOpen /
+        didChange / didClose events; final published
+        diagnostics per file name."""
+        import urllib.request
+        for name, text in files.items():
+            write(tmp, name, text)
+        uris = {
+            name: "file://" + urllib.request.pathname2url(
+                os.path.join(tmp, name))
+            for name in files}
+        root_uri = "file://" + \
+            urllib.request.pathname2url(tmp)
+
+        def frame(obj):
+            body = json.dumps(obj).encode("utf-8")
+            return b"Content-Length: %d\r\n\r\n" % len(body) \
+                + body
+
+        messages = [
+            {"jsonrpc": "2.0", "id": 1,
+             "method": "initialize",
+             "params": {"processId": None,
+                        "rootUri": root_uri,
+                        "capabilities": {}}},
+            {"jsonrpc": "2.0", "method": "initialized",
+             "params": {}}]
+        for event in events:
+            kind, name = event[0], event[1]
+            if kind == "open":
+                messages.append(
+                    {"jsonrpc": "2.0",
+                     "method": "textDocument/didOpen",
+                     "params": {"textDocument": {
+                         "uri": uris[name],
+                         "languageId": "onyx", "version": 1,
+                         "text": files[name]}}})
+            elif kind == "change":
+                messages.append(
+                    {"jsonrpc": "2.0",
+                     "method": "textDocument/didChange",
+                     "params": {
+                         "textDocument": {
+                             "uri": uris[name], "version": 2},
+                         "contentChanges": [
+                             {"text": event[2]}]}})
+            elif kind == "close":
+                messages.append(
+                    {"jsonrpc": "2.0",
+                     "method": "textDocument/didClose",
+                     "params": {"textDocument": {
+                         "uri": uris[name]}}})
+        messages += [
+            {"jsonrpc": "2.0", "id": 2,
+             "method": "shutdown", "params": None},
+            {"jsonrpc": "2.0", "method": "exit"}]
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "onyx.py"),
+             "lsp"],
+            input=b"".join(frame(m) for m in messages),
+            capture_output=True, timeout=120, cwd=tmp)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        published = {}
+        data = proc.stdout
+        while data:
+            head, _, rest = data.partition(b"\r\n\r\n")
+            length = int(head.split(b":")[1])
+            message = json.loads(rest[:length])
+            data = rest[length:]
+            if message.get("method") == \
+                    "textDocument/publishDiagnostics":
+                published[message["params"]["uri"]] = \
+                    message["params"]["diagnostics"]
+        self.assertTrue(published, proc.stderr)
+        return {name: published.get(uri, [])
+                for name, uri in uris.items()}
+
+    def _lsp_open(self, tmp, files, order):
+        return self._lsp_events(
+            tmp, files, [("open", name) for name in order])
+
+    def test_broken_and_unproven_requires_reconcile(self):
+        files = {
+            "helper.onx": self.HELPER,
+            "a.onx": "import helper\nprint(helper.f(0 - 1))\n",
+            "b.onx": ("import helper\n"
+                      "def g(n: int) -> int:\n"
+                      "    return helper.f(n * n)\n"
+                      "print(g(1))\n"),
+        }
+        orders = (
+            ["a.onx", "b.onx", "helper.onx"],
+            ["b.onx", "a.onx", "helper.onx"],
+            ["helper.onx", "b.onx", "a.onx"],
+            ["a.onx", "b.onx"],
+            ["b.onx", "a.onx"],
+        )
+        for order in orders:
+            with self.subTest(order=order), \
+                    tempfile.TemporaryDirectory() as tmp:
+                published = self._lsp_open(tmp, files, order)
+                helper = published["helper.onx"]
+                self.assertEqual(
+                    sorted(d["code"] for d in helper),
+                    ["ONX-E3002", "ONX-W8002"], helper)
+                warning = [d for d in helper
+                           if d["code"] == "ONX-W8002"][0]
+                # The independent ensures stays; the
+                # unproven requires copy is suppressed by
+                # the broken one, never double-counted.
+                self.assertIn("ensures", warning["message"])
+                self.assertNotIn("requires",
+                                 warning["message"])
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                write(tmp, name, text)
+            proc, doc = check_json(".", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(doc["summary"]["errors"], 1)
+            self.assertEqual(doc["summary"]["warnings"], 1)
+            self.assertEqual(doc["contracts"]["broken"], 1)
+            self.assertEqual(doc["contracts"]["unproven"], 1)
+            self.assertEqual(
+                sorted(d["code"]
+                       for d in doc["diagnostics"]),
+                ["ONX-E3002", "ONX-W8002"])
+
+    def test_broken_unproven_cap_total_matches_check(self):
+        many = ContractWarningIdentityAndBrokenUiHeaderTest \
+            ._helper_many(49)
+        # _helper_many gives two ensures per function; keep
+        # one each so the total is the review's 51: the
+        # broken requires, f's ensures, 49 more ensures.
+        many = many.replace(
+            "    ensures result >= n\n", "")
+        files = {
+            "helper.onx": self.HELPER + many,
+            "a.onx": "import helper\nprint(helper.f(0 - 1))\n",
+            "b.onx": ("import helper\n"
+                      "def g(n: int) -> int:\n"
+                      "    return helper.f(n * n)\n"
+                      "print(g(1))\n"),
+        }
+        for order in (["a.onx", "b.onx", "helper.onx"],
+                      ["b.onx", "helper.onx", "a.onx"]):
+            with self.subTest(order=order), \
+                    tempfile.TemporaryDirectory() as tmp:
+                published = self._lsp_open(tmp, files, order)
+                helper = published["helper.onx"]
+                self.assertEqual(len(helper), 50, helper)
+                self.assertEqual(helper[-1]["code"],
+                                 "ONX-W8003")
+                self.assertEqual(
+                    helper[-1]["data"],
+                    {"shown": 49, "dropped": 2})
+                codes = [d["code"] for d in helper[:-1]]
+                self.assertEqual(codes.count("ONX-E3002"), 1)
+                self.assertEqual(codes.count("ONX-W8002"), 48)
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                write(tmp, name, text)
+            proc, doc = check_json(".", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(
+                doc["summary"]["total"],
+                {"errors": 1, "warnings": 50, "notes": 0})
+            self.assertEqual(
+                doc["diagnostics"][-1]["data"]["dropped"], 2)
+
+    def test_fixing_or_closing_importer_reveals_unproven(self):
+        files = {
+            "helper.onx": self.HELPER,
+            "a.onx": "import helper\nprint(helper.f(0 - 1))\n",
+            "b.onx": ("import helper\n"
+                      "def g(n: int) -> int:\n"
+                      "    return helper.f(n * n)\n"
+                      "print(g(1))\n"),
+        }
+        opening = [("open", "b.onx"), ("open", "a.onx"),
+                   ("open", "helper.onx")]
+        for tail in (
+                [("change", "a.onx",
+                  "import helper\nprint(helper.f(1))\n")],
+                [("close", "a.onx")]):
+            with self.subTest(tail=tail[0][0]), \
+                    tempfile.TemporaryDirectory() as tmp:
+                published = self._lsp_events(
+                    tmp, files, opening + tail)
+                helper = published["helper.onx"]
+                # The broken copy gone, b's unproven
+                # requires warning stands beside ensures.
+                self.assertEqual(
+                    sorted(d["code"] for d in helper),
+                    ["ONX-W8002", "ONX-W8002"], helper)
+                messages = " ".join(
+                    d["message"] for d in helper)
+                self.assertIn("requires", messages)
+                self.assertIn("ensures", messages)
+
+    def test_owner_wording_deterministic(self):
+        # Duplicate function: importer a.onx sorts before
+        # helper.onx in a directory check, so the decorated
+        # wording wins; importer z.onx sorts after, so the
+        # plain wording wins.  LSP matches in either open
+        # order, and the count never changes.
+        helper = ("def f() -> int:\n    return 1\n"
+                  "def f() -> int:\n    return 2\n")
+        for importer, decorated in (("a.onx", True),
+                                    ("z.onx", False)):
+            files = {
+                "helper.onx": helper,
+                importer: "import helper\nprint(helper.f())\n",
+            }
+            for order in ([importer, "helper.onx"],
+                          ["helper.onx", importer]):
+                with self.subTest(importer=importer,
+                                  order=order), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    published = self._lsp_open(
+                        tmp, files, order)
+                    diags = published["helper.onx"]
+                    self.assertEqual(len(diags), 1, diags)
+                    self.assertEqual(diags[0]["code"],
+                                     "ONX-E2002")
+                    self.assertEqual(
+                        'in module "helper"'
+                        in diags[0]["message"], decorated)
+            with tempfile.TemporaryDirectory() as tmp:
+                for name, text in files.items():
+                    write(tmp, name, text)
+                proc, doc = check_json(".", cwd=tmp)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(
+                    len(doc["diagnostics"]), 1)
+                self.assertEqual(
+                    'in module "helper"' in doc["diagnostics"]
+                    [0]["message"]["en"], decorated)
+        # Broken contract display name: helper.f through
+        # a.onx, plain f when helper sorts first (z.onx).
+        helper = ("def f() -> int:\n"
+                  "    ensures result >= 0\n"
+                  "    return 0 - 1\n")
+        for importer, display in (("a.onx", '"helper.f"'),
+                                  ("z.onx", '"f"')):
+            files = {
+                "helper.onx": helper,
+                importer: "import helper\nprint(helper.f())\n",
+            }
+            for order in ([importer, "helper.onx"],
+                          ["helper.onx", importer]):
+                with self.subTest(importer=importer,
+                                  order=order), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    published = self._lsp_open(
+                        tmp, files, order)
+                    diags = published["helper.onx"]
+                    self.assertEqual(len(diags), 1, diags)
+                    self.assertEqual(diags[0]["code"],
+                                     "ONX-E3001")
+                    self.assertIn(display, diags[0]["message"])
+            with tempfile.TemporaryDirectory() as tmp:
+                for name, text in files.items():
+                    write(tmp, name, text)
+                proc, doc = check_json(".", cwd=tmp)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(
+                    display,
+                    doc["diagnostics"][0]["message"]["en"])
+        # Unproven requires from two importers with
+        # different reasons: a.onx's nonlinear reason is
+        # the one check keeps, in either open order.
+        files = {
+            "helper.onx": ("def f(n: int) -> int:\n"
+                           "    requires n >= 0\n"
+                           "    return n\n"),
+            "a.onx": ("import helper\n"
+                      "def g(n: int) -> int:\n"
+                      "    return helper.f(n * n)\n"
+                      "print(g(1))\n"),
+            "b.onx": ("import helper\n"
+                      "def g(n: int) -> int:\n"
+                      "    return helper.f(n & 7)\n"
+                      "print(g(1))\n"),
+        }
+        for order in (["a.onx", "b.onx", "helper.onx"],
+                      ["b.onx", "a.onx", "helper.onx"],
+                      ["helper.onx", "b.onx", "a.onx"]):
+            with self.subTest(order=order), \
+                    tempfile.TemporaryDirectory() as tmp:
+                published = self._lsp_open(tmp, files, order)
+                diags = published["helper.onx"]
+                self.assertEqual(len(diags), 1, diags)
+                self.assertEqual(diags[0]["code"], "ONX-W8002")
+                self.assertIn("nonlinear",
+                              diags[0]["message"])
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                write(tmp, name, text)
+            proc, doc = check_json(".", cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(len(doc["diagnostics"]), 1)
+            self.assertIn(
+                "nonlinear",
+                doc["diagnostics"][0]["message"]["en"])
+
+    def test_broken_ui_collects_semantic_errors(self):
+        broken = ('ui 123:\n    column:\n'
+                  '        text f"{missing_var}" bogus0=1\n')
+        valid = broken.replace("ui 123:", "ui App:")
+        for source, codes in (
+                (broken,
+                 ["ONX-E6001", "ONX-E6001", "ONX-E6002"]),
+                (valid, ["ONX-E6001", "ONX-E6002"])):
+            with tempfile.TemporaryDirectory() as tmp:
+                write(tmp, "m.onx", source)
+                proc, doc = check_json("m.onx", cwd=tmp)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(
+                    sorted(d["code"]
+                           for d in doc["diagnostics"]),
+                    codes)
+                self.assertTrue(any(
+                    "missing_var" in d["message"]["en"]
+                    for d in doc["diagnostics"]))
+                self.assertNotIn(
+                    "semantic_validation",
+                    doc["checks_skipped"])
+            with tempfile.TemporaryDirectory() as tmp:
+                published = self._lsp_open(
+                    tmp, {"m.onx": source}, ["m.onx"])
+                diags = published["m.onx"]
+                self.assertEqual(
+                    sorted(d["code"] for d in diags), codes)
+                self.assertTrue(any(
+                    "missing_var" in d["message"]
+                    for d in diags))
+        # Build/emit still reject the broken header first;
+        # no placeholder name or title leaks.
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", broken)
+            for argv in (["emit-ui", "m.onx"],
+                         ["build", "m.onx"]):
+                proc = run_onx(argv, cwd=tmp)
+                self.assertEqual(proc.returncode, 1, argv)
+                self.assertIn("ui syntax is", proc.stderr)
+                self.assertNotIn("missing_var", proc.stderr)
+                self.assertNotIn("<title>", proc.stdout)
+                self.assertNotIn("<title>", proc.stderr)
+
+    def test_broken_ui_sixty_missing_and_bounds(self):
+        def source(header, count):
+            lines = "".join(
+                f'        text f"{{missing{i}}}"\n'
+                for i in range(count))
+            return f"{header}\n    column:\n{lines}"
+
+        for header, total, dropped in (
+                ("ui 123:", 61, 12), ("ui App:", 60, 11)):
+            src = source(header, 60)
+            with tempfile.TemporaryDirectory() as tmp:
+                write(tmp, "m.onx", src)
+                proc, doc = check_json("m.onx", cwd=tmp)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(
+                    doc["summary"]["total"]["errors"], total)
+                self.assertFalse(doc["summary"]["at_least"])
+                self.assertEqual(
+                    doc["diagnostics"][-1]["data"]["shown"],
+                    49)
+                self.assertEqual(
+                    doc["diagnostics"][-1]["data"]["dropped"],
+                    dropped)
+            with tempfile.TemporaryDirectory() as tmp:
+                published = self._lsp_open(
+                    tmp, {"m.onx": src}, ["m.onx"])
+                diags = published["m.onx"]
+                self.assertEqual(len(diags), 50)
+                self.assertEqual(
+                    diags[-1]["data"],
+                    {"shown": 49, "dropped": dropped})
+        # Collection bound beside the seeded structural
+        # error: 1000 semantic errors exact (1001 total),
+        # 1001 declared at_least.
+        for count, at_least in ((1000, False), (1001, True)):
+            src = source("ui 123:", count)
+            with self.subTest(count=count), \
+                    tempfile.TemporaryDirectory() as tmp:
+                write(tmp, "m.onx", src)
+                proc, doc = check_json("m.onx", cwd=tmp)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(
+                    doc["summary"]["total"]["errors"], 1001)
+                self.assertEqual(
+                    bool(doc["summary"].get("at_least")),
+                    at_least)
+                self.assertEqual(
+                    doc["diagnostics"][-1]["data"]["dropped"],
+                    952)
+                self.assertEqual(
+                    bool(doc["diagnostics"][-1]["data"].get(
+                        "at_least")), at_least)
+            with tempfile.TemporaryDirectory() as tmp:
+                published = self._lsp_open(
+                    tmp, {"m.onx": src}, ["m.onx"])
+                diags = published["m.onx"]
+                self.assertEqual(len(diags), 50)
+                self.assertEqual(diags[-1]["data"]["dropped"],
+                                 952)
+                self.assertEqual(
+                    bool(diags[-1]["data"].get("at_least")),
+                    at_least)
+
+    def test_ui_neighbors_type_and_contract(self):
+        cases = (
+            # Valid block beside broken block: both
+            # blocks' missing names count.
+            ('ui App:\n    column:\n'
+             '        text f"{missing_a}"\n'
+             'ui 123:\n    column:\n'
+             '        text f"{missing_b}"\n',
+             ["ONX-E6001"] * 3, ("missing_a", "missing_b")),
+            # Two valid blocks: the second block is a
+            # structural error, its missing name still
+            # counts beside the first block's.
+            ('ui App:\n    column:\n'
+             '        text f"{missing_a}"\n'
+             'ui Other:\n    column:\n'
+             '        text f"{missing_b}"\n',
+             ["ONX-E6001", "ONX-E6001", "ONX-E6004"],
+             ("missing_a", "missing_b")),
+            # State from one block does not satisfy the
+            # other block's use.
+            ('ui App:\n    state count = 0\n'
+             '    column:\n        text f"{count}"\n'
+             'ui Other:\n    column:\n'
+             '        text f"{count}"\n',
+             ["ONX-E6001", "ONX-E6004"], ("count",)),
+            # Type error in a function beside the broken
+            # block.
+            ('def f() -> int:\n    return "x"\n'
+             'ui 123:\n    column:\n        text "hi"\n',
+             ["ONX-E1001", "ONX-E6001"], ()),
+            # Broken ensures beside the broken block.
+            ('def f() -> int:\n'
+             '    ensures result >= 0\n'
+             '    return 0 - 1\n'
+             'ui 123:\n    column:\n        text "hi"\n',
+             ["ONX-E3001", "ONX-E6001"], ()),
+            # Requires called from an action in the valid
+            # block beside the broken one: the ui context
+            # is not exact, so it is declared unproven
+            # beside the structural error, not hidden.
+            ('def f(n: int) -> int:\n'
+             '    requires n >= 0\n'
+             '    return n\n'
+             'ui App:\n    column:\n'
+             '        button "Go" on_click=go\n'
+             '    action go:\n'
+             '        print(f(0 - 1))\n'
+             'ui 123:\n    column:\n        text "hi"\n',
+             ["ONX-E6001", "ONX-W8002"], ()),
+        )
+        for source, codes, names in cases:
+            with self.subTest(source=source[:40]):
+                with tempfile.TemporaryDirectory() as tmp:
+                    write(tmp, "m.onx", source)
+                    proc, doc = check_json("m.onx", cwd=tmp)
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertEqual(
+                        sorted(d["code"]
+                               for d in doc["diagnostics"]),
+                        codes, doc["diagnostics"])
+                    for name in names:
+                        self.assertTrue(any(
+                            name in d["message"]["en"]
+                            for d in doc["diagnostics"]), name)
+                    self.assertNotIn(
+                        "semantic_validation",
+                        doc["checks_skipped"])
+                with tempfile.TemporaryDirectory() as tmp:
+                    published = self._lsp_open(
+                        tmp, {"m.onx": source}, ["m.onx"])
+                    self.assertEqual(
+                        sorted(d["code"]
+                               for d in published["m.onx"]),
+                        codes, published["m.onx"])
+
+    def test_semantic_skipped_declared(self):
+        # A structural escape in a ui file (duplicate
+        # definition) still cannot run semantic validation;
+        # the missing name may stay hidden, but the total
+        # declares itself a lower bound in text, JSON and
+        # LSP instead of reading complete.
+        source = ('def f() -> int:\n    return 1\n'
+                  'def f() -> int:\n    return 2\n'
+                  'ui App:\n    column:\n'
+                  '        text f"{missing_var}"\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", source)
+            proc, doc = check_json("m.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("semantic_validation",
+                          doc["checks_skipped"])
+            self.assertIs(doc["summary"]["at_least"], True)
+            self.assertIn("semantic validation not completed",
+                          proc.stderr)
+            notice = doc["diagnostics"][-1]
+            self.assertEqual(notice["code"], "ONX-W8003")
+            self.assertEqual(notice["data"]["dropped"], 0)
+            self.assertIs(notice["data"]["at_least"], True)
+            self.assertIn("may be incomplete",
+                          notice["message"]["en"])
+        with tempfile.TemporaryDirectory() as tmp:
+            published = self._lsp_open(
+                tmp, {"m.onx": source}, ["m.onx"])
+            diags = published["m.onx"]
+            self.assertEqual(
+                sorted(d["code"] for d in diags),
+                ["ONX-E2002", "ONX-W8003"], diags)
+            notice = [d for d in diags
+                      if d["code"] == "ONX-W8003"][0]
+            self.assertEqual(notice["data"]["dropped"], 0)
+            self.assertIs(notice["data"]["at_least"], True)
+            self.assertIn("may be incomplete",
+                          notice["message"])
+
+
+class AliasIdentityAndImportedUiSemanticTest(
+        unittest.TestCase):
+    """Fourth adversarial re-review: two reachable breaks
+    (plus one counterexample wording fix).
+
+    1. One file open under two names (alias.onx symlinked
+       or hardlinked to helper.onx) split its diagnostics
+       by open order in LSP: a.onx breaking helper.f's
+       requires published [E3002, W8002] on whichever
+       spelling opened first and [W8002] alone on the
+       other, closing the carrier moved the error, and
+       the duplicate-function wording likewise depended
+       on order.  Every open URI for the file now shows
+       the full distinct set.  A directory check split
+       the same diagnostics over both names (broken
+       contract under the import's spelling, unproven
+       warning under the kept alias), against the
+       declared one-name policy; every span now shows
+       the one deterministic kept name, count and rank
+       unchanged.
+    2. The semantic-validation skip declaration was lost
+       when a ui file arrived through an importer: helper
+       with a duplicate definition and a ui block naming
+       miss_helper declared semantic_validation/at_least
+       checked alone, but check main.onx (importing it,
+       with its own hidden miss_a) and a directory check
+       presented [E2002, E5004] as complete, and LSP
+       opening main alone published helper [E2002] with
+       no W8003 until helper itself was opened.  The
+       skip is now declared wherever the ui file was
+       reached, per published file in LSP and in check;
+       the forbidden ui's insides stay replaced by the
+       one E5004, and a ui import with no structural
+       escape (semantic validation runs, the importer's
+       errors collected) declares no skip.
+    3. A requires counterexample mixed caller and callee
+       names: g(n) calling f(0 - 1, n * n) against
+       requires n >= 0 read "n=0, m=0" -- the caller's n
+       where f's n=-1 belonged.  The caller value is now
+       labelled g.n and the callee values always shown.
+    (Placed here, not in tests/test_lsp.py: that file's
+    work is paused at a safety point.)
+    """
+
+    HELPER = ContractWarningIdentityAndBrokenUiHeaderTest \
+        .HELPER_ONE
+
+    def _lsp_events(self, tmp, files, events, links=None):
+        """Drive the real LSP over stdio; `links` maps a
+        name to (kind, target name) for a symlink/hardlink
+        created after the real files are written.  Final
+        published diagnostics per file name."""
+        import urllib.request
+        for name, text in files.items():
+            write(tmp, name, text)
+        texts = dict(files)
+        for name, (kind, target) in (links or {}).items():
+            try:
+                if kind == "symlink":
+                    os.symlink(os.path.join(tmp, target),
+                               os.path.join(tmp, name))
+                else:
+                    os.link(os.path.join(tmp, target),
+                            os.path.join(tmp, name))
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"{kind}s unavailable: {exc}")
+            texts[name] = files[target]
+        uris = {
+            name: "file://" + urllib.request.pathname2url(
+                os.path.join(tmp, name))
+            for name in texts}
+        root_uri = "file://" + \
+            urllib.request.pathname2url(tmp)
+
+        def frame(obj):
+            body = json.dumps(obj).encode("utf-8")
+            return b"Content-Length: %d\r\n\r\n" % len(body) \
+                + body
+
+        messages = [
+            {"jsonrpc": "2.0", "id": 1,
+             "method": "initialize",
+             "params": {"processId": None,
+                        "rootUri": root_uri,
+                        "capabilities": {}}},
+            {"jsonrpc": "2.0", "method": "initialized",
+             "params": {}}]
+        for kind, name in events:
+            if kind == "open":
+                messages.append(
+                    {"jsonrpc": "2.0",
+                     "method": "textDocument/didOpen",
+                     "params": {"textDocument": {
+                         "uri": uris[name],
+                         "languageId": "onyx", "version": 1,
+                         "text": texts[name]}}})
+            else:
+                messages.append(
+                    {"jsonrpc": "2.0",
+                     "method": "textDocument/didClose",
+                     "params": {"textDocument": {
+                         "uri": uris[name]}}})
+        messages += [
+            {"jsonrpc": "2.0", "id": 2,
+             "method": "shutdown", "params": None},
+            {"jsonrpc": "2.0", "method": "exit"}]
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "onyx.py"),
+             "lsp"],
+            input=b"".join(frame(m) for m in messages),
+            capture_output=True, timeout=120, cwd=tmp)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        published = {}
+        data = proc.stdout
+        while data:
+            head, _, rest = data.partition(b"\r\n\r\n")
+            length = int(head.split(b":")[1])
+            message = json.loads(rest[:length])
+            data = rest[length:]
+            if message.get("method") == \
+                    "textDocument/publishDiagnostics":
+                published[message["params"]["uri"]] = \
+                    message["params"]["diagnostics"]
+        self.assertTrue(published, proc.stderr)
+        return {name: published.get(uri, [])
+                for name, uri in uris.items()}
+
+    def _codes(self, diags):
+        return sorted(d["code"] for d in diags)
+
+    def test_alias_full_set_both_orders_close_and_check(self):
+        files = {
+            "helper.onx": self.HELPER,
+            "a.onx": "import helper\nprint(helper.f(0 - 1))\n",
+            # An additional importer whose requires call is
+            # merely unproven: broken still wins, on both
+            # spellings, beside the ensures warning.
+            "b.onx": ("import helper\n"
+                      "def g(n: int) -> int:\n"
+                      "    return helper.f(n * n)\n"
+                      "print(g(1))\n"),
+        }
+        for kind in ("symlink", "hardlink"):
+            links = {"alias.onx": (kind, "helper.onx")}
+            for order in (
+                    ["a.onx", "b.onx", "alias.onx",
+                     "helper.onx"],
+                    ["a.onx", "b.onx", "helper.onx",
+                     "alias.onx"],
+                    ["alias.onx", "helper.onx", "b.onx",
+                     "a.onx"]):
+                with self.subTest(kind=kind, order=order), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    published = self._lsp_events(
+                        tmp, files,
+                        [("open", n) for n in order],
+                        links=links)
+                    for name in ("alias.onx", "helper.onx"):
+                        diags = published[name]
+                        self.assertEqual(
+                            self._codes(diags),
+                            ["ONX-E3002", "ONX-W8002"],
+                            (name, diags))
+                        warning = [d for d in diags
+                                   if d["code"]
+                                   == "ONX-W8002"][0]
+                        self.assertIn("ensures",
+                                      warning["message"])
+                    self.assertEqual(published["a.onx"], [])
+                    self.assertEqual(published["b.onx"], [])
+                    # Identical sets, wording included.
+                    self.assertEqual(
+                        published["alias.onx"],
+                        published["helper.onx"])
+            # Closing either spelling leaves the full set
+            # on the other and clears the closed URI.
+            for closed, kept in (("alias.onx", "helper.onx"),
+                                 ("helper.onx", "alias.onx")):
+                with self.subTest(kind=kind, closed=closed), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    published = self._lsp_events(
+                        tmp, files,
+                        [("open", "a.onx"),
+                         ("open", "alias.onx"),
+                         ("open", "helper.onx"),
+                         ("close", closed)],
+                        links=links)
+                    self.assertEqual(
+                        self._codes(published[kept]),
+                        ["ONX-E3002", "ONX-W8002"],
+                        published[kept])
+                    self.assertEqual(published[closed], [])
+            # Directory check: one name (alias.onx, first
+            # in sorted walk order) on every span, the
+            # count and contract rank unchanged.
+            with self.subTest(kind=kind, check="dir"), \
+                    tempfile.TemporaryDirectory() as tmp:
+                for name, text in files.items():
+                    write(tmp, name, text)
+                if kind == "symlink":
+                    try:
+                        os.symlink(
+                            os.path.join(tmp, "helper.onx"),
+                            os.path.join(tmp, "alias.onx"))
+                    except (OSError,
+                            NotImplementedError) as exc:
+                        self.skipTest(
+                            f"symlinks unavailable: {exc}")
+                else:
+                    try:
+                        os.link(
+                            os.path.join(tmp, "helper.onx"),
+                            os.path.join(tmp, "alias.onx"))
+                    except (OSError,
+                            NotImplementedError) as exc:
+                        self.skipTest(
+                            f"hardlinks unavailable: {exc}")
+                proc, doc = check_json(".", cwd=tmp)
+                self.assertEqual(proc.returncode, 1,
+                                 proc.stderr)
+                self.assertEqual(
+                    [(d["code"], d["span"]["file"])
+                     for d in doc["diagnostics"]],
+                    [("ONX-E3002", "alias.onx"),
+                     ("ONX-W8002", "alias.onx")],
+                    doc["diagnostics"])
+                self.assertEqual(doc["summary"]["errors"], 1)
+                self.assertEqual(
+                    doc["summary"]["warnings"], 1)
+                self.assertEqual(
+                    doc["contracts"],
+                    {"proven": 0, "unproven": 1,
+                     "broken": 1})
+                self.assertNotIn(
+                    "semantic_validation",
+                    doc["checks_skipped"])
+
+    def test_alias_cap_and_canonical_name_variants(self):
+        # At the cap: 60 unproven warnings are 60 in
+        # check (never doubled by the alias) under the
+        # kept name, and the full capped set on each LSP
+        # spelling.
+        many = ContractWarningIdentityAndBrokenUiHeaderTest \
+            ._helper_many(30)
+        files = {
+            "helper.onx": many,
+            "a.onx": "import helper\nprint(helper.f0(1))\n",
+        }
+        links = {"alias.onx": ("hardlink", "helper.onx")}
+        with tempfile.TemporaryDirectory() as tmp:
+            published = self._lsp_events(
+                tmp, files,
+                [("open", "a.onx"), ("open", "alias.onx"),
+                 ("open", "helper.onx")],
+                links=links)
+            for name in ("alias.onx", "helper.onx"):
+                diags = published[name]
+                self.assertEqual(len(diags), 50, diags)
+                self.assertEqual(
+                    diags[-1]["data"],
+                    {"shown": 49, "dropped": 11})
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                write(tmp, name, text)
+            try:
+                os.link(os.path.join(tmp, "helper.onx"),
+                        os.path.join(tmp, "alias.onx"))
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"hardlinks unavailable: {exc}")
+            proc, doc = check_json(".", cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                doc["summary"]["total"]["warnings"], 60)
+            self.assertEqual(
+                doc["diagnostics"][-1]["data"]["dropped"],
+                11)
+            self.assertEqual(
+                {d["span"]["file"]
+                 for d in doc["diagnostics"][:-1]},
+                {"alias.onx"})
+        # The kept name is deterministic, not the import's
+        # spelling: a link sorting after helper keeps
+        # helper.onx, and a main.* hardlink keeps main.
+        for link_name, kept in (("zzz.onx", "helper.onx"),
+                                ("main.onx", "main.onx")):
+            with self.subTest(link=link_name), \
+                    tempfile.TemporaryDirectory() as tmp:
+                write(tmp, "helper.onx", self.HELPER)
+                write(tmp, "a.onx",
+                      "import helper\n"
+                      "print(helper.f(0 - 1))\n")
+                try:
+                    os.link(os.path.join(tmp, "helper.onx"),
+                            os.path.join(tmp, link_name))
+                except (OSError,
+                        NotImplementedError) as exc:
+                    self.skipTest(
+                        f"hardlinks unavailable: {exc}")
+                proc, doc = check_json(".", cwd=tmp)
+                self.assertEqual(proc.returncode, 1,
+                                 proc.stderr)
+                self.assertEqual(
+                    [(d["code"], d["span"]["file"])
+                     for d in doc["diagnostics"]],
+                    [("ONX-E3002", kept),
+                     ("ONX-W8002", kept)],
+                    doc["diagnostics"])
+                self.assertEqual(
+                    doc["contracts"]["broken"], 1)
+                self.assertEqual(
+                    doc["contracts"]["unproven"], 1)
+
+    def test_duplicate_wording_same_on_both_spellings(self):
+        helper = ("def f() -> int:\n    return 1\n"
+                  "def f() -> int:\n    return 2\n")
+        # Importer sorting before the kept name: the
+        # decorated copy check keeps, on both spellings
+        # in either open order.  Importer sorting after:
+        # the plain copy, likewise.
+        for importer, decorated in (("a.onx", True),
+                                    ("z.onx", False)):
+            files = {
+                "helper.onx": helper,
+                importer: "import helper\nprint(helper.f())\n",
+            }
+            links = {"alias.onx": ("symlink", "helper.onx")}
+            for order in ([importer, "alias.onx",
+                           "helper.onx"],
+                          [importer, "helper.onx",
+                           "alias.onx"]):
+                with self.subTest(importer=importer,
+                                  order=order), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    published = self._lsp_events(
+                        tmp, files,
+                        [("open", n) for n in order],
+                        links=links)
+                    for name in ("alias.onx", "helper.onx"):
+                        diags = published[name]
+                        self.assertEqual(len(diags), 1, diags)
+                        self.assertEqual(
+                            diags[0]["code"], "ONX-E2002")
+                        self.assertEqual(
+                            'in module "helper"'
+                            in diags[0]["message"],
+                            decorated, diags)
+                    self.assertEqual(
+                        published["alias.onx"],
+                        published["helper.onx"])
+            with tempfile.TemporaryDirectory() as tmp:
+                for name, text in files.items():
+                    write(tmp, name, text)
+                try:
+                    os.symlink(
+                        os.path.join(tmp, "helper.onx"),
+                        os.path.join(tmp, "alias.onx"))
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(
+                        f"symlinks unavailable: {exc}")
+                proc, doc = check_json(".", cwd=tmp)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(len(doc["diagnostics"]), 1)
+                diag = doc["diagnostics"][0]
+                self.assertEqual(diag["code"], "ONX-E2002")
+                self.assertEqual(diag["span"]["file"],
+                                 "alias.onx")
+                self.assertEqual(
+                    'in module "helper"'
+                    in diag["message"]["en"], decorated)
+
+    HELPER_UI_DUP = (
+        "def f() -> int:\n    return 1\n"
+        "def f() -> int:\n    return 2\n"
+        "ui App:\n    column:\n"
+        '        text f"{miss_helper}"\n')
+    MAIN_UI = ("import helper\nprint(helper.f())\n"
+               "print(miss_a)\n")
+
+    def test_imported_ui_semantic_skipped_declared(self):
+        files = {"helper.onx": self.HELPER_UI_DUP,
+                 "main.onx": self.MAIN_UI}
+        # Check: the ui file alone, through its importer,
+        # and as a directory all declare the skip; the
+        # hidden names stay hidden (not claimed collected)
+        # and the total is a declared lower bound.
+        for target, codes in (
+                ("helper.onx", ["ONX-E2002", "ONX-W8003"]),
+                ("main.onx",
+                 ["ONX-E2002", "ONX-E5004", "ONX-W8003"]),
+                (".", ["ONX-E2002", "ONX-E5004",
+                       "ONX-W8003"])):
+            with self.subTest(target=target), \
+                    tempfile.TemporaryDirectory() as tmp:
+                for name, text in files.items():
+                    write(tmp, name, text)
+                proc, doc = check_json(target, cwd=tmp)
+                self.assertEqual(proc.returncode, 1,
+                                 proc.stderr)
+                self.assertEqual(
+                    self._codes(doc["diagnostics"]), codes,
+                    doc["diagnostics"])
+                self.assertIn("semantic_validation",
+                              doc["checks_skipped"])
+                self.assertIs(doc["summary"]["at_least"],
+                              True)
+                self.assertIn(
+                    "semantic validation not completed",
+                    proc.stderr)
+                notice = doc["diagnostics"][-1]
+                self.assertEqual(notice["data"]["dropped"],
+                                 0)
+                self.assertIs(notice["data"]["at_least"],
+                              True)
+                messages = " ".join(
+                    d["message"]["en"]
+                    for d in doc["diagnostics"])
+                self.assertNotIn("miss_helper", messages)
+                self.assertNotIn("miss_a", messages)
+        # --fast still declares it (contracts are the
+        # only extra skip).
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                write(tmp, name, text)
+            proc, doc = check_json("main.onx", cwd=tmp,
+                                   extra=("--fast",))
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("semantic_validation",
+                          doc["checks_skipped"])
+            self.assertIn("contracts", doc["checks_skipped"])
+        # Transitive reach (main -> a -> helper) declares
+        # it too.
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "helper.onx", self.HELPER_UI_DUP)
+            write(tmp, "a.onx",
+                  "import helper\n\n"
+                  "def call() -> int:\n"
+                  "    return helper.f()\n")
+            write(tmp, "main.onx",
+                  "import a\nprint(a.call())\n"
+                  "print(miss_a)\n")
+            proc, doc = check_json("main.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("semantic_validation",
+                          doc["checks_skipped"])
+            self.assertIs(doc["summary"]["at_least"], True)
+            self.assertEqual(
+                self._codes(doc["diagnostics"]),
+                ["ONX-E2002", "ONX-E5004", "ONX-W8003"])
+        # LSP: opening main alone declares the
+        # incompleteness on both published files; opening
+        # helper (before or after) changes nothing, and
+        # closing helper leaves main's declaration whole.
+        for events in (
+                [("open", "main.onx")],
+                [("open", "main.onx"), ("open", "helper.onx")],
+                [("open", "helper.onx"), ("open", "main.onx")],
+                [("open", "main.onx"), ("open", "helper.onx"),
+                 ("close", "helper.onx")]):
+            with self.subTest(events=events), \
+                    tempfile.TemporaryDirectory() as tmp:
+                published = self._lsp_events(
+                    tmp, files, events)
+                self.assertEqual(
+                    self._codes(published["main.onx"]),
+                    ["ONX-E5004", "ONX-W8003"],
+                    published["main.onx"])
+                self.assertEqual(
+                    self._codes(published["helper.onx"]),
+                    ["ONX-E2002", "ONX-W8003"],
+                    published["helper.onx"])
+                for name in ("main.onx", "helper.onx"):
+                    notice = [d for d in published[name]
+                              if d["code"] == "ONX-W8003"][0]
+                    self.assertEqual(
+                        notice["data"]["dropped"], 0)
+                    self.assertIs(
+                        notice["data"]["at_least"], True)
+                    self.assertIn("may be incomplete",
+                                  notice["message"])
+
+    def test_semantic_skipped_controls_no_skip(self):
+        # Imported ui, no structural escape: semantic
+        # validation runs, the importer's own missing
+        # name is collected beside the one E5004, and no
+        # skip is declared in check or LSP.
+        helper_ui = (
+            "def f() -> int:\n    return 1\n"
+            "ui App:\n    column:\n"
+            '        text f"{miss_helper}"\n')
+        files = {"helper.onx": helper_ui,
+                 "main.onx": self.MAIN_UI}
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                write(tmp, name, text)
+            proc, doc = check_json("main.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(
+                self._codes(doc["diagnostics"]),
+                ["ONX-E2001", "ONX-E5004"],
+                doc["diagnostics"])
+            self.assertTrue(any(
+                "miss_a" in d["message"]["en"]
+                for d in doc["diagnostics"]))
+            self.assertNotIn("semantic_validation",
+                             doc["checks_skipped"])
+            self.assertFalse(doc["summary"].get("at_least"))
+        with tempfile.TemporaryDirectory() as tmp:
+            published = self._lsp_events(
+                tmp, files, [("open", "main.onx")])
+            self.assertEqual(
+                self._codes(published["main.onx"]),
+                ["ONX-E2001", "ONX-E5004"],
+                published["main.onx"])
+            self.assertEqual(published["helper.onx"], [])
+        # Duplicate definition with no ui anywhere: the
+        # declared structural pattern, no semantic skip
+        # invented.
+        files = {
+            "helper.onx": ("def f() -> int:\n    return 1\n"
+                           "def f() -> int:\n    return 2\n"),
+            "main.onx": self.MAIN_UI,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                write(tmp, name, text)
+            proc, doc = check_json("main.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(
+                self._codes(doc["diagnostics"]),
+                ["ONX-E2002"], doc["diagnostics"])
+            self.assertNotIn("semantic_validation",
+                             doc["checks_skipped"])
+            self.assertFalse(doc["summary"].get("at_least"))
+        with tempfile.TemporaryDirectory() as tmp:
+            published = self._lsp_events(
+                tmp, files, [("open", "main.onx")])
+            self.assertEqual(
+                self._codes(published["helper.onx"]),
+                ["ONX-E2002"], published["helper.onx"])
+            self.assertEqual(published["main.onx"], [])
+
+    def test_counterexample_caller_callee_name_collision(self):
+        cases = (
+            # Shared name: the caller's value is labelled
+            # with its function, f's own n=-1 shown.
+            ("def f(n: int, m: int) -> int:\n"
+             "    requires n >= 0\n    return n + m\n"
+             "def g(n: int) -> int:\n"
+             "    return f(0 - 1, n * n)\nprint(g(1))\n",
+             "counterexample: g.n=0, n=-1, m=0"),
+            # No shared name: unchanged wording.
+            ("def f(n: int, m: int) -> int:\n"
+             "    requires n >= 0\n    return n + m\n"
+             "def g(x: int) -> int:\n"
+             "    return f(0 - 1, x * x)\nprint(g(1))\n",
+             "counterexample: x=0, n=-1, m=0"),
+            # The caller's n alone used to stand for both.
+            ("def f(n: int) -> int:\n"
+             "    requires n >= 0\n    return n\n"
+             "def g(n: int) -> int:\n"
+             "    return f(n - 1)\nprint(g(1))\n",
+             "counterexample: g.n=0, n=-1"),
+        )
+        for source, shown in cases:
+            with self.subTest(shown=shown), \
+                    tempfile.TemporaryDirectory() as tmp:
+                write(tmp, "m.onx", source)
+                proc, doc = check_json("m.onx", cwd=tmp)
+                self.assertEqual(proc.returncode, 1,
+                                 proc.stderr)
+                self.assertEqual(len(doc["diagnostics"]), 1)
+                self.assertIn(
+                    shown,
+                    doc["diagnostics"][0]["message"]["en"])
 
 
 class TimingSmokeTest(unittest.TestCase):
