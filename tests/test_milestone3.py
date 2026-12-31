@@ -2726,6 +2726,62 @@ class TestReview5SymlinkSnapshot(unittest.TestCase):
             finally:
                 os.close(fd)
 
+    def test_windows_reopen_denied_falls_back_to_checked_handle(self):
+        # CI run 87 (dd095e8): ReOpenFile refused with
+        # WinError 5 on the directory handle
+        # _windows_open_for_metadata had already opened
+        # with FILE_WRITE_ATTRIBUTES, while the plain
+        # read-only file descriptor reopened fine.  The
+        # repair must then use the checked descriptor's
+        # own handle (same file object, unowned -- the
+        # caller must not CloseHandle it), and any other
+        # ReOpenFile error still raises explicitly.
+        import ctypes
+        import types
+        import unittest.mock as mock
+
+        def fake_ctypes(error):
+            return types.SimpleNamespace(
+                c_void_p=ctypes.c_void_p,
+                c_uint32=ctypes.c_uint32,
+                get_last_error=lambda: error,
+                WinError=lambda code: PermissionError(
+                    code, "fake WinError"))
+
+        def run_reopen(reopened, error):
+            kernel32 = types.SimpleNamespace(
+                ReOpenFile=lambda *args: reopened)
+            with mock.patch.object(
+                    onyx, "_windows_handle_from_fd",
+                    lambda fd: (fake_ctypes(error),
+                                kernel32, 4242)):
+                return onyx._windows_reopen_for_write_attributes(7)
+
+        _ct, _k32, handle, owned = run_reopen(
+            ctypes.c_void_p(-1).value, 5)
+        self.assertEqual((handle, owned), (4242, False))
+        with self.assertRaises(PermissionError):
+            run_reopen(0, 32)
+        _ct, _k32, handle, owned = run_reopen(999, 0)
+        self.assertEqual((handle, owned), (999, True))
+
+        # The unowned fallback handle is never closed by
+        # the repair; an owned reopened one is.
+        for owned, expected_closes in ((False, []),
+                                       (True, [4242])):
+            closes = []
+            kernel32 = types.SimpleNamespace(
+                SetFileTime=lambda *args: 1,
+                CloseHandle=closes.append)
+            with mock.patch.object(
+                    onyx,
+                    "_windows_reopen_for_write_attributes",
+                    lambda fd: (ctypes, kernel32, 4242,
+                                owned)):
+                onyx._windows_set_file_time(
+                    7, 1000000000, 1000000000)
+            self.assertEqual(closes, expected_closes)
+
     def test_windows_planted_dir_symlink_restored(self):
         # The planted-dir case under Windows limits: the
         # recreated project directory is bound by handle,

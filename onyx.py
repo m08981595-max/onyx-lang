@@ -931,10 +931,11 @@ def _windows_handle_from_fd(fd):
 
 
 def _windows_reopen_for_write_attributes(fd):
-    """(ctypes, kernel32, handle) reopened from ``fd``.
+    """(ctypes, kernel32, handle, owned) for ``fd``.
 
-    The descriptor was opened read-only (identity check),
-    which does not grant FILE_WRITE_ATTRIBUTES, the access
+    The descriptor may have been opened read-only
+    (identity check), which does not grant
+    FILE_WRITE_ATTRIBUTES, the access
     SetFileTime/SetFileInformationByHandle require.
     ReOpenFile derives a new handle to the very same file
     object from the checked descriptor -- no path is
@@ -942,6 +943,18 @@ def _windows_reopen_for_write_attributes(fd):
     meanwhile is never touched.  Backup semantics lets a
     directory handle reopen; open-reparse-point keeps a
     symlink handle on the link itself.
+
+    CI run 87 proved ReOpenFile itself refuses with
+    ERROR_ACCESS_DENIED on a directory handle that
+    _windows_open_for_metadata opened with
+    FILE_WRITE_ATTRIBUTES already granted (the plain
+    read-only file descriptor in the same test reopened
+    fine).  On that one refusal the checked descriptor's
+    own handle is returned unowned: it names the same
+    file object, and if it truly lacked the access the
+    repair call on it raises the same WinError 5
+    explicitly -- never a path fallback, never silent.
+    ``owned`` says whether the caller must CloseHandle.
     """
     ctypes, kernel32, handle = _windows_handle_from_fd(fd)
     kernel32.ReOpenFile.argtypes = [
@@ -960,13 +973,16 @@ def _windows_reopen_for_write_attributes(fd):
         0x0001 | 0x0002 | 0x0004,
         0x02000000 | 0x00200000)
     if reopened in (None, 0, ctypes.c_void_p(-1).value):
-        raise ctypes.WinError(ctypes.get_last_error())
-    return ctypes, kernel32, reopened
+        error = ctypes.get_last_error()
+        if error == 5:  # ERROR_ACCESS_DENIED, see above
+            return ctypes, kernel32, handle, False
+        raise ctypes.WinError(error)
+    return ctypes, kernel32, reopened, True
 
 
 def _windows_set_file_time(fd, atime_ns, mtime_ns):
     """SetFileTime on the descriptor's own file object."""
-    ctypes, kernel32, handle = \
+    ctypes, kernel32, handle, owned = \
         _windows_reopen_for_write_attributes(fd)
     try:
         def filetime(ns):
@@ -991,7 +1007,8 @@ def _windows_set_file_time(fd, atime_ns, mtime_ns):
             raise ctypes.WinError(
                 ctypes.get_last_error())
     finally:
-        kernel32.CloseHandle(handle)
+        if owned:
+            kernel32.CloseHandle(handle)
 
 
 def _windows_fchmod(fd, mode):
@@ -1003,7 +1020,7 @@ def _windows_fchmod(fd, mode):
     is preserved, and the basic-info times are zero,
     which leaves them unchanged.
     """
-    ctypes, kernel32, handle = \
+    ctypes, kernel32, handle, owned = \
         _windows_reopen_for_write_attributes(fd)
     try:
         # Only attributes (offset 0) is read; the rest
@@ -1060,7 +1077,8 @@ def _windows_fchmod(fd, mode):
             raise ctypes.WinError(
                 ctypes.get_last_error())
     finally:
-        kernel32.CloseHandle(handle)
+        if owned:
+            kernel32.CloseHandle(handle)
 
 
 def _windows_open_for_metadata(path):
