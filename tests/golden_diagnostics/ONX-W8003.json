@@ -1956,5 +1956,11 @@
     "proven": 0,
     "unproven": 0,
     "broken": 0
+  },
+  "skipped_nested": {
+    "total": 0,
+    "shown": [],
+    "truncated": false,
+    "incomplete": false
   }
 }

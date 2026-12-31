@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Milestone 5 slice 5.1 preparation: `onx check` (local only).
+"""Milestone 5 slice 5.1: `onx check`.
 
-5.0 is not VERIFIED_SUCCESS yet (push/CI and independent review
-pending), so this slice is preparation, not a formal transition
-or closure; PLAN.md records that.  These tests pin the design
+5.0 closed VERIFIED_SUCCESS (2026-12-30) and 5.1 is the
+official current slice; its own VERIFIED_SUCCESS still needs
+a green Windows CI on the same (unpushed) batch -- PLAN.md
+records that, and nothing here claims closure.  These tests
+pin the design
 acceptance criteria in MILESTONE5-DESIGN.md section 2 (5.1) and
 section 4:
 
@@ -26,6 +28,11 @@ section 4:
 * a broken contract fails, an unproven contract passes with a
   counted warning, --fast skips the verifier and declares it in
   text and JSON checks_skipped, --deny-warnings fails warnings;
+* owner decision 2026-12-31: the check prover budget is 0.2s
+  per entry; a contract beyond it degrades to declared
+  unproven with its runtime check kept (in the warning text
+  and in generated code), never proven, never silently
+  dropped, and check returns instead of hanging;
 * a directory checks main plus unimported files;
 * second adversarial review: an imported helper's syntax/lex/
   structure/duplicate/unreadable failure counts once in a
@@ -67,6 +74,48 @@ section 4:
   span names the helper at the NUL's own line/column (the
   pre-lexer rejection used to carry no file, so the span
   named the entry file), counted once in a directory.
+* sixth adversarial review: one bad ui element/prop inside
+  a column hid every sibling error behind it (the nested
+  element/prop is the collection unit now, up to the
+  50-diagnostic cap, sibling expressions included), and
+  JSON machine-fix verification recompiled the whole file
+  per candidate without bound (a 10000-line file with 49
+  candidates ran past 120s): verification is skipped when
+  other errors remain in the entry -- it would downgrade
+  to manual anyway -- identical fixed programs verify
+  once from cache, at most 8 recompiles run within 2
+  seconds per envelope, and skipped verification is
+  declared as machine_fix_verification in checks_skipped.
+* re-review of the ui-collection fix: a long broken props
+  line was quadratic (the whole line remainder in every
+  repeated error, thousands of errors manufactured past
+  the collect bound), a broken ui block inside an
+  imported helper reported its first internal error
+  instead of the one structural ONX-E5004 and hid the
+  importer's own error, and one tab inside a column hid
+  the whole block behind a single diagnostic.
+* second re-review: the at_least lower-bound flag was
+  lost on the structural path (syntax/duplicate/missing
+  import/ui top-level code, directory included), so a
+  truncated ui collection declared an exact dropped
+  count; exactly 1000 collected errors is now exact with
+  contracts proven on ui and non-ui paths alike.  A long
+  type name made E2004 quadratic (unanchored copy/module
+  slot patterns) and repeated whole ~3 times per
+  diagnostic; the patterns are anchored to the name-run
+  start and long names are capped at the declared
+  display bound in diagnostics.py.
+* third re-review: the structural paths inside
+  extract_ui itself (second ui block, broken ui header,
+  raw NUL, doubled BOM) dropped every collected ui item
+  error and the at_least flag behind the one structural
+  diagnostic; the display cap was bypassed by quoted
+  text with spaces/commas and by generated name lists
+  (missing cases/fields, a module's definitions); the
+  read-only-parameter machine fix was lost past the
+  display cap; and the cap hash was 32-bit.  All five
+  are pinned by Review51StructuralUiAndDisplayBoundsTest
+  with before/after sizes; 5.1 is not claimed closed.
 
 Run: python3 tests/test_check.py
 """
@@ -387,6 +436,66 @@ class ContractModeTest(unittest.TestCase):
             self.assertIn("1 unproven", text.stdout)
             self.assertIn("embedded tests not run", text.stdout)
 
+    # Owner decision 2026-12-31 («خليها ماشي الاتنين من
+    # عشرة»): the check prover budget is 0.2s per entry.
+    # This parity contract is the stdlib is_even shape: even
+    # under the 10s build budget it ends unproven after
+    # seconds of proving, so under check's 0.2s it must
+    # degrade to declared unproven -- runtime check kept,
+    # never proven, never silently dropped -- and check
+    # must return promptly instead of spending build-scale
+    # prover time or hanging.
+    HARD = ("def is_even(value: int) -> bool:\n"
+            "    ensures result == (value % 2 == 0)\n"
+            "    return value % 2 == 0\n"
+            "print(is_even(4))\n")
+
+    def test_prover_budget_owner_decision_0_2s_per_entry(self):
+        self.assertEqual(
+            onyx_module.CHECK_CONTRACT_BUDGET_SECONDS, 0.2)
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "hard.onx", self.HARD)
+            start = time.perf_counter()
+            proc = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "onyx.py"),
+                 "check", "--format", "json", "hard.onx"],
+                cwd=tmp, capture_output=True, text=True,
+                timeout=30)
+            elapsed = time.perf_counter() - start
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # Coarse anti-hang bound only: build-scale
+            # proving of this contract takes seconds, and
+            # the precise p95 gates live in
+            # tools/check_timing.py.
+            self.assertLess(elapsed, 5.0)
+            doc = json.loads(proc.stdout)
+            self.assertTrue(doc["ok"])
+            self.assertEqual(doc["contracts"],
+                             {"proven": 0, "unproven": 1,
+                              "broken": 0})
+            warnings = [d for d in doc["diagnostics"]
+                        if d["code"] == "ONX-W8002"]
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("unproven",
+                          warnings[0]["message"]["en"])
+            self.assertIn("runtime check kept",
+                          warnings[0]["message"]["en"])
+            self.assertIn("check prover budget 0.2s per entry",
+                          proc.stderr)
+        # Not deleted: generated code for the same
+        # budget-degraded status still carries the runtime
+        # contract check (a proven contract would lose it).
+        compiler = onyx_module.Compiler(
+            self.HARD,
+            contract_budget=(
+                onyx_module.CHECK_CONTRACT_BUDGET_SECONDS),
+            collect_errors=True, check_mode=True)
+        compiler.validate()
+        self.assertIn(
+            "contract violated: ensures "
+            "result == (value % 2 == 0)",
+            compiler.generate())
+
     def test_fast_skips_verifier_declared(self):
         with tempfile.TemporaryDirectory() as tmp:
             write(tmp, "broken.onx", self.BROKEN)
@@ -474,6 +583,314 @@ class DirectoryTest(unittest.TestCase):
             errors = [d for d in doc["diagnostics"]
                       if d["severity"] == "error"]
             self.assertEqual(len(errors), 1, doc["diagnostics"])
+
+
+class NestedProjectBreaksTest(unittest.TestCase):
+    """Tenth 5.4 re-review: anything named onx.toml used
+    to hide a nested tree, the skip was absent from JSON,
+    a self-link announced the root as nested, and 20000
+    nested projects flooded the announcement outside
+    every directory limit."""
+
+    VALID = ('[package]\nname = "inner"\n'
+             'version = "0.1.0"\nedition = 1\n')
+
+    def _proj(self, tmp):
+        write(tmp, "proj/main.onx",
+              "def main() -> None:\n    print(1)\n")
+        write(tmp, "proj/inner/bad.onx",
+              'def g() -> int:\n    return "no"\n')
+        return os.path.join(tmp, "proj", "inner", "onx.toml")
+
+    def test_fake_manifest_never_hides_nested_tree(self):
+        for kind in ("dir", "broken_link", "fifo",
+                     "garbage", "symlink_valid",
+                     "hardlink_valid"):
+            with self.subTest(kind=kind), \
+                    tempfile.TemporaryDirectory() as tmp:
+                manifest_path = self._proj(tmp)
+                try:
+                    if kind == "dir":
+                        os.makedirs(manifest_path)
+                    elif kind == "broken_link":
+                        os.symlink("nope", manifest_path)
+                    elif kind == "fifo":
+                        if not hasattr(os, "mkfifo"):
+                            self.skipTest("no mkfifo")
+                        os.mkfifo(manifest_path)
+                    elif kind == "garbage":
+                        write(tmp, "proj/inner/onx.toml",
+                              "garbage!!!\n")
+                    elif kind == "symlink_valid":
+                        write(tmp, "elsewhere.toml", self.VALID)
+                        os.symlink(
+                            os.path.join(tmp,
+                                         "elsewhere.toml"),
+                            manifest_path)
+                    else:
+                        write(tmp, "elsewhere.toml", self.VALID)
+                        os.link(os.path.join(
+                            tmp, "elsewhere.toml"),
+                            manifest_path)
+                except (OSError, NotImplementedError) as e:
+                    self.skipTest(f"{kind} unavailable: {e}")
+                proc = run_onx(["check", "proj"], cwd=tmp)
+                # Explicit manifest error AND the bad file
+                # it used to hide, never rc=0, never a
+                # skipped-nested announcement.
+                self.assertEqual(proc.returncode, 1,
+                                 (kind, proc.stdout,
+                                  proc.stderr))
+                self.assertIn("type mismatch", proc.stderr)
+                self.assertNotIn("skipped nested",
+                                 proc.stdout + proc.stderr)
+                self.assertTrue(
+                    "not a regular file" in proc.stderr
+                    or "manifest" in proc.stderr
+                    or "hard link" in proc.stderr,
+                    (kind, proc.stderr))
+
+    def test_symlink_under_fake_manifest_reports_file(self):
+        # Dedup keeps the first name of a file: a root
+        # symlink (aaa.onx, or main.onx itself) to a file
+        # under a fake nested manifest used to miss
+        # context_for's textual-prefix match, collide
+        # with the fake manifest's gate on discovery, and
+        # never be compiled -- undefined_xyz hidden
+        # behind the manifest error alone.  Membership
+        # is by real path now, so the file's own error
+        # always reports beside the manifest error.
+        for link_name in ("aaa.onx", "main.onx"):
+            with self.subTest(link=link_name), \
+                    tempfile.TemporaryDirectory() as tmp:
+                if link_name != "main.onx":
+                    write(tmp, "proj/main.onx",
+                          "def main() -> None:\n"
+                          "    print(1)\n")
+                write(tmp, "proj/inner/onx.toml",
+                      "garbage!!!\n")
+                real = write(
+                    tmp, "proj/inner/real.onx",
+                    "def f() -> int:\n"
+                    "    return undefined_xyz\n")
+                try:
+                    os.symlink(
+                        real,
+                        os.path.join(tmp, "proj", link_name))
+                except (OSError, NotImplementedError) as e:
+                    self.skipTest(
+                        f"symlinks unavailable: {e}")
+                proc = run_onx(["check", "proj"], cwd=tmp)
+                self.assertEqual(proc.returncode, 1,
+                                 (proc.stdout, proc.stderr))
+                self.assertIn("undefined_xyz", proc.stderr)
+                self.assertIn("manifest", proc.stderr)
+
+    def test_root_gate_failure_declares_nested_unseen(self):
+        # The root package gate fails before the walk:
+        # nested projects below were never enumerated,
+        # so total 0 must not read as an exact count --
+        # incomplete/truncated set and nested_projects
+        # declared in checks_skipped, in text too.
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "proj/main.onx",
+                  "def main() -> None:\n    print(1)\n")
+            write(tmp, "proj/onx.toml", "garbage!!!\n")
+            write(tmp, "proj/inner/onx.toml", self.VALID)
+            write(tmp, "proj/inner/bad.onx",
+                  'def g() -> int:\n    return "no"\n')
+            proc, doc = check_json("proj", cwd=tmp)
+            self.assertEqual(proc.returncode, 1,
+                             (proc.stdout, proc.stderr))
+            self.assertEqual(
+                doc["skipped_nested"],
+                {"total": 0, "shown": [],
+                 "truncated": True, "incomplete": True})
+            self.assertIn("nested_projects",
+                          doc["checks_skipped"])
+            proc = run_onx(["check", "proj"], cwd=tmp)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("nested projects not enumerated",
+                          proc.stderr)
+
+    def test_nested_total_incomplete_at_directory_cap(self):
+        # Past the directory cap the walk stops with
+        # nested projects uncounted (9999 reported of
+        # 10005 at the real cap): the count is a lower
+        # bound and must say so -- incomplete/truncated
+        # in JSON, "at least" in text -- never an exact
+        # total.  The cap is patched small; the shape is
+        # the real one.
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "proj/main.onx",
+                  "def main() -> None:\n    print(1)\n")
+            for i in range(12):
+                write(tmp, f"proj/n{i:02d}/onx.toml",
+                      '[package]\nname = "n%d"\n'
+                      'version = "0.1.0"\nedition = 1\n' % i)
+            proj = os.path.join(tmp, "proj")
+            skipped, incomplete = [], []
+            with mock.patch.object(
+                    onyx_module,
+                    "CHECK_DIR_DIRECTORY_LIMIT", 5):
+                files, errors = \
+                    onyx_module._check_dir_files(
+                        proj, skipped=skipped,
+                        incomplete=incomplete)
+            self.assertEqual(files, [])
+            self.assertTrue(errors)
+            self.assertEqual(incomplete, [True])
+            self.assertLess(len(skipped), 12)
+            sink = {"diagnostics": [], "contracts": None,
+                    "path": proj}
+            saved = onyx_module._diag_sink
+            onyx_module._diag_sink = sink
+            stderr = io.StringIO()
+            try:
+                with mock.patch.object(
+                        onyx_module,
+                        "CHECK_DIR_DIRECTORY_LIMIT", 5):
+                    with contextlib.redirect_stderr(stderr):
+                        rc = onyx_module.cmd_check(proj)
+            finally:
+                onyx_module._diag_sink = saved
+            self.assertEqual(rc, 1)
+            nested = sink["skipped_nested"]
+            self.assertLess(nested["total"], 12)
+            self.assertTrue(nested["incomplete"])
+            self.assertTrue(nested["truncated"])
+            self.assertIn("nested_projects",
+                          sink["checks_skipped"])
+            self.assertIn("at least", stderr.getvalue())
+            self.assertIn("enumeration incomplete",
+                          stderr.getvalue())
+
+    def test_valid_nested_declared_in_text_and_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "proj/inner/onx.toml", self.VALID)
+            self._proj(tmp)
+            proc = run_onx(["check", "proj"], cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("skipped nested project",
+                          proc.stdout)
+            self.assertIn(os.path.join("proj", "inner"),
+                          proc.stdout)
+            proc, doc = check_json("proj", cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(doc["ok"])
+            self.assertEqual(
+                doc["skipped_nested"],
+                {"total": 1, "shown": ["proj/inner"],
+                 "truncated": False, "incomplete": False})
+            self.assertIn("nested_projects",
+                          doc["checks_skipped"])
+            self.assertIn("embedded_tests",
+                          doc["checks_skipped"])
+            # Absolute spelling: same display form.
+            proc, doc = check_json(
+                os.path.join(tmp, "proj"), cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(doc["skipped_nested"]["shown"],
+                             ["proj/inner"])
+            # A file check skipped none and says so: the
+            # field is always in a check envelope.
+            proc, doc = check_json("proj/main.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                doc["skipped_nested"],
+                {"total": 0, "shown": [],
+                 "truncated": False, "incomplete": False})
+
+    def test_self_link_is_not_a_nested_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "proj/onx.toml",
+                  '[package]\nname = "proj"\n'
+                  'version = "0.1.0"\nedition = 1\n')
+            write(tmp, "proj/main.onx",
+                  "def main() -> None:\n    print(1)\n")
+            proc = run_onx(["pkg", "lock", "proj"], cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            try:
+                os.symlink(os.path.join(tmp, "proj"),
+                           os.path.join(tmp, "proj", "self"),
+                           target_is_directory=True)
+            except (OSError, NotImplementedError) as e:
+                self.skipTest(f"symlinks unavailable: {e}")
+            proc, doc = check_json("proj", cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(doc["skipped_nested"]["total"], 0)
+            self.assertNotIn("nested_projects",
+                             doc["checks_skipped"])
+            proc = run_onx(["check", "proj"], cwd=tmp)
+            self.assertNotIn("skipped nested", proc.stdout)
+
+    def test_many_nested_announcement_truncated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "proj/main.onx",
+                  "def main() -> None:\n    print(1)\n")
+            for i in range(30):
+                write(tmp, f"proj/n{i:02d}/onx.toml",
+                      '[package]\nname = "n%d"\n'
+                      'version = "0.1.0"\nedition = 1\n' % i)
+                write(tmp, f"proj/n{i:02d}/bad.onx",
+                      'def g() -> int:\n    return "no"\n')
+            proc = run_onx(["check", "proj"], cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("30 total", proc.stdout)
+            self.assertIn("announcement truncated",
+                          proc.stdout)
+            self.assertLess(len(proc.stdout), 3000)
+            proc, doc = check_json("proj", cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(doc["skipped_nested"]["total"],
+                             30)
+            self.assertEqual(
+                len(doc["skipped_nested"]["shown"]),
+                onyx_module.CHECK_NESTED_ANNOUNCE_LIMIT)
+            self.assertTrue(doc["skipped_nested"]["truncated"])
+            # Nested projects count toward the directory
+            # cap, and validated manifest bytes toward
+            # their declared total: past either, the walk
+            # refuses explicitly and checks nothing
+            # partially.
+            proj = os.path.join(tmp, "proj")
+            with mock.patch.object(
+                    onyx_module,
+                    "CHECK_DIR_DIRECTORY_LIMIT", 10):
+                files, errors = \
+                    onyx_module._check_dir_files(
+                        proj, skipped=[])
+            self.assertEqual(files, [])
+            self.assertTrue(any(
+                "directories" in e.diagnostic.message_en
+                for e in errors), errors)
+            with mock.patch.object(
+                    onyx_module,
+                    "CHECK_NESTED_MANIFEST_BYTES", 10):
+                files, errors = \
+                    onyx_module._check_dir_files(
+                        proj, skipped=[])
+            self.assertEqual(files, [])
+            self.assertTrue(any(
+                "nested-project manifests"
+                in e.diagnostic.message_en
+                for e in errors), errors)
+
+    def test_nested_announcement_char_cap(self):
+        shown, total = onyx_module._nested_announcement(
+            ["proj/" + "x" * 5000])
+        self.assertEqual(total, 1)
+        self.assertEqual(len(shown), 1)
+        self.assertLessEqual(
+            len(shown[0]),
+            onyx_module.CHECK_NESTED_ANNOUNCE_CHARS)
+        shown, total = onyx_module._nested_announcement(
+            [f"proj/{i:03d}/" + "y" * 200
+             for i in range(50)])
+        self.assertEqual(total, 50)
+        self.assertLessEqual(
+            len(", ".join(shown)),
+            onyx_module.CHECK_NESTED_ANNOUNCE_CHARS)
 
 
 class NoWriteNoRustcTest(unittest.TestCase):
@@ -1586,9 +2003,15 @@ class Review51ThirdBreaksTest(unittest.TestCase):
                 onyx_module._diag_sink = saved
             self.assertEqual(rc, 1)
             self.assertEqual(sink["contracts"]["unproven"], 1)
+            # The unreadable subtree was never enumerated,
+            # so nested projects inside it are uncounted:
+            # incomplete, and declared skipped.
             self.assertEqual(
                 sink["checks_skipped"],
-                ["contracts", "embedded_tests"])
+                ["contracts", "embedded_tests",
+                 "nested_projects"])
+            self.assertTrue(
+                sink["skipped_nested"]["incomplete"])
 
     # Note: --help cache residue scope, any entry
     def test_help_cache_residue_scope_and_prefix(self):
@@ -2321,6 +2744,1137 @@ class Review51FifthBreaksTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)
             self.assertIn("type mismatch", proc.stderr)
             self.assertNotIn("not a function", proc.stderr)
+
+
+class Review51SixthBreaksTest(unittest.TestCase):
+    """Sixth adversarial review, two breaks:
+
+    (1) One ui error inside a column hid its siblings:
+    _parse_ui_element raised the first prop/unknown-element
+    error and top-level recovery skipped the whole column,
+    so sibling prop errors and sibling expression errors
+    never reported.  The nested element/prop is the
+    collection unit now.
+
+    (2) JSON machine-fix verification recompiled the file
+    per candidate without bound: a 10000-line file with 49
+    candidate errors ran past 120s, although every
+    verification was doomed by the other 48 errors.
+    Verification is skipped when other errors remain in
+    the entry, identical fixed programs verify once
+    (cache), and a declared numeric/time budget bounds
+    the rest, declared in checks_skipped.
+    """
+
+    def _codes(self, doc):
+        return [(d["code"], d["span"]["start"]["line"])
+                for d in doc["diagnostics"]]
+
+    def test_ui_nested_element_and_prop_errors_all_reported(self):
+        source = (
+            'ui App:\n    window title="t"\n'
+            "    state n = 0\n    column:\n"
+            '        text "a" bogus=1 size=999\n'
+            '        text f"{missing1}"\n'
+            '        label "x"\n'
+            '        text "b" color=red weight=heavy\n'
+            "        row:\n"
+            '            text f"{missing2}"\n'
+            '            text "c" bogus=2\n'
+            '        text f"{missing3}"\n'
+            "    action go:\n        n = 1\n"
+            '    button "go" on_click=go\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", source)
+            proc, doc = check_json("m.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            # Every element/prop error, and every sibling
+            # expression error, in one run: the first bad
+            # prop (line 5) hides nothing behind it.
+            self.assertEqual(self._codes(doc), [
+                ("ONX-E6002", 5), ("ONX-E6003", 5),
+                ("ONX-E6001", 6), ("ONX-E6002", 7),
+                ("ONX-E6003", 8), ("ONX-E6003", 8),
+                ("ONX-E6001", 10), ("ONX-E6002", 11),
+                ("ONX-E6001", 12)])
+            messages = [d["message"]["en"]
+                        for d in doc["diagnostics"]]
+            for name in ("missing1", "missing2", "missing3"):
+                self.assertTrue(
+                    any(name in m for m in messages), name)
+
+    def test_ui_broken_container_and_content_hide_no_siblings(self):
+        # Header props, a missing colon, an empty column,
+        # an unknown container with broken children,
+        # triple-quoted/broken content with bad props, and
+        # misindented elements: each is its own unit and
+        # none hides the elements or actions behind it
+        # (on_click=go resolves, so the action was read).
+        source = (
+            'ui App:\n    window title="t" bogus=1 extra=2\n'
+            "    state n = 0\n"
+            "    column padding=999 align=diagonal bogus=3:\n"
+            "        button Save on_click=go style=banana\n"
+            '        button "x"\n'
+            "        column:\n"
+            "        row\n"
+            '            text f"{missing_row}"\n'
+            "        panel:\n"
+            '            text f"{missing_panel}"\n'
+            '            label "y"\n'
+            '        text """triple""" size=999\n'
+            "        text @ size=888\n"
+            '            text f"{missing_indent}"\n'
+            '      text f"{missing_misindented}"\n'
+            "    action go:\n        n = 1\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", source)
+            proc, doc = check_json("m.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(self._codes(doc), [
+                ("ONX-E6002", 2), ("ONX-E6002", 2),
+                ("ONX-E6003", 4), ("ONX-E6003", 4),
+                ("ONX-E6002", 4), ("ONX-E6003", 5),
+                ("ONX-E6003", 5), ("ONX-E6004", 6),
+                ("ONX-E6004", 7), ("ONX-E6001", 8),
+                ("ONX-E6001", 9), ("ONX-E6002", 10),
+                ("ONX-E6001", 11), ("ONX-E6002", 12),
+                ("ONX-E6003", 13), ("ONX-E6003", 13),
+                ("ONX-E6003", 14), ("ONX-E6003", 14),
+                ("ONX-E6001", 15), ("ONX-E6001", 15),
+                ("ONX-E6001", 16), ("ONX-E6001", 16)])
+            # No cascade on top: the broken style does not
+            # invent a second-primary error, and the
+            # salvaged on_click does not invent a missing
+            # on_click for the label-broken button.
+            messages = [d["message"]["en"]
+                        for d in doc["diagnostics"]]
+            self.assertFalse(any("only one primary" in m
+                                 for m in messages))
+            self.assertEqual(
+                sum("every button needs on_click" in m
+                    for m in messages), 1)
+
+    def test_ui_many_nested_errors_up_to_fifty_cap(self):
+        lines = ['ui App:', '    window title="t"',
+                 "    state n = 0", "    column:"]
+        lines += [f'        text "x{i}" bogus={i}'
+                  for i in range(60)]
+        lines += ["    action go:", "        n = 1",
+                  '    button "go" on_click=go']
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", "\n".join(lines) + "\n")
+            proc, doc = check_json("m.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(len(doc["diagnostics"]), 50)
+            self.assertEqual(doc["summary"],
+                             {"errors": 49, "warnings": 1,
+                              "notes": 0})
+            truncation = doc["diagnostics"][-1]
+            self.assertEqual(truncation["code"], "ONX-W8003")
+            self.assertEqual(truncation["data"]["dropped"], 11)
+
+    def test_ui_nested_build_still_first_error(self):
+        source = (
+            'ui App:\n    window title="t"\n'
+            "    state n = 0\n    column:\n"
+            '        text "a" bogus=1\n'
+            '        text f"{missing1}"\n'
+            "    action go:\n        n = 1\n"
+            '    button "go" on_click=go\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", source)
+            proc = run_onx(["emit-ui", "m.onx"], cwd=tmp)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn('unknown text property "bogus"',
+                          proc.stderr)
+            self.assertNotIn("missing1", proc.stderr)
+
+    def test_ui_surrogate_and_deep_nesting_hide_no_siblings(self):
+        # JsGen's element scan used to raise on the first
+        # lone surrogate, hiding sibling expression errors
+        # even though their prop errors (parse time) showed.
+        source = (
+            'ui App:\n    window title="t"\n'
+            "    state n = 0\n    column:\n"
+            '        text "\\ud800"\n'
+            '        text f"{missing1}"\n'
+            '        text "b" bogus=1\n'
+            "    action go:\n        n = 1\n"
+            '    button "go" on_click=go\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", source)
+            proc, doc = check_json("m.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(self._codes(doc), [
+                ("ONX-E6001", 5), ("ONX-E6001", 6),
+                ("ONX-E6002", 7)])
+        # Past the nesting limit, the deep subtree is one
+        # diagnostic and the sibling after it still reports.
+        lines = ['ui App:', '    window title="t"',
+                 "    state n = 0", "    column:"]
+        for i in range(105):
+            lines.append("        " + "    " * i + "column:")
+        lines.append("        " + "    " * 105 + 'text "deep"')
+        lines.append('        text f"{missing_after_deep}"')
+        lines += ["    action go:", "        n = 1",
+                  '    button "go" on_click=go']
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "deep.onx", "\n".join(lines) + "\n")
+            proc, doc = check_json("deep.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(
+                [code for code, _line in self._codes(doc)],
+                ["ONX-E6001", "ONX-E6001"])
+            self.assertIn(
+                "missing_after_deep",
+                doc["diagnostics"][1]["message"]["en"])
+
+    COPY_ERROR = ("def f(xs: list[int]) -> int:\n"
+                  "    ys = xs\n    return 1\n")
+
+    def test_machine_fix_skipped_when_other_errors_remain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # One candidate, no other error: verified and
+            # machine_applicable, nothing declared skipped.
+            write(tmp, "one.onx",
+                  self.COPY_ERROR + "print(f([1]))\n")
+            proc, doc = check_json("one.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(
+                [d["fix"]["kind"] for d in doc["diagnostics"]],
+                ["machine_applicable"])
+            self.assertNotIn("machine_fix_verification",
+                             doc["checks_skipped"])
+            # Two candidates in one entry: each verification
+            # would fail on the other error and downgrade
+            # to manual anyway, so neither recompiles and
+            # the skip is declared.
+            write(tmp, "two.onx",
+                  self.COPY_ERROR
+                  + "def g(xs: list[int]) -> int:\n"
+                    "    ys = xs\n    return 2\n"
+                    "print(f([1]) + g([2]))\n")
+            proc, doc = check_json("two.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(
+                [d["fix"]["kind"] for d in doc["diagnostics"]],
+                ["manual", "manual"])
+            self.assertIn("machine_fix_verification",
+                          doc["checks_skipped"])
+
+    def test_machine_fix_other_entry_error_does_not_block(self):
+        # A directory check: the orphan's error is not part
+        # of main's program, so main's candidate still
+        # verifies instead of being skipped with it.
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "proj/main.onx",
+                  self.COPY_ERROR + "print(f([1]))\n")
+            write(tmp, "proj/orphan.onx",
+                  'def h() -> int:\n    return "no"\n')
+            proc, doc = check_json("proj", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            kinds = {d["span"]["file"]: d["fix"]["kind"]
+                     for d in doc["diagnostics"]}
+            self.assertEqual(kinds["proj/main.onx"],
+                             "machine_applicable")
+            self.assertEqual(kinds["proj/orphan.onx"], "manual")
+            self.assertNotIn("machine_fix_verification",
+                             doc["checks_skipped"])
+
+    def test_machine_fix_numeric_cap_declared(self):
+        # Ten entries, each with one candidate and no other
+        # error in its entry: at most the declared limit
+        # verify, the rest downgrade to manual with the
+        # skip declared -- never ten recompiles, never a
+        # silent unverified machine_applicable.
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(10):
+                # Distinct fixed programs: identical ones
+                # would verify once from cache (below) and
+                # never reach the numeric cap.
+                write(tmp, f"many/a{i}.onx",
+                      "def f(xs: list[int]) -> int:\n"
+                      f"    ys = xs\n    return {i}\n")
+            proc, doc = check_json("many", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            kinds = [d["fix"]["kind"]
+                     for d in doc["diagnostics"]]
+            self.assertEqual(len(kinds), 10)
+            self.assertGreaterEqual(
+                kinds.count("machine_applicable"), 1)
+            self.assertLessEqual(
+                kinds.count("machine_applicable"),
+                onyx_module.MACHINE_FIX_VERIFY_LIMIT)
+            self.assertGreaterEqual(kinds.count("manual"), 1)
+            self.assertIn("machine_fix_verification",
+                          doc["checks_skipped"])
+            # Identical entries verify once from cache:
+            # all ten are machine_applicable and nothing
+            # is declared skipped.
+            for i in range(10):
+                write(tmp, f"same/a{i}.onx", self.COPY_ERROR)
+            proc, doc = check_json("same", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(
+                [d["fix"]["kind"] for d in doc["diagnostics"]],
+                ["machine_applicable"] * 10)
+            self.assertNotIn("machine_fix_verification",
+                             doc["checks_skipped"])
+
+    def test_machine_fix_cache_and_time_budget(self):
+        # Declared budget, in --help with the same numbers.
+        self.assertEqual(onyx_module.MACHINE_FIX_VERIFY_LIMIT, 8)
+        self.assertEqual(
+            onyx_module.MACHINE_FIX_VERIFY_SECONDS, 2.0)
+        help_proc = run_onx(["--help"])
+        self.assertIn("at most 8", help_proc.stdout)
+        self.assertIn("2 seconds of verification time",
+                      help_proc.stdout)
+        self.assertIn("machine_fix_verification",
+                      help_proc.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self.COPY_ERROR + "print(f([1]))\n"
+            path = write(tmp, "m.onx", source)
+            diag = diagnostics.make_diagnostic(
+                "assigning a list[int] value here would alias "
+                "or silently copy it; write .copy() for an "
+                "explicit copy",
+                line=2, col=5, code="ONX-E2004", file=path)
+            diag.enrich("m.onx", source,
+                        source.encode("utf-8"))
+            self.assertEqual(diag.fix_kind, "machine_applicable")
+            sink = {"path": path, "command": "check"}
+            fake = mock.Mock()
+            fake.ui = None
+            fake.generate.return_value = ""
+            state = {"cache": {}, "count": 0, "deadline": None,
+                     "skipped": False, "entry_sources": {}}
+            with mock.patch.object(
+                    onyx_module, "Compiler",
+                    return_value=fake) as compiler:
+                # Identical fixed program: verified once,
+                # the second candidate is a cache hit and
+                # spends no budget -- including through a
+                # different entry file with identical
+                # source in the same directory.
+                self.assertTrue(onyx_module._verify_machine_fix(
+                    diag, path, source, sink, state=state))
+                self.assertTrue(onyx_module._verify_machine_fix(
+                    diag, path, source, sink, state=state))
+                other_path = write(tmp, "other.onx", source)
+                self.assertTrue(onyx_module._verify_machine_fix(
+                    diag, other_path, source,
+                    {"path": other_path, "command": "check"},
+                    state=state))
+                self.assertEqual(compiler.call_count, 1)
+                self.assertEqual(state["count"], 1)
+                # Numeric budget spent: skipped, declared,
+                # no recompile.
+                spent = {"cache": {},
+                         "count": onyx_module
+                         .MACHINE_FIX_VERIFY_LIMIT,
+                         "deadline": None, "skipped": False,
+                         "entry_sources": {}}
+                self.assertFalse(onyx_module._verify_machine_fix(
+                    diag, path, source, sink, state=spent))
+                self.assertTrue(spent["skipped"])
+                self.assertEqual(compiler.call_count, 1)
+                # Time budget spent: same.
+                expired = {"cache": {}, "count": 0,
+                           "deadline": time.monotonic() - 1,
+                           "skipped": False,
+                           "entry_sources": {}}
+                self.assertFalse(onyx_module._verify_machine_fix(
+                    diag, path, source, sink, state=expired))
+                self.assertTrue(expired["skipped"])
+                self.assertEqual(compiler.call_count, 1)
+
+    def test_json_check_large_file_many_candidates_bounded(self):
+        # The review case: 10000+ lines, 49 candidate
+        # errors.  It ran past 120s when every candidate
+        # recompiled the file; now no candidate recompiles
+        # (the other 48 errors remain in its entry) and
+        # the envelope costs about one check.
+        parts = []
+        for i in range(2500):
+            parts.append(
+                f"def f{i}(x: int) -> int:\n"
+                f"    y = x + {i}\n    return y\n\n")
+        for i in range(49):
+            parts.append(
+                f"def g{i}(xs: list[int]) -> int:\n"
+                "    ys = xs\n    return 1\n")
+        parts.append("print(f0(1))\n")
+        source = "".join(parts)
+        self.assertGreater(source.count("\n"), 10000)
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "big.onx", source)
+            started = time.monotonic()
+            proc, doc = check_json("big.onx", cwd=tmp)
+            elapsed = time.monotonic() - started
+            print(f"large JSON check (10148 lines, 49 "
+                  f"candidates): {elapsed:.2f}s")
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertLess(
+                elapsed, 15,
+                f"large JSON check took {elapsed:.2f}s")
+            self.assertEqual(doc["summary"]["errors"], 49)
+            self.assertEqual(
+                {d["fix"]["kind"] for d in doc["diagnostics"]},
+                {"manual"})
+            self.assertIn("machine_fix_verification",
+                          doc["checks_skipped"])
+
+
+class Review51UiCollectionFollowupTest(unittest.TestCase):
+    """Re-review breaks in the ui-collection fix itself."""
+
+    def test_long_broken_props_line_bounded(self):
+        # 1600 repetitions of junk + a duplicate prop on
+        # one 16KB line: the near-context carried the
+        # whole line remainder in every error and ~3200
+        # errors were manufactured past the 1000 collect
+        # bound, so JSON check took ~10s and emitted
+        # ~842KB despite the 50-diagnostic cap.  Now the
+        # context is capped at 80 chars and ui collection
+        # stops creating errors at the declared bound.
+        source = ('ui App:\n    column:\n        text "x"'
+                  + " @ size=20" * 1600 + "\n")
+        _blanked, spec = onyx_module.extract_ui(
+            source, collect_errors=True)
+        self.assertEqual(len(spec["errors"]),
+                         onyx_module.COLLECT_ERROR_LIMIT)
+        self.assertTrue(spec["errors_truncated"])
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", source)
+            started = time.monotonic()
+            proc, doc = check_json("m.onx", cwd=tmp)
+            elapsed = time.monotonic() - started
+            print(f"long broken props line (1600 repeats): "
+                  f"{elapsed:.2f}s, "
+                  f"{len(proc.stdout.encode('utf-8'))} bytes")
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            # Coarse gate only (the size/message/bound
+            # asserts above are the deterministic part):
+            # ~0.9s unloaded, against ~10.5s before.
+            self.assertLess(elapsed, 8)
+            self.assertLess(
+                len(proc.stdout.encode("utf-8")), 200_000)
+            self.assertEqual(len(doc["diagnostics"]), 50)
+            truncation = doc["diagnostics"][-1]
+            self.assertEqual(truncation["code"], "ONX-W8003")
+            self.assertTrue(truncation["data"]["at_least"])
+            self.assertGreaterEqual(
+                truncation["data"]["dropped"], 951)
+            for diag in doc["diagnostics"][:-1]:
+                self.assertLess(len(diag["message"]["en"]), 200)
+
+    def test_imported_broken_ui_is_one_structural_error(self):
+        # The helper's ui is forbidden as a whole: its
+        # internal bogus prop / undefined name / unknown
+        # element are not reported at all, the one
+        # ONX-E5004 replaces them, and main's own type
+        # error is collected in the same run -- file and
+        # directory alike, exactly as with a clean helper
+        # ui.  Build raises the same one error first.
+        main = ('import h\n\ndef main():\n'
+                '    x: int = "s"\n    print(x)\n')
+        broken = ('def f() -> int:\n    return 1\n\nui H:\n'
+                  '    column:\n        text "x" bogus=1\n'
+                  '        text f"{missing_h}"\n'
+                  '        label "y"\n')
+        clean = ('def f() -> int:\n    return 1\n\nui H:\n'
+                 '    column:\n        text "x"\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "main.onx", main)
+            for helper in (broken, clean):
+                write(tmp, "h.onx", helper)
+                for target in ("main.onx", "."):
+                    proc, doc = check_json(target, cwd=tmp)
+                    self.assertEqual(proc.returncode, 1,
+                                     proc.stderr)
+                    self.assertEqual(
+                        [(d["code"], d["span"]["file"],
+                          d["span"]["start"]["line"])
+                         for d in doc["diagnostics"]],
+                        [("ONX-E5004", "main.onx", 1),
+                         ("ONX-E1001", "main.onx", 4)],
+                        (helper, target))
+                    messages = [d["message"]["en"]
+                                for d in doc["diagnostics"]]
+                    for hidden in ("bogus", "missing_h",
+                                   "label"):
+                        self.assertFalse(
+                            any(hidden in m for m in messages),
+                            (hidden, messages))
+                    self.assertIsNotNone(doc["contracts"])
+            write(tmp, "h.onx", broken)
+            proc = run_onx(["build", "main.onx"], cwd=tmp)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn('module "h" has a ui block',
+                          proc.stderr)
+            self.assertNotIn("bogus", proc.stderr)
+
+    def test_tab_in_column_collected_like_misindent(self):
+        # One tab-indented element used to abort the whole
+        # ui parse before collection: one diagnostic,
+        # contracts null, siblings hidden.  Now the tab
+        # is the line's own error and the element and its
+        # siblings are checked, as a misindented
+        # element's are; build still raises it first.
+        source = ('ui App:\n    column:\n'
+                  '\t\ttext f"{missing1}" bogus=1\n'
+                  '        text f"{missing2}"\n'
+                  '        label "y"\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", source)
+            proc, doc = check_json("m.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(
+                [(d["code"], d["span"]["start"]["line"])
+                 for d in doc["diagnostics"]],
+                [("ONX-E6001", 3), ("ONX-E6001", 3),
+                 ("ONX-E6002", 3), ("ONX-E6001", 4),
+                 ("ONX-E6002", 5)])
+            messages = [d["message"]["en"]
+                        for d in doc["diagnostics"]]
+            self.assertIn("use spaces, not tabs", messages[0])
+            self.assertTrue(any("missing1" in m
+                                for m in messages))
+            self.assertTrue(any("missing2" in m
+                                for m in messages))
+            self.assertIsNotNone(doc["contracts"])
+            proc = run_onx(["emit-ui", "m.onx"], cwd=tmp)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("use spaces, not tabs", proc.stderr)
+            self.assertNotIn("bogus", proc.stderr)
+            self.assertNotIn("missing1", proc.stderr)
+            # A tab inside an action body likewise: the
+            # statement and its sibling still report, at
+            # their raw columns.
+            write(tmp, "a.onx",
+                  'ui App:\n    state count = 0\n'
+                  '    column:\n        text f"{count}"\n'
+                  '        button "Go" on_click=go\n'
+                  '    action go:\n'
+                  '\t\tcount = missing_act\n'
+                  '        count = "s"\n')
+            proc, doc = check_json("a.onx", cwd=tmp)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertEqual(
+                [(d["code"], d["span"]["start"]["line"],
+                  d["span"]["start"]["column"])
+                 for d in doc["diagnostics"]],
+                [("ONX-E6001", 7, 1), ("ONX-E6001", 7, 11),
+                 ("ONX-E1001", 8, 9)])
+            self.assertIsNotNone(doc["contracts"])
+
+
+class Review51AtLeastAndLongNameTest(unittest.TestCase):
+    """Second re-review: at_least lost on structural paths,
+    and quadratic/size blowup from a long type name."""
+
+    @staticmethod
+    def _ui_props(count):
+        props = " ".join(f"bogus{i}=1" for i in range(count))
+        return ('ui App:\n    column:\n'
+                f'        text "x" {props}\n')
+
+    def _truncation(self, doc):
+        self.assertEqual(len(doc["diagnostics"]), 50)
+        truncation = doc["diagnostics"][-1]
+        self.assertEqual(truncation["code"], "ONX-W8003")
+        self.assertEqual(truncation["data"]["shown"], 49)
+        return truncation
+
+    def test_collect_bound_boundaries_with_and_without_structural(self):
+        # 999/1000/1001 unknown ui properties, alone and
+        # behind a syntax error.  Exactly the 1000 collect
+        # bound is an exact count (no at_least, contracts
+        # still proven -- the ui/non-ui asymmetry at
+        # exactly 1000 is gone); past it the count is a
+        # declared lower bound on every path, including
+        # the structural one, where the flag used to be
+        # lost and "49 of 1001; 952 dropped" was declared
+        # exact for a true total of 1002.  Past the bound
+        # ui collection stops in the constructor, before
+        # contract proving, so contracts are declared
+        # skipped there -- never claimed.
+        cases = [
+            # (ui errors, structural prefix, dropped,
+            #  at_least, contracts present)
+            (999, "", 950, False, True),
+            (1000, "", 951, False, True),
+            (1001, "", 951, True, False),
+            (999, "x = = 1\n", 951, False, False),
+            (1000, "x = = 1\n", 952, False, False),
+            (1001, "x = = 1\n", 952, True, False),
+        ]
+        for count, prefix, dropped, at_least, contracts in cases:
+            with self.subTest(count=count, structural=bool(prefix)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    write(tmp, "m.onx",
+                          prefix + self._ui_props(count))
+                    proc, doc = check_json("m.onx", cwd=tmp)
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    truncation = self._truncation(doc)
+                    self.assertEqual(
+                        truncation["data"]["dropped"], dropped)
+                    if at_least:
+                        self.assertTrue(
+                            truncation["data"]["at_least"])
+                        self.assertIn(
+                            "at least",
+                            truncation["message"]["en"])
+                        self.assertIn(
+                            "على الأقل",
+                            truncation["message"]["ar"])
+                        self.assertIn("at least", proc.stderr)
+                    else:
+                        self.assertNotIn(
+                            "at_least", truncation["data"])
+                        self.assertNotIn(
+                            "at least",
+                            truncation["message"]["en"])
+                    if contracts:
+                        self.assertIsNotNone(doc["contracts"])
+                    else:
+                        # Absent key, declared in
+                        # checks_skipped -- never a claimed
+                        # verdict.
+                        self.assertIsNone(doc.get("contracts"))
+                        self.assertIn("contracts",
+                                      doc["checks_skipped"])
+
+    def test_at_least_survives_every_structural_path(self):
+        # The same 1001 ui properties behind each
+        # structural rejection, and in a directory check:
+        # every path declares the lower bound.
+        ui = self._ui_props(1001)
+        cases = [
+            ("syntax", {"m.onx": "x = = 1\n" + ui},
+             "m.onx", "ONX-E0001"),
+            ("ui top-level code", {"m.onx": "x = 1\n" + ui},
+             "m.onx", "ONX-E6005"),
+            ("duplicate def",
+             {"m.onx": "def f() -> int:\n    return 1\n"
+                       "def f() -> int:\n    return 2\n" + ui},
+             "m.onx", "ONX-E2002"),
+            ("missing import",
+             {"m.onx": "import nope\n" + ui},
+             "m.onx", "ONX-E5001"),
+            ("directory",
+             {"proj/main.onx": "x = = 1\n" + ui},
+             "proj", "ONX-E0001"),
+        ]
+        for label, files, target, code in cases:
+            with self.subTest(path=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    for name, source in files.items():
+                        write(tmp, name, source)
+                    proc, doc = check_json(target, cwd=tmp)
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    truncation = self._truncation(doc)
+                    self.assertEqual(
+                        truncation["data"]["dropped"], 952)
+                    self.assertTrue(truncation["data"]["at_least"])
+                    self.assertIn(
+                        "at least 1001 diagnostics",
+                        truncation["message"]["en"])
+                    self.assertIn(
+                        code,
+                        [d["code"] for d in doc["diagnostics"]])
+        # Text mode declares the same lower bound.
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", "x = = 1\n" + ui)
+            proc = run_onx(["check", "m.onx"], cwd=tmp)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("at least 952 dropped", proc.stderr)
+
+    def test_non_ui_collect_bound_boundaries(self):
+        # The ordinary (validate-time) collection path at
+        # the same boundary: exactly 1000 is exact with
+        # contracts proven, 1001 is a lower bound.
+        for count, dropped, at_least in (
+                (1000, 951, False), (1001, 951, True)):
+            with self.subTest(count=count):
+                source = "def main() -> None:\n" + "".join(
+                    f"    print(undefined_{i})\n"
+                    for i in range(count))
+                with tempfile.TemporaryDirectory() as tmp:
+                    write(tmp, "m.onx", source)
+                    proc, doc = check_json("m.onx", cwd=tmp)
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    truncation = self._truncation(doc)
+                    self.assertEqual(
+                        truncation["data"]["dropped"], dropped)
+                    self.assertEqual(
+                        bool(truncation["data"].get("at_least")),
+                        at_least)
+                    self.assertIsNotNone(doc["contracts"])
+
+    def test_long_type_name_e2004_bounded(self):
+        # A struct named with 20000/50000 chars: one
+        # E2004 used to take 3.53s/12.47s (unanchored
+        # copy/module slot patterns backtracking at every
+        # position inside the name repeated in the Arabic
+        # half) and repeat the name whole ~3 times.
+        # Declared bounds: under 8s and 20KB of JSON,
+        # message under 300 chars naming the full length.
+        for length in (20000, 50000):
+            with self.subTest(length=length):
+                name = "A" + "a" * (length - 1)
+                source = (f"struct {name}:\n    v: int\n"
+                          f"x = {name}(1)\ny: int = x\nprint(y)\n")
+                with tempfile.TemporaryDirectory() as tmp:
+                    write(tmp, "m.onx", source)
+                    started = time.monotonic()
+                    proc, doc = check_json("m.onx", cwd=tmp)
+                    elapsed = time.monotonic() - started
+                    print(f"E2004 name {length}: {elapsed:.2f}s, "
+                          f"{len(proc.stdout.encode())} bytes")
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertLess(elapsed, 8)
+                    self.assertLess(
+                        len(proc.stdout.encode("utf-8")), 20_000)
+                    self.assertEqual(len(doc["diagnostics"]), 1)
+                    diag = doc["diagnostics"][0]
+                    self.assertEqual(diag["code"], "ONX-E2004")
+                    self.assertLess(len(diag["message"]["en"]), 300)
+                    self.assertLess(len(diag["message"]["ar"]), 300)
+                    self.assertIn(f"({length} chars #",
+                                  diag["message"]["en"])
+                    self.assertTrue(
+                        diag["fix"]["title"]["en"].startswith(
+                            "copy explicitly with .copy()"))
+
+    def test_long_type_name_many_errors_and_ui_props_bounded(self):
+        # 49 alias errors against a 50000-char struct name
+        # used to take ~32s and emit 7.4MB of JSON;
+        # declared bounds: under 15s and 200KB.
+        name = "A" + "a" * 49999
+        source = (f"struct {name}:\n    v: int\n"
+                  f"x = {name}(1)\n"
+                  + "".join(f"y{i} = x\n" for i in range(49))
+                  + "print(x.v)\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", source)
+            started = time.monotonic()
+            proc, doc = check_json("m.onx", cwd=tmp)
+            elapsed = time.monotonic() - started
+            print(f"49 E2004 name 50000: {elapsed:.2f}s, "
+                  f"{len(proc.stdout.encode())} bytes")
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertLess(elapsed, 15)
+            self.assertLess(len(proc.stdout.encode("utf-8")),
+                            200_000)
+            self.assertLess(len(proc.stderr.encode("utf-8")),
+                            200_000)
+            self.assertEqual(len(doc["diagnostics"]), 49)
+            self.assertEqual(
+                {d["code"] for d in doc["diagnostics"]},
+                {"ONX-E2004"})
+            for diag in doc["diagnostics"]:
+                self.assertLess(len(diag["message"]["en"]), 300)
+        # Five ui properties named with 100000 chars used
+        # to emit 1.5MB; declared bound: under 50KB.
+        props = " ".join("b" + "o" * 99999 + f"{i}=1"
+                         for i in range(5))
+        source = ('ui App:\n    column:\n'
+                  f'        text "x" {props}\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", source)
+            started = time.monotonic()
+            proc, doc = check_json("m.onx", cwd=tmp)
+            elapsed = time.monotonic() - started
+            print(f"5 ui props 100000: {elapsed:.2f}s, "
+                  f"{len(proc.stdout.encode())} bytes")
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertLess(elapsed, 20)
+            self.assertLess(len(proc.stdout.encode("utf-8")),
+                            50_000)
+            self.assertEqual(len(doc["diagnostics"]), 5)
+            for diag in doc["diagnostics"]:
+                self.assertEqual(diag["code"], "ONX-E6002")
+                self.assertLess(len(diag["message"]["en"]), 300)
+                self.assertLess(len(diag["data"]["name"]), 150)
+                self.assertIn("(100001 chars #",
+                              diag["data"]["name"])
+
+    def test_long_name_cap_boundary_and_family_anchors(self):
+        # Exact up to the declared limit, capped past it,
+        # and two long names sharing a prefix stay
+        # distinct through the length+hash marker.
+        exact = "x" * diagnostics.LONG_NAME_EXACT_LIMIT
+        diag = diagnostics.make_diagnostic(
+            f'undefined variable "{exact}"')
+        self.assertEqual(diag.data["name"], exact)
+        over = "x" * (diagnostics.LONG_NAME_EXACT_LIMIT + 1)
+        diag = diagnostics.make_diagnostic(
+            f'undefined variable "{over}"')
+        self.assertIn(
+            f"({len(over)} chars #", diag.data["name"])
+        self.assertLess(len(diag.data["name"]), 150)
+        first = diagnostics.cap_long_names("a" * 300 + "b" * 300)
+        second = diagnostics.cap_long_names("a" * 300 + "c" * 300)
+        self.assertNotEqual(first, second)
+        # The anchored copy/module slots still strip the
+        # whole name, so family selection is unchanged:
+        # a loop copy named field and a module named
+        # binding keep their own fix families.
+        self.assertEqual(
+            onyx_module._fix_family_text("x = field.copy()"),
+            "x = x.copy()")
+        self.assertIn(
+            "no x.onx",
+            onyx_module._fix_family_text(
+                'cannot find module "binding": '
+                "no binding.onx next to this file"))
+        self.assertEqual(
+            onyx_module._fix_family_text(
+                "keep one of helper.onx/helper.onyx"),
+            "keep one of x.onx/x.onx")
+        fix = onyx_module._fix_for_m3_message(
+            '"field" is a loop copy, so changing it would '
+            "not change the list; copy it to a variable "
+            "first: x = field.copy()")
+        self.assertTrue(fix[0].startswith(
+            "copy explicitly with .copy()"))
+        fix = onyx_module._fix_for_m3_message(
+            'cannot find module "binding": '
+            "no binding.onx next to this file")
+        self.assertTrue(fix[0].startswith(
+            "import one local module by name"))
+
+
+class Review51StructuralUiAndDisplayBoundsTest(unittest.TestCase):
+    """Third re-review of 5.1: five confirmed breaks.
+
+    1. Structural paths inside extract_ui (second ui
+       block, broken ui header, raw NUL, doubled BOM)
+       dropped all collected ui errors and at_least:
+       60 unknown properties + a second block was one
+       ONX-E6004, summary 1 error; 1001 properties was
+       still one diagnostic, no ONX-W8003.
+    2. The display cap was bypassed by quoted text with
+       spaces/commas: a duplicate test name of 24999
+       chars ("word word ...") had message.en 25035 and
+       data.name 24999, JSON 76328 bytes; at 249999
+       chars JSON was 751332 bytes.  Same for a duplicate
+       match case / dict key and a contract compared
+       against a long string (data.contract 25006+).
+    3. Generated name lists were unbounded: an enum with
+       20000 variants missing one case had message.en
+       188929, data.missing 19999 items, JSON 808314
+       bytes; a struct with 20000 fields JSON 299383;
+       a module defining 2000 names JSON 27291+ for one
+       diagnostic.
+    4. A read-only parameter named with 257 chars lost
+       its machine fix (manual, no edits) where 256 was
+       machine_applicable, because _machine_edits
+       compared source tokens with the capped data.name.
+    5. The cap hash was 8 hex (32 bits): two 300-char
+       names sharing the first 80 chars and the hash
+       were found after ~67984 tries, giving identical
+       message.en and data.name.  The hash is now 16 hex
+       (64 bits) -- practical distinction, documented
+       as not a mathematical guarantee.
+    """
+
+    @staticmethod
+    def _ui_props(count):
+        props = " ".join(f"bogus{i}=1" for i in range(count))
+        return ('ui App:\n    column:\n'
+                f'        text "x" {props}\n')
+
+    def test_structural_ui_paths_keep_collected_errors(self):
+        # Every structural escape from extract_ui carries
+        # the collected ui errors and the truncation flag,
+        # with an honest count in JSON and text: 3 props
+        # shows the structural code itself, 60 props is
+        # 61 total / 12 dropped exact, 1001 props is a
+        # declared lower bound (at least 1001, 952 dropped).
+        suffixes = [
+            ("second block",
+             'ui Other:\n    column:\n        text "y"\n',
+             "ONX-E6004"),
+            ("broken header", "ui\n", "ONX-E6001"),
+            ("nul", "\x00\n", "ONX-E0004"),
+        ]
+        for label, suffix, code in suffixes:
+            for count, dropped, at_least in (
+                    (3, None, False), (60, 12, False),
+                    (1001, 952, True)):
+                with self.subTest(path=label, count=count):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        write(tmp, "m.onx",
+                              self._ui_props(count) + suffix)
+                        proc, doc = check_json("m.onx", cwd=tmp)
+                        self.assertEqual(proc.returncode, 1,
+                                         proc.stderr)
+                        codes = [d["code"]
+                                 for d in doc["diagnostics"]]
+                        if dropped is None:
+                            self.assertEqual(
+                                sorted(codes),
+                                sorted(["ONX-E6002"] * 3 + [code]))
+                            self.assertEqual(
+                                doc["summary"]["errors"], 4)
+                        else:
+                            self.assertEqual(len(codes), 50)
+                            truncation = doc["diagnostics"][-1]
+                            self.assertEqual(
+                                truncation["code"], "ONX-W8003")
+                            self.assertEqual(
+                                truncation["data"]["shown"], 49)
+                            self.assertEqual(
+                                truncation["data"]["dropped"],
+                                dropped)
+                            self.assertEqual(
+                                bool(truncation["data"].get(
+                                    "at_least")), at_least)
+                            if at_least:
+                                self.assertIn(
+                                    "at least 1001 diagnostics",
+                                    truncation["message"]["en"])
+                            else:
+                                self.assertIn(
+                                    "of 61 diagnostics",
+                                    truncation["message"]["en"])
+        # Doubled BOM: the BOM error is at line 1, so it is
+        # shown itself even at 60/1001 properties.
+        for count, dropped, at_least in (
+                (3, None, False), (60, 12, False),
+                (1001, 952, True)):
+            with self.subTest(path="double bom", count=count):
+                with tempfile.TemporaryDirectory() as tmp:
+                    write(tmp, "m.onx",
+                          "\ufeff\ufeff" + self._ui_props(count))
+                    proc, doc = check_json("m.onx", cwd=tmp)
+                    self.assertEqual(proc.returncode, 1,
+                                     proc.stderr)
+                    codes = [d["code"] for d in doc["diagnostics"]]
+                    self.assertIn("ONX-E0004", codes)
+                    if dropped is None:
+                        self.assertEqual(doc["summary"]["errors"], 4)
+                    else:
+                        truncation = doc["diagnostics"][-1]
+                        self.assertEqual(
+                            truncation["data"]["dropped"], dropped)
+                        self.assertEqual(
+                            bool(truncation["data"].get("at_least")),
+                            at_least)
+        # Text mode declares the same honest total.
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx", self._ui_props(60)
+                  + 'ui Other:\n    column:\n        text "y"\n')
+            proc = run_onx(["check", "m.onx"], cwd=tmp)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("showing 49 of 61 diagnostics",
+                          proc.stderr)
+            self.assertIn("check failed: 49 error(s), "
+                          "1 warning(s)", proc.stderr)
+
+    def test_quoted_long_text_capped_everywhere(self):
+        # Quoted text with spaces/commas is capped in the
+        # message, data.detail, data.name and
+        # data.contract alike, with length + 16-hex hash
+        # declared.  Before: JSON 76328 bytes (24999-char
+        # test name) / 751332 (249999); after: under 4KB.
+        word = " ".join(["word"] * 5000)
+        self.assertEqual(len(word), 24999)
+        cases = [
+            ("duplicate test name",
+             f'test "{word}":\n    assert True\n'
+             f'test "{word}":\n    assert True\n',
+             "ONX-E2002", "name"),
+            ("duplicate match case",
+             f'def main() -> None:\n    x = "{word}"\n'
+             f'    match x:\n        case "{word}":\n'
+             f'            print(1)\n        case "{word}":\n'
+             '            print(2)\n        case _:\n'
+             '            print(3)\n',
+             "ONX-E4003", "name"),
+            ("duplicate dict key",
+             f'def main() -> None:\n'
+             f'    d = {{"{word}": 1, "{word}": 2}}\n'
+             '    print(d)\n',
+             "ONX-E1008", None),
+            ("contract long string",
+             f'def f() -> str:\n'
+             f'    ensures result == "{word}"\n'
+             '    return "x"\ndef main() -> None:\n'
+             '    print(f())\n',
+             "ONX-W8002", "contract"),
+        ]
+        for label, source, code, data_key in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    write(tmp, "m.onx", source)
+                    proc, doc = check_json("m.onx", cwd=tmp)
+                    print(f"{label}: "
+                          f"{len(proc.stdout.encode())} bytes")
+                    self.assertLess(
+                        len(proc.stdout.encode("utf-8")), 4000)
+                    self.assertLess(
+                        len(proc.stderr.encode("utf-8")), 4000)
+                    self.assertEqual(len(doc["diagnostics"]), 1)
+                    diag = doc["diagnostics"][0]
+                    self.assertEqual(diag["code"], code)
+                    self.assertLess(len(diag["message"]["en"]), 300)
+                    self.assertLess(
+                        len(diag["data"]["detail"]), 300)
+                    self.assertRegex(
+                        diag["message"]["en"],
+                        r"\(24999 chars #[0-9a-f]{16}\)")
+                    if data_key is not None:
+                        self.assertLess(
+                            len(diag["data"][data_key]), 150)
+                        self.assertRegex(
+                            diag["data"][data_key],
+                            r"\(24999 chars #[0-9a-f]{16}\)")
+        # Ten times longer is the same size, not ten times.
+        big = " ".join(["word"] * 50000)
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, "m.onx",
+                  f'test "{big}":\n    assert True\n'
+                  f'test "{big}":\n    assert True\n')
+            proc, doc = check_json("m.onx", cwd=tmp)
+            print(f"duplicate test name 249999: "
+                  f"{len(proc.stdout.encode())} bytes")
+            self.assertLess(len(proc.stdout.encode("utf-8")), 4000)
+            diag = doc["diagnostics"][0]
+            self.assertIn("(249999 chars #", diag["data"]["name"])
+            self.assertLess(len(diag["data"]["name"]), 150)
+
+    def test_generated_lists_capped_with_declared_total(self):
+        # Message/detail/stderr lists and data.missing are
+        # capped with the total declared.  Before: enum
+        # JSON 808314 bytes, struct 299383, module 27291+;
+        # after: each under 6KB, message under 400 chars.
+        variants = "\n".join(f"    V{i}" for i in range(20000))
+        fields = "\n".join(f"    f{i}: int" for i in range(20000))
+        cases = [
+            ("enum missing cases",
+             {"m.onx": f"enum E:\n{variants}\n"
+                       "def main() -> None:\n    x = E.V0\n"
+                       "    match x:\n        case E.V0:\n"
+                       "            print(1)\n"},
+             "ONX-E4002", "19999 items total"),
+            ("struct missing fields",
+             {"m.onx": f"struct S:\n{fields}\n"
+                       "def main() -> None:\n    s = S(f0=1)\n"
+                       "    print(s.f0)\n"},
+             "ONX-E1004", "19999 items total"),
+            ("struct fields list",
+             {"m.onx": f"struct S:\n{fields}\n"
+                       "def main() -> None:\n"
+                       "    s = S("
+                       + ", ".join(f"f{i}={i}"
+                                   for i in range(20000))
+                       + ")\n    print(s.nope)\n"},
+             "ONX-E2001", "20000 items total"),
+            ("enum variants list",
+             {"m.onx": f"enum E:\n{variants}\n"
+                       "def main() -> None:\n    x = E.nope\n"
+                       "    print(x)\n"},
+             "ONX-E2001", "20000 items total"),
+            ("module defines",
+             {"m.onx": "import helper\n"
+                       "def main() -> None:\n"
+                       "    print(helper.nope)\n",
+              "helper.onx": "\n".join(
+                  f"def fn{i}() -> int:\n    return {i}"
+                  for i in range(2000)) + "\n"},
+             "ONX-E5003", "2000 items total"),
+        ]
+        for label, files, code, marker in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    for name, source in files.items():
+                        write(tmp, name, source)
+                    proc, doc = check_json("m.onx", cwd=tmp)
+                    print(f"{label}: "
+                          f"{len(proc.stdout.encode())} bytes")
+                    self.assertEqual(proc.returncode, 1,
+                                     proc.stderr)
+                    self.assertLess(
+                        len(proc.stdout.encode("utf-8")), 6000)
+                    self.assertLess(
+                        len(proc.stderr.encode("utf-8")), 6000)
+                    diag = next(
+                        d for d in doc["diagnostics"]
+                        if d["code"] == code)
+                    self.assertLess(len(diag["message"]["en"]), 400)
+                    self.assertLess(
+                        len(diag["data"]["detail"]), 400)
+                    self.assertIn(marker, diag["message"]["en"])
+                    self.assertIn("more)", diag["message"]["en"])
+                    if code == "ONX-E4002":
+                        # data.missing: shown items plus a
+                        # declared-total marker element, not
+                        # 19999 entries.
+                        missing = diag["data"]["missing"]
+                        self.assertLessEqual(
+                            len(missing),
+                            diagnostics.LONG_LIST_SHOWN_ITEMS + 1)
+                        self.assertIn("19999 items total",
+                                      missing[-1])
+
+    def test_read_only_parameter_machine_fix_past_display_cap(self):
+        # 256 was machine_applicable, 257 manual with no
+        # edits; the fix now uses the exact name through
+        # an internal channel, so 257 and 5000 stay
+        # machine_applicable (verified by recompilation
+        # in the envelope) while data.name stays capped.
+        for length in (257, 5000):
+            with self.subTest(length=length):
+                name = "p" + "a" * (length - 1)
+                source = (f"def f({name}: list[int]) -> None:\n"
+                          f"    {name}.append(1)\n"
+                          "def main() -> None:\n"
+                          "    xs = [1]\n    f(xs)\n")
+                with tempfile.TemporaryDirectory() as tmp:
+                    write(tmp, "m.onx", source)
+                    proc, doc = check_json("m.onx", cwd=tmp)
+                    self.assertEqual(proc.returncode, 1,
+                                     proc.stderr)
+                    self.assertEqual(len(doc["diagnostics"]), 1)
+                    diag = doc["diagnostics"][0]
+                    self.assertEqual(diag["code"], "ONX-E1007")
+                    self.assertLess(len(diag["data"]["name"]), 150)
+                    self.assertIn(f"({length} chars #",
+                                  diag["data"]["name"])
+                    self.assertEqual(diag["fix"]["kind"],
+                                     "machine_applicable")
+                    self.assertEqual(len(diag["fix"]["edits"]), 1)
+                    edit = diag["fix"]["edits"][0]
+                    self.assertEqual(edit["replacement"], "mut ")
+                    self.assertEqual(
+                        edit["span"]["start"]["line"], 1)
+                    self.assertEqual(
+                        edit["span"]["start"]["column"], 7)
+
+    def test_cap_hash_is_16_hex_practical_distinction(self):
+        # 16 hex digits (64 bits), documented in
+        # diagnostics.py as practical distinction, not a
+        # mathematical guarantee; names sharing the shown
+        # prefix and length stay distinct through it.
+        import re as _re
+        self.assertEqual(diagnostics.LONG_NAME_HASH_HEX, 16)
+        first = diagnostics.cap_long_names("a" * 300)
+        self.assertRegex(first, r"\(300 chars #[0-9a-f]{16}\)$")
+        second = diagnostics.cap_long_names("a" * 299 + "b")
+        self.assertNotEqual(first, second)
+        # Quoted form carries the same marker as data.
+        word = " ".join(["word"] * 100)
+        diag = diagnostics.make_diagnostic(
+            f'duplicate test name "{word}"')
+        marker = _re.search(r"\(\d+ chars #[0-9a-f]{16}\)",
+                            diag.message_en)
+        self.assertIsNotNone(marker)
+        self.assertIn(marker.group(0), diag.data["name"])
 
 
 class TimingSmokeTest(unittest.TestCase):
