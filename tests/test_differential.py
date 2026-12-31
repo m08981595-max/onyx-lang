@@ -2,7 +2,7 @@
 """Tests for the milestone-0 differential tool (tools/differential.py).
 
 Run: python3 tests/test_differential.py
-The full 26-case sweep runs via: python3 tools/differential.py
+The full 250-case sweep runs via: python3 tools/differential.py
 (exit 1 while silent differences remain — that is the milestone-0 gate).
 These tests pin the tool's behaviour and the currently known findings so a
 regression or a fix is noticed, not silently absorbed.
@@ -107,7 +107,7 @@ class LiveCasesTest(unittest.TestCase):
         self.assertEqual(r["kind"], "explicit_reject", r)
 
     def test_case_count_at_least_first_slice(self):
-        self.assertGreaterEqual(len(diff.CASES), 100)
+        self.assertGreaterEqual(len(diff.CASES), 250)
 
 
 if __name__ == "__main__":

@@ -102,6 +102,67 @@ class CopyReportTest(unittest.TestCase):
         # len(first) borrows now (milestone 4): no implicit clone.
         self.assertNotIn("implicit read of str", text)
 
+    # Adversarial review 2026-12-31: struct repr interpolated
+    # the operand reference once per field, so print(p) on a
+    # 4-field struct generated 4 clones while the report listed
+    # 1 -- hidden copies -- and print(make()) called make()
+    # once per field, repeating its side effects.  The operand
+    # was bound once to a temp; a later same-day review found
+    # that single clone itself wasteful (print only reads), so
+    # the operand now borrows and no clone remains at all.
+    def test_struct_repr_borrows_not_per_field(self):
+        lines, rust = report_for(
+            "struct P:\n"
+            "    a: str\n"
+            "    b: str\n"
+            "    c: str\n"
+            "    d: int\n"
+            "\n"
+            "def main():\n"
+            "    p = P(a=\"1\", b=\"2\", c=\"3\", d=4)\n"
+            "    print(p)\n"
+            "    print(str(p))\n"
+            "    print(f\"{p}\")\n")
+        self.assertIn("copies: none", lines[0])
+        self.assertEqual(rust.count("p.clone()"), 0)
+
+    def test_nested_struct_repr_borrows(self):
+        lines, rust = report_for(
+            "struct Inner:\n"
+            "    a: str\n"
+            "    b: str\n"
+            "    c: str\n"
+            "\n"
+            "struct Outer:\n"
+            "    inner: Inner\n"
+            "    name: str\n"
+            "\n"
+            "def main():\n"
+            "    o = Outer(inner=Inner(a=\"1\", b=\"2\", c=\"3\"),"
+            " name=\"x\")\n"
+            "    print(o)\n")
+        self.assertIn("copies: none", lines[0])
+        self.assertEqual(rust.count("o.clone()"), 0)
+
+    def test_struct_repr_evaluates_operand_once(self):
+        out, _ = run_program(
+            "struct P:\n"
+            "    a: int\n"
+            "    b: int\n"
+            "    c: int\n"
+            "\n"
+            "def make() -> P:\n"
+            "    print(\"make called\")\n"
+            "    return P(a=1, b=2, c=3)\n"
+            "\n"
+            "def main():\n"
+            "    print(make())\n"
+            "    print(str(make()))\n"
+            "    s = f\"{make()}\"\n"
+            "    print(s)\n")
+        self.assertEqual(out.count("make called"), 3)
+        self.assertEqual(out.count("P(a=1, b=2, c=3)"), 3)
+
     def test_report_stable_across_regeneration(self):
         source = ("def main():\n    xs = [1]\n    ys = xs.copy()\n"
                   "    print(len(ys))\n")
@@ -114,10 +175,11 @@ class CopyReportTest(unittest.TestCase):
     # Review reproduction: the result obligation pending at the
     # while body's end flows back to its entry, so _gen_loop_body
     # generates the body twice and keeps only the last pass.  The
-    # copy report must do the same: the three copies inside the
-    # loop (match read + two .copy()) are one site each in the
-    # generated Rust, so the total is the 7 actual .clone()s in
-    # main, not 10 with the first pass's sites left behind.
+    # copy report must do the same: the two .copy()s inside the
+    # loop are one site each in the generated Rust (the match
+    # subject borrows now), so the total is the 4 actual
+    # .clone()s in main, not 6 with the first pass's sites
+    # left behind.
     LOOP_COPY_SOURCE = (
         "def f() -> result[int]:\n"
         "    return ok(1)\n"
@@ -153,25 +215,25 @@ class CopyReportTest(unittest.TestCase):
 
     def test_loop_body_regeneration_counts_copies_once(self):
         lines, rust = report_for(self.LOOP_COPY_SOURCE)
-        self.assertIn("copies: 7 site(s)", lines[0])
-        self.assertEqual(len(lines), 1 + 7)
+        self.assertIn("copies: 4 site(s)", lines[0])
+        self.assertEqual(len(lines), 1 + 4)
         main = rust[rust.index("fn __onyx_user_main"):]
-        self.assertEqual(main.count(".clone()"), 7)
+        self.assertEqual(main.count(".clone()"), 4)
 
     def test_two_copies_on_one_line_in_regenerated_loop(self):
         # Rolling the sites back per pass, not deduplicating by
         # line: two genuine copies sharing a line inside the
-        # regenerated body stay two sites (still 7 in total).
+        # regenerated body stay two sites (still 4 in total).
         source = self.LOOP_COPY_SOURCE.replace(
             "        p = xs.copy()\n        q = xs.copy()\n",
             "        p = xs.copy(); q = xs.copy()\n")
         lines, rust = report_for(source)
-        self.assertIn("copies: 7 site(s)", lines[0])
+        self.assertIn("copies: 4 site(s)", lines[0])
         same_line = [line for line in lines
                      if "line 22: explicit .copy()" in line]
         self.assertEqual(len(same_line), 2)
         main = rust[rust.index("fn __onyx_user_main"):]
-        self.assertEqual(main.count(".clone()"), 7)
+        self.assertEqual(main.count(".clone()"), 4)
 
     # Review reproduction: an ensures condition is generated once
     # but injected at every return, so a copy inside it exists
@@ -217,10 +279,10 @@ class CopyReportTest(unittest.TestCase):
 
     def test_ensures_index_read_counted_at_each_return(self):
         # Variant of the same break without an explicit .copy():
-        # ensures result == xs[0] clones result (implicit read)
-        # and the element (list element read, cloned inside
-        # __onyx_get) at each of the two returns, so line 2
-        # contributes four sites, plus the two return reads.
+        # ensures result == xs[0] used to clone result and the
+        # element at each return; comparison operands borrow
+        # now, so line 2 contributes no site at either return
+        # and only the two return element reads remain.
         lines, rust = report_for(
             "def f(xs: list[str], flag: bool) -> str:\n"
             "    ensures result == xs[0]\n"
@@ -230,17 +292,15 @@ class CopyReportTest(unittest.TestCase):
             "\n"
             "def main():\n"
             "    print(f([\"a\"], True))\n")
-        self.assertIn("copies: 6 site(s)", lines[0])
+        self.assertIn("copies: 2 site(s)", lines[0])
         self.assertEqual(
-            [line for line in lines if "line 2:" in line],
-            ["  line 2: implicit read of str"] * 2
-            + ["  line 2: list element read of str"] * 2)
+            [line for line in lines if "line 2:" in line], [])
         body = rust[rust.index("fn f("):rust.index("fn __onyx_user_main")]
         self.assertEqual(body.count("contract violated: ensures"), 2)
-        # Textual clones: the result clone per injection; the
-        # four element reads go through __onyx_get.
-        self.assertEqual(body.count(".clone()"), 2)
-        self.assertEqual(body.count("__onyx_get"), 4)
+        # No textual clone; the two return element reads go
+        # through __onyx_get, the ensures reads borrow.
+        self.assertEqual(body.count(".clone()"), 0)
+        self.assertEqual(body.count("__onyx_get"), 2)
 
     def test_requires_copy_counted_once_with_two_returns(self):
         # requires has no similar pattern: it is emitted once at
@@ -1060,29 +1120,32 @@ class DictKeysValuesViewOnlyTest(unittest.TestCase):
 
 
 class CopyReportDictScalarKeysValuesTest(unittest.TestCase):
-    """Review 2 break 2: keys()/values() collect a Vec even for
-    scalar elements; that container copy was missing from the
-    report (copies: none) when keys/values were int."""
+    """Review 2 break 2: keys()/values() collected a Vec even
+    for scalar elements; that container copy was missing from
+    the report (copies: none) when keys/values were int.  The
+    adversarial milestone-4 review then removed the collect
+    itself: iteration borrows the dict directly, so scalar
+    and string keys/values have no copy site at all."""
 
-    def test_values_int_iteration_listed(self):
+    def test_values_int_iteration_no_collect(self):
         lines, _rust = report_for(
             "def main():\n"
             "    d = {\"a\": 1}\n"
             "    for v in d.values():\n"
             "        print(v)\n")
-        self.assertIn("line 3: dict values read of int",
-                      "\n".join(lines))
+        self.assertIn("copies: none", "\n".join(lines))
+        self.assertNotIn(".collect", _rust.split("fn main")[1])
 
-    def test_keys_int_iteration_listed(self):
-        # Review 3: ks = d.keys() is rejected (view only); the
-        # collected-Vec copy is listed for for-head iteration.
+    def test_keys_int_iteration_no_collect(self):
+        # Review 3: ks = d.keys() is rejected (view only);
+        # for-head iteration borrows the dict, no collect.
         lines, _rust = report_for(
             "def main():\n"
             "    d = {1: \"a\"}\n"
             "    for k in d.keys():\n"
             "        print(k)\n")
-        self.assertIn("line 3: dict keys read of int",
-                      "\n".join(lines))
+        self.assertIn("copies: none", "\n".join(lines))
+        self.assertNotIn(".collect", _rust.split("fn main")[1])
 
     def test_keys_int_explicit_snapshot_is_one_site(self):
         lines, _rust = report_for(
@@ -2154,11 +2217,11 @@ class StringLenCountTest(unittest.TestCase):
 
 
     def test_borrowed_struct_iteration_scalar_fields(self):
-        # for pt in pts reading only scalar fields borrows
-        # each element: no cloned Particle (and no cloned
-        # name String) per iteration, and no copy site.
-        # Reading the String field or escaping the whole
-        # struct keeps the cloned lowering, listed.
+        # for pt in pts reading only fields borrows each
+        # element: no cloned Particle (and no cloned name
+        # String) per iteration, and no copy site -- including
+        # reading the String field in place.  Escaping the
+        # whole struct keeps the cloned lowering, listed.
         head = ("struct Pt:\n"
                 "    name: str\n"
                 "    x: int\n"
@@ -2179,7 +2242,7 @@ class StringLenCountTest(unittest.TestCase):
             "for pt in pts:\n"
             "    print(pt.name)\n")
         self.assertEqual(out, "a\nbb\n")
-        self.assertIn("list element read of Pt", report)
+        self.assertIn("copies: none", report)
         out, report, _rust = run_checked(
             head +
             "copies: list[Pt] = []\n"
@@ -2398,6 +2461,285 @@ class IndexCheckSharingTest(unittest.TestCase):
             "pts[j].x = 1 // 0 + pts[j].x\n")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("division by zero (line 7)", proc.stderr)
+
+
+class ReadOnlyOperandBorrowTest(unittest.TestCase):
+    """Adversarial milestone-4 review (2026-12-31): comparison,
+    `in`, print/str()/f-string, int()/float() parsing and
+    string += only read their operand, but cloned it first --
+    s == t cloned both strings (73x hand-written Rust in a
+    loop), "a" in xs cloned the whole list (24x), "ell" in s
+    cloned s (8x), print(s)/print(xs)/print(p) cloned the
+    value, int(s) cloned before parsing, s += t cloned t and
+    s += "x" allocated a temp String per evaluation.  Dict
+    iteration collected a Vec and cloned every string key
+    (4.7x), struct iteration cloned the element when a String
+    field was read in place (2.9x), and a transient split
+    (for/index/join/in) allocated a String per part (2.6x).
+    All borrow now; a later operand that may mutate the root
+    snapshot-clones first, listed, with Python's value and
+    evaluation order unchanged."""
+
+    def check(self, source, expected, copies="copies: none"):
+        out, report, rust = run_checked(source)
+        self.assertEqual(out, expected)
+        self.assertIn(copies, report)
+        return report, rust
+
+    def test_compare_and_in_borrow(self):
+        _report, rust = self.check(
+            's = "hello world"\n'
+            't = "hello world"\n'
+            'xs = ["a", "b"]\n'
+            'd = {"a": 1}\n'
+            'print(s == t)\n'
+            'print(s < "z")\n'
+            'print(xs[0] == "a")\n'
+            'print("a" in xs)\n'
+            'print("z" not in xs)\n'
+            'print("a" in d)\n'
+            'print("world" in s)\n'
+            'for w in xs:\n'
+            '    print(w in xs)\n'
+            '    print(w in d)\n',
+            "True\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\n"
+            "True\nTrue\nTrue\nFalse\n")
+        main = rust.split("fn main")[1]
+        self.assertNotIn(".clone()", main)
+
+    def test_compare_snapshot_when_right_mutates_left(self):
+        out, report, _rust = run_checked(
+            BOX +
+            "def zap(mut bx: Box) -> str:\n"
+            '    bx.name = "changed"\n'
+            '    return "orig"\n'
+            "\n"
+            'bx = Box(name="orig", sep=",")\n'
+            "print(bx.name == zap(bx))\n"
+            "print(bx.name)\n")
+        self.assertEqual(out, "True\nchanged\n")
+        self.assertIn("field read of str", report)
+
+    def test_print_str_fstring_borrow(self):
+        _report, rust = self.check(
+            's = "hi"\n'
+            'xs = ["a", "bb"]\n'
+            'd = {"a": 1}\n'
+            "print(s)\n"
+            "print(str(s))\n"
+            'print(f"{s}!")\n'
+            "print(xs)\n"
+            "print(str(xs))\n"
+            "print(d)\n"
+            "print(True, 1.5, 3)\n",
+            "hi\nhi\nhi!\n['a', 'bb']\n['a', 'bb']\n"
+            "{'a': 1}\nTrue 1.5 3\n")
+        self.assertNotIn(".clone()", rust.split("fn main")[1])
+
+    def test_print_snapshot_when_later_arg_mutates(self):
+        out, report, _rust = run_checked(
+            BOX +
+            "def zap(mut bx: Box) -> str:\n"
+            '    bx.name = "changed"\n'
+            '    return "!"\n'
+            "\n"
+            'bx = Box(name="orig", sep=",")\n'
+            "print(bx.name, zap(bx))\n"
+            'print(f"{bx.name}{zap(bx)}")\n'
+            "print(bx.name)\n")
+        self.assertEqual(out, "orig !\nchanged!\nchanged\n")
+        self.assertIn("field read of str", report)
+
+    def test_conversion_borrows(self):
+        self.check(
+            's = "42"\n'
+            'f = "1.5"\n'
+            "print(int(s) + 1)\n"
+            "print(float(f))\n"
+            'print(int("7"))\n',
+            "43\n1.5\n7\n")
+
+    def test_aug_concat_borrows_rhs(self):
+        out, report, rust = run_checked(
+            's = "a"\n'
+            't = "b"\n'
+            "s += t\n"
+            's += "x"\n'
+            "s += s\n"
+            "print(s)\n")
+        self.assertEqual(out, "abxabx\n")
+        # Only s += s snapshot-clones, listed.
+        self.assertIn("copies: 1 site(s)", report)
+        self.assertIn("implicit read of str", report)
+        main = rust.split("fn main")[1]
+        self.assertEqual(main.count(".clone()"), 1)
+        self.assertNotIn('"x".to_string()', main)
+
+    def test_place_aug_concat_borrows_rhs(self):
+        out, report, _rust = run_checked(
+            BOX +
+            'bx = Box(name="hi", sep=",")\n'
+            'bx.name += "!"\n'
+            't = "?"\n'
+            "bx.name += t\n"
+            "bx.name += bx.sep\n"
+            "print(bx.name)\n")
+        self.assertEqual(out, "hi!?,\n")
+        # Only bx.name += bx.sep snapshot-clones, listed.
+        self.assertIn("copies: 1 site(s)", report)
+        self.assertIn("field read of str", report)
+
+    def test_dict_iteration_borrows(self):
+        _report, rust = self.check(
+            'd = {"a": "x", "bb": "yy"}\n'
+            "for k in d:\n"
+            "    print(k, len(k))\n"
+            "for k in d.keys():\n"
+            "    print(k.upper())\n"
+            "for v in d.values():\n"
+            "    print(len(v))\n",
+            "a 1\nbb 2\nA\nBB\n1\n2\n")
+        main = rust.split("fn main")[1]
+        self.assertNotIn(".collect", main)
+        self.assertNotIn(".clone()", main)
+
+    def test_dict_value_materializes_listed(self):
+        out, report, _rust = run_checked(
+            'd = {"a": "x"}\n'
+            "for v in d.values():\n"
+            "    s = v\n"
+            "    print(s)\n")
+        self.assertEqual(out, "x\n")
+        self.assertIn("implicit read of str", report)
+
+    def test_struct_iteration_string_field_borrows(self):
+        self.check(
+            "struct Pt:\n"
+            "    name: str\n"
+            "    x: int\n"
+            "\n"
+            'pts = [Pt(name="aa", x=1), Pt(name="bbb", x=2)]\n'
+            "total = 0\n"
+            "for pt in pts:\n"
+            "    total += len(pt.name) + pt.x\n"
+            "    print(pt.name.upper())\n"
+            "print(total)\n",
+            "AA\nBBB\n8\n")
+
+    def test_transient_split_borrows(self):
+        _report, rust = self.check(
+            's = "a,bb,c"\n'
+            'for p in s.split(","):\n'
+            "    print(p, len(p))\n"
+            'print(";".join(s.split(",")))\n'
+            'print("bb" in s.split(","))\n'
+            'print("z" not in s.split(","))\n',
+            "a 1\nbb 2\nc 1\na;bb;c\nTrue\nTrue\n")
+        main = rust.split("fn main")[1]
+        self.assertIn("__onyx_split_ref", main)
+        self.assertNotIn("__onyx_split(", main)
+
+    def test_transient_split_index_materializes_one_part(self):
+        out, report, rust = run_checked(
+            's = "a,bb,c"\n'
+            'print(s.split(",")[1])\n'
+            'print(s.split(",")[-1])\n')
+        self.assertEqual(out, "bb\nc\n")
+        self.assertIn("copies: 2 site(s)", report)
+        self.assertIn("list element read of str", report)
+        self.assertNotIn("__onyx_split(",
+                         rust.split("fn main")[1])
+
+    def test_transient_split_body_writes_source_owned(self):
+        # Python materialized the parts before the body ran,
+        # so writing the source inside keeps seeing old parts:
+        # the owned lowering, never a rejection or new text.
+        self.check(
+            's = "a,b"\n'
+            'for p in s.split(","):\n'
+            '    s = "x,y,z"\n'
+            "    print(p)\n"
+            "print(s)\n",
+            "a\nb\nx,y,z\n")
+
+    def test_transient_split_fresh_source(self):
+        self.check(
+            "def make() -> str:\n"
+            '    return "x,y"\n'
+            "\n"
+            'for p in make().split(","):\n'
+            "    print(p)\n"
+            'print("-".join(make().split(",")))\n',
+            "x\ny\nx-y\n")
+
+
+
+    def test_dict_key_borrows(self):
+        out, report, rust = run_checked(
+            'd = {"hello": 1, "x": 2}\n'
+            's = "hello"\n'
+            "r = d[s]\n"
+            "match r:\n"
+            "    case ok(v):\n"
+            "        print(v)\n"
+            "    case err(e):\n"
+            "        print(e)\n"
+            'r = d["x"]\n'
+            "match r:\n"
+            "    case ok(v):\n"
+            "        print(v)\n"
+            "    case err(e):\n"
+            "        print(e)\n"
+            "r = d.remove(s)\n"
+            "match r:\n"
+            "    case ok(v):\n"
+            "        print(v)\n"
+            "    case err(e):\n"
+            "        print(e)\n"
+            "print(len(d))\n")
+        self.assertEqual(out, "1\n2\n1\n1\n")
+        self.assertIn("copies: none", report)
+        self.assertNotIn("s.clone()", rust.split("fn main")[1])
+
+    def test_match_subject_borrows(self):
+        self.check(
+            's = "hello"\n'
+            "match s:\n"
+            '    case "hello":\n'
+            "        print(1)\n"
+            "    case _:\n"
+            "        print(0)\n"
+            "match s:\n"
+            "    case x:\n"
+            "        print(x, len(x))\n",
+            "1\nhello 5\n")
+        out, report, _rust = run_checked(
+            "def f() -> result[str]:\n"
+            '    return ok("hello")\n'
+            "\n"
+            "r = f()\n"
+            "match r:\n"
+            "    case ok(v):\n"
+            "        print(len(v), v.upper())\n"
+            "        t = v\n"
+            "        print(t)\n"
+            "    case err(e):\n"
+            "        print(e)\n")
+        self.assertEqual(out, "5 HELLO\nhello\n")
+        # Only t = v materializes, listed.
+        self.assertIn("copies: 1 site(s)", report)
+        self.check(
+            "def g() -> result[int]:\n"
+            '    return err("bad")\n'
+            "\n"
+            "r = g()\n"
+            "match r:\n"
+            "    case ok(v):\n"
+            "        print(v + 1)\n"
+            "    case err(e):\n"
+            "        print(e, len(e))\n",
+            "bad 3\n")
+
 
 
 

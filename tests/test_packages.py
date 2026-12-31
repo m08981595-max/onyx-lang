@@ -576,7 +576,9 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("portable relative", proc.stderr)
         self.assert_no_traceback(proc)
-        # A lone surrogate inside a dependency path.
+        # A lone surrogate inside a dependency path:
+        # refused at the string itself, since a surrogate
+        # \u escape is not a TOML string spelling at all.
         write(os.path.join(self.app, "onx.toml"),
               '[package]\nname = "app"\nversion = "0.1.0"\n'
               "edition = 1\n[dependencies]\n"
@@ -584,7 +586,8 @@ class PackageProject(unittest.TestCase):
               'path = "../gre\\ud800eter" }\n')
         proc = self.onx("pkg", "lock", "app")
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("portable relative", proc.stderr)
+        self.assertIn("string escape TOML does not allow",
+                      proc.stderr)
         self.assert_no_traceback(proc)
         # A lock nested thousands of levels deep.
         write(os.path.join(self.app, "onx.toml"),
@@ -2603,8 +2606,17 @@ class PackageProject(unittest.TestCase):
                     packages.PackageError) as caught:
                 packages.parse_manifest(text, "onx.toml")
             self.assertNotIn(ch, caught.exception.message_en)
-            self.assertIn("\\u%04x" % ord(ch),
-                          caught.exception.message_en)
+            if ord(ch) > 0xffff:
+                # json.dumps spells an astral character as
+                # a surrogate pair, which is not a TOML
+                # string escape: refused at the string,
+                # before the path check can quote it.
+                self.assertIn(
+                    "string escape TOML does not allow",
+                    caught.exception.message_en)
+            else:
+                self.assertIn("\\u%04x" % ord(ch),
+                              caught.exception.message_en)
         self.assertTrue(packages._is_portable_component("a b"))
         self.assertEqual(packages.escape_controls("a b"), "a b")
         self.assertTrue(
@@ -10311,6 +10323,330 @@ class PackageProject(unittest.TestCase):
         self.assertNotIn("\x1b", line)
         self.assertNotIn(replaced[-1], line)
 
+    def test_lock_write_preserves_non_regular_previous_lock(self):
+        # Special-file family: a deliberate re-lock rewrites
+        # lock bytes, but an existing onx.lock that is a
+        # FIFO, symlink, directory or hard link is unknown
+        # content.  It is refused and left exactly as found,
+        # never silently unlinked by the replace (and a
+        # directory lock is not misreported as a permissions
+        # or disk-space failure).  One swapped in during
+        # mkstemp is preserved the same way.
+        packages.cmd_lock(self.app, self.app)
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+
+        def identity(path):
+            st = os.lstat(path)
+            return st.st_dev, st.st_ino, st.st_mode
+
+        def assert_refused_preserved(path, needle):
+            before = identity(path)
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                packages.cmd_lock(self.app, self.app)
+            self.assertIn(needle, str(caught.exception))
+            self.assertEqual(identity(path), before)
+            self.assertEqual(
+                [entry for entry in os.listdir(self.app)
+                 if entry.startswith(".onx-lock-")], [])
+
+        if hasattr(os, "mkfifo"):
+            os.unlink(lock)
+            os.mkfifo(lock)
+            assert_refused_preserved(lock, "not a regular file")
+            os.unlink(lock)
+            with open(lock, "wb") as f:
+                f.write(lock_bytes)
+        victim = os.path.join(self.tmp, "lock-victim.txt")
+        write(victim, "victim\n")
+        try:
+            os.unlink(lock)
+            os.symlink(victim, lock)
+        except (OSError, NotImplementedError):
+            with open(lock, "wb") as f:
+                f.write(lock_bytes)
+        else:
+            assert_refused_preserved(lock, "not a regular file")
+            self.assertEqual(os.readlink(lock), victim)
+            with open(victim, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "victim\n")
+            os.unlink(lock)
+            with open(lock, "wb") as f:
+                f.write(lock_bytes)
+        os.unlink(lock)
+        os.makedirs(lock)
+        write(os.path.join(lock, "keep.txt"), "keep\n")
+        assert_refused_preserved(lock, "not a regular file")
+        with open(os.path.join(lock, "keep.txt"),
+                  encoding="utf-8") as f:
+            self.assertEqual(f.read(), "keep\n")
+        shutil.rmtree(lock)
+        with open(lock, "wb") as f:
+            f.write(lock_bytes)
+        alias = os.path.join(self.tmp, "lock-alias")
+        try:
+            os.link(lock, alias)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            assert_refused_preserved(lock, "hard link")
+            self.assertEqual(os.lstat(lock).st_nlink, 2)
+            os.unlink(alias)
+        # A regular lock with tampered bytes is still the
+        # deliberate repair pkg lock exists for.
+        write(lock, "JUNK\n")
+        packages.cmd_lock(self.app, self.app)
+        with open(lock, "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        if hasattr(os, "mkfifo"):
+            # Swapped in during mkstemp, over a regular lock
+            # and over no lock at all: preserved, named, and
+            # the temp file is cleaned up.
+            for had_lock in (True, False):
+                if not had_lock:
+                    os.unlink(lock)
+                real_mkstemp = packages.tempfile.mkstemp
+                swapped = []
+
+                def swapping_mkstemp(*args, **kwargs):
+                    if not swapped:
+                        swapped.append(True)
+                        if os.path.lexists(lock):
+                            os.unlink(lock)
+                        os.mkfifo(lock)
+                    return real_mkstemp(*args, **kwargs)
+
+                with mock.patch.object(
+                        packages.tempfile, "mkstemp",
+                        swapping_mkstemp):
+                    with self.assertRaises(
+                            packages.PackageError) as caught:
+                        packages.cmd_lock(self.app, self.app)
+                self.assertIn("changed during the lock write",
+                              str(caught.exception))
+                self.assertTrue(os.path.lexists(lock))
+                self.assertFalse(os.path.isfile(lock))
+                self.assertEqual(
+                    [entry for entry in os.listdir(self.app)
+                     if entry.startswith(".onx-lock-")], [])
+                os.unlink(lock)
+                with open(lock, "wb") as f:
+                    f.write(lock_bytes)
+        packages.cmd_install(self.app, self.app)
+        packages.cmd_verify(self.app, self.app)
+        if hasattr(os, "mkfifo"):
+            # An installed base / package root that exists
+            # as a FIFO is not "missing": verify names it
+            # present-but-not-a-directory and directs a
+            # deliberate removal, never an install that
+            # would preserve it and refuse, in a loop.
+            base = os.path.join(self.app, ".onx", "packages")
+            shutil.rmtree(base)
+            os.mkfifo(base)
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                packages.cmd_verify(self.app, self.app)
+            self.assertIn("exists but is not a directory",
+                          str(caught.exception))
+            self.assertNotIn("is missing",
+                             str(caught.exception))
+            os.unlink(base)
+            packages.cmd_install(self.app, self.app)
+            greeter_root = os.path.join(base, "greeter")
+            shutil.rmtree(greeter_root)
+            os.mkfifo(greeter_root)
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                packages.cmd_verify(self.app, self.app)
+            self.assertIn("exists but is a symlink/junction "
+                          "or not a directory",
+                          str(caught.exception))
+            os.unlink(greeter_root)
+            packages.cmd_install(self.app, self.app)
+            packages.cmd_verify(self.app, self.app)
+
+    def test_bom_package_file_locks_installs_and_runs(self):
+        # A package .onx file saved with a UTF-8 BOM (entry
+        # and a used helper alike) is ordinary source:
+        # read_source keeps the BOM and the lexer drops one.
+        # The held-byte override used to strip it, so the
+        # override text differed from the on-disk source the
+        # build snapshot hashes -- lock/install/verify
+        # passed, then check/run failed the file as
+        # tampered, and a doubled BOM slipped past the lock
+        # check instead of failing it there.
+        greeter = os.path.join(self.tmp, "greeter")
+        with open(os.path.join(greeter, "helper.onx"),
+                  "wb") as f:
+            f.write(b"\xef\xbb\xbfdef f() -> int:\n"
+                    b"    return 42\n")
+        with open(os.path.join(greeter, "greeter.onx"),
+                  "wb") as f:
+            f.write(b"\xef\xbb\xbfimport helper\n\n"
+                    b"def greet(name: str) -> str:\n"
+                    b'    return "hello " + name + " " + '
+                    b"str(helper.f())\n")
+        self.lock_install()
+        proc = self.onx("check", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.onx("run", "app/main.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("hello world 42", proc.stdout)
+        # A doubled BOM is refused at lock, by name, and
+        # the previous lock is left byte-for-byte.
+        with open(os.path.join(self.app, "onx.lock"),
+                  "rb") as f:
+            lock_bytes = f.read()
+        with open(os.path.join(greeter, "greeter.onx"),
+                  "wb") as f:
+            f.write(b"\xef\xbb\xbf\xef\xbb\xbf"
+                    b"def greet(name: str) -> str:\n"
+                    b'    return "hello " + name\n')
+        proc = self.onx("pkg", "lock", "app")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("duplicate byte-order mark",
+                      proc.stderr)
+        with open(os.path.join(self.app, "onx.lock"),
+                  "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+
+    def test_manifest_whitespace_and_lines_are_strict(self):
+        # The manifest is a strict TOML subset: space/tab
+        # separators and LF/CRLF lines only.  NBSP, form
+        # feed, vertical tab and U+2028 as separators or
+        # line breaks, a CR-only file, and a trailing or
+        # doubled comma in a dependency table used to parse
+        # (str.strip/splitlines/regex \s leniency) although
+        # no other TOML reader takes those spellings for
+        # the same manifest.
+        base = ('[package]\nname = "app"\n'
+                'version = "0.1.0"\nedition = 1\n'
+                "[dependencies]\n"
+                'greeter = { version = "1.0.0", '
+                'path = "../greeter" }\n')
+        for accepted in (base, base.replace("\n", "\r\n"),
+                         base.replace("name =", "name\t=\t"),
+                         base + "# comment\n"):
+            manifest = packages.parse_manifest(
+                accepted, "onx.toml")
+            self.assertEqual(manifest["name"], "app")
+        for rejected in (
+                base.replace("\n", "\r"),
+                base.replace("name =", "name\u00a0="),
+                base.replace("\n", "\u2028", 1),
+                base.replace("\n", "\x0c", 1),
+                base.replace("name =", "name\x0b="),
+                base.replace('path = "../greeter" }',
+                             'path = "../greeter", }'),
+                base.replace('version = "1.0.0", path',
+                             'version = "1.0.0",, path')):
+            with self.assertRaises(packages.PackageError):
+                packages.parse_manifest(rejected, "onx.toml")
+
+    def test_manifest_non_toml_spellings_are_refused(self):
+        # The manifest is a strict TOML subset, so a
+        # spelling no TOML reader takes must not parse
+        # here either: edition = 01/0001 (leading zeros
+        # are not a TOML integer), the JSON-only \/
+        # string escape, surrogate \u escapes (lone or
+        # paired), and raw control/DEL characters in a
+        # comment or string all used to lock, although
+        # tomllib refuses every one of them.
+        base = ('[package]\nname = "app"\n'
+                'version = "0.1.0"\nedition = 1\n'
+                "[dependencies]\n"
+                'greeter = { version = "1.0.0", '
+                'path = "../greeter" }\n')
+        for accepted in (
+                base,
+                # A \u escape for a real scalar is TOML.
+                base.replace('"../greeter"',
+                             '"\\u002e\\u002e/greeter"'),
+                base.replace('"app"', '"app\\u0062"'),
+                base + "# comment\twith tab\n"):
+            parsed = packages.parse_manifest(
+                accepted, "onx.toml")
+            self.assertIn(parsed["name"], ("app", "appb"))
+        for rejected in (
+                base.replace("edition = 1", "edition = 01"),
+                base.replace("edition = 1",
+                             "edition = 0001"),
+                base.replace('"../greeter"',
+                             '"..\\/greeter"'),
+                base.replace('"../greeter"',
+                             '"../\\ud83d\\ude00"'),
+                base.replace('"../greeter"',
+                             '"../gree\\ud800ter"'),
+                base + "# comment \x01\n",
+                base + "# comment \x7f\n",
+                base.replace('"../greeter"',
+                             '"../gree\x7fter"'),
+                base.replace("edition = 1",
+                             "edition = 1\r# c\rx")):
+            with self.assertRaises(packages.PackageError):
+                packages.parse_manifest(rejected, "onx.toml")
+        # End to end: the refused spelling writes no lock.
+        write(os.path.join(self.app, "onx.toml"),
+              manifest("app", "0.1.0",
+                       [("greeter", "1.0.0",
+                         "../greeter")]).replace(
+                             "edition = 1", "edition = 01"))
+        proc = self.onx("pkg", "lock", "app")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("leading zeros", proc.stderr)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.app, "onx.lock")))
+
+    def test_deep_package_path_too_long_named_not_tamper(self):
+        # A package near the declared 4096-character path
+        # limit locks from its shallow source, but at this
+        # project location its staged/installed spelling
+        # crosses the OS path limit.  Install used to fail
+        # mid-staging claiming the staged tree "changed
+        # during install" (ENAMETOOLONG in the path-based
+        # metadata check) with a useless retry fix; now
+        # install and verify refuse up front with the real
+        # cause, before .onx is even created.
+        if not hasattr(os, "pathconf") or \
+                "PC_PATH_MAX" not in os.pathconf_names:
+            self.skipTest("no PC_PATH_MAX on this platform")
+        limit = os.pathconf(self.app, "PC_PATH_MAX")
+        staging_base = os.path.join(
+            self.app, ".onx", ".staging-" + "0" * 16,
+            "packages", "greeter")
+        staging_len = len(os.fsencode(staging_base))
+        installed_len = len(os.fsencode(os.path.join(
+            self.app, ".onx", "packages", "greeter")))
+        if staging_len + 64 >= limit:
+            self.skipTest("project path already near limit")
+        # Relative file path long enough that even the
+        # installed spelling crosses the limit (the staged
+        # one is longer still), short enough that the
+        # source spelling (no .onx prefix) still fits and
+        # locks.
+        rel_target = limit - installed_len + 8
+        dirs_len = rel_target - len("helper.onx") - 1
+        count, extra = divmod(dirs_len, 8)
+        parts = [f"d{i:06d}" for i in range(count)]
+        parts[-1] += "x" * extra
+        deep = os.path.join(self.tmp, "greeter", *parts)
+        write(os.path.join(deep, "helper.onx"),
+              "def f() -> int:\n    return 1\n")
+        packages.cmd_lock(self.app, self.app)
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            packages.cmd_install(self.app, self.app)
+        self.assertIn("path limit", str(caught.exception))
+        self.assertNotIn("changed during install",
+                         str(caught.exception))
+        self.assertFalse(os.path.lexists(
+            os.path.join(self.app, ".onx")))
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            packages.cmd_verify(self.app, self.app)
+        self.assertIn("path limit", str(caught.exception))
 
 
 if __name__ == "__main__":

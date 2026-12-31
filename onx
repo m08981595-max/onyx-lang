@@ -46,4 +46,4 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import onyx
 
 if __name__ == "__main__":
-    sys.exit(onyx.main(sys.argv[1:]))
+    sys.exit(onyx._cli_entry(sys.argv[1:]))

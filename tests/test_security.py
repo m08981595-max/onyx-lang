@@ -11,6 +11,12 @@ F3: rustc has a declared timeout and its whole tree is
 killed at it.
 F4: one source/module file is size-capped and one directory
 check is count-capped, both failing explicitly at the bound.
+F5: the test work-directory quota also caps entry count, so
+an empty-file flood cannot exhaust inodes under the byte cap.
+F6: the test runner does not inherit the builder's
+environment, so secrets in it cannot reach test code.
+F7: imported modules are capped in total (count and source
+bytes), not only per file.
 
 Run: python3 tests/test_security.py
 """
@@ -333,6 +339,116 @@ class F4SizeAndCountLimitsTest(unittest.TestCase):
                 files, errors = onyx._check_dir_files(tmp)
             self.assertEqual(errors, [])
             self.assertEqual(len(files), 1)
+
+
+class F5WorkDirEntryLimitTest(unittest.TestCase):
+    def test_declared_entry_limit(self):
+        self.assertEqual(
+            onyx.TEST_RUNNER_WORK_DIR_ENTRY_LIMIT, 10000)
+        self.assertIn("10000 entries", onyx.USAGE)
+
+    def test_empty_file_flood_is_stopped_by_entry_cap(self):
+        # Zero bytes written: the 256 MiB byte quota alone
+        # never trips on this shape.
+        with tempfile.TemporaryDirectory() as tmp:
+            code = ("import time\n"
+                    "for i in range(30000):\n"
+                    "    open(f'f{i}', 'wb').close()\n"
+                    "    time.sleep(0.001)\n")
+            start = time.monotonic()
+            result = onyx._run_capped(
+                [sys.executable, "-c", code], cwd=tmp,
+                timeout=30,
+                resource_limits={
+                    "work_dir_bytes":
+                        onyx.TEST_RUNNER_WORK_DIR_LIMIT_BYTES,
+                    "work_dir_entries": 50})
+            self.assertLess(time.monotonic() - start, 15)
+            self.assertEqual(result.limit_exceeded,
+                             "work_dir_entries")
+            self.assertIn("work_dir", result.limits_applied)
+            self.assertLess(len(os.listdir(tmp)), 5000)
+
+
+class F6TestRunnerEnvTest(unittest.TestCase):
+    def test_env_allowlist_drops_secrets(self):
+        with unittest.mock.patch.dict(
+                os.environ,
+                {"ONYX_TEST_SECRET": "marker-value",
+                 "LANG": "C.UTF-8"}):
+            env = onyx._test_runner_env()
+        self.assertNotIn("ONYX_TEST_SECRET", env)
+        self.assertEqual(env.get("LANG"), "C.UTF-8")
+
+    @unittest.skipUnless(os.name == "posix",
+                         "/proc/self/environ is POSIX")
+    def test_embedded_test_cannot_read_builder_env(self):
+        # The language has no environment builtin; the leak
+        # was read_file("/proc/self/environ") printing the
+        # inherited environment into the build log.
+        with tempfile.TemporaryDirectory() as tmp:
+            main = os.path.join(tmp, "main.onx")
+            with open(main, "w", encoding="utf-8") as f:
+                f.write(
+                    'test "env":\n'
+                    '    match read_file('
+                    '"/proc/self/environ"):\n'
+                    '        case ok(s):\n'
+                    '            print(s)\n'
+                    '        case err(e):\n'
+                    '            print("no-proc")\n'
+                    'def main():\n'
+                    '    print("m")\n')
+            with unittest.mock.patch.dict(
+                    os.environ,
+                    {"ONYX_TEST_SECRET": "marker-value-9f3"}):
+                proc = run_onx(["test", main])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("marker-value-9f3",
+                             proc.stdout + proc.stderr)
+
+
+class F7ImportedModuleTotalsTest(unittest.TestCase):
+    def test_declared_total_limits(self):
+        self.assertEqual(onyx.IMPORTED_MODULE_COUNT_LIMIT,
+                         10000)
+        self.assertEqual(
+            onyx.IMPORTED_SOURCE_TOTAL_LIMIT_BYTES,
+            64 * 1024 * 1024)
+        self.assertIn("10000\n      distinct modules",
+                      onyx.USAGE)
+
+    def _modules(self, tmp, count=3):
+        for i in range(count):
+            with open(os.path.join(tmp, f"m{i}.onx"), "w",
+                      encoding="utf-8") as f:
+                f.write(f"def f{i}() -> int:\n"
+                        f"    return {i}\n")
+        return "".join(f"import m{i}\n"
+                       for i in range(count)) + "print(1)\n"
+
+    def test_module_count_total_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._modules(tmp)
+            with unittest.mock.patch.object(
+                    onyx, "IMPORTED_MODULE_COUNT_LIMIT", 2):
+                with self.assertRaises(onyx.OnyxError) as ctx:
+                    onyx.compile_source(src, base_dir=tmp)
+            self.assertIn("too many imported modules",
+                          str(ctx.exception))
+            # At the real bound the same program compiles.
+            onyx.compile_source(src, base_dir=tmp)
+
+    def test_module_bytes_total_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._modules(tmp)
+            with unittest.mock.patch.object(
+                    onyx,
+                    "IMPORTED_SOURCE_TOTAL_LIMIT_BYTES", 10):
+                with self.assertRaises(onyx.OnyxError) as ctx:
+                    onyx.compile_source(src, base_dir=tmp)
+            self.assertIn("imported modules total over",
+                          str(ctx.exception))
 
 
 if __name__ == "__main__":

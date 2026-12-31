@@ -50,6 +50,7 @@ import bisect
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import unicodedata
@@ -143,6 +144,10 @@ _RULES = [
                   r'"" resolves to a local file that is not in the '
                   r"held package bytes|"
                   r"cannot define main|is a main module inside package|"
+                  # Declared import-resource caps are import
+                  # refusals, never internal compiler errors.
+                  r"too many imported modules|"
+                  r"imported modules total over|"
                   r"is not an enum, so"),
     ("ONX-E3003", r"requires/ensures|a contract takes|contract-only|"
                   r"only for contracts|mut but the function has ensures|"
@@ -2151,8 +2156,12 @@ def truncation_messages(shown, total, at_least):
 
 
 def _valid_count(value):
+    # Bounded below 2**63: a manufactured count with
+    # thousands of digits is corruption, and json.dumps
+    # raises on it past Python's int-string limit.
     return isinstance(value, int) \
-        and not isinstance(value, bool) and value >= 0
+        and not isinstance(value, bool) \
+        and 0 <= value < 2 ** 63
 
 
 def reconcile_truncation(truncations, real_shown):
@@ -2275,18 +2284,108 @@ def _valid_position(value):
         and not isinstance(value, bool) and value >= 1
 
 
+def _safe_text(text):
+    """A string the envelope can always encode as UTF-8:
+    lone surrogates (an invalid-UTF-8 filename arrives
+    as surrogateescape) become U+FFFD, the same form
+    the CLI emitter's _json_safe produces."""
+    return re.sub(r"[\ud800-\udfff]", "\ufffd", text)
+
+
+def _safe_data_value(value, depth=0):
+    """(True, cleaned) for a JSON-safe data value, else
+    (False, None).  Manufactured corruption only: a set,
+    bytes, a non-finite float (json.dumps would emit the
+    non-JSON NaN/Infinity tokens), an int past the i64
+    range (a several-thousand-digit int raises in dumps),
+    a non-string dict key, or nesting past a declared
+    depth is not a value the envelope can serialize, so
+    the entry carrying it drops instead of crashing the
+    emitter or leaving invalid JSON on stdout."""
+    if isinstance(value, str):
+        return True, _safe_text(value)
+    if value is None or isinstance(value, bool):
+        return True, value
+    if isinstance(value, int):
+        return (True, value) \
+            if -(2 ** 63) <= value < 2 ** 63 else (False, None)
+    if isinstance(value, float):
+        return (True, value) if math.isfinite(value) \
+            else (False, None)
+    if depth >= 20:
+        return False, None
+    if isinstance(value, (list, tuple)):
+        cleaned = []
+        for item in value:
+            ok, item = _safe_data_value(item, depth + 1)
+            if not ok:
+                return False, None
+            cleaned.append(item)
+        return True, cleaned
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                return False, None
+            ok, item = _safe_data_value(item, depth + 1)
+            if not ok:
+                return False, None
+            cleaned[_safe_text(key)] = item
+        return True, cleaned
+    return False, None
+
+
+def _valid_edits(edits):
+    """The cleaned edit list, or None: every edit a
+    (line, col, end_line, end_col, replacement) tuple
+    with start <= end, the list sorted and
+    non-overlapping (design section 3.3 forbids
+    overlapping or conflicting edits in one fix; two
+    inserts at one point, or an insert on a replaced
+    range's boundary, conflict in application order)."""
+    if not isinstance(edits, (list, tuple)) or not edits:
+        return None
+    cleaned = []
+    for item in edits:
+        if not isinstance(item, (list, tuple)) \
+                or len(item) != 5 \
+                or not all(_valid_position(v)
+                           for v in item[:4]) \
+                or not isinstance(item[4], str) \
+                or (item[2], item[3]) < (item[0], item[1]):
+            return None
+        cleaned.append(tuple(item[:4])
+                       + (_safe_text(item[4]),))
+    for prev, cur in zip(cleaned, cleaned[1:]):
+        prev_end = (prev[2], prev[3])
+        cur_start = (cur[0], cur[1])
+        if prev_end > cur_start or (
+                prev_end == cur_start
+                and (prev_end == (prev[0], prev[1])
+                     or cur_start == (cur[2], cur[3]))):
+            return None
+    return cleaned
+
+
 def _safe_diagnostic(diag):
     """A copy of ``diag`` whose fields the envelope can
     always serialize, or ``None`` for a non-Diagnostic.
 
     Manufactured corruption only (every real diagnostic
     is built by make_diagnostic): an unregistered code
-    becomes ONX-E9001, a non-string message/fix/category
-    or an unknown severity falls back to the registry
-    entry, a non-position line/column or non-string file
-    becomes positionless, corrupt related entries drop,
-    and a machine fix whose edits do not parse as
+    becomes ONX-E9001 and a retired code its registered
+    replacement, severity and category always come from
+    the registry (design section 3.2 fixes them there;
+    a tampered severity must not reclassify an error as
+    a warning in the summary), a non-string or empty
+    message/fix falls back to the registry entry, a
+    non-position line/column or non-string file becomes
+    positionless, corrupt related entries drop, data
+    entries the envelope cannot serialize as strict
+    JSON drop (see _safe_data_value), and a machine fix
+    whose edits do not parse as sorted non-overlapping
     (line, col, end_line, end_col, replacement) tuples
+    carrying the declared source_sha256 precondition
     downgrades to manual -- the same downgrade a failed
     verification gets, never a raw exception from
     to_dict and never a machine edit nobody can apply.
@@ -2297,16 +2396,22 @@ def _safe_diagnostic(diag):
         return None
     code = diag.code if isinstance(diag.code, str) \
         and diag.code in REGISTRY else "ONX-E9001"
+    if REGISTRY[code].get("status") == "retired":
+        replacement = REGISTRY[code].get("replacement")
+        code = replacement if replacement in REGISTRY \
+            and REGISTRY[replacement].get("status") \
+            != "retired" else "ONX-E9001"
     entry = REGISTRY[code]
-    message_en = diag.message_en \
+    message_en = _safe_text(diag.message_en) \
         if isinstance(diag.message_en, str) \
-        else entry["message"]["en"]
-    message_ar = diag.message_ar \
+        and diag.message_en else entry["message"]["en"]
+    message_ar = _safe_text(diag.message_ar) \
         if isinstance(diag.message_ar, str) \
-        else entry["message"]["ar"]
+        and diag.message_ar else entry["message"]["ar"]
     line = diag.line if _valid_position(diag.line) else None
     col = diag.col if _valid_position(diag.col) else None
-    file = diag.file if isinstance(diag.file, str) else None
+    file = _safe_text(diag.file) \
+        if isinstance(diag.file, str) else None
     related = []
     if isinstance(diag.related, (list, tuple)):
         for item in diag.related:
@@ -2325,43 +2430,39 @@ def _safe_diagnostic(diag):
                 # its missing file as the primary span's
                 # file, which a padded None would erase.
                 related.append(
-                    (r_line, r_col, label_en, label_ar)
+                    (r_line, r_col, _safe_text(label_en),
+                     _safe_text(label_ar))
                     if len(item) == 4 else
-                    (r_line, r_col, label_en, label_ar,
-                     r_file))
+                    (r_line, r_col, _safe_text(label_en),
+                     _safe_text(label_ar),
+                     _safe_text(r_file)
+                     if isinstance(r_file, str) else None))
+    data = {}
+    if isinstance(diag.data, dict):
+        for key, value in diag.data.items():
+            if not isinstance(key, str):
+                continue
+            ok, value = _safe_data_value(value)
+            if ok:
+                data[_safe_text(key)] = value
     safe = Diagnostic(
         code, message_en, message_ar, line=line, col=col,
-        file=file,
-        data=dict(diag.data)
-        if isinstance(diag.data, dict) else {},
-        fix_en=diag.fix_en
-        if isinstance(diag.fix_en, str) else None,
-        fix_ar=diag.fix_ar
-        if isinstance(diag.fix_ar, str) else None,
+        file=file, data=data,
+        fix_en=_safe_text(diag.fix_en)
+        if isinstance(diag.fix_en, str) and diag.fix_en
+        else None,
+        fix_ar=_safe_text(diag.fix_ar)
+        if isinstance(diag.fix_ar, str) and diag.fix_ar
+        else None,
         related=related)
-    if diag.severity in ("error", "warning", "note"):
-        safe.severity = diag.severity
-    if isinstance(diag.category, str) and diag.category:
-        safe.category = diag.category
-    edits = []
-    edits_valid = isinstance(diag.edits, (list, tuple))
-    if edits_valid:
-        for item in diag.edits:
-            if isinstance(item, (list, tuple)) \
-                    and len(item) == 5 \
-                    and all(_valid_position(v)
-                            for v in item[:4]) \
-                    and isinstance(item[4], str):
-                edits.append(tuple(item))
-            else:
-                edits_valid = False
-                break
-    if diag.fix_kind == "machine_applicable" \
-            and edits_valid and edits:
+    edits = _valid_edits(diag.edits) \
+        if diag.fix_kind == "machine_applicable" else None
+    sha = diag.source_sha256
+    if edits is not None and isinstance(sha, str) \
+            and re.fullmatch(r"[0-9a-f]{64}", sha):
         safe.fix_kind = "machine_applicable"
         safe.edits = edits
-        safe.source_sha256 = diag.source_sha256 \
-            if isinstance(diag.source_sha256, str) else None
+        safe.source_sha256 = sha
     return safe
 
 
@@ -2449,22 +2550,59 @@ def envelope(command, tool_version, diagnostics, ok, contracts=None,
     never a raw exception: corrupt items drop and the
     summary declares at_least lower bounds instead of
     an exact-looking clean list (see _safe_diagnostic).
+    The same holds for the envelope's own fields: a
+    non-string command/tool_version degrades to "",
+    a non-boolean ok to False (fail closed, never a
+    truthy string claiming success), a non-string
+    output drops, checks_skipped deduplicates, and a
+    contracts value that is not exactly the declared
+    {proven, unproven, broken} counts omits contracts
+    and declares "contracts" in checks_skipped instead
+    of emitting a corrupt shape or a NaN token.
     """
+    command = _safe_text(command) \
+        if isinstance(command, str) else ""
+    tool_version = _safe_text(tool_version) \
+        if isinstance(tool_version, str) else ""
+    if not isinstance(ok, bool):
+        ok = False
+    output = _safe_text(output) \
+        if isinstance(output, str) else None
     if isinstance(checks_skipped, str):
-        checks_skipped = [checks_skipped]
+        checks_skipped = [_safe_text(checks_skipped)]
     elif isinstance(checks_skipped, (list, tuple)):
-        checks_skipped = [item for item in checks_skipped
-                          if isinstance(item, str)]
+        checks_skipped = list(dict.fromkeys(
+            _safe_text(item) for item in checks_skipped
+            if isinstance(item, str)))
     else:
         checks_skipped = []
-    if contracts is None and not checks_skipped:
-        checks_skipped = ["contracts"]
+    contracts_corrupt = False
+    if contracts is not None:
+        if isinstance(contracts, dict) and all(
+                _valid_count(contracts.get(key))
+                for key in ("proven", "unproven", "broken")):
+            contracts = {key: contracts[key] for key in
+                         ("proven", "unproven", "broken")}
+        else:
+            contracts = None
+            contracts_corrupt = True
+    if contracts is None and "contracts" not in checks_skipped \
+            and (contracts_corrupt or not checks_skipped):
+        # A corrupt contracts value omits and declares
+        # its reason even beside a caller's own list
+        # (check's embedded_tests); a merely absent one
+        # beside a caller's declared list stays as
+        # declared, and a valid contracts beside a
+        # "contracts" entry stays too (check's
+        # partial-verification form).
+        checks_skipped = ["contracts"] + checks_skipped
     if not isinstance(sources, dict):
         sources = {}
     else:
         sources = {name: text
                    for name, text in sources.items()
-                   if isinstance(text, str)}
+                   if isinstance(name, str)
+                   and isinstance(text, str)}
     corrupt_items = not isinstance(diagnostics, (list, tuple))
     safe_diagnostics = []
     if not corrupt_items:
@@ -2610,7 +2748,8 @@ def envelope(command, tool_version, diagnostics, ok, contracts=None,
                 shown_nested, (list, tuple)) and all(
                     isinstance(item, str)
                     for item in shown_nested)
-            shown_nested = list(shown_nested) \
+            shown_nested = [_safe_text(item)
+                            for item in shown_nested] \
                 if shown_valid else []
             total_nested = skipped_nested.get("total")
             total_valid = _valid_count(total_nested) \

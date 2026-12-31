@@ -67,6 +67,19 @@ def _corpus_rel(path):
     return os.path.relpath(path, ROOT).replace(os.sep, "/")
 
 
+def _mangle_layout(source):
+    """Layout-only mangle: trailing spaces + CRLF.  A line
+    ending in a continuation backslash gets no trailing
+    spaces -- the grammar requires the backslash at end of
+    line, so spaces after it would change a valid program
+    into a syntax error instead of mangling its layout
+    (examples/study_tasks/report.onx has such a line)."""
+    return "\r\n".join(
+        line + "   " if line.strip()
+        and not line.rstrip().endswith("\\") else line
+        for line in source.splitlines()) + "\r\n"
+
+
 RUNNABLE = [path for path in CORPUS
             if _corpus_rel(path) not in RUNNABLE_EXCLUSIONS]
 
@@ -335,9 +348,7 @@ class CorpusTest(unittest.TestCase):
             # removing one is an author-layout choice the
             # formatter does not undo).  The signature assertion
             # proves the mangle changed no token or comment.
-            mangled = "\r\n".join(
-                line + "   " if line.strip() else line
-                for line in source.splitlines()) + "\r\n"
+            mangled = _mangle_layout(source)
             self.assertNotEqual(mangled, source, rel)
             self.assertEqual(formatter._signature(mangled),
                              formatter._signature(source), rel)
@@ -369,6 +380,23 @@ class CorpusTest(unittest.TestCase):
         counter = by_rel["examples/counter.onx"][0]
         self.assertEqual(counter[0], 1, counter)
         self.assertIn("ui block", counter[2])
+
+    def test_mangle_layout_keeps_backslash_continuation_valid(self):
+        # Permanent case (full-discovery error 2026-12-31):
+        # the layout mangle used to append trailing spaces
+        # after a continuation backslash, turning the valid
+        # corpus file examples/study_tasks/report.onx into a
+        # syntax error before formatting was even compared.
+        source = ("def f(a: int, b: int) -> int:\n"
+                  "    requires a > 0 or \\\n"
+                  "        b > 0\n"
+                  "    return a\n")
+        mangled = _mangle_layout(source)
+        self.assertNotEqual(mangled, source)
+        self.assertIn("or \\\r\n", mangled)
+        self.assertEqual(formatter._signature(mangled),
+                         formatter._signature(source))
+        self.assertEqual(fmt(mangled), fmt(source))
 
 
 class FormattedDifferentialTest(unittest.TestCase):
@@ -3998,6 +4026,281 @@ class Review52FourteenthBreaksTest(unittest.TestCase):
         self.assertEqual(
             fmt("x = [lambda x\n    : " + "a" * 84 + "]\n"),
             joined)
+
+
+class Review52FifteenthBreaksTest(unittest.TestCase):
+    """Adversarial re-review (2026-12-31): --write must not
+    clobber an edit (or a repointed symlink's new target)
+    that landed while formatting was running, and a broken
+    pipe / full stdout must end fmt with a plain error and
+    exit 1, never a traceback or Python's exit 120."""
+
+    def test_write_refuses_file_changed_during_format(self):
+        real_format = onyx.formatter.format_source
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "a.onx")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("x=1\n")
+
+            def sneaky(source):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("y = 999  # newer edit\n")
+                return real_format(source)
+
+            onyx.formatter.format_source = sneaky
+            try:
+                with self.assertRaises(onyx.OnyxError) as caught:
+                    onyx.cmd_fmt(path, "write")
+            finally:
+                onyx.formatter.format_source = real_format
+            self.assertIn("changed", str(caught.exception))
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(),
+                                 "y = 999  # newer edit\n")
+
+    def test_write_refuses_symlink_repointed_during_format(self):
+        if not hasattr(os, "symlink"):
+            self.skipTest("no symlinks")
+        real_format = onyx.formatter.format_source
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.path.join(tmp, "old.onx")
+            victim = os.path.join(tmp, "victim.onx")
+            link = os.path.join(tmp, "link.onx")
+            for path, text in ((old, "x=1\n"),
+                               (victim, "keep = 1\n")):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+            try:
+                os.symlink(old, link)
+            except OSError:
+                self.skipTest("symlink not permitted")
+
+            def sneaky(source):
+                os.unlink(link)
+                os.symlink(victim, link)
+                return real_format(source)
+
+            onyx.formatter.format_source = sneaky
+            try:
+                with self.assertRaises(onyx.OnyxError):
+                    onyx.cmd_fmt(link, "write")
+            finally:
+                onyx.formatter.format_source = real_format
+            with open(victim, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "keep = 1\n")
+            with open(old, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "x=1\n")
+
+    def test_broken_pipe_and_full_stdout_no_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "a.onx")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("x=1\n" * 2000)
+            for args in (("fmt", "--help"),
+                         ("fmt", "--version"),
+                         ("fmt", path),
+                         ("fmt", "--format", "json", path)):
+                with self.subTest(args=args):
+                    proc = subprocess.Popen(
+                        [sys.executable,
+                         os.path.join(ROOT, "onyx.py"), *args],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True)
+                    proc.stdout.close()
+                    err = proc.stderr.read()
+                    proc.stderr.close()
+                    self.assertEqual(proc.wait(timeout=60), 1)
+                    self.assertNotIn("Traceback", err)
+                    self.assertNotIn("Exception ignored", err)
+            # A closed stderr on a usage error: no exit 120.
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(ROOT, "onyx.py"),
+                 "fmt", "--bogus"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+            proc.stderr.close()
+            self.assertEqual(proc.stdout.read(), "")
+            proc.stdout.close()
+            self.assertEqual(proc.wait(timeout=60), 1)
+            if os.path.exists("/dev/full"):
+                for args in (("fmt", "--help"),
+                             ("fmt", "--format", "json", path)):
+                    with self.subTest(full=args):
+                        with open("/dev/full", "wb") as full:
+                            proc = subprocess.run(
+                                [sys.executable,
+                                 os.path.join(ROOT, "onyx.py"),
+                                 *args],
+                                stdout=full,
+                                stderr=subprocess.PIPE, text=True,
+                                timeout=60)
+                        self.assertEqual(proc.returncode, 1)
+                        self.assertNotIn("Traceback", proc.stderr)
+
+
+class Review52SixteenthBreaksTest(unittest.TestCase):
+    """Adversarial re-review (2026-12-31, new families):
+    contextual block names used as ordinary names, relative
+    imports, lambda parameter defaults past the first, an
+    inline top-level block's trailing blank, and a failed
+    in-place (hardlink) write.  Every case formatted to a
+    wrong canonical shape -- or left a hybrid file behind
+    an honest error -- while staying idempotent and
+    semantics-preserving, so no earlier family caught it."""
+
+    def assert_same_ir(self, source):
+        validate(source)
+        out = fmt(source)
+        self.assertEqual(fmt(out), out)
+        self.assertEqual(
+            onyx._fmt_ir_key(onyx._fmt_parse(
+                source.replace("\r\n", "\n"), "a.onx")),
+            onyx._fmt_ir_key(onyx._fmt_parse(out, "a.onx")),
+            source)
+        return out
+
+    def test_contextual_block_names_are_ordinary_names(self):
+        # test/struct/enum are contextual: as variables they
+        # take no blank line before them (the blank is owed
+        # to the block, not the word), a call/subscript on
+        # them glues its bracket, and an annotated assignment
+        # to one does not open a phantom inline suite that
+        # swallows the next statement's semicolon split.
+        cases = [
+            ("x=1\ntest=2\ny=3\n",
+             "x = 1\ntest = 2\ny = 3\n"),
+            ("x=1\nstruct=2\nenum=3\ny=4\n",
+             "x = 1\nstruct = 2\nenum = 3\ny = 4\n"),
+            ("test=1\ntest+=2\nstruct=3\nstruct+=4\n",
+             "test = 1\ntest += 2\nstruct = 3\n"
+             "struct += 4\n"),
+            ("x=1\ntest(2)\nenum[0]=3\nstruct.foo()\n",
+             "x = 1\ntest(2)\nenum[0] = 3\n"
+             "struct.foo()\n"),
+            ("x=a.test(1)\ny=a.enum[0]\nz=a.match(1)\n",
+             "x = a.test(1)\ny = a.enum[0]\n"
+             "z = a.match(1)\n"),
+            ("test:int=2;y=3\n", "test: int = 2\ny = 3\n"),
+            ("struct:int=2;y=3\n",
+             "struct: int = 2\ny = 3\n"),
+            ("case:int=2;y=3\n", "case: int = 2\ny = 3\n"),
+            ("action:int=2;y=3\n",
+             "action: int = 2\ny = 3\n"),
+            # Controls: the real blocks keep their blanks.
+            ("x=1\ntest \"t\":\n    assert x==1\ny=2\n",
+             "x = 1\n\ntest \"t\":\n    assert x == 1\n"
+             "\ny = 2\n"),
+            ("x=1\nstruct P:\n    a:int\ny=2\n",
+             "x = 1\n\nstruct P:\n    a: int\n\ny = 2\n"),
+            ("x=1\nenum E:\n    low\ny=2\n",
+             "x = 1\n\nenum E:\n    low\n\ny = 2\n"),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(
+                    self.assert_same_ir(source), expected)
+
+    def test_relative_import_dots_are_not_attribute_dots(self):
+        cases = [
+            ("from . import x\n", "from . import x\n"),
+            ("from .pkg import x\n",
+             "from .pkg import x\n"),
+            ("from .. import x\n", "from .. import x\n"),
+            ("from ..pkg.sub import x as y\n",
+             "from ..pkg.sub import x as y\n"),
+            ("import a.b\nfrom a.b import c\n",
+             "import a.b\nfrom a.b import c\n"),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(
+                    self.assert_same_ir(source), expected)
+
+    def test_lambda_parameter_defaults_all_glue(self):
+        # Only the first default glued: a lambda head has no
+        # brackets, so later defaults read as ordinary
+        # assignments (``lambda a=1, b = 2``).
+        cases = [
+            ("f=lambda a=1,b=2,c=3: a+b+c\n",
+             "f = lambda a=1, b=2, c=3: a + b + c\n"),
+            ("f=lambda a=lambda b=1,c=2: b+c, d=3: a()+d\n",
+             "f = lambda a=lambda b=1, c=2: b + c, d=3: "
+             "a() + d\n"),
+            ("f=lambda *a,b=1,**k: b\n",
+             "f = lambda *a, b=1, **k: b\n"),
+            ("def f() -> int:\n"
+             "    return lambda a=1,b=2: a+b\n",
+             "def f() -> int:\n"
+             "    return lambda a=1, b=2: a + b\n"),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(
+                    self.assert_same_ir(source), expected)
+        long_source = (
+            "f=lambda " + "a" * 30 + "=1, " + "b" * 30
+            + "=2, " + "c" * 30 + "=3: a+b+c\n")
+        out = self.assert_same_ir(long_source)
+        self.assertNotIn(" = ", out.replace(
+            "f = lambda", "", 1), out)
+        self.assertLessEqual(
+            max(len(line) for line in out.splitlines()), 100)
+
+    def test_inline_top_block_keeps_blank_after_it(self):
+        cases = [
+            ("def f() -> int: return 1\ny=2\n",
+             "def f() -> int: return 1\n\ny = 2\n"),
+            ("x=1\ndef f() -> int: return 1\ny=2\n",
+             "x = 1\n\ndef f() -> int: return 1\n\n"
+             "y = 2\n"),
+            ("test \"t\": assert x==1\ny=2\n",
+             "test \"t\": assert x == 1\n\ny = 2\n"),
+            ("struct P: x:int\ny=2\n",
+             "struct P: x: int\n\ny = 2\n"),
+            ("enum E: low\ny=2\n",
+             "enum E: low\n\ny = 2\n"),
+            ("def f() -> int: return 1\n# hi\ny=2\n",
+             "def f() -> int: return 1\n\n# hi\ny = 2\n"),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(
+                    self.assert_same_ir(source), expected)
+
+    def test_hardlink_write_failure_restores_original(self):
+        # In-place is the only way to keep every hard link
+        # on one inode; a write/fsync failure there left
+        # the formatted (or hybrid) bytes behind the error.
+        # The verified original goes back on the same inode
+        # and the original failure still raises.
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "a.onx")
+            link = os.path.join(tmp, "b.onx")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("x=1\n")
+            os.link(path, link)
+            inode = os.stat(path).st_ino
+            real_fsync = os.fsync
+            calls = []
+
+            def flaky_fsync(fd):
+                calls.append(fd)
+                if len(calls) == 1:
+                    raise OSError(28, "No space left on device")
+                return real_fsync(fd)
+
+            with mock.patch.object(os, "fsync", flaky_fsync):
+                with self.assertRaises(OSError):
+                    onyx.cmd_fmt(path, "write")
+            self.assertEqual(os.stat(path).st_ino, inode)
+            with open(link, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "x=1\n")
+            # And a retry without the failure formats it.
+            self.assertEqual(onyx.cmd_fmt(path, "write"), 0)
+            with open(link, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "x = 1\n")
+
 
 
 class CliTest(unittest.TestCase):
