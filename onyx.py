@@ -3368,7 +3368,9 @@ def _is_source_overrides(value):
     """True for the LSP's _SourceOverrides (lsp.py), the one
     identity-resolving overrides map: identified by its
     explicit protocol -- a dict carrying an
-    `_identity_texts` dict plus `merged_over` -- never by
+    `_identity_texts` dict plus a callable `merged_over`
+    (a shape marker only; the compiler never calls it)
+    -- never by
     dict subclassing alone, and never by the attribute
     names alone either: a duck-typed object whose
     `_identity_texts` is not a dict, or that is not a dict
@@ -3426,9 +3428,8 @@ def _overrides_protocol_error(side, side_ar, exc):
 
 class _FrozenSourceOverrides(dict):
     """An honest identity-resolving overrides map: the
-    one fixed snapshot shape _merge_source_overrides
-    hands to `merged_over`, and the frozen shape it
-    adopts the result in.
+    one fixed frozen shape _merge_source_overrides
+    builds its snapshots and its adopted result in.
 
     This type is never a subclass of a protocol side's
     or a merged result's own type.  Subclassing the
@@ -3446,14 +3447,15 @@ class _FrozenSourceOverrides(dict):
     with the whole dict API honest and identity-
     consistent, and plain `_identity_texts` /
     `_explicit_identities` storage frozen from actual
-    storage at construction.  A snapshot may carry a
-    manually captured `merged_over` function (run on
-    the snapshot, never on the original side); the
-    compiler's snapshots and adopted map never do --
-    their merge is the honest one here, and a side's
-    custom merged_over is never called by the
-    compiler.  A captured function is not pickled: a
-    restored snapshot merges honestly.
+    storage at construction.  No snapshot or adopted
+    map carries a captured `merged_over` function:
+    this type's merge is always the honest one here,
+    computed from the frozen data alone, and neither
+    side's custom `merged_over` is ever called by the
+    compiler -- its mere presence is only the protocol
+    shape marker that lets a side's identity texts be
+    adopted.  A restored snapshot merges honestly the
+    same way.
 
     Lookup judges the actual dict storage first (exact
     spelling), then the actual `_identity_texts`
@@ -3500,12 +3502,14 @@ class _FrozenSourceOverrides(dict):
     map included, which this module cannot isinstance
     -- is an explicit map there, exactly as the LSP
     map treats a claimed shape.  The protocol shape
-    is adopted only by `merged_over` and the
-    compiler's merge, the cross-type channels."""
+    is adopted only by this type's honest
+    `merged_over` and the compiler's merge, the
+    cross-type channels -- in both, from the side's
+    frozen data, never by calling the side's own
+    `merged_over`."""
 
     def __init__(self, items=(), identity_texts=None,
-                 explicit_identities=None,
-                 _merged_over_func=None, **kwargs):
+                 explicit_identities=None, **kwargs):
         # Foreign code in the arguments (a mapping's
         # items(), a protocol getter) that throws --
         # SystemExit included -- answers a TypeError,
@@ -3513,7 +3517,7 @@ class _FrozenSourceOverrides(dict):
         # and MemoryError stay raw deliberately.
         try:
             _FrozenSourceOverrides._init_inner(self, items, identity_texts, explicit_identities,
-                _merged_over_func, **kwargs)
+                **kwargs)
         except TypeError:
             raise
         except (KeyboardInterrupt, MemoryError):
@@ -3526,8 +3530,7 @@ class _FrozenSourceOverrides(dict):
                 from None
 
     def _init_inner(self, items=(), identity_texts=None,
-                 explicit_identities=None,
-                 _merged_over_func=None, **kwargs):
+                 explicit_identities=None, **kwargs):
         # Keyword entries are explicit entries, exactly
         # as dict and the LSP map take them;
         # identity_texts and explicit_identities above
@@ -3654,15 +3657,11 @@ class _FrozenSourceOverrides(dict):
             if frozen_identity is not None else {})
         object.__setattr__(
             self, "_explicit_identities", registered)
-        # This type's own merged_over is never a
-        # captured function: carrying it made a snapshot
-        # dispatch merged_over into itself forever.
-        # func=None is the honest merge.
-        if _merged_over_func is \
-                _FrozenSourceOverrides.merged_over:
-            _merged_over_func = None
-        object.__setattr__(
-            self, "_merged_over_func", _merged_over_func)
+        # No captured merged_over function is stored:
+        # this type's merge is always the honest one,
+        # so there is nothing for a snapshot to dispatch
+        # into -- neither a side's custom merged_over
+        # nor this type's own, recursively.
 
 
     def __setattr__(self, name, value):
@@ -4002,7 +4001,8 @@ class _FrozenSourceOverrides(dict):
         demoted.  The
         protocol gate for a claimed dict is: its one
         identity read is a dict and its one
-        `merged_over` read is callable -- a claimed
+        `merged_over` read is callable (judged for
+        shape only, never called) -- a claimed
         identity without that shape freezes to nothing,
         on either side, unless it carries the rest of
         the real shape (a callable `merged_over` plus a
@@ -5074,8 +5074,6 @@ class _FrozenSourceOverrides(dict):
             self, "_identity_texts", frozen_identity)
         object.__setattr__(
             self, "_explicit_identities", frozen_registered)
-        object.__setattr__(
-            self, "_merged_over_func", None)
 
     def __reduce_ex__(self, protocol):
         # Exactly this fixed, importable type, rebuilt
@@ -5083,9 +5081,10 @@ class _FrozenSourceOverrides(dict):
         # copies (validated by __getstate__): pickling a
         # snapshot or the adopted map roundtrips the
         # explicit map, identity texts, and registrations
-        # sharing nothing with the original.  A captured
-        # merged_over function is not carried: the
-        # restored map merges honestly.
+        # sharing nothing with the original.  No
+        # merged_over function is carried -- none is
+        # ever stored -- so the restored map merges
+        # honestly, exactly as the original did.
         state = _FrozenSourceOverrides.__getstate__(self)
         return (_FrozenSourceOverrides,
                 (self._actual_map(self),
@@ -5094,11 +5093,12 @@ class _FrozenSourceOverrides(dict):
 
     def merged_over(self, package_overrides):
         # Foreign code in either side (a protocol
-        # getter, items(), a captured merged_over)
-        # that throws -- SystemExit included --
-        # answers a TypeError, never its raw
-        # exception; KeyboardInterrupt and
-        # MemoryError stay raw deliberately.
+        # getter, items()) that throws -- SystemExit
+        # included -- answers a TypeError, never its
+        # raw exception; KeyboardInterrupt and
+        # MemoryError stay raw deliberately.  Neither
+        # side's own merged_over is ever called here:
+        # the merge is computed from frozen data.
         try:
             return _FrozenSourceOverrides._merged_over_inner(
                 self, package_overrides)
@@ -5115,34 +5115,24 @@ class _FrozenSourceOverrides(dict):
 
     def _merged_over_inner(self, package_overrides):
         """This (caller) map merged over the package
-        side.  A snapshot carrying the protocol side's
-        captured `merged_over` function runs that
-        function on this snapshot (never on the original
-        side); otherwise the honest merge below runs,
-        with the LSP map's merge semantics."""
-        # Only this real type carries a captured
-        # function: merged_over reached unbound on a
-        # claimed/plain caller runs the honest merge
-        # below (the LSP map's answer), never a
-        # _merged_over_func planted in its storage and
-        # never an AttributeError from helpers the
-        # claimed type does not have.
+        side, always by the honest merge below, with
+        the LSP map's merge semantics, computed from
+        both sides' frozen data.  Neither side's own
+        `merged_over` is ever called -- not the
+        caller's, not the package side's, and not a
+        function planted in either side's storage:
+        a custom merge could inject a text that was
+        in neither validated side, flip caller
+        precedence, and lie about identity, and no
+        shape check on its result could tell."""
+        # merged_over reached unbound on a
+        # claimed/plain caller runs the same honest
+        # merge (the LSP map's answer), never an
+        # AttributeError from helpers the claimed type
+        # does not have.
         if _real_isinstance(
                 self, _FrozenSourceOverrides):
             _check_merged_over_shadow(self)
-        func = None
-        if _real_isinstance(
-                self, _FrozenSourceOverrides):
-            _present, func = _actual_override_attr(
-                self, "_merged_over_func")
-        if func is not None and func is not \
-                _FrozenSourceOverrides.merged_over:
-            # Never this type's own merged_over: a
-            # snapshot carrying it dispatched into itself
-            # forever (RecursionError) when an adopted
-            # map was reused in a new merge.  func=None
-            # -- or this guard -- is the honest merge.
-            return func(self, package_overrides)
         return _FrozenSourceOverrides._merged_over_honest(
             self, package_overrides)
 
@@ -5333,26 +5323,21 @@ class _FrozenSourceOverrides(dict):
 
 
 def _honest_overrides_map(items, identity_texts,
-                          registered,
-                          merged_over_func=None):
+                          registered):
     """A frozen honest map carrying plain frozen copies
     of `items`, `identity_texts`, and `registered`,
     never the dicts themselves, and never an instance
     of -- or a subclass of -- any untrusted type: the
-    result is always exactly _FrozenSourceOverrides.
-    `merged_over_func`, when handed in, is the captured
-    protocol function a snapshot runs as its
-    `merged_over` (the side's own merge, run on the
-    snapshot); without it the map's merge is the honest
-    one.  Construction never runs a side's constructor,
-    and a frozen result is never the object
-    `merged_over` returned -- returning `self` there
-    used to make compiler.source_overrides the caller
+    result is always exactly _FrozenSourceOverrides,
+    whose merge is the honest one.  Construction never
+    runs a side's constructor, and the frozen result
+    is never either side object itself -- adopting a
+    side (or a custom merge's `self` return) live used
+    to make compiler.source_overrides the caller
     object itself, live for every later mutation."""
     return _FrozenSourceOverrides(
         items, identity_texts=identity_texts,
-        explicit_identities=registered,
-        _merged_over_func=merged_over_func)
+        explicit_identities=registered)
 
 
 class _ValidatedOverrides:
@@ -5360,24 +5345,22 @@ class _ValidatedOverrides:
     explicit items, the identity texts, and the
     registrations exactly as the single validation
     read answered them, plus whether the side speaks
-    the protocol and the `merged_over` callable that
-    one read captured.  Nothing downstream re-reads
-    the original side."""
+    the protocol.  The side's `merged_over` callable
+    is judged for shape during validation and then
+    dropped -- never stored, never called -- so
+    nothing downstream can dispatch into it or
+    re-read the original side."""
 
     __slots__ = ("items", "identity_texts", "registered",
-                 "identity_present", "speaks_protocol",
-                 "merged_over", "merged_over_func")
+                 "identity_present", "speaks_protocol")
 
     def __init__(self, items, identity_texts, registered,
-                 identity_present, speaks_protocol,
-                 merged_over, merged_over_func):
+                 identity_present, speaks_protocol):
         self.items = items
         self.identity_texts = identity_texts
         self.registered = registered
         self.identity_present = identity_present
         self.speaks_protocol = speaks_protocol
-        self.merged_over = merged_over
-        self.merged_over_func = merged_over_func
 
 
 def _check_explicit_override(side, side_ar):
@@ -5549,7 +5532,7 @@ def _freeze_overrides_storage(value, side, side_ar):
 
 
 def _validate_source_overrides(value, side, side_ar,
-                               capture_merged_over=True,
+                               judge_merged_over_shape=True,
                                _prefrozen=None):
     """Refuse an overrides side that is not a mapping of
     path to source text, with an OnyxError naming the
@@ -5590,8 +5573,12 @@ def _validate_source_overrides(value, side, side_ar,
     is never consulted) and copied before the next
     attribute is read.  The protocol judgement (dict +
     identity dict + callable `merged_over`) is made
-    from the same reads; the callable itself is never
-    called by the merge.  A shadowed merged_over --
+    from the same reads; the callable is a shape
+    marker only -- it is dropped after the judgement
+    and never called by the merge, on either side,
+    because a custom merge could inject a text that
+    was in neither validated side.  A shadowed
+    merged_over --
     an instance entry over the type's own, or a
     subclass's plain non-callable -- on a map in real
     shape is refused explicitly, never demoted to a
@@ -5599,27 +5586,25 @@ def _validate_source_overrides(value, side, side_ar,
     LSP merge answers the held text.
     Validating one answer and merging a second,
     different one would smuggle an unvalidated text
-    into the merged map, so the merge and the
-    snapshots it hands over are built only from this
-    frozen answer, never by re-reading the side.
+    into the merged map, so the merge and its
+    snapshots are built only from this frozen answer,
+    never by re-reading the side.
     Every key, text, and identity is frozen to plain
     str/tuple/int from actual storage, so an
     EvilStr/EvilTuple/EvilKey storing 222 validates
     and merges as 222 however it displays.  With
-    capture_merged_over=False (the merged result,
-    whose merge has already run) the `merged_over`
+    judge_merged_over_shape=False (the merged result,
+    already the honest frozen type) the `merged_over`
     attribute is not read at all.  The honest frozen
     type itself likewise never has its `merged_over`
-    captured: it speaks the protocol with
-    merged_over/func None and the snapshot merges
-    honestly, judged by its actual type, never
-    isinstance."""
+    read: it speaks the protocol by its actual type,
+    never isinstance, and merges honestly."""
     if _prefrozen is None:
         _prefrozen = _freeze_overrides_storage(
             value, side, side_ar)
     if _prefrozen["none"]:
         return _ValidatedOverrides(
-            [], {}, {}, False, False, None, None)
+            [], {}, {}, False, False)
     try:
         if _prefrozen["shadowed"]:
             raise OnyxError(
@@ -5655,11 +5640,17 @@ def _validate_source_overrides(value, side, side_ar,
                     check_pair=_check_identity_override(
                         side, side_ar))
         if identity_attr_present and \
+                identity_texts is not None and \
                 not _real_isinstance(identity_texts, dict):
             # Claiming the identity protocol with a
             # non-dict identity map is refused, not
             # silently demoted to a plain map that loses
-            # identity resolution.
+            # identity resolution.  None claims no
+            # identity map at all: a plain side, unless
+            # the rest of the real shape below (the
+            # frozen type, a real merged_over, or a
+            # registration dict) makes it a broken real
+            # map, which those branches refuse.
             raise OnyxError(
                 f"type mismatch: {side} source overrides "
                 f"identity texts must be a dict, got "
@@ -5729,13 +5720,13 @@ def _validate_source_overrides(value, side, side_ar,
         # `merged_over` is read from actual storage /
         # the type namespace (never a getattr a planted
         # foreign key claiming it could answer), exactly
-        # once.  It is captured only to judge the shape:
-        # the merge itself is always the honest one and
-        # never calls a side's custom merged_over.
+        # once, purely to judge the shape.  The callable
+        # is then dropped: neither side's custom
+        # merged_over is ever called, so it cannot
+        # return a text over the caller's winner or
+        # inject one that was in neither side.
         speaks_protocol = False
-        merged_over = None
-        merged_over_func = None
-        if capture_merged_over and \
+        if judge_merged_over_shape and \
                 _real_isinstance(value, dict):
             if _real_isinstance(
                     value, _FrozenSourceOverrides):
@@ -5815,6 +5806,10 @@ def _validate_source_overrides(value, side, side_ar,
                         fix_ar="احمل نصوص الهوية في "
                                "قاموس مفاتيحه هوية الملف")
                 if callable(captured) and identity_present:
+                    # Shape marker only: `captured` goes
+                    # out of scope here, uncalled and
+                    # unstored, on caller and package
+                    # sides alike.
                     speaks_protocol = True
         if items is None:
             # Non-dict mapping: items() consumed only
@@ -5827,8 +5822,7 @@ def _validate_source_overrides(value, side, side_ar,
                     side, side_ar)).items())
         return _ValidatedOverrides(
             items, frozen_identity, frozen_registered,
-            identity_present, speaks_protocol,
-            merged_over, merged_over_func)
+            identity_present, speaks_protocol)
     except OnyxError:
         raise
     except (KeyboardInterrupt, MemoryError):
@@ -5845,70 +5839,80 @@ def _merge_source_overrides(package_overrides, source_overrides):
 
     The caller's text wins for every file it names.  When
     either side speaks the identity protocol (a dict
-    carrying an `_identity_texts` dict plus `merged_over`,
-    the LSP's _SourceOverrides shape), the honest
-    merge below does the merge -- a side's custom
-    `merged_over` is never called, because a package
-    side's custom one returned its 999 over the
-    caller's held 333: identity texts are
-    copied and caller precedence applies by file
-    identity, so an explicit package key spelled through
-    another hardlink name of an open document cannot read
-    the held bytes over the open winner.  Presence is
-    `is not None`, not truthiness: an empty explicit
-    protocol map carrying only identity texts still
-    resolves by identity, and an empty one with no
+    carrying an `_identity_texts` dict plus a callable
+    `merged_over`, the LSP's _SourceOverrides shape), the
+    merge is always the honest one, computed here from
+    both sides' validated, frozen data with explicit
+    caller precedence: identity texts are copied and
+    caller precedence applies by file identity, so an
+    explicit package key spelled through another
+    hardlink name of an open document cannot read the
+    held bytes over the open winner.
+
+    Neither side's custom `merged_over` is ever called,
+    and no side's constructor is ever run.  The callable
+    is a protocol shape marker only.  Running a caller's
+    custom merge on frozen snapshots and adopting its
+    result after a shape check let it inject a text that
+    was in neither validated side (a 999 satisfying
+    resolve-only-held), flip caller precedence, and lie
+    about identity -- no validation of the result's
+    shape can distinguish an injected text from a real
+    one, so the only sound contract is never to call
+    it.  The same holds for the package side, whose
+    custom merge once returned its 999 over the caller's
+    held 333.
+
+    Presence is `is not None`, not truthiness: an empty
+    explicit protocol map carrying only identity texts
+    still resolves by identity, and an empty one with no
     identity texts is still preserved as an identity-
-    resolving map.  Everything else -- a plain dict, None,
-    or any other mapping subclass, whose custom lookup
-    behaviour is not adopted -- merges into a plain dict.
-    The result shares no mutable state by reference with
-    either input.
+    resolving map.  Everything else -- a plain dict,
+    None, or any other mapping subclass, whose custom
+    lookup behaviour is not adopted -- merges into a
+    plain dict.  The result shares no mutable state by
+    reference with either input.
 
     Both sides are validated and frozen first (a mapping
     of path to source string, identity texts and
     registrations copied from the single validation
     read; see _validate_source_overrides), and the
-    honest merge then runs on frozen snapshots of
-    both sides -- the original side objects are
-    never handed to untrusted code, so nothing
-    re-reads a stateful `_identity_texts` /
+    honest merge then runs on frozen snapshots of both
+    sides built from that validated data -- the original
+    side objects are never handed to untrusted code, so
+    nothing re-reads a stateful `_identity_texts` /
     `_explicit_identities` / `merged_over` property
-    after validation.  A
-    claimed identity without the protocol shape is not
-    adopted from either side: its snapshot carries an
-    empty identity map, exactly as the plain wrap
-    already refused a claimed caller identity.  The
-    plain merge and both snapshots are built from the
-    frozen validated items, duplicate keys deduped
-    last-wins by dict construction, so a mapping lying
-    between items() and keys()/__getitem__ cannot leak
-    a text validation never saw.
+    after validation.  A claimed identity without the
+    protocol shape is not adopted from either side: its
+    snapshot carries an empty identity map, exactly as
+    the plain merge already refused a claimed caller
+    identity.  The plain merge and both snapshots are
+    built from the frozen validated items, duplicate
+    keys deduped last-wins, so a mapping lying between
+    items() and keys()/__getitem__ cannot leak a text
+    validation never saw.
 
     Snapshots and the adopted result are always exactly
     _FrozenSourceOverrides, the one fixed honest type --
-    never an instance or subclass of a side's or the
-    result's own type, whose helpers, __setattr__/
-    __getattribute__, __init_subclass__, and dict API a
-    snapshot would otherwise inherit, and which could
-    not pickle.  isinstance of the caller's type is
-    therefore not preserved; the identity-resolving
-    behaviour is, whole.
+    never an instance or subclass of a side's own type,
+    whose helpers, __setattr__/__getattribute__,
+    __init_subclass__, and dict API a snapshot would
+    otherwise inherit, and which could not pickle.
+    isinstance of the caller's type is therefore not
+    preserved; the identity-resolving behaviour is,
+    whole.
 
-    The honest merge result is validated and frozen
-    the same way before it is adopted: it must be a
-    mapping carrying an `_identity_texts` dict of source
-    strings, and the compiler adopts a fresh honest map
-    built from its validated actual items, identity
-    texts, and registrations -- never the live result
-    object, whose lying `get` could answer 999 over
-    storage holding the held 222, whose retained
-    reference could mutate the adopted map after the
-    merge, and which, returned as `self`, used to make
-    compiler.source_overrides the caller object itself.
-    Every protocol call in between is wrapped the same
-    way: a shape spoof that throws answers an OnyxError,
-    never its raw exception."""
+    The honest merge result is validated and frozen the
+    same way before it is adopted, and the compiler
+    adopts a fresh honest map built from its validated
+    actual items, identity texts, and registrations --
+    never a live side object, whose lying `get` could
+    answer 999 over storage holding the held 222 and
+    whose retained reference could mutate the adopted
+    map after the merge.  Every protocol read in
+    between is wrapped the same way: a shape spoof that
+    throws answers an OnyxError, never its raw
+    exception."""
     # Both sides' real data frozen before any
     # foreign code from either side runs, then the
     # caller finished before the package side's
@@ -5935,18 +5939,16 @@ def _merge_source_overrides(package_overrides, source_overrides):
             _validate_source_overrides(
                 merged, "merged", "المدمجة")
             return merged
-        # The honest merge, always: a side's custom
-        # merged_over is never called.  A package side
-        # speaking the protocol with a custom
-        # merged_over returned its 999 over the
-        # caller's held 333 when only the package side
-        # spoke (and a caller's custom merged_over
-        # could do the same in reverse); caller
-        # precedence is an invariant of the frozen
-        # validated data, not of untrusted code.  A
-        # claimed identity without the protocol shape
-        # is not adopted from either side: its snapshot
-        # carries an empty identity map.
+        # The honest merge, always, from the validated
+        # frozen data of both sides with explicit
+        # caller precedence.  No custom merged_over is
+        # called for either side and no side's
+        # constructor is run: package code and caller
+        # code alike cannot decide precedence or inject
+        # a text.  A claimed identity without the
+        # protocol shape is not adopted from either
+        # side: its snapshot carries an empty identity
+        # map.
         caller_snapshot = _honest_overrides_map(
             caller.items,
             caller.identity_texts
@@ -5963,22 +5965,9 @@ def _merge_source_overrides(package_overrides, source_overrides):
                 if package.speaks_protocol else {})
         merged = _FrozenSourceOverrides.merged_over(
             caller_snapshot, package_snapshot)
-        if not _real_isinstance(
-                merged, collections.abc.Mapping):
-            raise OnyxError(
-                f"type mismatch: merged source overrides "
-                f"must be a mapping with an identity-text "
-                f"dict, got {_safe_type_name(merged)} / عدم "
-                f"تطابق نوع: تجاوزات المصدر المدمجة لازم "
-                f"تكون خريطة معاها قاموس نصوص هوية، جت "
-                f"{_safe_type_name(merged)}",
-                fix_en="return the identity-resolving "
-                       "overrides map from merged_over",
-                fix_ar="رجّع خريطة التجاوزات اللي بتحل "
-                       "بالهوية من merged_over")
         result = _validate_source_overrides(
             merged, "merged", "المدمجة",
-            capture_merged_over=False)
+            judge_merged_over_shape=False)
         if not result.identity_present:
             raise OnyxError(
                 f"type mismatch: merged source overrides "
@@ -5987,15 +5976,14 @@ def _merge_source_overrides(package_overrides, source_overrides):
                 f"تطابق نوع: تجاوزات المصدر المدمجة لازم "
                 f"تكون خريطة معاها قاموس نصوص هوية، جت "
                 f"{_safe_type_name(merged)}",
-                fix_en="return the identity-resolving "
-                       "overrides map from merged_over",
-                fix_ar="رجّع خريطة التجاوزات اللي بتحل "
-                       "بالهوية من merged_over")
-        # No merged_over_func: the adopted map is
-        # honest through and through, its own merge
-        # included -- the result's callable ran once,
-        # on the snapshots, and is not adopted live
-        # for a later merge to re-read.
+                fix_en="pass an identity-resolving "
+                       "overrides map",
+                fix_ar="مرّر خريطة تجاوزات بتحل "
+                       "بالهوية")
+        # The adopted map is honest through and
+        # through, its own merge included: no side's
+        # callable is adopted live for a later merge
+        # to re-read or call.
         return _honest_overrides_map(
             result.items, result.identity_texts,
             result.registered)
@@ -20677,20 +20665,50 @@ def _snapshot_sources(compiler, source, source_path):
     return order, stale
 
 
-def _metadata_indexes(components, include_final=False):
+def _entry_strict(entry):
+    """True when the entry carries a protected check.
+
+    Protected entries (manifest/lock/package files and
+    directories, including a source/module that is also
+    one) bind full metadata -- file and parent
+    ctime/mtime/xattrs -- and refuse to touch a sole
+    unrecorded victim standing in their place.  A plain
+    source/module entry binds bytes, link states,
+    component identity, inode, mode, ownership, link
+    count and the file's own xattrs only: binding its
+    parent directory's times made every sibling in the
+    directory "changed" whenever one file was deleted,
+    planted over, or a new file (the build output
+    itself) landed beside it, and binding the file's
+    own times made a byte-identical rewrite -- the
+    declared control that passes -- read as tamper.
+    """
+    return any(check and check[0] == "protected"
+               for check in entry.get("checks", []))
+
+
+def _metadata_indexes(components, include_final=False,
+                      strict=True):
     """Component indexes whose full metadata compares.
 
-    The immediate parent, every protected_metadata
-    ancestor (project root, .onx, .onx/packages, package
-    roots/subdirs -- marked from the gate's protected
-    roots at snapshot time), and optionally the final
-    component itself.  General ancestors above a
-    protected root are identity-only, so unrelated /tmp
-    activity cannot fail a build, while a utime,
-    setxattr, chown or chmod round-trip on .onx itself
-    is named changed and repaired, never left beside a
-    successful build.
+    For a strict (protected) entry: the immediate
+    parent, every protected_metadata ancestor (project
+    root, .onx, .onx/packages, package roots/subdirs
+    -- marked from the gate's protected roots at
+    snapshot time), and optionally the final component
+    itself.  General ancestors above a protected root
+    are identity-only, so unrelated /tmp activity
+    cannot fail a build, while a utime, setxattr,
+    chown or chmod round-trip on .onx itself is named
+    changed and repaired, never left beside a
+    successful build.  A plain source/module entry
+    compares no component metadata (see
+    _entry_strict): its parent's times move whenever
+    any sibling changes, which is not this file
+    changing.
     """
+    if not strict:
+        return set()
     indexes = {index for index, node
                in enumerate(components[:-1])
                if node.protected_metadata}
@@ -20884,10 +20902,13 @@ def _snapshot_entry_intact(entry, match_cache=None,
     link added (or an alias removed) during the run, a
     parent directory chmodded or replaced around the
     same file -- all tamper the restore must name, not
-    an intact file.  An identical-bytes rewrite moves
-    mtime/ctime and is changed for the same reason:
-    metadata nobody can distinguish from tamper is
-    named, never silently blessed (declared limit: on
+    an intact file.  The ctime/mtime/xattr binding is
+    the protected (strict) policy: a plain
+    source/module binds bytes directly instead, so a
+    byte-identical rewrite passes (the declared
+    control) and a sibling's change moving the parent
+    directory's times names only the sibling (see
+    _entry_strict).  Declared limit: on
     Windows ctime is creation time, compared exactly
     as recorded, so a mode round-trip there may move
     neither time; xattrs unobservable there are not
@@ -20911,6 +20932,7 @@ def _snapshot_entry_intact(entry, match_cache=None,
     its parent components are unchanged.
     """
     real = entry["real"]
+    strict = _entry_strict(entry)
     if entry.get("snapshot_missing"):
         if os.path.lexists(real):
             return False
@@ -20921,7 +20943,8 @@ def _snapshot_entry_intact(entry, match_cache=None,
                 recreated=recreated_parents,
                 metadata_restored=metadata_restored,
                 check_metadata_at=_metadata_indexes(
-                    entry["real_components"]),
+                    entry["real_components"],
+                    strict=strict),
                 parent_times=parent_times,
                 time_exempt=time_exempt):
             return False
@@ -20933,7 +20956,7 @@ def _snapshot_entry_intact(entry, match_cache=None,
                 recreated=recreated_parents,
                 metadata_restored=metadata_restored,
                 check_metadata_at=_metadata_indexes(
-                    named["components"]),
+                    named["components"], strict=strict),
                 parent_times=parent_times,
                 time_exempt=time_exempt)
             for named in entry["named"])
@@ -20998,7 +21021,7 @@ def _snapshot_entry_intact(entry, match_cache=None,
                 recreated=recreated_parents,
                 metadata_restored=metadata_restored,
                 check_metadata_at=_metadata_indexes(
-                    real_components),
+                    real_components, strict=strict),
                 parent_times=parent_times,
                 time_exempt=time_exempt):
             return False
@@ -21012,7 +21035,8 @@ def _snapshot_entry_intact(entry, match_cache=None,
                 metadata_restored=metadata_restored,
                 check_metadata_at=_metadata_indexes(
                     named["components"],
-                    include_final=not allow_new_inode),
+                    include_final=not allow_new_inode,
+                    strict=strict),
                 parent_times=parent_times,
                 time_exempt=time_exempt)
             for named in entry["named"])
@@ -21050,7 +21074,7 @@ def _snapshot_entry_intact(entry, match_cache=None,
     if entry["mode"] is not None and \
             st.st_nlink != entry["nlink"]:
         return False
-    if entry.get("mtime_ns") is not None \
+    if strict and entry.get("mtime_ns") is not None \
             and not allow_new_inode:
         if st.st_mtime_ns != entry["mtime_ns"]:
             return False
@@ -21071,7 +21095,7 @@ def _snapshot_entry_intact(entry, match_cache=None,
             recreated=recreated_parents,
             metadata_restored=metadata_restored,
             check_metadata_at=_metadata_indexes(
-                real_components),
+                real_components, strict=strict),
             parent_times=parent_times,
             time_exempt=time_exempt):
         return False
@@ -21084,19 +21108,48 @@ def _snapshot_entry_intact(entry, match_cache=None,
         # and re-walking 500 components per protected
         # file was the comb's restore cost.
         components = named["components"]
+        # The new-inode allowance covers the file
+        # itself (a plain final component, recreated)
+        # and a final link this restore recreated --
+        # never an original named symlink swapped for
+        # a victim link during the restore: its
+        # identity and metadata still bind exactly.
+        final_node = components[-1] if components \
+            else None
+        allow_named_new = allow_new_inode and (
+            final_node is not None and (
+                final_node.state[0] == "plain"
+                or (recreated_parents is not None
+                    and id(final_node)
+                    in recreated_parents)))
         if not _components_match(
                 components, match_cache,
                 identity_count=len(components)
-                if not allow_new_inode
+                if not allow_named_new
                 else max(len(components) - 1, 0),
                 recreated=recreated_parents,
                 metadata_restored=metadata_restored,
                 check_metadata_at=_metadata_indexes(
                     components,
-                    include_final=not allow_new_inode),
+                    include_final=not allow_named_new,
+                    strict=strict),
                 parent_times=parent_times,
                 time_exempt=time_exempt):
             return False
+    # Bytes themselves: a plain source/module does not
+    # bind its own times (a byte-identical rewrite is
+    # the declared passing control), so content is
+    # compared directly -- a junk rewrite that also
+    # put mtime back is still changed.  A strict entry
+    # binds both.
+    if entry.get("data") is not None and \
+            _read_regular_bytes(
+                real,
+                max_bytes=entry.get(
+                    "max_bytes",
+                    SOURCE_FILE_LIMIT_BYTES)) \
+            != entry["data"]:
+        return False
     return True
 
 
@@ -21315,7 +21368,9 @@ def _restore_metadata(path, identity, xattrs,
 
 def _refuse_unrecorded_victim(prefix,
                               recorded_identity=None,
-                              current_st=None):
+                              current_st=None,
+                              strict=True,
+                              allow_regular=False):
     """Refuse to delete/touch a sole unrecorded entry.
 
     Every type, not only regular files: a victim
@@ -21335,6 +21390,18 @@ def _refuse_unrecorded_victim(prefix,
     the victim's nlink/ctime, so the caller must name
     that entry not fully restored, never restored.
     Returns True when a multi-link detach is allowed.
+
+    That no-touch rule is the protected (strict)
+    policy.  A plain source/module entry instead
+    restores over a planted symlink/FIFO/socket/device
+    -- unlinking the planted name destroys no file
+    contents and never touches its target -- and over
+    a regular file standing where a recorded symlink
+    was (the link is recreated; the standing file is
+    the tamper, declared).  A sole regular file at a
+    plain file's or parent directory's place, and any
+    directory, still refuse for every entry: their
+    contents are not the snapshot's to destroy.
     """
     if current_st is None:
         try:
@@ -21349,6 +21416,11 @@ def _refuse_unrecorded_victim(prefix,
     if stat.S_ISREG(current_st.st_mode) and \
             current_st.st_nlink > 1:
         return True
+    if not strict and not stat.S_ISDIR(
+            current_st.st_mode) and (
+            allow_regular
+            or not stat.S_ISREG(current_st.st_mode)):
+        return False
     raise OSError(
         prefix + " is a different entry than the "
         "snapshot recorded and carries no other "
@@ -21365,7 +21437,8 @@ def _refuse_sole_unrecorded_file(prefix,
 
 def _unlink_bound(path, parent_identity=None,
                   recorded_identity=None,
-                  expected_current_inode=None):
+                  expected_current_inode=None,
+                  strict=True, allow_regular=False):
     """Unlink a planted name relative to its parent fd.
 
     The no-touch rule is judged on the entry inside
@@ -21396,7 +21469,8 @@ def _unlink_bound(path, parent_identity=None,
                     "refusing to unlink it")
             detached = _refuse_unrecorded_victim(
                 path, recorded_identity,
-                current_st=current_st)
+                current_st=current_st, strict=strict,
+                allow_regular=allow_regular)
             os.unlink(name, dir_fd=parent_fd)
             return detached
         if expected_current_inode is not None:
@@ -21408,7 +21482,8 @@ def _unlink_bound(path, parent_identity=None,
                     "different entry during restore; "
                     "refusing to unlink it")
         detached = _refuse_unrecorded_victim(
-            path, recorded_identity)
+            path, recorded_identity, strict=strict,
+            allow_regular=allow_regular)
         os.unlink(path)
         return detached
     finally:
@@ -21420,7 +21495,8 @@ def _restore_component(prefix, recorded_state, recorded_is_dir,
                        is_final, recorded_identity=None,
                        recorded_xattrs=None,
                        repair_metadata=False,
-                       parent_identity=None):
+                       parent_identity=None,
+                       strict=True):
     """Undo one component's tamper; raise OSError if impossible.
 
     Returns ("recreated", inode, victim_detached) when
@@ -21436,14 +21512,20 @@ def _restore_component(prefix, recorded_state, recorded_is_dir,
     None otherwise: a recreated inode and a repaired
     ctime are then the restore's own work and
     re-verification allows exactly those (see
-    _components_match).  A sole unrecorded entry of
-    any type -- symlink, FIFO, socket, device, empty
-    directory, regular file -- is never deleted or
-    touched at any component (optional-missing,
-    parent-directory, named-symlink and real-file
-    places included; see _refuse_unrecorded_victim):
-    it is a victim renamed there as far as restore
-    can prove, refused and named restore_failed.
+    _components_match).  For a protected (strict)
+    entry, a sole unrecorded entry of any type --
+    symlink, FIFO, socket, device, empty directory,
+    regular file -- is never deleted or touched at
+    any component (optional-missing, parent-directory,
+    named-symlink and real-file places included; see
+    _refuse_unrecorded_victim): it is a victim renamed
+    there as far as restore can prove, refused and
+    named restore_failed.  A plain source/module
+    entry unlinks a planted link/FIFO/socket/device
+    (and a regular file where its recorded symlink
+    was) and recreates the recorded component; a sole
+    regular file at a plain place and any directory
+    still refuse.
     A parent directory that is still the recorded inode
     gets its recorded metadata back (a chmod 755 -> 777,
     a chmod round-trip, a utime, a setxattr or a chown
@@ -21596,9 +21678,14 @@ def _restore_component(prefix, recorded_state, recorded_is_dir,
         # (see _unlink_bound).  Returns True when a
         # multi-link regular file was detached (its
         # victim nlink/ctime moved: not fully restored).
+        # A plain source/module entry may also unlink a
+        # regular file standing where its recorded
+        # symlink was, so the link can be recreated.
         return _unlink_bound(
             prefix, parent_identity, recorded_identity,
-            expected_current_inode=standing_inode)
+            expected_current_inode=standing_inode,
+            strict=strict,
+            allow_regular=recorded_state[0] == "link")
 
     current = _link_state(prefix)
     if recorded_state[0] == "plain" and current[0] == "plain":
@@ -21620,11 +21707,19 @@ def _restore_component(prefix, recorded_state, recorded_is_dir,
                         pass
                     return "metadata"
                 # A sole directory/FIFO/socket/device
-                # where the file was is an unrecorded
-                # victim: never deleted behind a
-                # restored claim.
-                _refuse_unrecorded_victim(
-                    prefix, recorded_identity)
+                # where a protected file was is an
+                # unrecorded victim: never deleted
+                # behind a restored claim.  Where a
+                # plain source/module was, a planted
+                # FIFO/socket/device is unlinked (no
+                # contents destroyed, never opened) and
+                # the byte restore recreates the file;
+                # a directory still refuses.
+                if strict:
+                    _refuse_unrecorded_victim(
+                        prefix, recorded_identity)
+                else:
+                    unlink_planted()
                 return None
             elif repair_metadata and same_inode():
                 # The snapshotted file itself: metadata
@@ -21693,16 +21788,22 @@ def _restore_component(prefix, recorded_state, recorded_is_dir,
             detached = unlink_planted()
             return "victim_detached" if detached else None
         return None
+    detached_link = False
     if recorded_state[0] == "link":
         if current[0] in ("link", "plain"):
-            # Retargeted/replaced link: the standing
-            # entry is not the recorded inode, so it is
-            # a sole unrecorded victim -- never deleted
-            # or utime'd behind a restored claim.
-            detached = unlink_planted()
-            if detached:
-                return "victim_detached"
-            return None
+            # Retargeted/replaced link: for a protected
+            # entry the standing entry is not the
+            # recorded inode, so it is a sole
+            # unrecorded victim -- never deleted or
+            # utime'd behind a restored claim.  For a
+            # plain source/module the planted entry is
+            # unlinked and the recorded link recreated
+            # below (a detached multi-link victim still
+            # makes the verdict not fully restored).
+            detached_link = unlink_planted()
+            if strict:
+                return "victim_detached" \
+                    if detached_link else None
         # Missing: recreate through the parent
         # descriptor and verify the created link
         # (target, no xattrs, fresh times, own
@@ -21756,13 +21857,24 @@ def _restore_component(prefix, recorded_state, recorded_is_dir,
                     expected_inode=created_inode)
             except OSError:
                 pass
-        return ("recreated", created_inode, False)
+        return ("recreated", created_inode,
+                detached_link)
     if recorded_state[0] == "plain":
         if current[0] == "link":
-            # A sole symlink where a plain file/dir was:
-            # unrecorded victim, refused untouched.
+            # A sole symlink where a plain protected
+            # file/dir was: unrecorded victim, refused
+            # untouched.  Where a plain source/module
+            # or its parent directory was, the planted
+            # link is unlinked (its target untouched)
+            # and the file/directory recreated.
             detached = unlink_planted()
-            return "victim_detached" if detached else None
+            if strict:
+                return "victim_detached" \
+                    if detached else None
+            if not is_final:
+                return ("recreated",
+                        mkdir_recorded(), detached)
+            return None
         elif current[0] == "missing":
             if not is_final:
                 return ("recreated", mkdir_recorded(),
@@ -21810,9 +21922,14 @@ def _restore_snapshot(snapshot, parent_times=True,
     name, restore refuses to touch it at all and names
     the entry not restored, because unlinking or
     overwriting it would destroy contents the snapshot
-    never recorded -- the same sole-name refusal binds
-    at every component (optional-missing, parent and
-    named-symlink places included).  What cannot be put
+    never recorded.  The sole-name refusal at every
+    component (optional-missing, parent and
+    named-symlink places included) is the protected
+    policy; a plain source/module instead restores
+    over a planted symlink/FIFO/socket/device and
+    over a regular file where its recorded symlink
+    was, unlinking only the planted name (see
+    _refuse_unrecorded_victim).  What cannot be put
     back is never claimed restored: ownership that
     cannot be restored fails re-verification, and a
     changed entry whose file/parent/protected-ancestor
@@ -21887,6 +22004,18 @@ def _restore_snapshot(snapshot, parent_times=True,
     # would name the directory failed beside a tree
     # that ended exactly as recorded.
     changed_entries = []
+    # Ancestor components already attributed to a
+    # changed plain source/module entry: one retargeted
+    # directory link above both the source and its
+    # module is one tamper, named once -- the second
+    # file, itself byte- and identity-intact at its
+    # real path, is not listed again beside it (its
+    # named path resolves again when the first entry's
+    # restore puts the link back; if that restore
+    # fails, the build still fails naming the first).
+    # Protected entries are never deduplicated this
+    # way: every protected file moved is named.
+    attributed_ancestors = set()
     for entry in snapshot:
         if entry.get("component_refused") or (
                 entry["data"] is None and
@@ -21898,14 +22027,84 @@ def _restore_snapshot(snapshot, parent_times=True,
                 metadata_restored=metadata_restored,
                 parent_times=parent_times,
                 time_exempt=time_exempt):
+            if not _entry_strict(entry) and \
+                    attributed_ancestors:
+                mismatched = set()
+                own_mismatch = False
+                for named in entry["named"]:
+                    components = named["components"]
+                    for index, (node, prefix) in \
+                            enumerate(
+                                _component_prefixes(
+                                    components)):
+                        bad = not _link_states_equal(
+                            _link_state(prefix),
+                            node.state)
+                        if not bad and \
+                                node.identity is not None:
+                            try:
+                                current_st = \
+                                    os.lstat(prefix)
+                            except OSError:
+                                bad = True
+                            else:
+                                bad = (
+                                    stat.S_IMODE(
+                                        current_st.st_mode)
+                                    != node.identity[2]
+                                    or (node.identity[1]
+                                        and current_st
+                                        .st_ino
+                                        and (current_st
+                                             .st_dev,
+                                             current_st
+                                             .st_ino)
+                                        != node.identity
+                                        [:2]))
+                        if bad:
+                            if index == \
+                                    len(components) - 1:
+                                # A final component
+                                # reached through a
+                                # mismatched ancestor
+                                # only looks missing/
+                                # different downstream
+                                # of that ancestor; it is
+                                # its own mismatch only
+                                # when every ancestor
+                                # still matches.
+                                if not mismatched:
+                                    own_mismatch = True
+                            else:
+                                mismatched.add(id(node))
+                if mismatched and not own_mismatch and \
+                        mismatched <= \
+                        attributed_ancestors and \
+                        _snapshot_entry_intact(
+                            dict(entry, named=[]),
+                            match_cache,
+                            recreated_parents=
+                            recreated_parents,
+                            metadata_restored=
+                            metadata_restored,
+                            parent_times=parent_times,
+                            time_exempt=time_exempt):
+                    continue
             changed_entries.append(entry)
             changed.append(entry["display"])
+            if not _entry_strict(entry):
+                for named in entry["named"]:
+                    for node in \
+                            named["components"][:-1]:
+                        attributed_ancestors.add(
+                            id(node))
     match_cache.clear()
     entry_state = {}  # id(entry) -> (file_meta, victim, xattr)
     for entry in changed_entries:
         match_cache.clear()
         file_metadata_restored = False
         victim_detached = False
+        strict = _entry_strict(entry)
 
         def restore_parents(components):
             # Shallow to deep, stopping at the first
@@ -21924,7 +22123,8 @@ def _restore_snapshot(snapshot, parent_times=True,
             # written or chmodded inside it.
             nonlocal victim_detached
             parents = components[:-1]
-            metadata_at = _metadata_indexes(components)
+            metadata_at = _metadata_indexes(
+                components, strict=strict)
             for index, (node, prefix) in enumerate(
                     _component_prefixes(parents)):
                 try:
@@ -21936,7 +22136,8 @@ def _restore_snapshot(snapshot, parent_times=True,
                         repair_metadata=index in metadata_at,
                         parent_identity=
                         parent_identity_for(
-                            components, index))
+                            components, index),
+                        strict=strict)
                 except OSError:
                     return False
                 if isinstance(outcome, tuple) and \
@@ -21989,7 +22190,8 @@ def _restore_snapshot(snapshot, parent_times=True,
             # recreated -- a replacement ancestor, or a
             # victim swapped in at the last moment, is
             # refused by identity and never touched.
-            metadata_at = _metadata_indexes(components)
+            metadata_at = _metadata_indexes(
+                components, strict=strict)
             prefixes = dict(
                 (id(node), prefix)
                 for node, prefix in _component_prefixes(
@@ -22023,7 +22225,8 @@ def _restore_snapshot(snapshot, parent_times=True,
                 nodes.extend(
                     entry["real_components"][index]
                     for index in _metadata_indexes(
-                        entry["real_components"]))
+                        entry["real_components"],
+                        strict=strict))
             for named in entry["named"]:
                 components = named["components"]
                 if components:
@@ -22031,7 +22234,7 @@ def _restore_snapshot(snapshot, parent_times=True,
                     nodes.extend(
                         components[index]
                         for index in _metadata_indexes(
-                            components))
+                            components, strict=strict))
             return any(node.xattrs_unobservable
                        for node in nodes)
 
@@ -22056,7 +22259,8 @@ def _restore_snapshot(snapshot, parent_times=True,
                             parent_identity=
                             parent_identity_for(
                                 components,
-                                len(components) - 1))
+                                len(components) - 1),
+                            strict=strict)
                     except OSError:
                         outcome = None
                     if outcome == "metadata":
@@ -22112,7 +22316,8 @@ def _restore_snapshot(snapshot, parent_times=True,
                         parent_identity_for(
                             entry["real_components"],
                             len(entry["real_components"])
-                            - 1))
+                            - 1),
+                        strict=strict)
                     if isinstance(outcome, tuple) and \
                             outcome and \
                             outcome[0] == "recreated":
@@ -22167,13 +22372,34 @@ def _restore_snapshot(snapshot, parent_times=True,
                         os.path.lexists(real)
                         and not _is_regular_file(real)):
                 # A sole symlink/directory/FIFO/socket/
-                # device where the file was is an
-                # unrecorded victim: never unlinked or
-                # rmdir'd behind a restored claim.
-                _refuse_unrecorded_victim(
-                    real,
-                    entry["real_components"][-1].identity
-                    if entry["real_components"] else None)
+                # device where a protected file was is
+                # an unrecorded victim: never unlinked
+                # or rmdir'd behind a restored claim.
+                # Where a plain source/module was, a
+                # planted link/FIFO/socket/device is
+                # unlinked (target/contents untouched)
+                # and the byte restore recreates the
+                # file; a directory still refuses.
+                if strict or os.path.isdir(real):
+                    _refuse_unrecorded_victim(
+                        real,
+                        entry["real_components"][-1]
+                        .identity
+                        if entry["real_components"]
+                        else None)
+                else:
+                    standing = os.lstat(real)
+                    _unlink_bound(
+                        real,
+                        parent_identity_for(
+                            entry["real_components"],
+                            len(entry["real_components"])
+                            - 1),
+                        recorded_identity=entry["inode"],
+                        expected_current_inode=(
+                            standing.st_dev,
+                            standing.st_ino),
+                        strict=False)
             elif os.path.lexists(real) and \
                     entry.get("snapshot_missing"):
                 # A regular file where an optional
@@ -22191,7 +22417,8 @@ def _restore_snapshot(snapshot, parent_times=True,
                             - 1),
                         expected_current_inode=(
                             standing.st_dev,
-                            standing.st_ino)):
+                            standing.st_ino),
+                        strict=strict):
                     victim_detached = True
             if entry.get("snapshot_missing"):
                 # Nothing to write: absence, re-verified
@@ -22258,7 +22485,8 @@ def _restore_snapshot(snapshot, parent_times=True,
                         recorded_identity=entry["inode"],
                         expected_current_inode=(
                             different_file.st_dev,
-                            different_file.st_ino))
+                            different_file.st_ino),
+                        strict=strict)
                     victim_detached = True
                     present = False
                     current = None
@@ -22372,17 +22600,19 @@ def _restore_snapshot(snapshot, parent_times=True,
             xattr_unobservable = entry_state.get(
                 id(entry), (False, False, False))
         match_cache.clear()
+        # A single-link file recreated under a new
+        # inode counts as restored content even behind
+        # an original named symlink that itself stayed
+        # put (the real file replaced by a FIFO and
+        # recreated): the link still resolves to the
+        # restored bytes.  A hardlinked file's new
+        # inode never counts -- its aliases no longer
+        # share it.
         if _snapshot_entry_intact(
                 entry, match_cache,
                 allow_new_inode=bool(
                     entry.get("is_directory"))
-                or (entry["nlink"] <= 1 and not any(
-                    named["components"]
-                    and named["components"][-1].state[0]
-                    == "link"
-                    and id(named["components"][-1])
-                    not in recreated_parents
-                    for named in entry["named"])),
+                or entry["nlink"] <= 1,
                 recreated_parents=recreated_parents,
                 metadata_restored=metadata_restored,
                 file_metadata_restored=file_metadata_restored,
@@ -23755,14 +23985,21 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         _report_error(write_error[0], code="ONX-E7001",
                       scrub_paths=write_error[1])
         return 1
-    # The output directory identity judged safe here
-    # binds the final install (see _stage_install):
-    # a directory swapped for a symlink to a package
+    # The output directory identity judged safe binds
+    # the final install (see _stage_install): a
+    # directory swapped for a symlink to a package
     # source root between the final snapshot check
     # and the install refuses there, named as the
     # output-directory change it is -- never installs
     # over a package file and misnames the wreck a
-    # contract-report change afterwards.
+    # contract-report change afterwards.  The identity
+    # is re-captured at every post-test write-time
+    # check that judges the (possibly redirected)
+    # directory safe again: redirection to a genuinely
+    # safe directory during the tests still builds --
+    # the guard refuses destruction, not change -- so
+    # only a swap after the last such judgement, in
+    # the final-check-to-install window, refuses.
     output_dir_identity = _output_dir_identity(output)
 
     def stage_or_report(tmp_out):
@@ -23828,6 +24065,7 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
             _report_error(write_error[0], code="ONX-E7001",
                       scrub_paths=write_error[1])
             return 1
+        output_dir_identity = _output_dir_identity(output)
         # Private temp until after the final check: no
         # build temp in the output directory, so its
         # metadata binds exactly (see _stage_install).
@@ -23842,6 +24080,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
                 _report_error(write_error[0], code="ONX-E7001",
                       scrub_paths=write_error[1])
                 return 1
+            output_dir_identity = \
+                _output_dir_identity(output)
             if not _final_snapshot_check(
                     compiler, path, output=output):
                 return 1
@@ -23881,6 +24121,7 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         _report_error(write_error[0], code="ONX-E7001",
                       scrub_paths=write_error[1])
         return 1
+    output_dir_identity = _output_dir_identity(output)
     # Private temp directory until after the final
     # check: no build temp in the output directory, so
     # its metadata (project root included) binds
@@ -23910,6 +24151,8 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
                               code="ONX-E7001",
                               scrub_paths=write_error[1])
                 return 1
+            output_dir_identity = \
+                _output_dir_identity(output)
             # Last integrity check, immediately before
             # the output is staged/installed: the final
             # rustc window above is seconds long, and a
