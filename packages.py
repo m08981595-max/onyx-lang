@@ -9,7 +9,11 @@ implemented here, each declared rather than silent:
 
 - Local path sources only.  No network code exists in this
   module at all: a dependency naming a url/git/registry source
-  is rejected explicitly (ONX-E7404), never fetched.
+  is rejected explicitly (ONX-E7404), never fetched.  Every
+  component of a dependency path other than ``.``/``..``
+  must be a portable component itself (no Windows device
+  name, trailing dot/space or empty component), refused at
+  manifest parse even if it would resolve away.
 - Exact version pins only (strict X.Y.Z) in the manifest; no
   ranges, so resolution never chooses a version silently.  A
   conflict (two requesters, two versions or two sources) is an
@@ -20,16 +24,69 @@ implemented here, each declared rather than silent:
   the lock only: a manifest changed without ``onx pkg lock``
   is a stale-lock error, and any byte changed in a source, the
   lock, or the installed copy is a hash error before any build.
-  Nothing is re-fetched or repaired silently.
+  Nothing is re-fetched or repaired silently.  The verified
+  packages' held bytes travel with the import context as
+  source overrides, so build/check compile exactly the
+  bytes the gate verified, never a re-read of the installed
+  tree by path after verification.  The project root's own
+  directory identity is snapshotted around the lock check
+  (and the whole installed-tree gate), so a root swapped
+  for an identical copy during the check, and swapped back,
+  aborts instead of blessing one tree while the build reads
+  another.  An empty root is the current directory at every
+  entry point, exactly as the omitted [dir] default spells
+  it.
 - No install/build scripts: a package is ``onx.toml`` plus
   ``.onx`` files only.  Any other file (a script included) is
   rejected by name before anything is copied, and nothing in a
-  package is ever executed at lock/install time.  Symlinks
-  inside a package are rejected, so a package cannot smuggle
-  in a file from outside itself.
+  package is ever executed at lock/install time.  Symlinks,
+  Windows junctions (a link wherever a symlink is, in
+  every check in this module) and hard links
+  (``st_nlink > 1``) inside a package are
+  rejected, so a package cannot smuggle in a file from
+  outside itself under another name; a hard-linked
+  manifest, lock, staged or installed file is refused the
+  same way, so no trusted file is another name for a file
+  someone outside the tree can rewrite.  Declared
+  decision: the gate refuses every ``st_nlink > 1``
+  trusted file, even one whose other name might also be
+  inside the tree -- the names of an inode cannot be
+  enumerated, so identity alone cannot prove no name
+  lives outside the project, and the gate does not guess.  Package files
+  are read through directory file descriptors with
+  O_NOFOLLOW on the package root and every component
+  where the platform
+  offers it (a real-path and identity check before/after
+  the read elsewhere), closing each parent descriptor as
+  soon as its child is open, so an intermediate directory
+  swapped for a symlink between inventory and read is
+  refused, never followed outside, and a deep tree holds
+  at most two descriptors at a time.
 - Every package passes the language check (the caller's
-  check_fn) at lock and at install, from the staged copy that
-  will actually be used; a package that fails is not installed
+  check_fn) at lock and at install, on the held bytes that
+  were hashed -- handed to check_fn directly and as
+  context source overrides for every package file, never
+  re-read by path.  The check resolves only to those held
+  bytes: a local import candidate whose real path is not
+  a held override (the checked entry file and the stdlib
+  excepted) is refused, so a module planted beside a
+  package file during the check, or reached through a
+  directory swapped for a symlink to outside, is never
+  read and blessed.  Every checked file's and every
+  package directory's on-disk identity is snapshotted
+  around the check, so a swap-and-restore of either
+  during it aborts instead of blessing unchecked bytes.
+  Enumeration is bound the same way: every directory a
+  verify/inventory walk lists has its link/device/inode/
+  ctime identity (the root's from its pinned descriptor
+  where the caller holds one) re-checked before and
+  after its scan and after the whole walk, so a directory
+  swapped for a symlink to an identical tree while it is
+  listed cannot hide the real tree's extra entries behind
+  the outside listing.  The parsed manifest of each package
+  must match the manifest bytes inside its hashed file
+  set, and the root manifest is re-read after resolution.
+  A package that fails the check is not installed
   and a previous installed tree is left untouched.  Each file
   is checked as an imported module, never as an entry: a
   top-level print, a ui block, a ``def main`` or a ``main.onx``
@@ -47,22 +104,119 @@ implemented here, each declared rather than silent:
   declare is an explicit error, even when that package is
   locked and installed for someone else.  A package file
   named after a stdlib module (``text.onx`` and friends) is
-  refused, so a package cannot shadow the stdlib.
+  refused, so a package cannot shadow the stdlib.  Reserved
+  package/module names are the compiler's own set
+  (onyx.py RESERVED_NAMES including every builtin, union
+  frontend.py KEYWORDS, plus the declared extra ``ui``),
+  so a package named ``len``/``int``/``type``/``self`` is
+  refused exactly as the compiler refuses it as a module.
 - Declared limits, all checked from file sizes before the
   bytes are read: at most 256 packages, 1000 files and
   16 MiB per package, 4 MiB per package file, a 256 KiB
-  manifest and a 32 MiB lock.  The lock must be byte-for-byte
+  manifest and a 32 MiB lock, and across all packages
+  together at most 10000 files and 64 MiB total, so the
+  package content retained in memory is bounded by a
+  declared total and refused from the inventory, before
+  the bytes that would cross it are read.  Enumeration is
+  bounded too: at most 10000 entries in one directory and
+  32768 entries in one tree walk, counted while scanning
+  and refused before any full sort of a hostile directory.
+  Path shape is bounded too, declared and checked from the
+  inventory (and, for a lock, before any path-claim trie is
+  built): one package file path is at most 1024 components
+  deep and 4096 characters, and all package file paths
+  together carry at most 262144 components, so a hostile
+  lock of deep distinct prefixes cannot amplify a bounded
+  lock file into an unbounded claim trie.  The previous
+  installed tree install is about to replace obeys the same
+  declared shape and path budget (package/file/byte counts,
+  per-file sizes, no case/normalization collision, file
+  paths within the
+  component budget and every fingerprinted path within a
+  declared multiple of it), charged before its relative
+  paths are built: a tree no install could have written is
+  somebody's content, refused and preserved.  Directory
+  paths in every package/verify/previous-tree walk also
+  charge a declared character budget (8 Mi characters of
+  relative paths in total, expected locked prefixes
+  included), charged arithmetically before each path is
+  built or retained: a shallow binary tree of
+  200-character names is refused by characters early,
+  where a depth-only budget never saw it.  Locked file
+  paths in the verify walks charge one character budget
+  shared across the whole verification (32 Mi characters,
+  the lock's own size bound), never reset per package,
+  and unexpected extra file paths charge the directory
+  character budget the same shared way.  Parsing the
+  lock is bounded the same way: at most 32768 JSON
+  keys/elements/containers in total, counted before
+  ``json.loads`` builds anything, so a 32 MiB lock of
+  millions of tiny elements is refused from its token
+  count, never materialized.  A manifest declares at most
+  256 dependencies.  The lock
+  must be byte-for-byte
   the canonical form ``onx pkg lock`` writes: a formatting-
   only edit of the lock is tampering (ONX-E7402), exactly like
   a changed hash, and semantic edits (a bool where an int
   belongs included) are refused, never coerced.
 - Install never silently deletes earlier content: unknown
   content in ``.onx`` or in the previous installed tree (a
-  stray file, a symlink, a non-package entry) refuses the
+  stray file, a symlink or junction, a non-package entry)
+  refuses the
   install by name and is left exactly as found; replacing a
   previous package-shaped tree is reported by name.  Verify
   detects extras even with zero locked packages, including
-  extra empty directories in the installed tree.
+  extra empty directories in the installed tree.  The
+  An existing empty ``.onx/packages`` tree is reported
+  as replaced by name, and one planted during the check
+  aborts the install preserved (the base directory's
+  inode is part of the previous-tree fingerprint).
+  ``.onx`` itself is pinned by descriptor for the whole
+  install where the platform offers dir_fd: staging is
+  created relative to the pinned directory, the swap
+  renames relative to it, staged/installed hashing is
+  relative to pinned package roots, and cleanup removes
+  relative to it.  The
+  staging tree is written component by component through
+  directory descriptors with O_NOFOLLOW|O_CREAT|O_EXCL
+  (exclusive mkdir for directories), refusing anything
+  pre-existing in it instead of following, truncating or
+  reusing it; and the previous and staging trees are
+  deleted bare, item by item, exactly the inventoried
+  entries with identity re-verified before each unlink --
+  never a blind recursive delete of whatever the tree
+  holds at cleanup time, so content added or swapped in
+  after the inventory is preserved and named, and nothing
+  outside the tree is deleted through a swapped link.
+- Install is race-checked around the language check, which
+  is the long window a concurrent writer could use: after
+  check_fn returns, the lock and its sources are re-verified,
+  the previous tree is re-inventoried (names, sizes and
+  mtimes, inodes and ctimes) and the staged tree is
+  re-fingerprinted against
+  the lock, all immediately before replacement, so content
+  changed, added or deleted during the check aborts the
+  install with the previous tree untouched instead of being
+  installed or silently deleted.  After the swap the new
+  installed tree is verified against the lock once more
+  before the moved-aside previous tree is deleted, so a
+  tree changed in the swap window is caught while the
+  previous tree can still be restored (the changed tree
+  is preserved under a named ``.failed-`` directory, never
+  silently deleted); the previous tree is also inventoried
+  again before deletion, and a staging
+  or previous tree that cannot be removed is named in the
+  error even when the install also failed for another
+  reason -- never orphaned silently.  After the previous
+  tree is deleted and staging cleaned up, .onx is
+  inventoried one final time and the installed tree
+  verified against the lock before success is returned.
+  A write failure anywhere in lock/install (permissions,
+  a full disk) is a package diagnostic, never a raw
+  OSError, and every lock/install/verify error path --
+  check_fn failures included -- clears its traceback
+  frames, so holding a diagnostic never retains the
+  resolved package bytes.
 
 Manifest format (a strict, documented subset of TOML; unknown
 sections/keys, duplicates and other value shapes are explicit
@@ -80,11 +234,14 @@ A package's entry module is ``<name>.onx`` at its root, so
 ``import greeter`` resolves to the locked, verified copy under
 ``.onx/packages/greeter/greeter.onx``.
 """
+import collections
+import contextlib
+import errno
 import hashlib
+import inspect
 import json
 import os
 import re
-import shutil
 import stat
 import tempfile
 import unicodedata
@@ -100,34 +257,343 @@ MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_PACKAGES = 256
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_LOCK_BYTES = 32 * 1024 * 1024
+# Declared totals across every resolved package together:
+# per-package limits alone would retain 256 x 16 MiB.  The
+# cumulative inventory is refused before the bytes crossing
+# the total are read, so retained package content in memory
+# stays under MAX_TOTAL_PACKAGE_BYTES (plus one file being
+# read).  Documented in --help with the per-package limits.
+MAX_TOTAL_PACKAGE_FILES = 10000
+MAX_TOTAL_PACKAGE_BYTES = 64 * 1024 * 1024
+# Enumeration bounds, counted while scanning a directory or
+# walking a tree and refused before a full sort: a hostile
+# directory with millions of entries must fail explicitly
+# instead of being materialized and sorted whole.
+MAX_DIRECTORY_ENTRIES = 10000
+MAX_TREE_ENTRIES = 32768
+# More dependencies than packages can ever resolve is a
+# malformed manifest, refused at parse time so the resolver
+# queue stays bounded too.
+MAX_DEPENDENCIES_PER_MANIFEST = MAX_PACKAGES
+# One portable path component: at most 255 UTF-8 bytes (the
+# Linux NAME_MAX and the Windows component limit agree
+# there), and a portable relative path (a manifest
+# dependency path, a lock source, a lock file entry) at
+# most 4096 characters, so a hostile lock cannot make
+# validation or a diagnostic materialize a 30M-character
+# name: oversize slots are refused from their length and
+# quoted truncated, never repr'd whole.
+MAX_COMPONENT_BYTES = 255
+MAX_PORTABLE_PATH_CHARS = 4096
+# Declared path-shape budget: one package file path at
+# most this many components deep, and every package file
+# path in one resolution / one lock together at most this
+# many components.  The lock side is counted before the
+# path-claim trie is built (one trie node per component
+# would otherwise let a 32 MiB lock of deep distinct
+# prefixes allocate millions of nodes); the source side
+# binds from the inventory, before bytes are read, so
+# pkg lock never writes a lock its own validation would
+# refuse for shape.
+MAX_PACKAGE_PATH_DEPTH = 1024
+MAX_TOTAL_PACKAGE_COMPONENTS = 262144
+# Directory-path component budget: spelling every
+# directory's relative path costs its depth, so a comb
+# tree (a deep chain with many empty side directories at
+# every level, all inside the entry/depth limits) makes
+# the total quadratic in depth if each path is built and
+# retained before any refusal.  Every directory path in a
+# package source walk, an installed-tree verify walk and
+# the previous-tree fingerprint therefore charges its
+# depth arithmetically BEFORE its relative path is built,
+# against this declared multiple of the file-path budget
+# above (a legitimately deep tree -- one file at the
+# depth limit -- carries ~512k directory-prefix
+# components and must still lock, verify and be
+# replaceable by the next install; the comb crosses this
+# budget at a shallow depth and is refused there).
+MAX_PACKAGE_DIR_COMPONENTS = 4 * MAX_TOTAL_PACKAGE_COMPONENTS
+# The same budget in characters, not depth alone: a binary
+# tree only 13 deep with 200-character names carries
+# ~39M characters of directory relative paths (each one
+# retained in found_dirs / pending rels / the changed
+# sort), which the component budget (depth sum ~100k)
+# never sees -- verify took ~11s and ~157MB on it.  Every
+# directory path therefore also charges its relative-path
+# length, arithmetically, before the path is built,
+# against this declared total.  One legitimately maximal
+# chain (1024 deep, 4096 characters, names front-loaded)
+# carries ~3.2M prefix characters, so the budget admits
+# it with margin; the long-name comb crosses it after a
+# fraction of its directories and is refused there.
+MAX_PACKAGE_DIR_CHARS = 8 * 1024 * 1024
+# Locked file relative paths, charged across the WHOLE
+# verification (installed verify and the staged/installed
+# base walks alike), never reset per package: a per-package
+# counter let 256 packages each spend the directory budget
+# again on file paths alone.  The total is the lock's own
+# declared size bound -- every locked relative path is
+# spelled in the lock beside its hash, so a lockable set's
+# paths together fit inside it -- and crossing it refuses
+# explicitly, naming this limit, before more paths are
+# materialized.
+MAX_LOCKED_FILE_CHARS = MAX_LOCK_BYTES
+MAX_PREVIOUS_TREE_COMPONENTS = MAX_PACKAGE_DIR_COMPONENTS
+MAX_PREVIOUS_TREE_CHARS = MAX_PACKAGE_DIR_CHARS
+# Declared lock-parse budget: JSON keys, list elements and
+# containers together.  A canonical lock needs at most
+# ~23k (10000 file entries, 256 packages); past this the
+# lock is refused from a pre-parse token count, before
+# json.loads can amplify 32 MiB of tiny elements into a
+# far larger object graph.
+MAX_LOCK_ELEMENTS = 32768
+# Characters Windows forbids in a file or directory name:
+# a component carrying one cannot be created there at all,
+# so it is refused on every platform.
+_WINDOWS_FORBIDDEN_CHARS = set(':?*<>|"')
+# Sentinel for a found-but-unexpected/unreadable tree entry:
+# distinct from both a hash and a missing entry's None, so
+# an extra file always counts as changed.
+_CHANGED = object()
 # Windows device names: a file or directory with one of these
-# stems cannot be created or opened reliably on Windows, so a
-# package carrying one is refused on every platform (the same
-# package must install identically everywhere).
+# stems (the part before the first dot) cannot be created or
+# opened reliably on Windows, so a package carrying one is
+# refused on every platform (the same package must install
+# identically everywhere).  COM0/LPT0 and the superscript
+# spellings COM¹/COM²/COM³ and LPT¹/LPT²/LPT³ are devices
+# there too, as are the console streams CONIN$/CONOUT$.
 _WINDOWS_DEVICE_NAMES = {
-    "con", "prn", "aux", "nul",
-    *(f"com{i}" for i in range(1, 10)),
-    *(f"lpt{i}" for i in range(1, 10)),
+    "con", "prn", "aux", "nul", "conin$", "conout$",
+    *(f"com{i}" for i in range(0, 10)),
+    *(f"lpt{i}" for i in range(0, 10)),
+    *(f"com{ch}" for ch in "¹²³"),
+    *(f"lpt{ch}" for ch in "¹²³"),
 }
 # Directories never part of a package (not copied, not hashed):
 # version-control and tool state, declared here and in --help.
 IGNORED_DIRS = {".git", "__pycache__", ".onx", ".venv"}
+# Files at a package ROOT likewise never part of the
+# package: the package's own onx.lock (locking a package
+# as a project in its own right must not break its
+# consumers -- the lock is that project's, not package
+# content, exactly like its .onx/ tree) and a .git FILE
+# (a git worktree/submodule pointer, the file spelling of
+# the ignored .git directory).  Nested onx.lock/.git
+# entries are not ignored: only the root carries them.
+IGNORED_ROOT_FILES = {LOCK_NAME, ".git"}
 
-_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# \Z, never $: $ also matches just before a trailing
+# newline, so "app\n" / "1.0.0\n" would pass as a name /
+# version and name a different module / pin downstream.
+_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*\Z")
 _VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\."
-                         r"(0|[1-9][0-9]*)$")
-_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
-# Names an import can never mean a package: language keywords
-# and the stdlib modules (a package shadowing stdlib would make
-# `import text` ambiguous, so it is refused at the manifest).
+                         r"(0|[1-9][0-9]*)\Z")
+_SHA_RE = re.compile(r"^[0-9a-f]{64}\Z")
+# Names an import can never mean a package.  This set is
+# unified with the compiler, not hand-kept beside it: it is
+# exactly onyx.py RESERVED_NAMES (BUILTINS included, so
+# len/int/type/self/ok/result and friends are refused the
+# same way the compiler's _is_reserved refuses them as a
+# module name) union frontend.py KEYWORDS (async/await/
+# nonlocal and the rest of the lexer keywords), plus the
+# one declared extra "ui" (a package named ui would make
+# `import ui` ambiguous with the ui block).  JS_RESERVED_NAMES
+# in onyx.py is deliberately NOT included: the compiler
+# reserves those in UI context only, and an ordinary module
+# name like top/state stays importable exactly as the
+# compiler allows it.  onyx.py imports this module, so the
+# set cannot be imported from there without a cycle; a
+# permanent test parses both compiler files and fails if
+# this copy drifts from them.  Stdlib module names are
+# refused on top of this set (a package shadowing stdlib
+# would make `import text` ambiguous).
 _RESERVED_NAMES = {
-    "and", "as", "assert", "break", "case", "class", "continue",
-    "def", "del", "elif", "else", "enum", "except", "finally",
-    "for", "from", "global", "if", "import", "in", "is",
-    "lambda", "match", "mut", "not", "or", "pass", "raise",
-    "return", "struct", "test", "try", "ui", "while", "with",
-    "yield", "True", "False", "None",
+    "Err", "False", "None", "Ok", "Option", "Result", "Self", "Some",
+    "String_", "True", "Vec", "_", "abs", "abstract", "and",
+    "append_file", "args", "as", "assert", "async", "await", "become",
+    "bool", "box", "break", "case", "catch", "checked_add",
+    "checked_div", "checked_mul", "checked_sub", "class", "const",
+    "continue", "crate", "def", "del", "do", "dyn", "elif", "else",
+    "ensures", "enum", "err", "except", "exit", "extern", "false",
+    "file_exists", "final", "finally", "float", "fn", "for", "from",
+    "gen", "global", "if", "impl", "import", "in", "input", "int",
+    "is", "is_err", "is_ok", "lambda", "len", "let", "loop", "macro",
+    "match", "max", "min", "mod", "move", "mut", "nonlocal", "not",
+    "ok", "ok_or", "or", "override", "parse_float", "parse_int",
+    "pass", "print", "priv", "pub", "raise", "range", "read_file",
+    "ref", "requires", "result", "return", "self", "static", "str",
+    "struct", "super", "test", "trait", "true", "try", "type",
+    "typeof", "ui", "unsafe", "unsized", "use", "virtual", "where",
+    "while", "with", "write_file", "yield",
 }
+
+
+def _normalize_root(root):
+    """An empty root is the current directory, everywhere.
+
+    ``os.path.join("", name)`` and ``os.path.realpath("")``
+    already mean the current directory, but ``os.open("")``,
+    ``os.scandir("")`` and ``tempfile.mkstemp(dir="")`` fail:
+    without one spelling, ``onx pkg lock ""`` resolved the
+    current project and then failed writing its lock, and
+    verify of the same project failed as tampering.  Every
+    public entry point normalizes ``""`` to ``"."`` first,
+    so the empty root is exactly the default root.
+    """
+    return "." if root == "" else root
+
+
+def _normalize_roots(root, display_root=None):
+    """(root, display_root) with the empty root unified."""
+    root = _normalize_root(root)
+    return root, display_root or root
+
+
+def _is_link(path):
+    """A symlink OR a Windows junction: both are links here.
+
+    A junction is a directory reparse point that
+    os.path.islink does not report, yet following one leaves
+    the tree exactly like following a symlinked
+    directory
+    (and a recursive delete that descends into one deletes
+    the target's contents).  Every link check in this module
+    goes through here, so a junction is refused wherever a
+    symlink is: package, installed, previous and staging
+    trees, .onx itself, and every component read or walked.
+    os.path.isjunction exists on Python 3.12+; where it is
+    absent there are no junctions to report.
+    """
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction is not None and isjunction(path))
+
+
+# Format characters: in a path or file name these spoof the
+# displayed order or shape of the name (a dependency path or
+# lock entry that reads as one directory and names another),
+# so they are refused in every path component, not merely
+# escaped when quoted.  The rule is the whole Unicode Cf
+# category, checked by category rather than a hand-kept list
+# that a new or overlooked code point (soft hyphen U+00AD,
+# Arabic number sign U+0600, invisible operators
+# U+2061-U+2064, tag characters, ...) slips past.  The one
+# explicit allowlist is ZWNJ (U+200C) and ZWJ (U+200D):
+# Arabic-script names genuinely need them to shape words
+# correctly, so an Arabic directory name carrying one is a
+# real name, not a spoof.  The line/paragraph separators
+# (U+2028/U+2029, Zl/Zp rather than Cf) are refused with
+# them: invisible or line-breaking in a name, they make two
+# different paths display as one (or one path as two log
+# lines).  So are the invisible characters that are not Cf
+# at all, which a category-only rule slips past: the
+# default-ignorable code points outside Cf (combining
+# grapheme joiner U+034F, Hangul fillers U+115F/U+1160,
+# U+3164 and U+FFA0, Khmer inherent vowels U+17B4/U+17B5,
+# Mongolian free variation selectors U+180B-U+180F,
+# variation selectors U+FE00-U+FE0F and U+E0100-U+E01EF,
+# the unassigned invisible operator U+2065 (Cn, so neither
+# Cf nor any assigned invisible range catches it),
+# the reserved default-ignorable ranges U+FFF0-U+FFF8 and
+# U+E0000-U+E0FFF), every space separator but the plain
+# space (NBSP U+00A0, U+1680, U+2000-U+200A, U+202F,
+# U+205F, U+3000 -- each displays as a space and names a
+# different file), the braille blank U+2800 and the object
+# replacement character U+FFFC.  So are the Unicode
+# noncharacters (U+FDD0-U+FDEF and U+xFFFE/U+xFFFF in
+# every plane, U+FFFE/U+FFFF included): guaranteed never
+# to be assigned for interchange, category Cn, they render
+# invisibly or as a replacement glyph depending on the
+# tool, so a name carrying one displays as a different
+# name than it is.  All are refused in a name
+# and escaped when quoted, exactly like a Cf character.
+_ALLOWED_FORMAT = {0x200c, 0x200d}   # ZWNJ, ZWJ only
+_HOSTILE_SEPARATORS = {0x2028, 0x2029}
+_INVISIBLE_SINGLES = {0x034f, 0x2065, 0x2800, 0x3164,
+                      0xffa0, 0xfffc}
+_INVISIBLE_RANGES = (
+    (0x115f, 0x1160), (0x17b4, 0x17b5), (0x180b, 0x180f),
+    (0xfe00, 0xfe0f), (0xfff0, 0xfff8),
+    (0x1bca0, 0x1bca3), (0x1d173, 0x1d17a),
+    (0xe0000, 0xe0fff),
+)
+# Space separators (Zs) other than U+0020 itself.
+_HOSTILE_SPACES = {0x00a0, 0x1680, 0x202f, 0x205f, 0x3000,
+                   *range(0x2000, 0x200b)}
+
+
+def _is_invisible(ch):
+    code = ord(ch)
+    if code in _HOSTILE_SPACES or code in _INVISIBLE_SINGLES:
+        return True
+    if code < 0x115f:
+        return False
+    return any(low <= code <= high
+               for low, high in _INVISIBLE_RANGES)
+
+
+def _is_noncharacter(ch):
+    """A Unicode noncharacter: U+FDD0-U+FDEF, or a code
+    point ending in FFFE/FFFF in any plane."""
+    code = ord(ch)
+    return 0xfdd0 <= code <= 0xfdef or \
+        code & 0xfffe == 0xfffe
+
+
+def _is_hostile_format(ch):
+    return ord(ch) in _HOSTILE_SEPARATORS or \
+        _is_invisible(ch) or _is_noncharacter(ch) or (
+            ord(ch) not in _ALLOWED_FORMAT and
+            unicodedata.category(ch) == "Cf")
+
+
+def _has_hostile_chars(text):
+    """Controls, C1, surrogates (incl. surrogateescape names
+    from non-UTF-8 filesystem entries), format chars or
+    invisible non-Cf chars (fillers, variation selectors,
+    non-plain spaces)."""
+    return any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f or
+               0xd800 <= ord(ch) <= 0xdfff or
+               _is_hostile_format(ch) for ch in text)
+
+
+def _is_portable_component(component):
+    """One path component spelled the same on every platform.
+
+    Refused: empty, ``.``/``..``, a slash or backslash, a
+    Windows-forbidden character (``:?*<>|"``), more than
+    255 UTF-8 bytes, leading/trailing whitespace, a
+    trailing dot (Windows strips both, naming a different
+    file), a Windows device stem -- the part before the
+    *first* dot, so ``CON``, ``con.txt``, ``con.foo.onx``,
+    ``aux .txt``, ``COM0``, ``com¹.onx`` and ``conin$.txt``
+    are all devices there -- and any control, surrogate,
+    format or invisible character (the whole Cf category
+    except the allowlisted ZWNJ/ZWJ Arabic-script names
+    need, plus the non-Cf invisibles: fillers, variation
+    selectors and non-plain spaces).  The
+    length is refused first, before any scan or encoding
+    of a hostile component.
+    """
+    if not isinstance(component, str) or not component or \
+            component in (".", ".."):
+        return False
+    if len(component) > MAX_COMPONENT_BYTES:
+        return False
+    if "/" in component or "\\" in component or \
+            _WINDOWS_FORBIDDEN_CHARS.intersection(component):
+        return False
+    if component != component.strip() or \
+            component.endswith("."):
+        return False
+    stem = component.split(".", 1)[0]
+    if stem.strip().casefold() in _WINDOWS_DEVICE_NAMES:
+        return False
+    if _has_hostile_chars(component):
+        return False
+    return len(component.encode(
+        "utf-8", "surrogatepass")) <= MAX_COMPONENT_BYTES
 
 
 def escape_controls(text):
@@ -135,16 +601,24 @@ def escape_controls(text):
 
     Package error messages quote user-controlled names, paths
     and manifest tokens.  A raw ESC/OSC sequence, a newline
-    forging a second log line, a C1 control or a bidi override
+    forging a second log line, a C1 control, a bidi override
+    or an invisible character (a filler, a variation
+    selector, an NBSP posing as a space)
     in such a slot must never reach the terminal (or a JSON
     consumer's terminal) as-is: each is spelled ``\\x1b`` /
     ``\\u202e`` so the message shows exactly what was there.
     Ordinary text, Arabic included, is unchanged.  Very long
     slots are truncated with a declared marker so a megabyte
-    name cannot flood the diagnostic.
+    name cannot flood the diagnostic -- truncated *before*
+    escaping, so a 30M-character hostile lock name costs a
+    4000-character slice here, never a 30M-entry escape list
+    that is only cut down afterwards.
     """
     if not isinstance(text, str):
         text = str(text)
+    truncated = len(text) > 4000
+    if truncated:
+        text = text[:4000]
     out = []
     for ch in text:
         code = ord(ch)
@@ -156,24 +630,60 @@ def escape_controls(text):
             out.append("\\t")
         elif code < 0x20 or 0x7f <= code <= 0x9f:
             out.append("\\x%02x" % code)
-        elif 0xd800 <= code <= 0xdfff or code in (
-                0x200e, 0x200f, 0x202a, 0x202b, 0x202c,
-                0x202d, 0x202e, 0x2066, 0x2067, 0x2068,
-                0x2069, 0xfeff):
+        elif 0xd800 <= code <= 0xdfff or \
+                _is_hostile_format(ch):
             out.append("\\u%04x" % code)
         else:
             out.append(ch)
     result = "".join(out)
     if len(result) > 4000:
-        result = result[:4000] + "...[truncated]"
+        result = result[:4000]
+        truncated = True
+    if truncated:
+        result += "...[truncated]"
     return result
+
+
+def _short_repr(value, limit=120):
+    """A bounded repr for a user-controlled diagnostic slot.
+
+    ``{value!r}`` on a hostile lock slot (a 30M-character
+    name, a million-entry list, a thousand-digit int) would
+    materialize the whole slot in both languages before
+    escape_controls ever truncates it.  Strings are sliced
+    before repr, containers are named by type only, and a
+    huge int by its bit length.
+    """
+    if isinstance(value, str):
+        if len(value) <= limit:
+            return repr(value)
+        return (repr(value[:limit]) +
+                f"...[truncated, {len(value)} chars]")
+    if isinstance(value, bool) or value is None:
+        return repr(value)
+    if isinstance(value, int):
+        if value.bit_length() <= 128:
+            return repr(value)
+        return f"<int with {value.bit_length()} bits>"
+    if isinstance(value, float):
+        return repr(value)
+    return f"<{type(value).__name__}>"
+
+
+def _short_slot(text, limit=120):
+    """A bounded spelling of a slot quoted inside quotes."""
+    if isinstance(text, str) and len(text) > limit:
+        return text[:limit] + \
+            f"...[truncated, {len(text)} chars]"
+    return text
 
 
 def _escape_data(value):
     if isinstance(value, str):
         return escape_controls(value)
     if isinstance(value, dict):
-        return {key: _escape_data(item)
+        return {escape_controls(key) if isinstance(key, str)
+                else key: _escape_data(item)
                 for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_escape_data(item) for item in value]
@@ -207,6 +717,53 @@ def _err(code, en, ar, fix_en, fix_ar, file=None, data=None):
                        file=file, data=merged)
 
 
+def _free_error_frames(error):
+    """Drop every traceback frame's locals from ``error``.
+
+    A diagnostic the caller holds must not retain the
+    resolved package bytes (up to the declared total)
+    through the traceback frames that happened to hold
+    them when the error was raised -- resolve, check_fn
+    and install frames included, and chained context/cause
+    errors with them.  The traceback's file/line shape is
+    kept; only the frames' local variables are cleared.
+    Called by the cmd_lock/cmd_install/verify wrappers on
+    every error path, whatever raised it.
+    """
+    seen = set()
+    stack = [error]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        tb = current.__traceback__
+        while tb is not None:
+            try:
+                tb.tb_frame.clear()
+            except RuntimeError:
+                pass    # an executing frame clears itself
+            tb = tb.tb_next
+        stack.append(current.__cause__)
+        stack.append(current.__context__)
+
+
+def _write_err(what_en, what_ar, detail, file=None, data=None):
+    """A write failure as a package diagnostic, never raw.
+
+    ``detail`` is the extracted strerror/type name, raised
+    outside the except block by the callers, so no OSError
+    traceback (or the frame locals in it) rides along.
+    """
+    _err("ONX-E7401",
+         f"cannot write {what_en} ({detail})",
+         f"مش قادر يكتب {what_ar} ({detail})",
+         "fix the directory's permissions or free disk "
+         "space, then retry",
+         "صلّح صلاحيات المجلد أو فضّي مساحة قرص وبعدين "
+         "حاول تاني", file=file, data=data)
+
+
 def _manifest_err(en, ar, file, data=None):
     _err("ONX-E7401", en, ar,
          "fix onx.toml to the documented manifest form "
@@ -215,26 +772,44 @@ def _manifest_err(en, ar, file, data=None):
          file=file, data=data)
 
 
+_STDLIB_NAMES_CACHE = None
+
+
 def _stdlib_names():
-    stdlib = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "stdlib")
-    try:
-        return {name[:-4] for name in os.listdir(stdlib)
-                if name.endswith(".onx")}
-    except OSError:
-        return set()
+    """Stdlib module names, listed once per process.
+
+    The stdlib directory is part of the installed tool and
+    does not change while it runs; listing it again for
+    every manifest name, dependency and package file made
+    a dense dependency graph pay a directory scan per edge.
+    The cached frozenset is shared, never mutated.
+    """
+    global _STDLIB_NAMES_CACHE
+    if _STDLIB_NAMES_CACHE is None:
+        stdlib = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "stdlib")
+        try:
+            _STDLIB_NAMES_CACHE = frozenset(
+                name[:-4] for name in os.listdir(stdlib)
+                if name.endswith(".onx"))
+        except OSError:
+            _STDLIB_NAMES_CACHE = frozenset()
+    return _STDLIB_NAMES_CACHE
 
 
 def _check_name(name, file, what="package"):
     if not isinstance(name, str) or len(name) > 64 or \
             not _NAME_RE.match(name):
         _manifest_err(
-            f'invalid {what} name "{name}": a package name is a '
-            f"module name (lowercase letters, digits and "
-            f"underscores, starting with a letter)",
-            f'اسم {what} غير صالح "{name}": اسم الحزمة اسم وحدة '
-            f"(حروف صغيرة وأرقام وشرطة سفلية، يبدأ بحرف)",
-            file, {"package": name})
+            f'invalid {what} name "{_short_slot(name)}": a '
+            f"package name is a module name (lowercase "
+            f"letters, digits and underscores, starting with "
+            f"a letter)",
+            f'اسم {what} غير صالح "{_short_slot(name)}": اسم '
+            f"الحزمة اسم وحدة (حروف صغيرة وأرقام وشرطة سفلية، "
+            f"يبدأ بحرف)",
+            file, {"package": _short_slot(name)})
     if name in _RESERVED_NAMES or name in _stdlib_names():
         _manifest_err(
             f'package name "{name}" is reserved (a language '
@@ -250,11 +825,13 @@ def _check_version(version, file, package):
     if not isinstance(version, str) or len(version) > 64 or \
             not _VERSION_RE.match(version):
         _manifest_err(
-            f'package "{package}" version "{version}" is not an '
-            f"exact X.Y.Z pin; ranges are not supported and no "
-            f"version is ever chosen silently",
-            f'إصدار الحزمة "{package}" ‏"{version}" مش تثبيت دقيق '
-            f"X.Y.Z؛ النطاقات غير مدعومة ومفيش إصدار بيُختار بصمت",
+            f'package "{package}" version '
+            f'"{_short_slot(version)}" is not an exact X.Y.Z '
+            f"pin; ranges are not supported and no version is "
+            f"ever chosen silently",
+            f'إصدار الحزمة "{package}" '
+            f'‏"{_short_slot(version)}" مش تثبيت دقيق X.Y.Z؛ '
+            f"النطاقات غير مدعومة ومفيش إصدار بيُختار بصمت",
             file, {"package": package})
 
 
@@ -292,8 +869,10 @@ def _parse_string(token, file, what):
         value = None
     if not isinstance(value, str):
         _manifest_err(
-            f"{what} must be a quoted string, got {token!r}",
-            f"{what} لازم يكون نصًا مقتبسًا، جاء {token!r}", file)
+            f"{what} must be a quoted string, got "
+            f"{_short_repr(token)}",
+            f"{what} لازم يكون نصًا مقتبسًا، جاء "
+            f"{_short_repr(token)}", file)
     return value
 
 
@@ -336,20 +915,77 @@ def _is_portable_relative_path(path):
     directory on drive C:", a different directory per shell),
     any backslash (a separator on Windows, a literal character
     on Linux, so the same manifest would name two different
-    directories), a URL scheme, and any control character
-    (a NUL in particular must be an explicit rejection here,
-    never a ValueError traceback from a path call downstream).
+    directories), a URL scheme, and any control, surrogate
+    or bidi/format character (a NUL in particular must be an
+    explicit rejection here, never a ValueError traceback
+    from a path call downstream; a bidi override would
+    display as a different directory than it names).
+    Every component other than ``.``/``..`` must itself be
+    a portable component (_is_portable_component, the same
+    rule package files obey): a Windows device stem
+    (``../CON/greeter``, ``../aux.txt/greeter``), a trailing
+    dot or space (``../greeter./x``, ``../greeter /x``),
+    leading whitespace, a forbidden character, an overlong
+    component and the empty component of a doubled or
+    trailing slash (``a//b``, ``../greeter/``) are all
+    refused here, at manifest parse, even when the
+    directory does not exist yet or the component would
+    resolve away (``../CON/../greeter``) before resolution's
+    canonical-source check could see it.  ``.`` and ``..``
+    keep their relative-path meaning.
     """
-    if not isinstance(path, str) or not path:
+    if not isinstance(path, str) or not path or \
+            len(path) > MAX_PORTABLE_PATH_CHARS:
         return False
     if "\\" in path or path.startswith("/") or \
             re.match(r"^[A-Za-z]:", path) or \
             re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", path):
         return False
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7f or
-           0xd800 <= ord(ch) <= 0xdfff for ch in path):
+    if _has_hostile_chars(path):
         return False
+    for part in path.split("/"):
+        if part in (".", ".."):
+            continue
+        if not _is_portable_component(part):
+            return False
     return not os.path.isabs(path)
+
+
+def _is_canonical_lock_source(source):
+    """A lock ``source`` in exactly the shape resolution writes.
+
+    ``os.path.relpath`` of a real package directory: portable
+    components, no empty or ``.`` component, no trailing
+    slash, and no ``.onx`` component anywhere in any letter
+    case (``.ONX`` is the same tool tree on a
+    case-insensitive filesystem) -- an installed tree
+    (``.onx/packages/...``) or other tool state is never a
+    package source, so a lock naming one is tampering even
+    before it is compared with resolution.  ``..`` may only
+    lead: ``a/../b`` (or a trailing ``a/..``) is refused
+    semantically, because relpath never writes it -- the
+    canonical spelling of that directory is ``b`` -- so a
+    lock carrying it was not written by ``onx pkg lock``.
+    A ``CON`` or trailing-dot directory component is refused
+    the same way: the same lock must name the same directory
+    on Windows too.
+    """
+    if not _is_portable_relative_path(source):
+        return False
+    parts = source.split("/")
+    if any(part in ("", ".") for part in parts):
+        return False
+    if any(part.casefold() == ".onx" for part in parts):
+        return False
+    seen_normal = False
+    for part in parts:
+        if part == "..":
+            if seen_normal:
+                return False
+        else:
+            seen_normal = True
+    return all(part == ".." or _is_portable_component(part)
+               for part in parts)
 
 
 def _parse_dependency(name, token, file):
@@ -375,9 +1011,9 @@ def _parse_dependency(name, token, file):
         m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", part)
         if not m:
             _manifest_err(
-                f'dependency "{name}" entry {part!r} is not '
+                f'dependency "{name}" entry {_short_repr(part)} is not '
                 f"key = value",
-                f'بند الاعتماد "{name}" ‏{part!r} مش مفتاح = قيمة',
+                f'بند الاعتماد "{name}" ‏{_short_repr(part)} مش مفتاح = قيمة',
                 file, {"package": name})
         key, value = m.group(1), m.group(2).strip()
         if key in fields:
@@ -419,15 +1055,22 @@ def _parse_dependency(name, token, file):
                          f'dependency "{name}" path')
     if not _is_portable_relative_path(path):
         _err("ONX-E7404",
-             f'dependency "{name}" path "{path}" is not a '
+             f'dependency "{name}" path "{_short_slot(path)}" is not a '
              f"portable relative local path; absolute, "
-             f"drive-relative (C:foo), backslash, control-"
-             f"character and network sources are refused so a "
-             f"lock stays portable and nothing is fetched -- "
-             f'use forward slashes, e.g. "../{name}"',
-             f'مسار الاعتماد "{name}" ‏"{path}" مش مسارًا محليًا '
+             f"drive-relative (C:foo), backslash, control/"
+             f"bidi-character and network sources are refused, "
+             f"and every component other than . or .. must be "
+             f"portable itself (no Windows device name like "
+             f"CON, no trailing dot or space, no empty "
+             f"component from a doubled or trailing slash), "
+             f"so a lock stays portable and nothing is fetched "
+             f'-- use forward slashes, e.g. "../{name}"',
+             f'مسار الاعتماد "{name}" ‏"{_short_slot(path)}" مش مسارًا محليًا '
              f"نسبيًا محمولًا؛ المصادر المطلقة وdrive-relative "
-             f"(C:foo) والباك سلاش وأحرف التحكم والشبكية مرفوضة "
+             f"(C:foo) والباك سلاش وأحرف التحكم والشبكية مرفوضة، "
+             f"وكل مكوّن غير . أو .. لازم يبقى محمولًا بنفسه "
+             f"(لا اسم جهاز ويندوز زي CON ولا نقطة أو مسافة "
+             f"أخيرة ولا مكوّن فارغ من شرطة مزدوجة أو أخيرة) "
              f"عشان القفل يفضل قابلًا للنقل ومفيش حاجة تتجاب — "
              f'استعمل شرطات أمامية زي "../{name}"',
              "use a relative path with forward slashes to a "
@@ -451,9 +1094,9 @@ def parse_manifest(text, file):
                                            "dependencies"):
                 _manifest_err(
                     f"line {lineno}: unknown manifest section "
-                    f"{line!r} (only [package] and "
+                    f"{_short_repr(line)} (only [package] and "
                     f"[dependencies] are read)",
-                    f"سطر {lineno}: قسم بيان غير معروف {line!r} "
+                    f"سطر {lineno}: قسم بيان غير معروف "f"{_short_repr(line)} "
                     f"([package] و[dependencies] بس)",
                     file)
             current = m.group(1)
@@ -466,14 +1109,14 @@ def parse_manifest(text, file):
         if current is None:
             _manifest_err(
                 f"line {lineno}: manifest entry outside any "
-                f"section: {line!r}",
-                f"سطر {lineno}: بند بيان برّه أي قسم: {line!r}",
+                f"section: {_short_repr(line)}",
+                f"سطر {lineno}: بند بيان برّه أي قسم: "f"{_short_repr(line)}",
                 file)
         m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", line)
         if not m:
             _manifest_err(
-                f"line {lineno}: not a key = value entry: {line!r}",
-                f"سطر {lineno}: مش بند مفتاح = قيمة: {line!r}", file)
+                f"line {lineno}: not a key = value entry: "f"{_short_repr(line)}",
+                f"سطر {lineno}: مش بند مفتاح = قيمة: "f"{_short_repr(line)}", file)
         key, token = m.group(1), m.group(2).strip()
         if key in sections[current]:
             _manifest_err(
@@ -506,9 +1149,9 @@ def parse_manifest(text, file):
     _check_version(version, file, name)
     if not re.match(r"^[0-9]+$", pkg["edition"]):
         _manifest_err(
-            f'package "{name}" edition {pkg["edition"]!r} is '
+            f'package "{name}" edition {_short_repr(pkg["edition"])} is '
             f"not an integer",
-            f'إصدار لغة الحزمة "{name}" ‏{pkg["edition"]!r} مش عددًا '
+            f'إصدار لغة الحزمة "{name}" ‏{_short_repr(pkg["edition"])} مش عددًا '
             f"صحيحًا", file, {"package": name})
     # Compare as text first: int() on an edition token with
     # thousands of digits raises ValueError (the int digit
@@ -527,6 +1170,21 @@ def parse_manifest(text, file):
             f"بتدعم edition {SUPPORTED_EDITION} بس ومش هتخمّن "
             f"قواعد إصدار تاني", file, {"package": name})
     edition = SUPPORTED_EDITION
+    if len(sections.get("dependencies", {})) > \
+            MAX_DEPENDENCIES_PER_MANIFEST:
+        _manifest_err(
+            f'package "{name}" declares '
+            f'{len(sections["dependencies"])} dependencies, '
+            f"over the declared "
+            f"{MAX_DEPENDENCIES_PER_MANIFEST}-dependency limit "
+            f"per manifest (at most {MAX_PACKAGES} packages "
+            f"can ever resolve)",
+            f'الحزمة "{name}" معلنة '
+            f'{len(sections["dependencies"])} اعتماد، فوق حد '
+            f"الاعتماديات المعلن "
+            f"{MAX_DEPENDENCIES_PER_MANIFEST} لكل بيان (أقصى "
+            f"{MAX_PACKAGES} حزمة ممكن تتحل أصلًا)",
+            file, {"package": name})
     dependencies = [
         _parse_dependency(dep_name, token, file)
         for dep_name, token in
@@ -541,6 +1199,51 @@ def parse_manifest(text, file):
             "dependencies": dependencies}
 
 
+def _open_nofollow(path):
+    """os.open that never follows a final symlink.
+
+    The lstat checks in the readers below are not enough on
+    their own: a regular file swapped for a symlink between
+    lstat and open would be followed outside.  O_NOFOLLOW
+    makes the open itself refuse the link (ELOOP) where the
+    platform offers it; O_NONBLOCK keeps a swapped-in FIFO
+    from blocking the open before fstat can refuse it.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | \
+        getattr(os, "O_CLOEXEC", 0) | \
+        getattr(os, "O_NONBLOCK", 0) | \
+        getattr(os, "O_NOFOLLOW", 0)
+    return os.open(path, flags)
+
+
+def _refuse_hardlink(display, code, file=None, data=None):
+    """A trusted file with st_nlink > 1 is refused.
+
+    A hard link is a symlink's quieter twin: the name inside
+    the package (or the manifest, lock, staged or installed
+    tree) is another name for a file outside it, so bytes
+    can be smuggled in -- or rewritten afterwards from
+    outside -- without any link for the symlink checks to
+    see.  The file must be its own file.
+    """
+    merged = dict(data or {})
+    merged.setdefault("kind", "hardlink")
+    _err(code,
+         f'"{display}" is a hard link (more than one name '
+         f"for the same file); refusing it, because a "
+         f"manifest, lock or package file must be its own "
+         f"file, not another name for a file outside the "
+         f"tree that could be rewritten from there",
+         f'"{display}" رابط صلب (أكتر من اسم لنفس الملف)؛ '
+         f"مرفوض، لأن البيان أو القفل أو ملف الحزمة لازم "
+         f"يبقى ملفه هو، مش اسمًا تاني لملف برّه الشجرة "
+         f"ممكن يتعاد كتابته من هناك",
+         "replace the hard link with a copy of the file",
+         "استبدل الرابط الصلب بنسخة من الملف",
+         file=file if file is not None else display,
+         data=merged)
+
+
 def _read_regular(path, file_for_error, max_bytes=None,
                   code="ONX-E7401"):
     """Bytes of a regular file; anything else is explicit.
@@ -548,22 +1251,42 @@ def _read_regular(path, file_for_error, max_bytes=None,
     The size limit is enforced from ``lstat`` before a single
     byte is read, and the read itself is capped at
     ``max_bytes + 1`` so a file growing under us cannot make
-    us read it whole either.
+    us read it whole either.  The open is O_NOFOLLOW and the
+    opened descriptor is fstat-checked, so a file swapped
+    for a symlink (or a FIFO, or an oversize file) between
+    lstat and open is refused, never followed.  Only a
+    genuinely missing file returns None; a permission or
+    other OS error is an explicit diagnostic naming the
+    file, never a bare OSError traceback and never
+    misreported as "missing".
     """
     try:
         st = os.lstat(path)
-    except (OSError, ValueError):
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    if not stat.S_ISREG(st.st_mode):
+    except (OSError, ValueError) as e:
+        _err(code,
+             f'cannot read "{file_for_error}" '
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             f'مش قادر يقرأ "{file_for_error}" '
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             "fix the file's permissions, then retry",
+             "صلّح صلاحيات الملف وبعدين حاول تاني",
+             file=file_for_error, data={"kind": "unreadable"})
+    if _is_link(path) or not stat.S_ISREG(st.st_mode):
         _err(code,
              f'"{file_for_error}" is not a regular file (a '
-             f"symlink, directory, FIFO or device cannot be a "
+             f"symlink, junction, directory, FIFO or device "
+             f"cannot be a "
              f"manifest, lock or package file)",
              f'"{file_for_error}" مش ملفًا عاديًا (رابط رمزي أو '
              f"مجلد أو FIFO أو جهاز ما ينفعش بيانًا أو قفلًا أو "
              f"ملف حزمة)",
              "replace it with a regular file",
-             "استبدله بملف عادي", file=file_for_error)
+             "استبدله بملف عادي", file=file_for_error,
+             data={"kind": "not_regular"})
+    if st.st_nlink > 1:
+        _refuse_hardlink(file_for_error, code)
     if max_bytes is not None and st.st_size > max_bytes:
         _err(code,
              f'"{file_for_error}" is {st.st_size} bytes, over '
@@ -573,10 +1296,78 @@ def _read_regular(path, file_for_error, max_bytes=None,
              f"الحد المعلن {max_bytes} بايت؛ اترفض من حجمه من "
              f"غير ما يتقرأ",
              "shrink the file below the declared limit",
-             "صغّر الملف تحت الحد المعلن", file=file_for_error)
-    with open(path, "rb") as f:
-        raw = f.read() if max_bytes is None else \
-            f.read(max_bytes + 1)
+             "صغّر الملف تحت الحد المعلن", file=file_for_error,
+             data={"kind": "oversize"})
+    def not_regular():
+        _err(code,
+             f'"{file_for_error}" is not a regular file (a '
+             f"symlink, junction, directory, FIFO or device "
+             f"cannot be a "
+             f"manifest, lock or package file)",
+             f'"{file_for_error}" مش ملفًا عاديًا (رابط رمزي أو '
+             f"مجلد أو FIFO أو جهاز ما ينفعش بيانًا أو قفلًا أو "
+             f"ملف حزمة)",
+             "replace it with a regular file",
+             "استبدله بملف عادي", file=file_for_error,
+             data={"kind": "not_regular"})
+
+    try:
+        fd = _open_nofollow(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, ValueError) as e:
+        if getattr(e, "errno", None) == errno.ELOOP:
+            not_regular()
+        _err(code,
+             f'cannot read "{file_for_error}" '
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             f'مش قادر يقرأ "{file_for_error}" '
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             "fix the file's permissions, then retry",
+             "صلّح صلاحيات الملف وبعدين حاول تاني",
+             file=file_for_error, data={"kind": "unreadable"})
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            not_regular()
+        if opened.st_nlink > 1:
+            _refuse_hardlink(file_for_error, code)
+        if max_bytes is not None and \
+                opened.st_size > max_bytes:
+            _err(code,
+                 f'"{file_for_error}" is {opened.st_size} '
+                 f"bytes, over the declared {max_bytes}-byte "
+                 f"limit; it was refused from its size, "
+                 f"without being read",
+                 f'"{file_for_error}" حجمه {opened.st_size} '
+                 f"بايت، فوق الحد المعلن {max_bytes} بايت؛ "
+                 f"اترفض من حجمه من غير ما يتقرأ",
+                 "shrink the file below the declared limit",
+                 "صغّر الملف تحت الحد المعلن",
+                 file=file_for_error, data={"kind": "oversize"})
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            raw = f.read() if max_bytes is None else \
+                f.read(max_bytes + 1)
+    except PackageError:
+        raise
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, ValueError) as e:
+        _err(code,
+             f'cannot read "{file_for_error}" '
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             f'مش قادر يقرأ "{file_for_error}" '
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             "fix the file's permissions, then retry",
+             "صلّح صلاحيات الملف وبعدين حاول تاني",
+             file=file_for_error, data={"kind": "unreadable"})
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if max_bytes is not None and len(raw) > max_bytes:
         _err(code,
              f'"{file_for_error}" grew past the declared '
@@ -588,17 +1379,969 @@ def _read_regular(path, file_for_error, max_bytes=None,
     return raw
 
 
+def _open_chain(root, components, root_fd=None):
+    """Descriptor for ``components`` under a pinned root.
+
+    The root itself is opened once (a caller-supplied
+    ``root_fd`` is duplicated, never consumed) and every
+    component below it is opened relative to its parent's
+    descriptor with O_NOFOLLOW -- directories also
+    O_DIRECTORY -- closing each parent as soon as its
+    child is open, so the descriptor reached is provably
+    inside the pinned root inode: an intermediate
+    directory swapped for a symlink to an identical tree
+    outside is refused (ELOOP/ENOTDIR), never followed,
+    however the path spelling would resolve by then.
+    The last component is opened as a plain file (no
+    O_DIRECTORY); callers fstat it.  POSIX only; callers
+    check _supports_dir_fd first.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | \
+        getattr(os, "O_NONBLOCK", 0)
+    if root_fd is not None:
+        fd = os.dup(root_fd)
+    else:
+        fd = os.open(root, flags |
+                     getattr(os, "O_DIRECTORY", 0))
+    try:
+        for component in components[:-1]:
+            child = os.open(
+                component,
+                flags | os.O_NOFOLLOW |
+                getattr(os, "O_DIRECTORY", 0),
+                dir_fd=fd)
+            os.close(fd)
+            fd = child
+        if components:
+            child = os.open(
+                components[-1],
+                flags | os.O_NOFOLLOW |
+                getattr(os, "O_BINARY", 0),
+                dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return fd
+
+
+def _open_dir_chain(root, components, root_fd=None):
+    """Descriptor for a directory under a pinned root.
+
+    Like _open_chain, but every component including the
+    last must be a directory reached without following a
+    link; used to pin a packages base or one package root
+    once and hash everything below it relative to that
+    descriptor.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | \
+        getattr(os, "O_NONBLOCK", 0)
+    if root_fd is not None:
+        fd = os.dup(root_fd)
+    else:
+        fd = os.open(root, flags |
+                     getattr(os, "O_DIRECTORY", 0))
+    try:
+        for component in components:
+            child = os.open(
+                component,
+                flags | os.O_NOFOLLOW |
+                getattr(os, "O_DIRECTORY", 0),
+                dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return fd
+
+
+@contextlib.contextmanager
+def _pinned_dir(root, components, root_fd=None,
+                on_error=None):
+    """Pinned directory descriptor, or None on Windows.
+
+    Yields the descriptor _open_dir_chain reached (closed
+    on exit), so a whole package tree is hashed relative
+    to one pinned root instead of re-walking its path --
+    and re-trusting every intermediate component -- per
+    file.  OSError from the chain propagates for the
+    caller to name.
+    """
+    if not _supports_dir_fd():
+        yield None
+        return
+    try:
+        fd = _open_dir_chain(root, components,
+                             root_fd=root_fd)
+    except OSError as e:
+        if on_error is not None:
+            on_error(e)
+        raise
+    try:
+        yield fd
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _hash_regular_file(root, rel, display, max_bytes, code,
+                       root_fd=None):
+    """(sha256 hex, size) of ``rel`` under a pinned root.
+
+    The file is reached by descriptor chain, never by
+    path: the root is pinned (``root_fd`` when the caller
+    already holds it, else opened once) and every
+    component of ``rel`` is opened O_NOFOLLOW relative
+    to its parent, so an intermediate directory swapped
+    for a symlink -- to an identical copy outside, whose
+    hash would pass -- is refused instead of hashed.
+    Size, hard-link and regular-file checks run on the
+    opened descriptor before a byte is read, and the
+    stream is counted, so hashing never retains the file
+    whole.  Permission and other OS errors are explicit
+    diagnostics (data kind ``unreadable``), never bare
+    tracebacks.  Where dir_fd/O_NOFOLLOW do not exist
+    (Windows), every component must be link-free, the
+    real path must stay inside the root, and identity
+    and real path are re-checked after the read.
+    """
+    def fail(kind, en, ar, fix_en, fix_ar):
+        _err(code, en, ar, fix_en, fix_ar, file=display,
+             data={"kind": kind})
+
+    def not_regular():
+        fail("not_regular",
+             f'"{display}" is not a regular file',
+             f'"{display}" مش ملفًا عاديًا',
+             "replace it with a regular file",
+             "استبدله بملف عادي")
+
+    def unreadable(e):
+        fail("unreadable",
+             f'cannot read "{display}" '
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             f'مش قادر يقرأ "{display}" '
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             "fix the file's permissions, then retry",
+             "صلّح صلاحيات الملف وبعدين حاول تاني")
+
+    def check_opened(st):
+        if not stat.S_ISREG(st.st_mode):
+            not_regular()
+        if st.st_nlink > 1:
+            _refuse_hardlink(display, code)
+        if st.st_size > max_bytes:
+            fail("oversize",
+                 f'"{display}" is {st.st_size} bytes, over '
+                 f"the declared {max_bytes}-byte limit; it "
+                 f"was refused from its size, without being "
+                 f"read",
+                 f'"{display}" حجمه {st.st_size} بايت، فوق '
+                 f"الحد المعلن {max_bytes} بايت؛ اترفض من "
+                 f"حجمه من غير ما يتقرأ",
+                 "shrink the file below the declared limit",
+                 "صغّر الملف تحت الحد المعلن")
+
+    parts = rel.split("/")
+    digest = hashlib.sha256()
+    total = 0
+    fd = None
+    before = None
+    before_real = None
+    full = None
+    if _supports_dir_fd():
+        try:
+            fd = _open_chain(root, parts, root_fd=root_fd)
+        except (OSError, ValueError) as e:
+            if getattr(e, "errno", None) in \
+                    (errno.ELOOP, errno.ENOTDIR):
+                not_regular()
+            unreadable(e)
+    else:
+        full = os.path.join(root, *parts) if root else \
+            os.path.join(*parts)
+        probe = root
+        if root and _is_link(root):
+            not_regular()
+        for part in parts:
+            probe = os.path.join(probe, part) if probe \
+                else part
+            if _is_link(probe):
+                not_regular()
+        if root:
+            root_real = os.path.realpath(root)
+            before_real = os.path.realpath(full)
+            try:
+                inside = os.path.commonpath(
+                    [root_real, before_real]) == root_real
+            except ValueError:
+                inside = False
+            if not inside:
+                not_regular()
+        try:
+            before = os.lstat(full)
+        except (OSError, ValueError) as e:
+            unreadable(e)
+        check_opened(before)
+        try:
+            fd = _open_nofollow(full)
+        except (OSError, ValueError) as e:
+            if getattr(e, "errno", None) == errno.ELOOP:
+                not_regular()
+            unreadable(e)
+    try:
+        check_opened(os.fstat(fd))
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    fail("oversize",
+                         f'"{display}" grew past the '
+                         f"declared {max_bytes}-byte limit "
+                         f"while being read",
+                         f'"{display}" كبر فوق الحد المعلن '
+                         f"{max_bytes} بايت أثناء قراءته",
+                         "shrink the file below the "
+                         "declared limit",
+                         "صغّر الملف تحت الحد المعلن")
+                digest.update(chunk)
+    except PackageError:
+        raise
+    except (OSError, ValueError) as e:
+        unreadable(e)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if before is not None:
+        try:
+            after = os.lstat(full)
+        except (OSError, ValueError):
+            not_regular()
+        if _is_link(full) or after.st_nlink > 1 or \
+                (before_real is not None and
+                 os.path.realpath(full) != before_real) or \
+                (after.st_ino, after.st_ctime_ns,
+                 after.st_size, after.st_mtime_ns,
+                 after.st_nlink) != \
+                (before.st_ino, before.st_ctime_ns,
+                 before.st_size, before.st_mtime_ns,
+                 before.st_nlink):
+            not_regular()
+    return digest.hexdigest(), total
+
+
+def _display_list(items, cap=50):
+    """A bounded spelling of a name list for a diagnostic.
+
+    At most ``cap`` items, each capped at 200 characters
+    with its full length declared (see _short_slot), and
+    the total always named whenever anything was cut by
+    count or by length -- a count cap alone let 50
+    10000-character labels print half a million
+    characters.
+    """
+    shown = ", ".join(_short_slot(item, 200)
+                      for item in items[:cap])
+    truncated = any(
+        isinstance(item, str) and len(item) > 200
+        for item in items[:cap])
+    if len(items) > cap:
+        shown += (f", ... and {len(items) - cap} more "
+                  f"({len(items)} total)")
+    elif truncated:
+        shown += f" ({len(items)} total)"
+    return shown
+
+
+def _display_changed_keys(changed_keys):
+    """Bounded labels for changed protected-fingerprint keys.
+
+    Each key part is capped before joining, the label
+    list itself goes through _display_list (50 labels,
+    200 characters each, total named): joining the raw
+    keys first let long package/file labels flood the
+    verification message past every cap.
+    """
+    labels = {
+        ("project_root",): "project root",
+        ("root_manifest",): "project manifest",
+        ("root_lock",): "project lock",
+        ("onx_dir",): ".onx",
+        ("packages_dir",): ".onx/packages"}
+    return _display_list([
+        _short_slot(labels.get(key, "/".join(
+            _short_slot(str(part), 200) for part in key)),
+            200)
+        for key in changed_keys])
+
+
+def _display_changed(items, hidden=0, cap=50):
+    """_display_list with ``hidden`` unlisted items counted.
+
+    The extras sample is capped while the extras themselves
+    are only counted: folding a "... and N more unexpected
+    file(s)" summary INTO the list made the display cap
+    hide that summary item itself, so 60 extras read as
+    50 shown plus "and 1 more" -- a total of 51 that never
+    happened.  The hidden count rides beside the list, so
+    the suffix always names every item not shown.
+    """
+    shown = ", ".join(_short_slot(item, 200)
+                      for item in items[:cap])
+    total = len(items) + hidden
+    truncated = any(
+        isinstance(item, str) and len(item) > 200
+        for item in items[:cap])
+    if total > cap:
+        shown += (f", ... and {total - cap} more "
+                  f"({total} total)")
+    elif truncated:
+        shown += f" ({total} total)"
+    return shown
+
+
+def _fingerprint_from_stat(path, st, raw_limit=None,
+                           listing=False):
+    """Gate fingerprint of one protected path, from lstat.
+
+    Existence, identity, type/mode, ownership, link count,
+    ctime/mtime, size, link target and captured xattrs --
+    everything a later snapshot must match before it may
+    record the path as gate truth.  atime is deliberately
+    absent: verification itself reads these files, and a
+    read moving atime is not tamper.  ``listing`` adds a
+    bounded sorted directory listing (None past the cap,
+    where the installed-tree verification's own budgets
+    refuse the content anyway); ``raw_limit`` adds the
+    bytes of a regular sole-link file up to that limit
+    (a package's own onx.lock, whose expected bytes the
+    gate -- not a later re-read -- must supply), read
+    through a no-follow descriptor whose identity is
+    re-checked against the lstat, so a swap during the
+    read yields no bytes rather than a victim's.
+    """
+    fingerprint = {
+        "exists": True,
+        "dev": st.st_dev, "ino": st.st_ino,
+        "mode": st.st_mode, "uid": st.st_uid,
+        "gid": st.st_gid, "nlink": st.st_nlink,
+        "ctime_ns": st.st_ctime_ns,
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+        "link": None, "xattrs": _xattrs_of(path),
+        "listing": None, "listing_recorded": listing,
+        "raw": None,
+    }
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            fingerprint["link"] = os.readlink(path)
+        except (OSError, ValueError):
+            fingerprint["link"] = ""
+    if listing and stat.S_ISDIR(st.st_mode):
+        names = []
+        chars = 0
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    names.append(entry.name)
+                    chars += len(entry.name)
+                    if len(names) > 4096 or chars > 262144:
+                        names = None
+                        break
+        except (OSError, ValueError):
+            names = None
+        fingerprint["listing"] = \
+            tuple(sorted(names)) if names is not None \
+            else None
+    if raw_limit is not None and \
+            stat.S_ISREG(st.st_mode) and \
+            st.st_nlink <= 1 and st.st_size <= raw_limit:
+        try:
+            fd = _open_nofollow(path)
+        except (OSError, ValueError):
+            fd = None
+        if fd is not None:
+            try:
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino) == \
+                        (st.st_dev, st.st_ino) and \
+                        stat.S_ISREG(opened.st_mode):
+                    chunks = []
+                    remaining = raw_limit + 1
+                    while remaining > 0:
+                        chunk = os.read(
+                            fd, min(65536, remaining))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    raw = b"".join(chunks)
+                    if len(raw) <= raw_limit:
+                        fingerprint["raw"] = raw
+            except (OSError, ValueError):
+                fingerprint["raw"] = None
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return fingerprint
+
+
+def _path_fingerprint(path, raw_limit=None, listing=False):
+    """_fingerprint_from_stat by path; missing is explicit."""
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError):
+        return {"exists": False}
+    return _fingerprint_from_stat(
+        path, st, raw_limit=raw_limit, listing=listing)
+
+
+def _protected_fingerprints(root, packages):
+    """Gate fingerprints for every protected path.
+
+    Keyed exactly as onyx.py's protected list spells them:
+    the project root/manifest/lock, ``.onx`` and
+    ``.onx/packages`` (protected even with zero locked
+    packages), and per package its source and installed
+    roots, subdirectories, files and own onx.lock (with
+    its gate bytes when it legitimately exists).  Taken
+    inside the verification gate, before and after the
+    installed-tree hash, and handed to the build snapshot
+    so a path planted, corrupted, deleted or
+    metadata-tampered between the gate and the snapshot
+    is stale -- never recorded as the new truth by the
+    snapshot's later re-read.  Optional-ness is decided
+    here, from this fingerprint's existence, never by a
+    lexists after the gate returns.
+    """
+    fingerprints = {}
+
+    def add(key, path, **kwargs):
+        fingerprints[key] = _path_fingerprint(path, **kwargs)
+
+    add(("project_root",), root)
+    add(("root_manifest",),
+        os.path.join(root, MANIFEST_NAME))
+    add(("root_lock",), os.path.join(root, LOCK_NAME))
+    add(("onx_dir",), os.path.join(root, ".onx"),
+        listing=True)
+    add(("packages_dir",),
+        os.path.join(root, ".onx", "packages"),
+        listing=True)
+    for pkg in packages:
+        for tree, tree_root in (
+                ("source", pkg["root"]),
+                ("installed", os.path.join(
+                    root, ".onx", "packages",
+                    pkg["name"]))):
+            add((pkg["name"], tree, ""), tree_root,
+                listing=True)
+            add((pkg["name"], tree, LOCK_NAME),
+                os.path.join(tree_root, LOCK_NAME),
+                raw_limit=MAX_LOCK_BYTES)
+            subdirs = set()
+            for rel in pkg["files"]:
+                parts = rel.split("/")
+                for depth in range(1, len(parts)):
+                    subdirs.add("/".join(parts[:depth]))
+                add((pkg["name"], tree, rel),
+                    os.path.join(tree_root, *parts))
+            for rel in sorted(subdirs):
+                add((pkg["name"], tree, rel + "/"),
+                    os.path.join(tree_root,
+                                 *rel.split("/")),
+                    listing=True)
+    return fingerprints
+
+
+def _source_fingerprints_unchanged(root, packages):
+    """True when every package source fingerprint the
+    resolve captured still matches the disk.
+
+    The post-write/post-print recheck for lock: a
+    source corrupted inside the write or print window
+    moves its ctime even when bytes, size, mode, and
+    mtime are restored, so the fingerprint comparison
+    catches it without retaining a second resolved
+    copy of every package file.
+    """
+    current = _protected_fingerprints(root, packages)
+    for pkg in packages:
+        for rel, fingerprint in pkg.get(
+                "source_fingerprints", {}).items():
+            if current.get(
+                    (pkg["name"], "source", rel)) != \
+                    fingerprint:
+                return False
+    return True
+
+
+def _dir_identity(path=None, fd=None):
+    """(dev, ino, ctime, is_dir, is_link) of a directory.
+
+    The identity an enumeration is bound to: device and
+    inode name the directory itself, ctime moves when it
+    is renamed away and back (a swap-and-restore leaves
+    dev/ino restored but not ctime), and the link flag
+    refuses a symlink/junction spelling of it.  ``fd``
+    identities come from a pinned descriptor reached
+    without following a link, so their link flag is False
+    and a path identity must match them exactly -- the
+    path still names the pinned directory, not a swapped
+    identical tree outside it.  None when it cannot be
+    stat'ed at all.
+    """
+    try:
+        st = os.fstat(fd) if fd is not None else \
+            os.lstat(path)
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino, st.st_ctime_ns,
+            stat.S_ISDIR(st.st_mode),
+            _is_link(path) if fd is None else False)
+
+
+def _project_root_identity(root):
+    """Identity of the project root directory itself.
+
+    Both spellings are bound: the ``lstat`` identity (so a
+    root symlink/junction swapped for another is seen) and
+    the followed ``stat`` identity (so the directory a root
+    symlink names being swapped for an identical copy --
+    and swapped back -- is seen through its inode/ctime,
+    which the link's own identity would not move for).
+    None when the root cannot be stat'ed at all; the
+    caller's own manifest/lock read then reports why.
+    """
+    root = _normalize_root(root)
+    try:
+        link_st = os.lstat(root)
+        st = os.stat(root)
+    except (OSError, ValueError):
+        return None
+    return (link_st.st_dev, link_st.st_ino,
+            link_st.st_ctime_ns,
+            stat.S_ISDIR(link_st.st_mode), _is_link(root),
+            st.st_dev, st.st_ino, st.st_ctime_ns,
+            stat.S_ISDIR(st.st_mode))
+
+
+def _check_project_root_identity(root, snapshot, display_root,
+                                 operation="lock check"):
+    """Refuse a project root swapped around a check.
+
+    Resolution, the lock read and the installed-tree hash
+    all name the root by path: a root renamed away, an
+    identical copy renamed in for the check and the real
+    root renamed back would otherwise let the check bless
+    one tree while the caller goes on to read another.
+    The identity snapshot around the whole check (ctime
+    included, so swap-and-restore moves it) refuses that
+    instead of trusting a check taken beside a moved root.
+    ``operation`` names the caller's own operation in the
+    diagnostic: a root (or its ``.onx``, whose swap moves
+    the root's ctime) swapped and restored during the
+    install check used to be reported as a lock-check /
+    build refusal while the user was installing.
+    """
+    if snapshot is not None and \
+            _project_root_identity(root) != snapshot:
+        during_en, during_ar, refusing_en, refusing_ar = {
+            "install": (
+                "during install (its directory identity "
+                "moved while the packages were being "
+                "checked and staged)",
+                "أثناء التثبيت (هوية مجلده اتحرّكت أثناء "
+                "فحص الحزم وتجهيزها)",
+                "refusing to install beside a swapped "
+                "root; the previous tree is untouched",
+                "رفض التثبيت جنب جذر متبدّل؛ الشجرة "
+                "السابقة زي ما هي"),
+            "lock": (
+                "during the package check (its directory "
+                "identity moved while the packages were "
+                "being checked)",
+                "أثناء فحص الحزم (هوية مجلده اتحرّكت أثناء "
+                "فحص الحزم)",
+                f"refusing to write {LOCK_NAME} into a "
+                f"swapped root; nothing was written",
+                f"رفض كتابة {LOCK_NAME} في جذر متبدّل؛ "
+                f"مفيش حاجة اتكتبت"),
+        }.get(operation, (
+            "during the package lock check (its directory "
+            "identity moved while the lock and installed "
+            "tree were being verified)",
+            "أثناء فحص قفل الحزم (هوية مجلده اتحرّكت "
+            "أثناء التحقق من القفل والشجرة المثبتة)",
+            "refusing to build against a check taken "
+            "beside a swapped root",
+            "رفض البناء ضد فحص اتاخد جنب جذر متبدّل"))
+        _err("ONX-E7402",
+             f'the project root "{display_root}" changed '
+             f"{during_en}; {refusing_en} "
+             f"-- retry deliberately",
+             f'جذر المشروع "{display_root}" اتغيّر '
+             f"{during_ar}؛ {refusing_ar} — حاول تاني بقصد",
+             "retry deliberately",
+             "حاول تاني بقصد",
+             file=os.path.join(display_root, LOCK_NAME))
+
+
+def _enumeration_changed(code, what_en, what_ar):
+    _err(code,
+         f"{what_en} changed during enumeration (its "
+         f"directory identity moved, or it is a "
+         f"symlink/junction, while it was being listed); "
+         f"refusing to trust a listing taken through a "
+         f"swapped directory -- retry deliberately",
+         f"{what_ar} اتغيّر أثناء التعداد (هوية مجلده "
+         f"اتحرّكت أو هو رابط رمزي أثناء إدراجه)؛ "
+         f"رفض الثقة في إدراج اتاخد من خلال مجلد "
+         f"متبدّل — حاول تاني بقصد",
+         "retry deliberately",
+         "حاول تاني بقصد")
+
+
+def _listdir_bounded(path, code, what_en, what_ar,
+                     root_fd=None):
+    """Sorted entry names of one directory, enumeration-bound.
+
+    Entries are counted while scanning and the declared
+    per-directory limit refuses before the whole directory
+    is materialized or sorted.  An unreadable directory is
+    an explicit diagnostic, never a bare OSError.  The
+    directory's identity (link, device, inode, ctime --
+    from the pinned ``root_fd`` when the caller holds one)
+    is snapshotted before the scan and re-checked after
+    it: a directory swapped for a symlink to an identical
+    tree during the listing, and swapped back before the
+    caller stats the names, is refused instead of hiding
+    the real tree's extra entries behind the outside
+    listing.
+    """
+    snapshot = _dir_identity(fd=root_fd) \
+        if root_fd is not None else _dir_identity(path)
+    if snapshot is not None and \
+            (snapshot[4] or not snapshot[3] or
+             _dir_identity(path) != snapshot):
+        _enumeration_changed(code, what_en, what_ar)
+    names = []
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                names.append(entry.name)
+                if len(names) > MAX_DIRECTORY_ENTRIES:
+                    _err(code,
+                         f"{what_en} contains more than the "
+                         f"declared {MAX_DIRECTORY_ENTRIES} "
+                         f"entries in one directory; "
+                         f"enumeration stopped before sorting "
+                         f"or reading the whole directory",
+                         f"{what_ar} فيه أكتر من حد المداخل "
+                         f"المعلن {MAX_DIRECTORY_ENTRIES} في "
+                         f"مجلد واحد؛ التعداد وقف قبل فرز أو "
+                         f"قراءة المجلد كله",
+                         "remove entries below the declared "
+                         "directory limit",
+                         "قلّل المداخل تحت حد المجلد المعلن")
+    except PackageError:
+        raise
+    except (OSError, ValueError) as e:
+        _err(code,
+             f"cannot read {what_en} "
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             f"مش قادر يقرأ {what_ar} "
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             "fix the directory's permissions, then retry",
+             "صلّح صلاحيات المجلد وبعدين حاول تاني")
+    if _dir_identity(path) != snapshot:
+        _enumeration_changed(code, what_en, what_ar)
+    return sorted(names)
+
+
+def _walk_dir_rel(pending, node, root_rel):
+    """Relative path of a walked directory, tracked by node.
+
+    The caller stores each child directory's rel under
+    (id(parent node), name) when it first sees the name;
+    the walk then yields that node and the rel is popped
+    in O(1).  Recomputing os.path.relpath per entry of a
+    deep tree re-walks every prefix string per entry.
+    """
+    if node[0] is None:
+        return root_rel
+    return pending.pop((id(node[0]), node[1]))
+
+
+def _child_rel(dir_rel, name):
+    return dir_rel + "/" + name if dir_rel else name
+
+
+def _child_rel_len(dir_rel, name):
+    """len(_child_rel(dir_rel, name)) without building it."""
+    return len(dir_rel) + 1 + len(name) if dir_rel \
+        else len(name)
+
+
+def _charge_dir_components(budget, depth, rel_len=0):
+    """Charge one directory path; True if over budget.
+
+    Charged from the depth count and the relative-path
+    length alone, before the caller builds the directory's
+    relative path, so a comb tree -- deep, or shallow with
+    long names -- is refused at the level where the
+    cumulative depth or characters cross
+    MAX_PACKAGE_DIR_COMPONENTS / MAX_PACKAGE_DIR_CHARS
+    instead of after materializing and retaining every
+    path (see the constants).  ``budget`` is shared across
+    every package in one resolution/verification, like
+    the entry budget.
+    """
+    total = budget.get("dir_components", 0) + depth
+    budget["dir_components"] = total
+    chars = budget.get("dir_chars", 0) + rel_len
+    budget["dir_chars"] = chars
+    return total > MAX_PACKAGE_DIR_COMPONENTS or \
+        chars > MAX_PACKAGE_DIR_CHARS
+
+
+def _charge_file_chars(budget, rel_len, extra=False):
+    """Charge one file path; True if over budget.
+
+    The directory budget above never saw file paths: a
+    planted comb of unexpected extra files (30000 files
+    with ~3700-character relative paths, inside the tree
+    entry limit) had every relative path built, retained
+    in the found dict and sorted into the changed list --
+    ~111M characters, seconds and well over 100 MiB --
+    although no locked file was involved.  Every file
+    path in the installed/staged verify walks therefore
+    charges its relative-path length arithmetically
+    (computed from the parent length and the name,
+    before the path is retained; the transient string
+    built for the locked-set membership check is
+    discarded).  Locked files charge ONE counter shared
+    across the whole verification against the declared
+    MAX_LOCKED_FILE_CHARS total (the lock's own size
+    bound, inside which every locked path is spelled):
+    the counter used to reset per package, so each of
+    256 packages could spend the budget again.  Callers
+    therefore pass the same budget dict for every
+    package.  Unexpected extras charge a counter shared
+    across the whole verification against
+    MAX_PACKAGE_DIR_CHARS (a legitimate tree has none),
+    and only a bounded sample of extra paths is retained
+    for the diagnostic -- the rest are counted, never
+    materialized into a retained list.
+    """
+    key = "extra_file_chars" if extra else "file_chars"
+    limit = MAX_PACKAGE_DIR_CHARS if extra \
+        else MAX_LOCKED_FILE_CHARS
+    total = budget.get(key, 0) + rel_len
+    budget[key] = total
+    return total > limit
+
+
+def _walk_bounded(root, code, what_en, what_ar, budget=None,
+                  root_fd=None):
+    """os.walk shape with bounded enumeration, iterative.
+
+    Yields (dirpath, dirnames, filenames, node) with both lists
+    sorted; the caller may prune ``dirnames`` in place.
+    Symlinked or junction directories are listed in
+    ``dirnames`` (so the caller can refuse them by name)
+    but never descended: a Windows junction is a link
+    here, exactly like a symlink (see _is_link).
+    Entries are counted while scanning: more than
+    MAX_DIRECTORY_ENTRIES in one directory or
+    MAX_TREE_ENTRIES in the whole walk refuses explicitly
+    before any full sort, and an unreadable directory is a
+    diagnostic instead of os.walk's silent skip.  ``budget``
+    (a dict with an ``entries`` count) shares the tree
+    limit across several walks, so verifying many packages
+    cannot enumerate an unbounded total one package at a
+    time.  Iterative, so a deeply nested tree meets the
+    declared limits, not a RecursionError.  Depth is one
+    of those limits: a directory nested more than
+    MAX_PACKAGE_PATH_DEPTH components, or spelled in more
+    than MAX_PORTABLE_PATH_CHARS characters, below the
+    walk root refuses here, before any caller materializes
+    relative paths whose total length is quadratic in the
+    depth.  Every directory's identity (link, device,
+    inode, ctime -- the root's from the pinned ``root_fd``
+    when the caller holds one, each child's snapshotted
+    when its parent listing names it) is re-checked before
+    and after its scan and again after the whole walk:
+    enumeration is by path, so a directory swapped for a
+    symlink to an identical tree while it is listed, then
+    swapped back before the caller hashes or inventories
+    the names, would otherwise hide the real tree's extra
+    entries behind the outside listing (hashing itself is
+    fd-relative and would still match).  The re-checks
+    refuse that instead of trusting the listing.
+    """
+    if budget is None:
+        budget = {"entries": 0}
+    # Each stack item carries its node identity
+    # (parent node, name): a caller claiming paths
+    # component by component (package_files) keys its
+    # claim trie by node identity in O(1), instead of
+    # re-folding or re-hashing the whole relative path
+    # string for every entry of a deep tree.  It also
+    # carries the directory identity snapshot the scan is
+    # bound to (see above).
+    root_snapshot = _dir_identity(fd=root_fd) \
+        if root_fd is not None else _dir_identity(root)
+    stack = [(root, 0, 0, (None, ""), root_snapshot)]
+    # (node, snapshot) for the final pass: the node chain
+    # shares each name once, where retaining every full
+    # dirpath retained the sum of all prefix lengths
+    # (quadratic in depth, and ~39M characters for a
+    # shallow long-name comb).  The final pass rebuilds
+    # one path at a time from its chain.
+    visited = []
+    while stack:
+        dirpath, depth, rel_len, node, snapshot = stack.pop()
+        if depth > MAX_PACKAGE_PATH_DEPTH or \
+                rel_len > MAX_PORTABLE_PATH_CHARS:
+            _err(code,
+                 f"{what_en} is nested more than the "
+                 f"declared path-shape limits "
+                 f"({MAX_PACKAGE_PATH_DEPTH} components, "
+                 f"{MAX_PORTABLE_PATH_CHARS} characters); "
+                 f"enumeration stopped before materializing "
+                 f"its relative paths",
+                 f"{what_ar} متداخل أكتر من حدود شكل المسار "
+                 f"المعلنة ({MAX_PACKAGE_PATH_DEPTH} مكوّن، "
+                 f"{MAX_PORTABLE_PATH_CHARS} حرف)؛ التعداد "
+                 f"وقف قبل تجسيد مساراته النسبية",
+                 "flatten the tree below the declared "
+                 "path-shape limits",
+                 "سطّح الشجرة تحت حدود شكل المسار المعلنة")
+        if snapshot is not None and \
+                (snapshot[4] or not snapshot[3] or
+                 _dir_identity(dirpath) != snapshot):
+            _enumeration_changed(code, what_en, what_ar)
+        dirnames = []
+        filenames = []
+        try:
+            with os.scandir(dirpath) as entries:
+                for entry in entries:
+                    budget["entries"] += 1
+                    if budget["entries"] > MAX_TREE_ENTRIES or \
+                            len(dirnames) + len(filenames) + 1 \
+                            > MAX_DIRECTORY_ENTRIES:
+                        _err(code,
+                             f"{what_en} contains more than "
+                             f"the declared enumeration "
+                             f"limits ({MAX_DIRECTORY_ENTRIES} "
+                             f"entries in one directory, "
+                             f"{MAX_TREE_ENTRIES} entries in "
+                             f"one tree); enumeration stopped "
+                             f"before sorting or reading the "
+                             f"whole tree",
+                             f"{what_ar} فيه أكتر من حدود "
+                             f"التعداد المعلنة "
+                             f"({MAX_DIRECTORY_ENTRIES} مدخل في "
+                             f"مجلد واحد، {MAX_TREE_ENTRIES} "
+                             f"مدخل في شجرة واحدة)؛ التعداد وقف "
+                             f"قبل فرز أو قراءة الشجرة كلها",
+                             "remove entries below the "
+                             "declared enumeration limits",
+                             "قلّل المداخل تحت حدود التعداد "
+                             "المعلنة")
+                    full = os.path.join(dirpath, entry.name)
+                    try:
+                        # A junction reports as a plain
+                        # directory to is_dir on Windows;
+                        # _is_link is what keeps it a link
+                        # directory: listed for the caller
+                        # to refuse, never descended below.
+                        is_link_dir = _is_link(full) and \
+                            os.path.isdir(full)
+                        is_dir = not is_link_dir and \
+                            entry.is_dir(
+                                follow_symlinks=False)
+                    except OSError:
+                        is_dir = is_link_dir = False
+                    if is_dir or is_link_dir:
+                        dirnames.append(entry.name)
+                    else:
+                        filenames.append(entry.name)
+        except PackageError:
+            raise
+        except (OSError, ValueError) as e:
+            _err(code,
+                 f'cannot read directory "{dirpath}" in '
+                 f"{what_en} "
+                 f"({getattr(e, 'strerror', None) or type(e).__name__})",
+                 f'مش قادر يقرأ المجلد "{dirpath}" في '
+                 f"{what_ar} "
+                 f"({getattr(e, 'strerror', None) or type(e).__name__})",
+                 "fix the directory's permissions, then retry",
+                 "صلّح صلاحيات المجلد وبعدين حاول تاني")
+        if _dir_identity(dirpath) != snapshot:
+            _enumeration_changed(code, what_en, what_ar)
+        visited.append((node, snapshot))
+        dirnames.sort()
+        filenames.sort()
+        yield dirpath, dirnames, filenames, node
+        for dirname in reversed(dirnames):
+            full = os.path.join(dirpath, dirname)
+            if not _is_link(full):
+                stack.append((full, depth + 1,
+                              rel_len + len(dirname) +
+                              (1 if rel_len else 0),
+                              (node, dirname),
+                              _dir_identity(full)))
+    # After the whole walk: a directory swapped while a
+    # sibling subtree was being listed (and swapped back
+    # before its own scan, or after it) still moved its
+    # ctime, so the listing the caller assembled from the
+    # yields is refused rather than trusted piecemeal.
+    for node, snapshot in visited:
+        parts = []
+        cursor = node
+        while cursor[0] is not None:
+            parts.append(cursor[1])
+            cursor = cursor[0]
+        dirpath = os.path.join(root, *reversed(parts)) \
+            if parts else root
+        if _dir_identity(dirpath) != snapshot:
+            _enumeration_changed(code, what_en, what_ar)
+
+
 def load_manifest(root, display_root=None):
     """(manifest, manifest_bytes) for the project/package at root."""
-    display = os.path.join(display_root or root, MANIFEST_NAME)
+    root, display_root = _normalize_roots(root, display_root)
+    display = os.path.join(display_root, MANIFEST_NAME)
     raw = _read_regular(os.path.join(root, MANIFEST_NAME), display,
                         max_bytes=MAX_MANIFEST_BYTES)
     if raw is None:
         _err("ONX-E7401",
-             f'no {MANIFEST_NAME} in "{display_root or root}": '
+             f'no {MANIFEST_NAME} in "{display_root}": '
              f"a package project declares itself in "
              f"{MANIFEST_NAME} (see onx --help)",
-             f'مفيش {MANIFEST_NAME} في "{display_root or root}": '
+             f'مفيش {MANIFEST_NAME} في "{display_root}": '
              f"مشروع الحزم بيعلن نفسه في {MANIFEST_NAME} "
              f"(شوف onx --help)",
              f"write {MANIFEST_NAME} or point onx pkg at a "
@@ -631,37 +2374,240 @@ def _check_package_component(name, rel, component, is_dir):
     Windows and a literal character on Linux, so the same
     package would unpack as two different trees; trailing
     dots/spaces are stripped by Windows; device names cannot
-    be opened there at all.  All are refused on every
-    platform, by name, before anything is copied.
+    be opened there at all; a non-UTF-8 name arrives as
+    surrogates and a bidi character spoofs the displayed
+    name.  All are refused on every platform, by name,
+    before anything is copied.
     """
-    stem = component.rsplit(".", 1)[0] if "." in component \
-        else component
-    if "\\" in component or component != component.strip() or \
-            component.endswith(".") or \
-            stem.casefold() in _WINDOWS_DEVICE_NAMES or \
-            any(ord(ch) < 0x20 or ord(ch) == 0x7f
-                for ch in component):
+    if not _is_portable_component(component):
         _err("ONX-E7404",
              f'package "{name}" contains '
              f'{"directory" if is_dir else "file"} "{rel}", '
              f"whose name is not portable (a backslash, a "
-             f"trailing dot or space, a control character or a "
-             f"Windows device name would name a different file "
-             f"on another platform); refusing the whole package",
+             f"trailing dot or space, a control, surrogate or "
+             f"bidi character or a Windows device name would "
+             f"name a different file on another platform); "
+             f"refusing the whole package",
              f'الحزمة "{name}" فيها '
              f'{"مجلد" if is_dir else "ملف"} "{rel}" اسمه غير '
              f"محمول (باك سلاش أو نقطة/مسافة أخيرة أو حرف تحكم "
-             f"أو اسم جهاز ويندوز هيسمّي ملفًا تاني على منصة "
-             f"تانية)؛ الحزمة كلها مرفوضة",
+             f"أو بديل أو ثنائي الاتجاه أو اسم جهاز ويندوز "
+             f"هيسمّي ملفًا تاني على منصة تانية)؛ الحزمة كلها "
+             f"مرفوضة",
              "rename it to a portable name",
              "غيّر اسمه لاسم محمول", data={"package": name})
 
 
-def package_files(root, name):
+
+def _read_package_file(root, rel, name, limit):
+    """Bytes of one inventoried package file, or None vanished.
+
+    The inventory walk refuses symlinks it sees, but that is
+    not the read: an intermediate directory swapped for a
+    symlink to outside the package between inventory and
+    read (or the file itself swapped for a link) must be
+    refused, never followed, or a package could smuggle in
+    bytes from outside itself after passing inventory.
+    Where the platform offers it, the package root itself
+    and every component below it are opened with O_NOFOLLOW
+    (directories with O_DIRECTORY), each relative to its
+    parent's descriptor, so the path that is read is the
+    path that was checked, component by component; each
+    parent descriptor is closed as soon as its child is
+    open, so a tree thousands of components deep holds at
+    most two descriptors at a time instead of exhausting
+    the process limit.  A hard-linked file (st_nlink > 1)
+    is refused the same way.  Elsewhere, the real path
+    must stay inside
+    the package root with no symlinked component, and the
+    file's identity (inode, ctime, size, mtime) and real
+    path are re-checked after the read: a swap during the
+    read is refused instead of returning outside bytes.
+    """
+    def changed():
+        _err("ONX-E7404",
+             f'package "{name}" file "{rel}" changed while '
+             f"reading it (a path component is now a symlink "
+             f"or no longer a directory inside the package); "
+             f"refusing to follow it outside the package",
+             f'ملف الحزمة "{name}" ‏"{rel}" اتغيّر أثناء '
+             f"قراءته (مكوّن مسار بقى رابطًا رمزيًا أو ما "
+             f"عادش مجلدًا جوه الحزمة)؛ رفض اتباعه برّه "
+             f"الحزمة",
+             "restore the package tree and retry",
+             "رجّع شجرة الحزمة وحاول تاني",
+             file=rel, data={"package": name,
+                             "kind": "changed"})
+
+    def unreadable(e):
+        _err("ONX-E7401",
+             f'cannot read package "{name}" file "{rel}" '
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             f'مش قادر يقرأ ملف الحزمة "{name}" "{rel}" '
+             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+             "fix the file's permissions, then retry",
+             "صلّح صلاحيات الملف وبعدين حاول تاني",
+             file=rel, data={"package": name,
+                             "kind": "unreadable"})
+
+    def check_opened(st):
+        if not stat.S_ISREG(st.st_mode):
+            _err("ONX-E7401",
+                 f'"{rel}" is not a regular file (a '
+                 f"symlink, junction, directory, FIFO or "
+                 f"device "
+                 f"cannot be a manifest, lock or package "
+                 f"file)",
+                 f'"{rel}" مش ملفًا عاديًا (رابط رمزي أو '
+                 f"مجلد أو FIFO أو جهاز ما ينفعش بيانًا أو "
+                 f"قفلًا أو ملف حزمة)",
+                 "replace it with a regular file",
+                 "استبدله بملف عادي", file=rel,
+                 data={"package": name,
+                       "kind": "not_regular"})
+        if st.st_nlink > 1:
+            _refuse_hardlink(
+                rel, "ONX-E7404", file=rel,
+                data={"package": name})
+        if st.st_size > limit:
+            _err("ONX-E7401",
+                 f'package "{name}" file "{rel}" is '
+                 f"{st.st_size} bytes, over the declared "
+                 f"{limit}-byte limit; it was refused from "
+                 f"its size, without being read",
+                 f'ملف الحزمة "{name}" ‏"{rel}" حجمه '
+                 f"{st.st_size} بايت، فوق الحد المعلن "
+                 f"{limit} بايت؛ اترفض من حجمه من غير ما "
+                 f"يتقرأ",
+                 "split or shrink the file",
+                 "قسّم الملف أو صغّره",
+                 data={"package": name, "kind": "oversize"})
+
+    parts = rel.split("/")
+    if hasattr(os, "O_NOFOLLOW") and \
+            os.open in os.supports_dir_fd:
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | \
+            getattr(os, "O_NONBLOCK", 0)
+        fd = None
+        try:
+            # The root itself is O_NOFOLLOW too: a package
+            # root swapped for a symlink after resolution is
+            # refused (ELOOP), never followed outside.  Each
+            # parent is closed the moment its child is open,
+            # so depth costs no descriptors.
+            fd = os.open(
+                root, flags | os.O_NOFOLLOW |
+                getattr(os, "O_DIRECTORY", 0))
+            for part in parts[:-1]:
+                child = os.open(
+                    part,
+                    flags | os.O_NOFOLLOW |
+                    getattr(os, "O_DIRECTORY", 0),
+                    dir_fd=fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = child
+            child = os.open(
+                parts[-1],
+                flags | os.O_NOFOLLOW |
+                getattr(os, "O_BINARY", 0),
+                dir_fd=fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = child
+            check_opened(os.fstat(fd))
+            chunks = []
+            remaining = limit + 1
+            while remaining > 0:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+        except FileNotFoundError:
+            return None
+        except PackageError:
+            raise
+        except (OSError, ValueError) as e:
+            if getattr(e, "errno", None) in \
+                    (errno.ELOOP, errno.ENOTDIR):
+                changed()
+            unreadable(e)
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if len(raw) > limit:
+            _err("ONX-E7401",
+                 f'package "{name}" file "{rel}" grew past '
+                 f"the declared {limit}-byte limit while "
+                 f"being read",
+                 f'ملف الحزمة "{name}" ‏"{rel}" كبر فوق الحد '
+                 f"المعلن {limit} بايت أثناء قراءته",
+                 "split or shrink the file",
+                 "قسّم الملف أو صغّره",
+                 data={"package": name, "kind": "oversize"})
+        return raw
+    # No O_NOFOLLOW/dir_fd (Windows): refuse any symlinked
+    # component, require the real path inside the root, and
+    # re-check real path and identity after the read.
+    full = os.path.join(root, *parts)
+    if _is_link(root):
+        changed()
+    root_real = os.path.realpath(root)
+    probe = root
+    for part in parts:
+        probe = os.path.join(probe, part)
+        if _is_link(probe):
+            changed()
+    before_real = os.path.realpath(full)
+    try:
+        inside = os.path.commonpath(
+            [root_real, before_real]) == root_real
+    except ValueError:
+        inside = False
+    if not inside:
+        changed()
+    try:
+        before = os.lstat(full)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, ValueError) as e:
+        unreadable(e)
+    check_opened(before)
+    raw = _read_regular(full, rel, max_bytes=limit)
+    if raw is None:
+        return None
+    try:
+        after = os.lstat(full)
+    except (OSError, ValueError):
+        changed()
+    if _is_link(full) or after.st_nlink > 1 or \
+            os.path.realpath(full) != before_real or \
+            (after.st_ino, after.st_ctime_ns, after.st_size,
+             after.st_mtime_ns, after.st_nlink) != \
+            (before.st_ino, before.st_ctime_ns,
+             before.st_size, before.st_mtime_ns,
+             before.st_nlink):
+        changed()
+    return raw
+
+
+def package_files(root, name, budget=None,
+                  fingerprints=None):
     """{relative posix path: bytes} for a package directory.
 
     Only onx.toml and .onx files; anything else (install
-    scripts included) and any symlink is refused by name.
+    scripts included), any symlink and any hard link
+    (st_nlink > 1, another name for a file outside the
+    package) is refused by name.
     Every .onx stem must be a module name that is neither
     reserved, nor a stdlib module (a package cannot shadow
     the stdlib), nor ``main`` (a package has no entry point
@@ -669,25 +2615,82 @@ def package_files(root, name):
     refused: they are two files on Linux and one file on
     Windows/macOS, so the package would not install as the
     same tree everywhere.  Empty directories are refused
-    rather than silently dropped.  The inventory (names,
+    rather than silently dropped -- at the visit, when the
+    walk yields the empty directory, not after the whole
+    tree is inventoried: a comb of deep empty side
+    directories is refused where it is found, and every
+    directory path charges the declared
+    MAX_PACKAGE_DIR_COMPONENTS budget from its depth
+    before its relative path is built, so the refusal
+    never waits for quadratic path materialization.  The
+    package root's own onx.lock and .git file are ignored
+    (IGNORED_ROOT_FILES), like its .onx/ tree.  The
+    inventory (names,
     counts, sizes) is validated before any file bytes are
-    read, so the declared limits bind before a full read;
-    bytes are then read once and carried through hashing,
-    checking and copying, so what was hashed is what installs.
+    read, so the declared limits bind before a full read:
+    the per-package limits and, through ``budget`` (a dict
+    of cumulative ``files``/``bytes``/``components`` shared
+    across every package in one resolution), the declared
+    totals across all packages -- file paths together at
+    most MAX_TOTAL_PACKAGE_COMPONENTS components, one path
+    at most MAX_PACKAGE_PATH_DEPTH deep and
+    MAX_PORTABLE_PATH_CHARS long -- refused from the
+    inventory before the bytes crossing a total are read
+    or retained.  Bytes
+    are then read once -- through _read_package_file, so a
+    component swapped for a symlink after the inventory is
+    refused instead of followed outside -- and carried
+    through hashing, checking and copying, so what was
+    hashed is what installs.  Each file's gate fingerprint
+    (identity, mode, ownership, times, xattrs) is taken
+    at the inventory and re-checked after every byte is
+    read: a chmod/utime/setxattr of an already-read file
+    while a later file is being read is refused here, and
+    the fingerprints ride out in ``fingerprints`` (when
+    given) so resolution and the gate can bind the same
+    metadata instead of a later re-read blessing it.
     """
+    root = _normalize_root(root)
+    if budget is None:
+        budget = {"files": 0, "bytes": 0, "components": 0}
+    budget.setdefault("entries", 0)
+    budget.setdefault("components", 0)
+    budget_files = budget["files"]
+    budget_bytes = budget["bytes"]
+    budget_components = budget["components"]
     stdlib = _stdlib_names()
     inventory = []          # (rel, full, size)
-    seen_casefold = {}      # casefolded rel -> rel as written
-    directories = []        # rel of every non-ignored directory
-    nonempty = set()        # directory rels holding something
+    file_fingerprints = {}
+    inventory_bytes = 0
+    inventory_components = 0
+    # Path claims live in a component trie, keyed by the
+    # walk's node identity: claiming an entry folds only
+    # its own component under its parent's claim node.
+    # Folding the whole relative path per entry (the old
+    # seen_casefold dict) is quadratic in depth for a deep
+    # tree -- every level re-normalizes every prefix.
+    # Names differing only in case or Unicode
+    # normalization are one path on case/normalization-
+    # insensitive filesystems, directories included:
+    # "Sub/helper.onx" beside "sub/other.onx" collides in
+    # the directory component, claimed here once.
+    claim_root = {}     # folded component -> [spelling, is_dir, children]
+    pending_claims = {}  # (id(parent walk node), name) -> children
+    pending_rels = {}    # (id(parent walk node), name) -> (rel, depth)
 
-    def claim(rel):
-        # Case-folded and NFC-normalized: names differing
-        # only in case or Unicode normalization are one path
-        # on case/normalization-insensitive filesystems.
-        folded = unicodedata.normalize("NFC", rel).casefold()
-        other = seen_casefold.get(folded)
-        if other is not None and other != rel:
+    def claim(parent_children, component, rel, is_dir):
+        folded = unicodedata.normalize(
+            "NFC", component).casefold()
+        node = parent_children.get(folded)
+        if node is None:
+            node = [component, is_dir, {}]
+            parent_children[folded] = node
+            return node[2]
+        if node[0] != component or node[1] != is_dir:
+            parent_rel = rel.rsplit("/", 1)[0] \
+                if "/" in rel else ""
+            other = parent_rel + "/" + node[0] \
+                if parent_rel else node[0]
             _err("ONX-E7404",
                  f'package "{name}" contains both "{other}" '
                  f'and "{rel}", which differ only in letter '
@@ -702,17 +2705,72 @@ def package_files(root, name):
                  "letter case",
                  "غيّر اسم واحد عشان يختلفوا بأكتر من حالة "
                  "الأحرف", data={"package": name})
-        seen_casefold[folded] = rel
+        return node[2]
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
+    for dirpath, dirnames, filenames, walk_node in _walk_bounded(
+            root, "ONX-E7401", f'package "{name}"',
+            f'الحزمة "{name}"', budget=budget):
+        if walk_node[0] is None:
+            claim_children = claim_root
+            dir_rel, dir_depth = "", 0
+        else:
+            claim_children = pending_claims.pop(
+                (id(walk_node[0]), walk_node[1]))
+            dir_rel, dir_depth = _walk_dir_rel(
+                pending_rels, walk_node, ("", 0))
+            if not dirnames and not filenames:
+                # Refused at the visit: deferring this to
+                # after the walk made a comb tree pay for
+                # every deep path before the refusal.
+                _err("ONX-E7404",
+                     f'package "{name}" contains empty '
+                     f'directory "{dir_rel}"; an empty '
+                     f"directory is not part of a package "
+                     f"and would be silently dropped from "
+                     f"the installed tree, so it is refused "
+                     f"by name instead",
+                     f'الحزمة "{name}" فيها مجلد فارغ '
+                     f'"{dir_rel}"؛ المجلد الفارغ مش جزء من '
+                     f"حزمة وكان هيقع بصمت من الشجرة المثبتة، "
+                     f"فبيترفض بالاسم بدل كده",
+                     "remove the empty directory from the "
+                     "package",
+                     "شيل المجلد الفارغ من الحزمة",
+                     data={"package": name})
         kept = []
         for dirname in dirnames:
-            full = os.path.join(dirpath, dirname)
-            rel = os.path.relpath(full, root).replace(os.sep, "/")
-            if dirname in IGNORED_DIRS and dirpath == root:
+            if dirname in IGNORED_DIRS and dir_depth == 0:
                 continue
-            if os.path.islink(full) or dirname.startswith("."):
+            # Charged from depth and rel length alone,
+            # before rel/full are built: the comb (deep,
+            # or shallow with long names) crosses the
+            # budget early (see the constants).
+            if _charge_dir_components(
+                    budget, dir_depth + 1,
+                    _child_rel_len(dir_rel, dirname)):
+                _err("ONX-E7401",
+                     f'package "{name}" directory paths '
+                     f"carry more than the declared "
+                     f"{MAX_PACKAGE_DIR_COMPONENTS} path "
+                     f"components or "
+                     f"{MAX_PACKAGE_DIR_CHARS} path "
+                     f"characters in total across all "
+                     f"packages; enumeration stopped before "
+                     f"materializing their relative paths",
+                     f'مسارات مجلدات الحزمة "{name}" شايلة '
+                     f"أكتر من حد مكونات/حروف المسار المعلن "
+                     f"{MAX_PACKAGE_DIR_COMPONENTS} مكوّن / "
+                     f"{MAX_PACKAGE_DIR_CHARS} حرف إجمالًا "
+                     f"عبر كل الحزم؛ التعداد وقف قبل تجسيد "
+                     f"مساراتها النسبية",
+                     "flatten the package below the "
+                     "declared path-component/character "
+                     "limit",
+                     "سطّح الحزمة تحت حد مكونات/حروف "
+                     "المسار المعلن", data={"package": name})
+            full = os.path.join(dirpath, dirname)
+            rel = _child_rel(dir_rel, dirname)
+            if _is_link(full) or dirname.startswith("."):
                 _err("ONX-E7404",
                      f'package "{name}" contains directory '
                      f'"{rel}", which is not allowed (no hidden '
@@ -722,21 +2780,42 @@ def package_files(root, name):
                      "remove it from the package",
                      "شيله من الحزمة", data={"package": name})
             _check_package_component(name, rel, dirname, True)
-            claim(rel)
-            directories.append(rel)
-            parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
-            if parent:
-                nonempty.add(parent)
+            pending_claims[(id(walk_node), dirname)] = claim(
+                claim_children, dirname, rel, True)
+            pending_rels[(id(walk_node), dirname)] = \
+                (rel, dir_depth + 1)
+            file_fingerprints[rel + "/"] = \
+                _path_fingerprint(full, listing=True)
             kept.append(dirname)
         dirnames[:] = kept
-        for filename in sorted(filenames):
+        for filename in filenames:
+            if dir_depth == 0 and \
+                    filename in IGNORED_ROOT_FILES:
+                # The package's own lock / worktree pointer:
+                # not hashed, not copied, never read.
+                continue
             full = os.path.join(dirpath, filename)
-            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            rel = _child_rel(dir_rel, filename)
+            if len(rel) > MAX_PORTABLE_PATH_CHARS or \
+                    rel.count("/") + 1 > MAX_PACKAGE_PATH_DEPTH:
+                _err("ONX-E7401",
+                     f'package "{name}" file "{rel}" exceeds '
+                     f"the declared path-shape limits "
+                     f"({MAX_PACKAGE_PATH_DEPTH} components, "
+                     f"{MAX_PORTABLE_PATH_CHARS} characters); "
+                     f"the lock could not spell it portably",
+                     f'ملف الحزمة "{name}" ‏"{rel}" عدّى حدود '
+                     f"شكل المسار المعلنة "
+                     f"({MAX_PACKAGE_PATH_DEPTH} مكوّن، "
+                     f"{MAX_PORTABLE_PATH_CHARS} حرف)؛ القفل "
+                     f"ما يقدرش يسمّيه بصيغة محمولة",
+                     "flatten or shorten the path below the "
+                     "declared path-shape limits",
+                     "سطّح أو قصّر المسار تحت حدود شكل "
+                     "المسار المعلنة",
+                     data={"package": name})
             _check_package_component(name, rel, filename, False)
-            claim(rel)
-            parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
-            if parent:
-                nonempty.add(parent)
+            claim(claim_children, filename, rel, False)
             if rel != MANIFEST_NAME and not rel.endswith(".onx"):
                 script = os.path.splitext(filename)[1] in (
                     ".py", ".sh", ".bat", ".cmd", ".ps1", ".js",
@@ -812,12 +2891,26 @@ def package_files(root, name):
                          data={"package": name})
             try:
                 st = os.lstat(full)
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
                 st = None
-            if st is None or not stat.S_ISREG(st.st_mode):
+            except (OSError, ValueError) as e:
+                _err("ONX-E7401",
+                     f'cannot read package "{name}" file '
+                     f'"{rel}" '
+                     f"({getattr(e, 'strerror', None) or type(e).__name__})",
+                     f'مش قادر يقرأ ملف الحزمة "{name}" '
+                     f'"{rel}" '
+                     f"({getattr(e, 'strerror', None) or type(e).__name__})",
+                     "fix the file's permissions, then retry",
+                     "صلّح صلاحيات الملف وبعدين حاول تاني",
+                     file=rel, data={"package": name,
+                                     "kind": "unreadable"})
+            if st is None or _is_link(full) or \
+                    not stat.S_ISREG(st.st_mode):
                 _err("ONX-E7401",
                      f'"{rel}" is not a regular file (a '
-                     f"symlink, directory, FIFO or device "
+                     f"symlink, junction, directory, FIFO or "
+                 f"device "
                      f"cannot be a manifest, lock or package "
                      f"file)",
                      f'"{rel}" مش ملفًا عاديًا (رابط رمزي أو '
@@ -826,6 +2919,10 @@ def package_files(root, name):
                      "replace it with a regular file",
                      "استبدله بملف عادي", file=rel,
                      data={"package": name})
+            if st.st_nlink > 1:
+                _refuse_hardlink(
+                    rel, "ONX-E7404", file=rel,
+                    data={"package": name})
             limit = MAX_MANIFEST_BYTES if rel == MANIFEST_NAME \
                 else MAX_FILE_BYTES
             if st.st_size > limit:
@@ -842,40 +2939,54 @@ def package_files(root, name):
                      "قسّم الملف أو صغّره",
                      data={"package": name})
             inventory.append((rel, full, st.st_size))
+            file_fingerprints[rel] = \
+                _fingerprint_from_stat(full, st)
+            inventory_bytes += st.st_size
+            inventory_components += rel.count("/") + 1
             if len(inventory) > MAX_PACKAGE_FILES or \
-                    sum(size for _r, _f, size in inventory) \
-                    > MAX_PACKAGE_BYTES:
+                    inventory_bytes > MAX_PACKAGE_BYTES or \
+                    budget_files + len(inventory) \
+                    > MAX_TOTAL_PACKAGE_FILES or \
+                    budget_bytes + inventory_bytes \
+                    > MAX_TOTAL_PACKAGE_BYTES or \
+                    budget_components + inventory_components \
+                    > MAX_TOTAL_PACKAGE_COMPONENTS:
                 _err("ONX-E7401",
                      f'package "{name}" exceeds the declared '
-                     f"limits ({MAX_PACKAGE_FILES} files, "
-                     f"{MAX_PACKAGE_BYTES} bytes total); the "
-                     f"limits bind from the inventory, before "
-                     f"the bytes are read",
+                     f"limits ({MAX_PACKAGE_FILES} files and "
+                     f"{MAX_PACKAGE_BYTES} bytes per package; "
+                     f"{MAX_TOTAL_PACKAGE_FILES} files, "
+                     f"{MAX_TOTAL_PACKAGE_BYTES} bytes and "
+                     f"{MAX_TOTAL_PACKAGE_COMPONENTS} path "
+                     f"components total across all packages); "
+                     f"the limits bind from the inventory, "
+                     f"before the bytes crossing them are read "
+                     f"or retained",
                      f'الحزمة "{name}" عدّت الحدود المعلنة '
-                     f"({MAX_PACKAGE_FILES} ملف، "
-                     f"{MAX_PACKAGE_BYTES} بايت إجمالًا)؛ الحدود "
-                     f"بتتطبق من الجرد قبل قراءة البايتات",
-                     "split the package",
-                     "قسّم الحزمة", data={"package": name})
-    for rel in directories:
-        if rel not in nonempty:
-            _err("ONX-E7404",
-                 f'package "{name}" contains empty directory '
-                 f'"{rel}"; an empty directory is not part of '
-                 f"a package and would be silently dropped "
-                 f"from the installed tree, so it is refused "
-                 f"by name instead",
-                 f'الحزمة "{name}" فيها مجلد فارغ "{rel}"؛ '
-                 f"المجلد الفارغ مش جزء من حزمة وكان هيقع بصمت "
-                 f"من الشجرة المثبتة، فبيترفض بالاسم بدل كده",
-                 "remove the empty directory from the package",
-                 "شيل المجلد الفارغ من الحزمة",
-                 data={"package": name})
+                     f"({MAX_PACKAGE_FILES} ملف و"
+                     f"{MAX_PACKAGE_BYTES} بايت لكل حزمة؛ "
+                     f"{MAX_TOTAL_PACKAGE_FILES} ملف و"
+                     f"{MAX_TOTAL_PACKAGE_BYTES} بايت و"
+                     f"{MAX_TOTAL_PACKAGE_COMPONENTS} مكوّن "
+                     f"مسار إجمالًا عبر كل الحزم)؛ الحدود "
+                     f"بتتطبق من الجرد قبل قراءة أو احتجاز "
+                     f"البايتات اللي بتعدّيها",
+                     "split the package or reduce the "
+                     "dependency graph",
+                     "قسّم الحزمة أو قلّل رسم الاعتماديات",
+                     data={"package": name})
+    # Reserve this package against the declared totals
+    # before its bytes are read or retained.
+    budget["files"] = budget_files + len(inventory)
+    budget["bytes"] = budget_bytes + inventory_bytes
+    budget["components"] = budget_components + \
+        inventory_components
     files = {}
+    actual_bytes = 0
     for rel, full, _size in inventory:
         limit = MAX_MANIFEST_BYTES if rel == MANIFEST_NAME \
             else MAX_FILE_BYTES
-        raw = _read_regular(full, rel, max_bytes=limit)
+        raw = _read_package_file(root, rel, name, limit)
         if raw is None:
             _err("ONX-E7401",
                  f'package "{name}" file "{rel}" vanished '
@@ -884,7 +2995,48 @@ def package_files(root, name):
                  f"قراءته", "restore the file and retry",
                  "رجّع الملف وحاول تاني",
                  data={"package": name})
+        actual_bytes += len(raw)
+        if actual_bytes > MAX_PACKAGE_BYTES or \
+                budget_bytes + actual_bytes \
+                > MAX_TOTAL_PACKAGE_BYTES:
+            _err("ONX-E7401",
+                 f'package "{name}" grew past the declared '
+                 f"limits while being read "
+                 f"({MAX_PACKAGE_BYTES} bytes per package, "
+                 f"{MAX_TOTAL_PACKAGE_BYTES} bytes total "
+                 f"across all packages)",
+                 f'الحزمة "{name}" كبرت فوق الحدود المعلنة '
+                 f"أثناء قراءتها ({MAX_PACKAGE_BYTES} بايت "
+                 f"لكل حزمة، {MAX_TOTAL_PACKAGE_BYTES} بايت "
+                 f"إجمالًا عبر كل الحزم)",
+                 "split the package or reduce the "
+                 "dependency graph",
+                 "قسّم الحزمة أو قلّل رسم الاعتماديات",
+                 data={"package": name})
         files[rel] = raw
+    for rel, fingerprint in file_fingerprints.items():
+        full = os.path.join(
+            root, *rel.rstrip("/").split("/"))
+        if _path_fingerprint(
+                full, listing=rel.endswith("/")) != \
+                fingerprint:
+            _err("ONX-E7402",
+                 f'package "{name}" file "{rel}" changed '
+                 f"while the package was being read (its "
+                 f"identity or metadata moved after the "
+                 f"inventory); refusing to lock, install "
+                 f"or build against a tree that moved "
+                 f"during resolution -- retry deliberately",
+                 f'ملف الحزمة "{name}" ‏"{rel}" اتغيّر أثناء '
+                 f"قراءة الحزمة (هويته أو ميتاداتاه اتحرّكت "
+                 f"بعد الجرد)؛ رفض القفل أو التثبيت أو "
+                 f"البناء ضد شجرة اتحرّكت أثناء الحلّ — "
+                 f"حاول تاني بقصد",
+                 "retry deliberately",
+                 "حاول تاني بقصد", file=rel,
+                 data={"package": name})
+    if fingerprints is not None:
+        fingerprints.update(file_fingerprints)
     if MANIFEST_NAME not in files:
         _err("ONX-E7401",
              f'package "{name}" has no {MANIFEST_NAME}',
@@ -927,18 +3079,60 @@ def resolve(root, display_root=None):
     dependencies are resolved the same way; a version conflict
     names both requesters and both pins and never picks one.
     """
-    display_root = display_root or root
+    root, display_root = _normalize_roots(root, display_root)
+    # Gate fingerprints taken before anything is read:
+    # metadata tamper of the root manifest (or, per
+    # package below, its manifest/root/own lock) during
+    # resolution is compared against these at the end,
+    # never blessed by a fingerprint taken afterwards.
+    root_manifest_fingerprint = _path_fingerprint(
+        os.path.join(root, MANIFEST_NAME))
     root_manifest, root_raw = load_manifest(root, display_root)
     root_real = os.path.realpath(root)
     resolved = {}   # name -> package dict
     requesters = {}  # name -> (requester, version, source_real)
-    queue = [(root_manifest["name"], root_real, dep)
-             for dep in root_manifest["dependencies"]]
+    # Cumulative files/bytes across every package, checked
+    # from each inventory before its bytes are read, so the
+    # retained total stays under the declared limits.
+    budget = {"files": 0, "bytes": 0, "components": 0}
+    # A deque, never list.pop(0): a dense graph queues one
+    # entry per dependency edge, and shifting the list on
+    # every pop is quadratic in the edge count.
+    # Real paths cached per dependency edge target: a
+    # dense graph reaches the same package directory
+    # through many requesters (``pi/../pj`` for every i),
+    # and realpath is a syscall walk per edge without
+    # this.  Only leading ``.``/``..`` components are
+    # collapsed lexically, against the requester's real
+    # root where that is exact; the rest of the spelling
+    # is kept verbatim in the key, because collapsing a
+    # ``..`` after a symlinked component would name a
+    # different directory than realpath resolves.
+    realpath_cache = {}
+
+    def cached_realpath(requester_root, dep_path):
+        base = requester_root
+        rest = dep_path.split("/")
+        while rest and rest[0] in (".", ".."):
+            if rest[0] == "..":
+                base = os.path.dirname(base) or base
+            rest = rest[1:]
+        key = (base, tuple(rest))
+        real = realpath_cache.get(key)
+        if real is None:
+            real = os.path.realpath(
+                os.path.join(requester_root, dep_path))
+            realpath_cache[key] = real
+        return real
+
+    queue = collections.deque(
+        (root_manifest["name"], root_real, dep)
+        for dep in root_manifest["dependencies"])
     while queue:
-        requester, requester_root, dep = queue.pop(0)
+        requester, requester_root, dep = queue.popleft()
         name, version = dep["name"], dep["version"]
-        dep_root = os.path.realpath(
-            os.path.join(requester_root, dep["path"]))
+        dep_root = cached_realpath(requester_root,
+                                   dep["path"])
         if name in requesters:
             first_requester, first_version, first_root = \
                 requesters[name]
@@ -1002,6 +3196,38 @@ def resolve(root, display_root=None):
                  "point the path at the package's own directory",
                  "وجّه المسار لمجلد الحزمة نفسه",
                  data={"package": name})
+        source = os.path.relpath(dep_root, root_real).replace(
+            os.sep, "/")
+        if not _is_canonical_lock_source(source):
+            # The real directory (through any symlink) sits
+            # under a name the lock could not spell portably:
+            # a CON/trailing-dot/bidi/non-UTF-8 component, or
+            # inside a .onx tool tree.  Refuse here so pkg
+            # lock never writes a lock its own validation
+            # would reject, and check never meets a surrogate
+            # path component downstream.
+            _err("ONX-E7404",
+                 f'dependency "{name}" path "{dep["path"]}" '
+                 f'resolves to source "{source}", which is '
+                 f"not a portable package source (a directory "
+                 f"component is a Windows device name, ends "
+                 f"in a dot or space, carries a control, "
+                 f"bidi or non-UTF-8 character, or the "
+                 f"source sits inside a .onx tree); the lock "
+                 f"must name the same directory on every "
+                 f"platform",
+                 f'مسار الاعتماد "{name}" ‏"{dep["path"]}" '
+                 f'بيتحل لمصدر "{source}" وهو مش مصدر حزمة '
+                 f"محمول (مكوّن مجلد اسم جهاز ويندوز أو بينتهي "
+                 f"بنقطة أو مسافة أو فيه حرف تحكم أو ثنائي "
+                 f"الاتجاه أو غير UTF-8، أو المصدر جوه شجرة "
+                 f".onx)؛ القفل لازم يسمّي نفس المجلد على كل "
+                 f"منصة",
+                 "move or rename the package directory to a "
+                 "portable name outside any .onx tree",
+                 "انقل أو غيّر اسم مجلد الحزمة لاسم محمول "
+                 "برّه أي شجرة .onx",
+                 data={"package": name})
         if not os.path.isdir(dep_root):
             _err("ONX-E7403",
                  f'locked package "{name}" {version} not found: '
@@ -1019,7 +3245,15 @@ def resolve(root, display_root=None):
                  "رجّع مجلد الحزمة في المسار ده أو صلّح المسار "
                  "وشغّل onx pkg lock",
                  data={"package": name})
-        manifest, _raw = load_manifest(
+        source_fingerprints = {
+            "": _path_fingerprint(dep_root, listing=True),
+            LOCK_NAME: _path_fingerprint(
+                os.path.join(dep_root, LOCK_NAME),
+                raw_limit=MAX_LOCK_BYTES),
+            MANIFEST_NAME: _path_fingerprint(
+                os.path.join(dep_root, MANIFEST_NAME)),
+        }
+        manifest, manifest_raw = load_manifest(
             dep_root,
             os.path.relpath(dep_root, root_real).replace(os.sep, "/"))
         if manifest["name"] != name:
@@ -1052,19 +3286,134 @@ def resolve(root, display_root=None):
                  "وحّد التثبيت مع إصدار الحزمة وبعدين شغّل "
                  "onx pkg lock",
                  data={"package": name})
-        files = package_files(dep_root, name)
+        inventory_fingerprints = {}
+        files = package_files(
+            dep_root, name, budget=budget,
+            fingerprints=inventory_fingerprints)
+        if inventory_fingerprints.get(MANIFEST_NAME) != \
+                source_fingerprints[MANIFEST_NAME]:
+            _err("ONX-E7402",
+                 f'package "{name}" {MANIFEST_NAME} changed '
+                 f"while it was being read (its identity "
+                 f"or metadata moved during resolution); "
+                 f"refusing to lock or install against a "
+                 f"tree that moved -- retry deliberately",
+                 f'{MANIFEST_NAME} الحزمة "{name}" اتغيّر '
+                 f"أثناء قراءته (هويته أو ميتاداتاه "
+                 f"اتحرّكت أثناء الحلّ)؛ رفض القفل أو "
+                 f"التثبيت ضد شجرة اتحرّكت — حاول تاني بقصد",
+                 "retry deliberately", "حاول تاني بقصد",
+                 data={"package": name})
+        source_fingerprints.update(inventory_fingerprints)
+        if files.get(MANIFEST_NAME) != manifest_raw:
+            # The manifest that was parsed (name, version
+            # and the dependencies queued below) must be
+            # byte-for-byte the manifest inside the hashed
+            # file set: two reads of onx.toml that disagree
+            # mean it was swapped between them, and locking
+            # would hash one manifest while resolving the
+            # dependencies of another.
+            _err("ONX-E7402",
+                 f'package "{name}" {MANIFEST_NAME} changed '
+                 f"while it was being read (the parsed "
+                 f"manifest does not match the manifest "
+                 f"bytes in the package file set); refusing "
+                 f"to lock or install a package whose "
+                 f"declared dependencies are not the hashed "
+                 f"ones -- run onx pkg lock again",
+                 f'{MANIFEST_NAME} الحزمة "{name}" اتغيّر '
+                 f"أثناء قراءته (البيان المحلَّل مش مطابق "
+                 f"لبايتات البيان في مجموعة ملفات الحزمة)؛ "
+                 f"رفض قفل أو تثبيت حزمة اعتمادياتها المعلنة "
+                 f"مش هي المحسوبة بصمتها — شغّل onx pkg lock "
+                 f"تاني",
+                 "run onx pkg lock again",
+                 "شغّل onx pkg lock تاني",
+                 data={"package": name})
         file_hashes = {rel: _sha256(raw)
                        for rel, raw in sorted(files.items())}
-        source = os.path.relpath(dep_root, root_real).replace(
-            os.sep, "/")
         resolved[name] = {
             "name": name, "version": version, "source": source,
             "root": dep_root, "manifest": manifest,
             "files": files, "file_hashes": file_hashes,
             "digest": _package_digest(file_hashes),
+            "source_fingerprints": source_fingerprints,
         }
         for sub in manifest["dependencies"]:
             queue.append((name, dep_root, sub))
+    # The root manifest is re-read after resolution: the
+    # root_raw hashed into the lock must still be the
+    # manifest on disk, and the dependencies just resolved
+    # must still be the ones it declares.  A root manifest
+    # swapped during resolution (and swapped back before
+    # the lock write) is refused here instead of locking a
+    # graph the current manifest never declared.
+    root_manifest_now, root_raw_now = load_manifest(
+        root, display_root)
+    if root_raw_now != root_raw or \
+            root_manifest_now != root_manifest:
+        _err("ONX-E7402",
+             f"{MANIFEST_NAME} changed while packages were "
+             f"being resolved; refusing to lock or install "
+             f"against a manifest that moved during "
+             f"resolution -- run onx pkg lock again",
+             f"{MANIFEST_NAME} اتغيّر أثناء حلّ الحزم؛ رفض "
+             f"القفل أو التثبيت ضد بيان اتحرّك أثناء الحلّ — "
+             f"شغّل onx pkg lock تاني",
+             "run onx pkg lock again",
+             "شغّل onx pkg lock تاني",
+             file=os.path.join(display_root, MANIFEST_NAME))
+    # Every source fingerprint captured before/during
+    # resolution still matches: a package file, root or
+    # own lock planted, corrupted or metadata-tampered
+    # while a later package was resolving is refused
+    # here, not blessed by the gate snapshot taken after
+    # resolution returns.
+    if _path_fingerprint(
+            os.path.join(root, MANIFEST_NAME)) != \
+            root_manifest_fingerprint:
+        _err("ONX-E7402",
+             f"{MANIFEST_NAME} changed while packages "
+             f"were being resolved (its identity or "
+             f"metadata moved); refusing to lock or "
+             f"install against a manifest that moved "
+             f"during resolution -- retry deliberately",
+             f"{MANIFEST_NAME} اتغيّر أثناء حلّ الحزم "
+             f"(هويته أو ميتاداتاه اتحرّكت)؛ رفض القفل "
+             f"أو التثبيت ضد بيان اتحرّك أثناء الحلّ — "
+             f"حاول تاني بقصد",
+             "retry deliberately", "حاول تاني بقصد",
+             file=os.path.join(display_root, MANIFEST_NAME))
+    for pkg in resolved.values():
+        for rel, fingerprint in \
+                pkg["source_fingerprints"].items():
+            path = pkg["root"] if rel == "" else \
+                os.path.join(pkg["root"],
+                             *rel.rstrip("/").split("/"))
+            current = _path_fingerprint(
+                path,
+                raw_limit=MAX_LOCK_BYTES
+                if rel == LOCK_NAME else None,
+                listing=(rel == "" or rel.endswith("/")))
+            if current != fingerprint:
+                _err("ONX-E7402",
+                     f'package "{pkg["name"]}" source '
+                     f'"{rel or "."}" changed while '
+                     f"packages were being resolved (its "
+                     f"identity, metadata or existence "
+                     f"moved); refusing to lock, install "
+                     f"or build against a tree that moved "
+                     f"during resolution -- retry "
+                     f"deliberately",
+                     f'مصدر الحزمة "{pkg["name"]}" '
+                     f'"{rel or "."}" اتغيّر أثناء حلّ '
+                     f"الحزم (هويته أو ميتاداتاه أو وجوده "
+                     f"اتحرّك)؛ رفض القفل أو التثبيت أو "
+                     f"البناء ضد شجرة اتحرّكت أثناء الحلّ "
+                     f"— حاول تاني بقصد",
+                     "retry deliberately",
+                     "حاول تاني بقصد",
+                     data={"package": pkg["name"]})
     # Dependency cycles: resolution above terminates (each name
     # once), but a cycle would import in a circle; refuse it
     # naming the chain instead of letting it reach the compiler
@@ -1151,14 +3500,59 @@ def _no_duplicate_keys(pairs):
     obj = {}
     for key, value in pairs:
         if key in obj:
-            raise ValueError(f"duplicate key {key!r}")
+            raise ValueError(
+                f"duplicate key {_short_repr(key)}")
         obj[key] = value
     return obj
 
 
+def _lock_over_element_limit(raw):
+    """True past the declared lock element budget.
+
+    Keys, list elements and containers are bounded by the
+    structural tokens outside strings (a colon per key, a
+    comma per extra element, a bracket per container) and
+    by the strings themselves (two quote characters each;
+    a canonical lock carries at most ~22k strings), so
+    counting both -- and stopping the moment a budget is
+    crossed -- bounds the object graph json.loads can
+    build before it builds anything: a 32 MiB lock of
+    millions of tiny elements, keys or strings is refused
+    from its token count, never materialized and then
+    measured.  The count is linear C-speed work
+    (``bytes.count``/``split``), never a regex scan: an
+    unterminated string full of escaped quotes would make
+    a string-matching regex rescan its suffix at every
+    quote, quadratic in the lock size.  Commas inside a
+    string (a path component may carry them) are not
+    elements; an escaped quote does not end the string.
+    """
+    if raw.count(b'"') > 2 * MAX_LOCK_ELEMENTS:
+        return True
+    count = 0
+    in_string = False
+    for segment in raw.split(b'"'):
+        if not in_string:
+            count += segment.count(b",") + \
+                segment.count(b":") + \
+                segment.count(b"[") + segment.count(b"{")
+            if count > MAX_LOCK_ELEMENTS:
+                return True
+            in_string = True
+        elif (len(segment) - len(segment.rstrip(b"\\"))) \
+                % 2 == 1:
+            # An odd run of backslashes escapes the quote
+            # that ended this segment: still in the string.
+            continue
+        else:
+            in_string = False
+    return False
+
+
 def read_lock(root, display_root=None):
     """(document, raw_bytes) for onx.lock, strictly validated."""
-    display = os.path.join(display_root or root, LOCK_NAME)
+    root, display_root = _normalize_roots(root, display_root)
+    display = os.path.join(display_root, LOCK_NAME)
     raw = _read_regular(os.path.join(root, LOCK_NAME), display,
                         max_bytes=MAX_LOCK_BYTES, code="ONX-E7402")
     if raw is None:
@@ -1171,6 +3565,23 @@ def read_lock(root, display_root=None):
              f"بيحلّ بصمت)",
              "run onx pkg lock",
              "شغّل onx pkg lock", file=display)
+    if _lock_over_element_limit(raw):
+        del raw
+        _err("ONX-E7402",
+             f'"{display}" lists more than the declared '
+             f"{MAX_LOCK_ELEMENTS} JSON keys/elements a lock "
+             f"may carry; it was refused from its token "
+             f"count, before parsing could amplify it -- "
+             f"nothing is repaired silently, run "
+             f"onx pkg lock to rewrite it deliberately",
+             f'"{display}" فيه أكتر من حد مفاتيح/عناصر JSON '
+             f"المعلن {MAX_LOCK_ELEMENTS} لقفل؛ اترفض من عدد "
+             f"رموزه قبل ما التحليل يضخّمه — مفيش إصلاح "
+             f"صامت، شغّل onx pkg lock لإعادة كتابته بقصد",
+             "run onx pkg lock to rewrite the lock deliberately",
+             "شغّل onx pkg lock لإعادة كتابة القفل بقصد",
+             file=display)
+    detail = None
     try:
         document = json.loads(
             raw.decode("utf-8"),
@@ -1180,8 +3591,14 @@ def read_lock(root, display_root=None):
         # deep is tampering/malformation, reported as such --
         # never a traceback.  The detail is the exception type
         # only where the message itself could be enormous.
+        # Raised outside the except block: a JSONDecodeError
+        # carries the whole lock text in e.doc, and chaining
+        # (even implicit __context__) would retain it.
         detail = "nested too deeply" \
-            if isinstance(e, RecursionError) else str(e)
+            if isinstance(e, RecursionError) else \
+            _short_slot(str(e), 500)
+    if detail is not None:
+        del raw
         _err("ONX-E7402",
              f'"{display}" is not a valid lock file ({detail}); '
              f"it may have been tampered with -- nothing is "
@@ -1205,10 +3622,22 @@ def _validate_lock(document, display):
     ``type(...) is int`` so semantic tampering is refused
     rather than coerced.  File entries must be exactly the
     shapes package_files accepts (onx.toml plus importable
-    .onx module names, no backslash, no case collision, the
-    entry module present), and sources must be portable
-    relative paths -- the lock is never trusted to name a
-    path the manifest rules would refuse.
+    .onx module names, every directory and file component
+    portable -- no CON, trailing dot, Windows-forbidden
+    character, over-255-byte, surrogate or bidi/format
+    component anywhere in the path -- no case or
+    normalization collision between files *or their
+    directories*, no path naming both a file and a
+    directory (``helper.onx`` beside ``helper.onx/x.onx``,
+    ``onx.toml/`` included), the entry module present), a
+    package may not carry the root
+    project's own name, the declared total file limit and
+    the declared component/depth budget (counted before
+    any path-claim trie is built) bind across all
+    packages, and sources must be canonical lock
+    sources (portable components, never inside a .onx tree)
+    -- the lock is never trusted to name a path the manifest
+    and resolution rules would refuse.
     """
     def bad(detail_en, detail_ar):
         _err("ONX-E7402",
@@ -1229,9 +3658,11 @@ def _validate_lock(document, display):
             "المستوى العلوي لازم lock_version وroot وpackages")
     if type(document["lock_version"]) is not int or \
             document["lock_version"] != LOCK_VERSION:
-        bad(f'lock_version {document["lock_version"]!r} is not '
+        bad(f"lock_version "
+            f"{_short_repr(document['lock_version'])} is not "
             f"supported (this tool writes {LOCK_VERSION})",
-            f'lock_version {document["lock_version"]!r} غير مدعوم '
+            f"lock_version "
+            f"{_short_repr(document['lock_version'])} غير مدعوم "
             f"(الأداة دي بتكتب {LOCK_VERSION})")
     root = document["root"]
     if not isinstance(root, dict) or set(root) != {
@@ -1247,6 +3678,7 @@ def _validate_lock(document, display):
             type(root["edition"]) is not int or \
             root["edition"] != SUPPORTED_EDITION or \
             not isinstance(root["manifest_sha256"], str) or \
+            len(root["manifest_sha256"]) != 64 or \
             not _SHA_RE.match(root["manifest_sha256"]):
         bad("root entry is malformed", "بند root مشوّه")
     if not isinstance(document["packages"], list):
@@ -1256,8 +3688,43 @@ def _validate_lock(document, display):
             f"{MAX_PACKAGES}-package limit",
             f"packages فيها أكتر من حد الحزم المعلن "
             f"{MAX_PACKAGES}")
+    # Declared component/depth budget, counted over every
+    # package before any path-claim trie below is built:
+    # the trie holds one node per claimed component, so a
+    # lock of deep distinct prefixes must meet this total
+    # from a slash count, never by allocating the trie and
+    # measuring it afterwards.  Malformed entries are
+    # skipped here and refused by the main pass below.
+    total_components = 0
+    for pkg in document["packages"]:
+        if not isinstance(pkg, dict) or \
+                not isinstance(pkg.get("files"), dict):
+            continue
+        for rel in pkg["files"]:
+            if not isinstance(rel, str):
+                continue
+            depth = rel.count("/") + 1
+            if depth > MAX_PACKAGE_PATH_DEPTH:
+                bad(f"a file entry is nested more than the "
+                    f"declared {MAX_PACKAGE_PATH_DEPTH}"
+                    f"-component path-depth limit",
+                    f"بند ملف متداخل أكتر من حد عمق المسار "
+                    f"المعلن {MAX_PACKAGE_PATH_DEPTH} مكوّن")
+            total_components += depth
+            if total_components > \
+                    MAX_TOTAL_PACKAGE_COMPONENTS:
+                bad(f"file entries carry more than the "
+                    f"declared "
+                    f"{MAX_TOTAL_PACKAGE_COMPONENTS} path "
+                    f"components in total across all "
+                    f"packages",
+                    f"بنود الملفات شايلة أكتر من حد مكونات "
+                    f"المسار المعلن "
+                    f"{MAX_TOTAL_PACKAGE_COMPONENTS} إجمالًا "
+                    f"عبر كل الحزم")
     seen = set()
     stdlib = _stdlib_names()
+    total_files = 0
     for pkg in document["packages"]:
         if not isinstance(pkg, dict) or set(pkg) != {
                 "name", "version", "source", "sha256", "files"}:
@@ -1266,32 +3733,82 @@ def _validate_lock(document, display):
         if not isinstance(name, str) or len(name) > 64 or \
                 not _NAME_RE.match(name) or name in seen or \
                 name in _RESERVED_NAMES or name in stdlib:
-            bad(f'package name {name!r} is invalid or repeated',
-                f'اسم الحزمة {name!r} غير صالح أو مكرر')
+            bad(f"package name {_short_repr(name)} is invalid "
+                f"or repeated",
+                f"اسم الحزمة {_short_repr(name)} غير صالح أو "
+                f"مكرر")
         seen.add(name)
+        if name == root["name"]:
+            bad(f'package "{name}" carries the root '
+                f"project's own name; a project cannot lock "
+                f"itself as its own dependency",
+                f'الحزمة "{name}" شايلة اسم المشروع الجذر نفسه؛ '
+                f"المشروع ما يقفلش نفسه اعتمادًا لنفسه")
         if not isinstance(pkg["version"], str) or \
                 len(pkg["version"]) > 64 or \
                 not _VERSION_RE.match(pkg["version"]) or \
-                not _is_portable_relative_path(pkg["source"]) or \
+                not _is_canonical_lock_source(pkg["source"]) or \
                 not isinstance(pkg["sha256"], str) or \
+                len(pkg["sha256"]) != 64 or \
                 not _SHA_RE.match(pkg["sha256"]) or \
                 not isinstance(pkg["files"], dict) or \
                 not pkg["files"] or \
                 len(pkg["files"]) > MAX_PACKAGE_FILES:
-            bad(f'package "{name}" entry is malformed',
-                f'بند الحزمة "{name}" مشوّه')
-        folded = {}
+            bad(f'package "{name}" entry is malformed '
+                f"(its source must be a canonical portable "
+                f"path outside any .onx tree)",
+                f'بند الحزمة "{name}" مشوّه (مصدره لازم مسارًا '
+                f"قياسيًا محمولًا برّه أي شجرة .onx)")
+        total_files += len(pkg["files"])
+        if total_files > MAX_TOTAL_PACKAGE_FILES:
+            bad(f"packages list more than the declared "
+                f"{MAX_TOTAL_PACKAGE_FILES}-file total limit "
+                f"across all packages",
+                f"الحزم فيها أكتر من حد الملفات الإجمالي "
+                f"المعلن {MAX_TOTAL_PACKAGE_FILES} عبر كل "
+                f"الحزم")
+        # Every claimed path prefix, files and directories
+        # alike, folded the way case/normalization-insensitive
+        # filesystems fold: "Sub/helper.onx" beside
+        # "sub/other.onx" collides in the directory even
+        # though the full entries differ by more than case,
+        # and "helper.onx" beside "helper.onx/other.onx"
+        # (or "onx.toml/helper.onx" beside the mandatory
+        # root onx.toml) names one path as both a file and
+        # a directory, which no filesystem can install.
+        # The claims live in a component-by-component trie
+        # (folded component -> [spelling, is_dir, children]),
+        # never in joined prefix strings: joining, normalizing
+        # and casefolding every prefix of every entry is
+        # quadratic in path depth, so a hostile lock of deep
+        # shared prefixes would make validation copy the same
+        # prefixes thousands of times.  The trie costs one
+        # folded-component lookup per component, linear in
+        # the entries as written; a full prefix is spelled
+        # out only once, in the diagnostic that refuses it.
+        claimed = {}    # folded component -> trie node
         for rel, digest in pkg["files"].items():
-            parts = rel.split("/") if isinstance(rel, str) \
-                else []
-            stem = parts[-1][:-4] if parts and \
-                parts[-1].endswith(".onx") else None
+            # Length first: a hostile entry is refused from
+            # its length, before splitting, slicing a stem
+            # or quoting it copies megabytes into validation
+            # or the diagnostic.
             if not isinstance(rel, str) or not rel or \
-                    "\\" in rel or rel.startswith("/") or \
+                    len(rel) > MAX_PORTABLE_PATH_CHARS:
+                bad(f'package "{name}" file entry '
+                    f"{_short_repr(rel)} is malformed",
+                    f'بند ملف الحزمة "{name}" '
+                    f"{_short_repr(rel)} مشوّه")
+            parts = rel.split("/")
+            stem = parts[-1][:-4] if \
+                parts[-1].endswith(".onx") else None
+            if "\\" in rel or rel.startswith("/") or \
                     ".." in parts or "" in parts or \
                     "." in parts or \
                     any(part.startswith(".") for part in parts) \
+                    or any(not _is_portable_component(part)
+                           for part in parts) \
                     or not isinstance(digest, str) or \
+                    len(digest) != 64 or \
                     not _SHA_RE.match(digest) or \
                     (rel != MANIFEST_NAME and (
                         stem is None or len(stem) > 64 or
@@ -1299,17 +3816,48 @@ def _validate_lock(document, display):
                         stem in _RESERVED_NAMES or
                         stem in stdlib or stem == "main")) or \
                     (rel == MANIFEST_NAME and len(parts) != 1):
-                bad(f'package "{name}" file entry {rel!r} is '
-                    f"malformed",
-                    f'بند ملف الحزمة "{name}" ‏{rel!r} مشوّه')
-            key = unicodedata.normalize("NFC", rel).casefold()
-            other = folded.get(key)
-            if other is not None and other != rel:
-                bad(f'package "{name}" file entries {other!r} '
-                    f"and {rel!r} differ only in letter case",
-                    f'بندا ملفات الحزمة "{name}" ‏{other!r} '
-                    f"و{rel!r} بيختلفوا في حالة الأحرف بس")
-            folded[key] = rel
+                bad(f'package "{name}" file entry '
+                    f"{_short_repr(rel)} is malformed",
+                    f'بند ملف الحزمة "{name}" '
+                    f"{_short_repr(rel)} مشوّه")
+            children = claimed
+            for depth, part in enumerate(parts, 1):
+                is_dir = depth < len(parts)
+                key = unicodedata.normalize(
+                    "NFC", part).casefold()
+                node = children.get(key)
+                if node is None:
+                    node = [part, is_dir, {}]
+                    children[key] = node
+                elif node[1] != is_dir:
+                    prefix = "/".join(parts[:depth])
+                    bad(
+                        f'package "{name}" file entries '
+                        f"name {_short_repr(prefix)} as "
+                        f"both a file and a directory; no "
+                        f"filesystem can install that tree",
+                        f'بندا ملفات الحزمة "{name}" '
+                        f"بيسمّوا {_short_repr(prefix)} "
+                        f"ملفًا ومجلدًا معًا؛ مفيش نظام "
+                        f"ملفات يقدر يثبّت الشجرة دي")
+                elif node[0] != part:
+                    prefix = "/".join(parts[:depth])
+                    other_prefix = "/".join(
+                        parts[:depth - 1] + [node[0]])
+                    bad(f'package "{name}" file entries '
+                        f"{_short_repr(other_prefix)} and "
+                        f"{_short_repr(prefix)} differ only "
+                        f"in letter case or Unicode "
+                        f"normalization; on a case- or "
+                        f"normalization-insensitive "
+                        f"filesystem they are the same path",
+                        f'بندا ملفات الحزمة "{name}" '
+                        f"{_short_repr(other_prefix)} و"
+                        f"{_short_repr(prefix)} بيختلفوا في "
+                        f"حالة الأحرف أو تطبيع يونيكود بس؛ "
+                        f"على نظام ملفات لا يفرّق الحالة أو "
+                        f"التطبيع هما نفس المسار")
+                children = node[2]
         if MANIFEST_NAME not in pkg["files"] or \
                 name + ".onx" not in pkg["files"]:
             bad(f'package "{name}" files lack its manifest or '
@@ -1323,21 +3871,55 @@ def _validate_lock(document, display):
                 f"(القفل اتعبث فيه)")
 
 
+def _verify_lock_full(root, display_root=None):
+    """verify_lock, plus the gate's own expected bytes.
+
+    Returns (root_manifest, root_raw, packages, lock_raw):
+    the exact project-manifest and lock bytes this gate
+    proved canonical, from inside the comparison itself.
+    The build snapshot binds its protected entries to
+    these bytes (and to each package's held file bytes),
+    so a manifest/lock/package file corrupted after the
+    gate -- during compile, generation, the test runner's
+    rustc, the tests, or the final rustc -- is detected
+    against gate truth and restored or refused, never
+    snapshotted as the new truth by a later re-read.
+    """
+    root_manifest, root_raw, packages, lock_raw = \
+        _verify_lock_document(root, display_root)
+    return root_manifest, root_raw, packages, lock_raw
+
+
 def verify_lock(root, display_root=None):
+    """Resolve and compare against the lock; return packages."""
+    root_manifest, _root_raw, packages, _lock_raw = \
+        _verify_lock_document(root, display_root)
+    return root_manifest, packages
+
+
+def _verify_lock_document(root, display_root=None):
     """Resolve and compare against the lock; return packages.
 
     A changed manifest is a stale lock (E7401, run pkg lock);
     anything else differing -- a source byte, a lock byte --
     is tampering (E7402) and is never repaired silently.
+    The project root's own directory identity is snapshotted
+    around the whole check, so a root swapped for an
+    identical copy during resolution / the lock read (and
+    swapped back) is refused instead of blessing one tree
+    while the caller goes on to read another.
     """
-    display_root = display_root or root
+    root, display_root = _normalize_roots(root, display_root)
+    root_snapshot = _project_root_identity(root)
     root_manifest, root_raw, packages = resolve(root, display_root)
     document, raw = read_lock(root, display_root)
     expected = lock_document(root_manifest, root_raw, packages)
     display = os.path.join(display_root, LOCK_NAME)
     if document == expected:
         if raw == _lock_bytes(expected):
-            return root_manifest, packages
+            _check_project_root_identity(
+                root, root_snapshot, display_root)
+            return root_manifest, root_raw, packages, raw
         # Semantic equality is not enough: the lock must be
         # byte-for-byte the canonical form pkg lock writes, so
         # "one tampered byte in the lock fails" is literally
@@ -1374,6 +3956,44 @@ def verify_lock(root, display_root=None):
     current = {p["name"]: p for p in expected["packages"]}
     for name in sorted(set(locked) | set(current)):
         if locked.get(name) != current.get(name):
+            old, new = locked.get(name), current.get(name)
+            if old is not None and new is not None and \
+                    old["source"] != new["source"] and \
+                    {k: v for k, v in old.items()
+                     if k != "source"} == \
+                    {k: v for k, v in new.items()
+                     if k != "source"}:
+                # Same version, same file hashes, only the
+                # resolved source directory moved -- the
+                # package was relocated and a symlink left
+                # pointing at it, or a link in its path was
+                # retargeted at an identical copy.  Calling
+                # that a hash mismatch sends the user hunting
+                # changed bytes that never changed.
+                _err("ONX-E7402",
+                     f'package "{name}" source location '
+                     f'changed since {LOCK_NAME} was written: '
+                     f'locked source "{old["source"]}" now '
+                     f'resolves to "{new["source"]}" (the '
+                     f"package was moved, or a symlink in "
+                     f"its path was retargeted); its version "
+                     f"and file hashes are unchanged, so this "
+                     f"is not a hash mismatch -- nothing is "
+                     f"repaired silently, run onx pkg lock "
+                     f"deliberately if the move was intended",
+                     f'مكان مصدر الحزمة "{name}" اتغيّر من '
+                     f'ساعة ما {LOCK_NAME} اتكتب: المصدر '
+                     f'المقفول "{old["source"]}" بقى بيتحل '
+                     f'لـ"{new["source"]}" (الحزمة اتنقلت، أو '
+                     f"رابط رمزي في مسارها اتوجّه لمكان تاني)؛ "
+                     f"إصدارها وبصمات ملفاتها زي ما هي، فدي مش "
+                     f"بصمة مش مطابقة — مفيش إصلاح صامت، شغّل "
+                     f"onx pkg lock بقصد لو النقل كان مقصودًا",
+                     "run onx pkg lock deliberately if the "
+                     "move was intended",
+                     "شغّل onx pkg lock بقصد لو النقل كان "
+                     "مقصودًا",
+                     file=display, data={"package": name})
             _err("ONX-E7402",
                  f'package "{name}" does not match {LOCK_NAME}: '
                  f"a source file or the lock itself changed "
@@ -1388,6 +4008,32 @@ def verify_lock(root, display_root=None):
                  "lock deliberately",
                  "رجّع البايتات الأصلية أو شغّل onx pkg lock بقصد",
                  file=display, data={"package": name})
+    if locked == current:
+        # Every package entry matches by name -- same
+        # versions, sources and file hashes -- so only
+        # the lock's own content shape moved: the
+        # packages list order (or another top-level lock
+        # field) is not the canonical form pkg lock
+        # writes.  Calling that a hash mismatch sends
+        # the user hunting changed bytes that never
+        # changed.
+        _err("ONX-E7402",
+             f"{LOCK_NAME} content is not in the canonical "
+             f"form onx pkg lock writes (the packages are "
+             f"listed in a different order, or another lock "
+             f"field differs); every package version, "
+             f"source and file hash still matches, so this "
+             f"is not a hash mismatch -- nothing is "
+             f"repaired silently, run onx pkg lock "
+             f"deliberately to rewrite it",
+             f"محتوى {LOCK_NAME} مش بالصيغة القياسية اللي "
+             f"onx pkg lock بيكتبها (الحزم مترتبة بترتيب "
+             f"مختلف، أو حقل قفل تاني مختلف)؛ إصدار ومصدر "
+             f"وبصمات ملفات كل حزمة لسه مطابقة، فدي مش "
+             f"بصمة مش مطابقة — مفيش إصلاح صامت، شغّل "
+             f"onx pkg lock بقصد لإعادة كتابته",
+             "run onx pkg lock deliberately",
+             "شغّل onx pkg lock بقصد", file=display)
     _err("ONX-E7402",
          f"{LOCK_NAME} does not match the resolved packages "
          f"(hash mismatch); nothing is repaired silently",
@@ -1401,14 +4047,906 @@ def verify_lock(root, display_root=None):
 # Install / verify installed
 # ------------------------------------------------------------------
 
-def _write_tree(base, packages):
-    for pkg in packages:
-        for rel, raw in sorted(pkg["files"].items()):
-            target = os.path.join(base, pkg["name"],
-                                  *rel.split("/"))
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "wb") as f:
+def _supports_dir_fd():
+    """dir_fd + O_NOFOLLOW traversal is available here.
+
+    A platform property, spelled without comparing the
+    identity of os.open/os.mkdir/... against
+    os.supports_dir_fd: those functions may legitimately
+    be wrapped (a test simulating a race), and wrapping
+    one must not silently demote the traversal to the
+    path-based fallback.  POSIX platforms with O_NOFOLLOW
+    offer dir_fd for open/mkdir/unlink/rmdir/stat;
+    Windows offers neither O_NOFOLLOW nor dir_fd.
+    """
+    return hasattr(os, "O_NOFOLLOW") and \
+        bool(os.supports_dir_fd)
+
+
+def _entry_identity(rel, kind, st):
+    """One inventoried tree entry, fingerprint-tuple shape.
+
+    Permission bits, mtime and ctime ride along: the
+    previous packages base's fingerprint entry
+    normalizes times away (the post-move inventory must
+    still match), so install separately records the
+    base's full identity/xattrs, and the staged entries
+    are re-baselined after writing (see
+    _refresh_created), so a chmod round-trip, utime or
+    setxattr of ``.onx/packages`` itself is named.
+    """
+    return (rel, kind, st.st_size, st.st_mtime_ns, st.st_ino,
+            st.st_ctime_ns, stat.S_IMODE(st.st_mode),
+            st.st_nlink)
+
+
+def _write_tree(staging, packages, created=None,
+                staging_fd=None):
+    """Write the staged tree under ``staging``; explicit failures.
+
+    Every component is created exclusively and refused if
+    it already exists: directories with mkdir relative to
+    their parent (a directory this call already created is
+    re-opened and its inode re-verified, never re-created
+    or trusted by name), files with
+    O_NOFOLLOW|O_CREAT|O_EXCL relative to their parent
+    directory descriptor, so a component swapped for a
+    symlink or junction between staging creation and the
+    write -- or a pre-existing file, hard link included,
+    planted in the fresh staging tree -- is refused by
+    name instead of followed, truncated or overwritten
+    outside the staging tree.  The staging root itself is
+    opened O_NOFOLLOW and its inode pinned across files,
+    each parent descriptor closed as soon as its child is
+    open, so a deep tree holds at most two descriptors.
+    Where dir_fd/O_NOFOLLOW do not exist (Windows), the
+    same exclusive creation is done by path with a link
+    (symlink or junction) and inode check on every
+    component before descending; O_CREAT|O_EXCL still
+    refuses every pre-existing file there.
+
+    ``created`` collects (rel, kind, size, mtime, inode,
+    ctime, mode, nlink) for exactly the directories and
+    files this call created, in creation order and including a
+    file whose write then failed, so cleanup can delete
+    precisely those entries item by item
+    (_remove_bare_tree) instead of recursively deleting
+    whatever the staging tree happens to hold by then.
+    Permissions or a full disk mid-staging is a package
+    diagnostic naming the package file, never a raw
+    OSError traceback; the caller removes staging and the
+    previous tree stays untouched.
+    """
+    if created is None:
+        created = []
+    use_fd = _supports_dir_fd()
+    created_dirs = {}       # rel -> inode of the dir we made
+    root_ino = [None]
+
+    def close_handle(handle):
+        if use_fd and handle is not None:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+
+    def open_root():
+        if use_fd:
+            # The pinned staging descriptor when install
+            # holds one: writing never re-resolves the
+            # staging path spelling, so a .onx component
+            # swapped after staging creation cannot
+            # redirect the staged tree outside.
+            fd = os.dup(staging_fd) \
+                if staging_fd is not None else os.open(
+                    staging,
+                    os.O_RDONLY | os.O_NOFOLLOW |
+                    getattr(os, "O_DIRECTORY", 0) |
+                    getattr(os, "O_CLOEXEC", 0))
+            try:
+                st = os.fstat(fd)
+            except BaseException:
+                close_handle(fd)
+                raise
+            if not stat.S_ISDIR(st.st_mode):
+                close_handle(fd)
+                raise OSError(
+                    errno.ENOTDIR,
+                    "the staging tree is not a directory")
+            if root_ino[0] is None:
+                root_ino[0] = st.st_ino
+            elif st.st_ino != root_ino[0]:
+                close_handle(fd)
+                raise OSError(
+                    errno.ELOOP,
+                    "the staging tree changed while writing it")
+            return fd
+        if _is_link(staging) or not os.path.isdir(staging):
+            raise OSError(
+                errno.ELOOP,
+                "the staging tree is a symlink/junction or "
+                "not a directory")
+        st = os.lstat(staging)
+        if root_ino[0] is None:
+            root_ino[0] = st.st_ino
+        elif st.st_ino != root_ino[0]:
+            raise OSError(
+                errno.ELOOP,
+                "the staging tree changed while writing it")
+        return staging
+
+    def descend(parent, component, rel):
+        """Child directory handle, created exclusively.
+
+        A component this call already created is re-opened
+        O_NOFOLLOW and must still be that same directory
+        (same inode); a component it did not create must
+        not exist at all -- mkdir refuses a pre-existing
+        directory, file, symlink or junction alike.
+        """
+        if rel in created_dirs:
+            if use_fd:
+                child = os.open(
+                    component,
+                    os.O_RDONLY | os.O_NOFOLLOW |
+                    getattr(os, "O_DIRECTORY", 0) |
+                    getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=parent)
+                try:
+                    st = os.fstat(child)
+                except BaseException:
+                    close_handle(child)
+                    raise
+            else:
+                child = os.path.join(parent, component)
+                if _is_link(child):
+                    raise OSError(
+                        errno.ELOOP,
+                        "a staging directory became a "
+                        "symlink/junction while writing")
+                st = os.lstat(child)
+            if not stat.S_ISDIR(st.st_mode) or \
+                    st.st_ino != created_dirs[rel]:
+                close_handle(child)
+                raise OSError(
+                    errno.ELOOP,
+                    "a staging directory changed while "
+                    "writing it")
+            return child
+        if use_fd:
+            os.mkdir(component, 0o777, dir_fd=parent)
+            child = os.open(
+                component,
+                os.O_RDONLY | os.O_NOFOLLOW |
+                getattr(os, "O_DIRECTORY", 0) |
+                getattr(os, "O_CLOEXEC", 0),
+                dir_fd=parent)
+            try:
+                st = os.fstat(child)
+            except BaseException:
+                close_handle(child)
+                raise
+        else:
+            child = os.path.join(parent, component)
+            os.mkdir(child)
+            if _is_link(child):
+                raise OSError(
+                    errno.ELOOP,
+                    "a staging directory became a "
+                    "symlink/junction while writing")
+            st = os.lstat(child)
+        if not stat.S_ISDIR(st.st_mode):
+            close_handle(child)
+            raise OSError(
+                errno.ENOTDIR,
+                "a staging component is not a directory")
+        created_dirs[rel] = st.st_ino
+        created.append(_entry_identity(rel, "dir", st))
+        return child
+
+    def create_file(parent, component, rel, raw):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | \
+            getattr(os, "O_BINARY", 0) | \
+            getattr(os, "O_CLOEXEC", 0) | \
+            getattr(os, "O_NOFOLLOW", 0)
+        if use_fd:
+            fd = os.open(component, flags, 0o666,
+                         dir_fd=parent)
+        else:
+            fd = os.open(os.path.join(parent, component),
+                         flags, 0o666)
+        try:
+            # Recorded before the bytes are written, so a
+            # write that fails halfway still leaves cleanup
+            # an exact inventory of what to remove.
+            created.append(_entry_identity(
+                rel, "file", os.fstat(fd)))
+            with open(fd, "wb") as f:
+                fd = None
                 f.write(raw)
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def detail_of(e):
+        if getattr(e, "errno", None) == errno.EEXIST:
+            return ("already exists in the staging tree; "
+                    "refusing to overwrite, truncate or "
+                    "follow a pre-existing entry")
+        return getattr(e, "strerror", None) or \
+            type(e).__name__
+
+    # One current-directory handle is carried across
+    # files (sorted, so consecutive files share their
+    # prefix): descending only the components that
+    # differ and ascending through ".." from the pinned
+    # child, verifying each ancestor inode.  Re-walking
+    # from the staging root per file is quadratic in
+    # depth for a deep tree; this pays one open per
+    # trie edge and holds one descriptor.
+    current = {"handle": None, "components": []}
+
+    def ascend(handle, components):
+        """Parent handle of components, inode-verified."""
+        if use_fd:
+            parent = os.open(
+                "..",
+                os.O_RDONLY | os.O_NOFOLLOW |
+                getattr(os, "O_DIRECTORY", 0) |
+                getattr(os, "O_CLOEXEC", 0),
+                dir_fd=handle)
+            try:
+                st = os.fstat(parent)
+            except BaseException:
+                close_handle(parent)
+                raise
+            close_handle(handle)
+            rel = "/".join(components[:-1])
+            expected = created_dirs[rel] if rel \
+                else root_ino[0]
+            if not stat.S_ISDIR(st.st_mode) or \
+                    st.st_ino != expected:
+                close_handle(parent)
+                raise OSError(
+                    errno.ELOOP,
+                    "a staging directory changed while "
+                    "writing it")
+            return parent
+        parent = os.path.dirname(handle)
+        if _is_link(parent):
+            raise OSError(
+                errno.ELOOP,
+                "a staging directory became a "
+                "symlink/junction while writing")
+        return parent
+
+    def write_components(components, raw):
+        """Create dirs components[:-1], then file or None."""
+        dirs = components[:-1]
+        try:
+            if current["handle"] is None:
+                current["handle"] = open_root()
+                current["components"] = []
+            shared = 0
+            while shared < len(dirs) and \
+                    shared < len(current["components"]) and \
+                    dirs[shared] == \
+                    current["components"][shared]:
+                shared += 1
+            while len(current["components"]) > shared:
+                current["handle"] = ascend(
+                    current["handle"],
+                    current["components"])
+                current["components"].pop()
+            for component in dirs[shared:]:
+                rel = "/".join(
+                    current["components"] + [component])
+                child = descend(current["handle"],
+                                component, rel)
+                close_handle(current["handle"])
+                current["handle"] = child
+                current["components"].append(component)
+            if raw is not None:
+                rel = "/".join(dirs + [components[-1]])
+                create_file(current["handle"],
+                            components[-1], rel, raw)
+        except BaseException:
+            close_handle(current["handle"])
+            current["handle"] = None
+            current["components"] = []
+            raise
+
+    try:
+        # The packages directory exists even with zero
+        # locked packages, created exclusively like every
+        # component.
+        detail = None
+        try:
+            write_components(["packages", None], None)
+        except OSError as e:
+            detail = detail_of(e)
+        if detail is not None:
+            _write_err('the staging tree in ".onx"',
+                       'شجرة المرحلة في ".onx"', detail)
+        for pkg in packages:
+            for rel, raw in sorted(pkg["files"].items()):
+                detail = None
+                try:
+                    write_components(
+                        ["packages", pkg["name"]] +
+                        rel.split("/"), raw)
+                except OSError as e:
+                    detail = detail_of(e)
+                if detail is not None:
+                    _write_err(
+                        f'staged package "{pkg["name"]}" file '
+                        f'"{rel}"',
+                        f'ملف الحزمة المرحلية "{pkg["name"]}" '
+                        f'"{rel}"', detail,
+                        data={"package": pkg["name"]})
+    finally:
+        close_handle(current["handle"])
+        current["handle"] = None
+
+
+def _remove_bare_tree_by_path(tree, entries,
+                             exact_files=False):
+    """Delete exactly ``entries`` under ``tree``, item by item.
+
+    No recursive delete and no enumeration-driven delete:
+    the only names ever unlinked are the inventoried
+    ``entries`` ((rel, kind, size, mtime, inode, ctime,
+    nlink) tuples, as _write_tree records for staging and
+    _inventory_packages_base fingerprints for the previous
+    tree), deepest first, each reached by dir_fd traversal
+    with O_NOFOLLOW on the tree root and every parent
+    component, its identity re-verified immediately before
+    its own unlink/rmdir.  A symlink or junction swapped
+    in for a component is refused, never followed, so
+    nothing outside the tree can be deleted through it;
+    content added after the inventory is never enumerated
+    and never deleted -- it keeps its parent directory
+    non-empty, the removal stops, and the tree is left in
+    place for the caller to name.  All entries are
+    verified before anything is deleted, so one changed
+    entry preserves the whole tree instead of half of it.
+
+    With ``exact_files`` (the previous tree: somebody's
+    installed packages) a file must match its fingerprint
+    exactly -- size, mtime, inode, ctime, mode and
+    nlink -- and a missing entry is a change, not a pass.  Without it
+    (our own staging tree) a file must still be the inode
+    we created, but its bytes may have been mutated by
+    the language check that then failed, and an entry
+    already gone (the packages directory after a
+    successful swap) is simply absent.  Directory identity
+    is the inode (plus its mode in exact mode): deleting
+    children changes a directory's own mtime/ctime, never
+    its inode or mode.
+
+    Returns True only when the tree root itself is gone.
+    Any refusal or OS error returns False with whatever
+    remains left exactly as found; the caller names the
+    leftover tree, never orphans it silently.  Where
+    dir_fd/O_NOFOLLOW do not exist (Windows), each item
+    is still deleted bare, by path, only after a link
+    (symlink or junction) and identity check on it and
+    every parent component.
+    """
+    if not os.path.lexists(tree):
+        return True
+    if _is_link(tree) or not os.path.isdir(tree):
+        return False
+    # One entry per rel, bounded like every enumeration.
+    unique = {}
+    for entry in entries:
+        unique.setdefault(entry[0], entry)
+    if len(unique) > MAX_TREE_ENTRIES + \
+            MAX_TOTAL_PACKAGE_FILES:
+        return False
+    ordered = sorted(
+        unique.values(),
+        key=lambda entry: (-entry[0].count("/"), entry[0]))
+    use_fd = _supports_dir_fd()
+    try:
+        root_ino = os.lstat(tree).st_ino
+    except (OSError, ValueError):
+        return False
+
+    def open_root():
+        if use_fd:
+            fd = os.open(
+                tree,
+                os.O_RDONLY | os.O_NOFOLLOW |
+                getattr(os, "O_DIRECTORY", 0) |
+                getattr(os, "O_CLOEXEC", 0))
+            try:
+                st = os.fstat(fd)
+            except BaseException:
+                os.close(fd)
+                raise
+            if not stat.S_ISDIR(st.st_mode) or \
+                    st.st_ino != root_ino:
+                os.close(fd)
+                raise OSError(errno.ELOOP, "tree changed")
+            return fd
+        if _is_link(tree) or \
+                os.lstat(tree).st_ino != root_ino:
+            raise OSError(errno.ELOOP, "tree changed")
+        return tree
+
+    def close_handle(handle):
+        if use_fd and handle is not None:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+
+    def parent_handle(components):
+        """Handle of components' parent dir, root-pinned."""
+        handle = open_root()
+        try:
+            for component in components[:-1]:
+                if use_fd:
+                    child = os.open(
+                        component,
+                        os.O_RDONLY | os.O_NOFOLLOW |
+                        getattr(os, "O_DIRECTORY", 0) |
+                        getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=handle)
+                else:
+                    child = os.path.join(handle, component)
+                    if _is_link(child) or \
+                            not os.path.isdir(child):
+                        raise OSError(
+                            errno.ELOOP, "tree changed")
+                close_handle(handle)
+                handle = child
+        except BaseException:
+            close_handle(handle)
+            raise
+        return handle
+
+    def entry_stat(handle, component):
+        if use_fd:
+            return os.stat(component, dir_fd=handle,
+                           follow_symlinks=False)
+        path = os.path.join(handle, component)
+        if _is_link(path):
+            raise OSError(errno.ELOOP, "tree changed")
+        return os.lstat(path)
+
+    def matches(entry, st):
+        _rel, kind, size, mtime, ino, ctime, mode, \
+            nlink = entry
+        if st.st_ino != ino:
+            return False
+        if kind == "dir":
+            # Exact mode binds a directory's mode too: a
+            # chmod between inventory and deletion is a
+            # changed tree, preserved and named.  Staging
+            # cleanup keeps inode-only directory identity
+            # (our own tree, deleted either way).
+            return stat.S_ISDIR(st.st_mode) and (
+                not exact_files
+                or stat.S_IMODE(st.st_mode) == mode)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if not exact_files:
+            return True
+        return (st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                stat.S_IMODE(st.st_mode),
+                st.st_nlink) == (size, mtime, ctime, mode,
+                                 nlink)
+
+    def verify(entry):
+        """True: present and identical; False: refuse all.
+
+        A missing entry is identical-enough only in
+        staging mode (see the docstring); in exact mode
+        it is a changed tree.
+        """
+        components = entry[0].split("/")
+        handle = None
+        try:
+            handle = parent_handle(components)
+            st = entry_stat(handle, components[-1])
+        except (FileNotFoundError, NotADirectoryError):
+            return not exact_files
+        except (OSError, ValueError):
+            return False
+        finally:
+            close_handle(handle)
+        return matches(entry, st)
+
+    # Verify everything before deleting anything: one
+    # changed or added-under entry preserves the tree.
+    for entry in ordered:
+        if not verify(entry):
+            return False
+
+    for entry in ordered:
+        components = entry[0].split("/")
+        handle = None
+        try:
+            handle = parent_handle(components)
+            st = entry_stat(handle, components[-1])
+            if not matches(entry, st):
+                return False
+            if use_fd:
+                if entry[1] == "dir":
+                    os.rmdir(components[-1], dir_fd=handle)
+                else:
+                    os.unlink(components[-1], dir_fd=handle)
+            else:
+                path = os.path.join(handle, components[-1])
+                if entry[1] == "dir":
+                    os.rmdir(path)
+                else:
+                    os.unlink(path)
+        except (FileNotFoundError, NotADirectoryError):
+            # The entry (or a parent component of it, as
+            # with the packages directory after a
+            # successful swap) is already gone: a change
+            # in exact mode, simply absent in staging mode.
+            if exact_files:
+                return False
+            continue
+        except (OSError, ValueError):
+            return False
+        finally:
+            close_handle(handle)
+
+    # The root itself, bare: only if it is still the same
+    # directory and now empty.  Unknown content added at
+    # any point keeps it non-empty and named by the caller.
+    parent = os.path.dirname(tree) or "."
+    name = os.path.basename(tree)
+    if not name:
+        return False
+    try:
+        if use_fd:
+            fd = os.open(
+                parent,
+                os.O_RDONLY | os.O_NOFOLLOW |
+                getattr(os, "O_DIRECTORY", 0) |
+                getattr(os, "O_CLOEXEC", 0))
+            try:
+                st = os.stat(name, dir_fd=fd,
+                             follow_symlinks=False)
+                if not stat.S_ISDIR(st.st_mode) or \
+                        st.st_ino != root_ino:
+                    return False
+                os.rmdir(name, dir_fd=fd)
+            finally:
+                os.close(fd)
+        else:
+            if _is_link(tree) or \
+                    os.lstat(tree).st_ino != root_ino:
+                return False
+            os.rmdir(tree)
+    except (OSError, ValueError):
+        return False
+    return not os.path.lexists(tree)
+
+
+def _remove_bare_tree(tree, entries, exact_files=False,
+                      parent_fd=None):
+    """Delete exactly ``entries`` under ``tree``, item by item.
+
+    The descriptor traversal visits each trie node once
+    per pass -- verify everything, then delete deepest
+    first -- descending with O_NOFOLLOW relative to the
+    current directory descriptor and ascending through
+    ``..`` from the pinned child, verifying the parent
+    inode it lands on.  Reaching every entry by walking
+    its components from the root (the path fallback
+    below, kept for Windows) is quadratic in depth for a
+    deep tree: a 1024-deep chain paid ~500k opens.  Here
+    a deep chain pays a constant number of opens per
+    entry and holds one descriptor at a time.  Semantics
+    are _remove_bare_tree_by_path's exactly: only the
+    inventoried entries are ever unlinked, identity is
+    re-verified immediately before each unlink, unknown
+    content is never enumerated or deleted and keeps the
+    tree in place to be named, and ``exact_files``
+    distinguishes the previous tree from our staging.
+    ``parent_fd``, when the caller holds the pinned .onx
+    descriptor, roots the traversal and the final rmdir
+    in it, so the tree is removed from the directory
+    install pinned, not from wherever its path spelling
+    resolves by cleanup time.  An entry with rel ``.``
+    fingerprints the tree root itself (the possibly
+    empty packages base) and is verified, never unlinked
+    as a child.
+    """
+    if not _supports_dir_fd():
+        return _remove_bare_tree_by_path(
+            tree,
+            [entry for entry in entries
+             if entry[0] not in ("", ".")],
+            exact_files)
+    unique = {}
+    for entry in entries:
+        unique.setdefault(entry[0], entry)
+    if len(unique) > MAX_TREE_ENTRIES + \
+            MAX_TOTAL_PACKAGE_FILES:
+        return False
+    root_entry = unique.pop(".", None)
+    unique.pop("", None)
+    # Component trie of the inventoried entries.
+    root_node = {"name": "", "entry": root_entry,
+                 "children": {}, "ino": None}
+    for entry in unique.values():
+        node = root_node
+        for component in entry[0].split("/"):
+            node = node["children"].setdefault(
+                component,
+                {"name": component, "entry": None,
+                 "children": {}, "ino": None})
+        node["entry"] = entry
+
+    name = os.path.basename(tree)
+    if not name:
+        return False
+    try:
+        if parent_fd is not None:
+            root_ino = os.stat(
+                name, dir_fd=parent_fd,
+                follow_symlinks=False).st_ino
+        elif os.path.lexists(tree):
+            if _is_link(tree) or not os.path.isdir(tree):
+                return False
+            root_ino = os.lstat(tree).st_ino
+        else:
+            return True
+    except (FileNotFoundError, NotADirectoryError):
+        return not exact_files
+    except (OSError, ValueError):
+        return False
+    root_node["ino"] = root_ino
+
+    def matches(entry, st):
+        _rel, kind, size, mtime, ino, ctime, mode, \
+            nlink = entry
+        if st.st_ino != ino:
+            return False
+        if kind == "dir":
+            # Exact mode binds a directory's mode too: a
+            # chmod between inventory and deletion is a
+            # changed tree, preserved and named.  Staging
+            # cleanup keeps inode-only directory identity
+            # (our own tree, deleted either way).
+            return stat.S_ISDIR(st.st_mode) and (
+                not exact_files
+                or stat.S_IMODE(st.st_mode) == mode)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if not exact_files:
+            return True
+        return (st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                stat.S_IMODE(st.st_mode),
+                st.st_nlink) == (size, mtime, ctime, mode,
+                                 nlink)
+
+    def open_root():
+        flags = os.O_RDONLY | os.O_NOFOLLOW | \
+            getattr(os, "O_DIRECTORY", 0) | \
+            getattr(os, "O_CLOEXEC", 0)
+        if parent_fd is not None:
+            return os.open(name, flags, dir_fd=parent_fd)
+        return os.open(tree, flags)
+
+    def traverse(delete):
+        """One pass over the trie; False preserves the rest."""
+        try:
+            fd = open_root()
+        except (FileNotFoundError, NotADirectoryError):
+            return not exact_files
+        except (OSError, ValueError):
+            return False
+        try:
+            root_st = os.fstat(fd)
+            if not stat.S_ISDIR(root_st.st_mode) or \
+                    root_st.st_ino != root_ino:
+                return False
+            if root_entry is not None and \
+                    not matches(root_entry, root_st):
+                return False
+            stack = [(root_node, iter(sorted(
+                root_node["children"].values(),
+                key=lambda node: node["name"])))]
+            while stack:
+                node, children = stack[-1]
+                child = next(children, None)
+                if child is None:
+                    stack.pop()
+                    if not stack:
+                        break
+                    parent = stack[-1][0]
+                    # Ascend from the pinned child; the
+                    # directory landed on must be the
+                    # parent inode recorded on the way
+                    # down, never wherever a swapped tree
+                    # now sits.
+                    try:
+                        parent_fd_now = os.open(
+                            "..",
+                            os.O_RDONLY | os.O_NOFOLLOW |
+                            getattr(os, "O_DIRECTORY", 0) |
+                            getattr(os, "O_CLOEXEC", 0),
+                            dir_fd=fd)
+                    except (OSError, ValueError):
+                        return False
+                    os.close(fd)
+                    fd = parent_fd_now
+                    if os.fstat(fd).st_ino != parent["ino"]:
+                        return False
+                    if delete and node["entry"] is not None:
+                        try:
+                            st = os.stat(
+                                node["name"], dir_fd=fd,
+                                follow_symlinks=False)
+                        except (FileNotFoundError,
+                                NotADirectoryError):
+                            if exact_files:
+                                return False
+                            continue
+                        except (OSError, ValueError):
+                            return False
+                        if not matches(node["entry"], st):
+                            return False
+                        try:
+                            os.rmdir(node["name"],
+                                     dir_fd=fd)
+                        except (OSError, ValueError):
+                            return False
+                    continue
+                try:
+                    st = os.stat(child["name"], dir_fd=fd,
+                                 follow_symlinks=False)
+                except (FileNotFoundError,
+                        NotADirectoryError):
+                    # Missing: a change in exact mode,
+                    # simply absent (subtree included) in
+                    # staging mode.
+                    if exact_files:
+                        return False
+                    continue
+                except (OSError, ValueError):
+                    return False
+                if child["entry"] is not None and \
+                        not matches(child["entry"], st):
+                    return False
+                child["ino"] = st.st_ino
+                if child["children"]:
+                    if not stat.S_ISDIR(st.st_mode):
+                        return False
+                    try:
+                        child_fd = os.open(
+                            child["name"],
+                            os.O_RDONLY | os.O_NOFOLLOW |
+                            getattr(os, "O_DIRECTORY", 0) |
+                            getattr(os, "O_CLOEXEC", 0),
+                            dir_fd=fd)
+                    except (OSError, ValueError):
+                        return False
+                    os.close(fd)
+                    fd = child_fd
+                    if os.fstat(fd).st_ino != child["ino"]:
+                        return False
+                    stack.append((child, iter(sorted(
+                        child["children"].values(),
+                        key=lambda node: node["name"]))))
+                elif delete and child["entry"] is not None:
+                    try:
+                        if child["entry"][1] == "dir":
+                            os.rmdir(child["name"],
+                                     dir_fd=fd)
+                        else:
+                            os.unlink(child["name"],
+                                      dir_fd=fd)
+                    except (FileNotFoundError,
+                            NotADirectoryError):
+                        if exact_files:
+                            return False
+                    except (OSError, ValueError):
+                        return False
+            return True
+        except (OSError, ValueError):
+            return False
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    # Verify everything before deleting anything: one
+    # changed entry preserves the whole tree.
+    if not traverse(delete=False):
+        return False
+    if not traverse(delete=True):
+        return False
+    # The root itself, bare: still the same directory,
+    # now empty, removed from its pinned parent when the
+    # caller holds one.
+    try:
+        if parent_fd is not None:
+            st = os.stat(name, dir_fd=parent_fd,
+                         follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) or \
+                    st.st_ino != root_ino:
+                return False
+            os.rmdir(name, dir_fd=parent_fd)
+            try:
+                os.stat(name, dir_fd=parent_fd,
+                        follow_symlinks=False)
+            except (FileNotFoundError, NotADirectoryError):
+                return True
+            return False
+        parent = os.path.dirname(tree) or "."
+        fd = os.open(
+            parent,
+            os.O_RDONLY | os.O_NOFOLLOW |
+            getattr(os, "O_DIRECTORY", 0) |
+            getattr(os, "O_CLOEXEC", 0))
+        try:
+            st = os.stat(name, dir_fd=fd,
+                         follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) or \
+                    st.st_ino != root_ino:
+                return False
+            os.rmdir(name, dir_fd=fd)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return False
+    return not os.path.lexists(tree)
+
+
+def _expected_dirs(file_hashes, refuse=None):
+    """Directory prefixes of the locked files, linear-ish.
+
+    Sorted entries share their prefixes: each distinct
+    directory string is built once by extending the shared
+    prefix of the previous entry, never by joining every
+    prefix of every entry (quadratic in depth for a lock
+    of deep shared paths, the _validate_lock trap again).
+    The retained prefixes charge the declared
+    MAX_PACKAGE_DIR_CHARS character budget as they are
+    built (``refuse`` raises the caller's diagnostic past
+    it): a lock of long-name paths amplifies a bounded
+    lock into tens of millions of prefix characters, and
+    that refusal must land while building, not after the
+    whole set is retained beside found_dirs.
+    """
+    dirs = set()
+    total_chars = 0
+    previous_parts = []
+    prefixes = []       # prefixes[i] for previous_parts[:i+1]
+    for rel in sorted(file_hashes):
+        parts = rel.split("/")[:-1]
+        shared = 0
+        while shared < len(parts) and \
+                shared < len(previous_parts) and \
+                parts[shared] == previous_parts[shared]:
+            shared += 1
+        del prefixes[shared:]
+        for part in parts[shared:]:
+            prefixes.append(
+                part if not prefixes
+                else prefixes[-1] + "/" + part)
+            if prefixes[-1] not in dirs:
+                total_chars += len(prefixes[-1])
+                if total_chars > MAX_PACKAGE_DIR_CHARS \
+                        and refuse is not None:
+                    refuse()
+            dirs.add(prefixes[-1])
+        previous_parts = parts
+    return dirs
 
 
 def _installed_files(root, packages):
@@ -1418,33 +4956,63 @@ def _installed_files(root, packages):
     ``.onx`` other than the (possibly empty) ``packages``
     directory our install writes -- a stray package, a file,
     an empty directory, a leftover staging link -- is
-    unexpected content verify names and refuses.  Inside a
+    unexpected content verify names and refuses.  The
+    accepted zero-package shapes are declared equivalent:
+    no ``.onx`` at all, an empty ``.onx``, and
+    ``.onx/packages`` present but empty (the shape install
+    writes) all verify; install from any of them succeeds
+    and leaves the last shape.  Inside a
     package, extra empty directories count as changed just
-    like extra files.  Installed files are read under the
-    declared per-file limit, enforced from size first.
+    like extra files.  Installed files are hash-streamed
+    under the declared per-file limit, enforced from size
+    first, and under the declared total across all
+    packages; unexpected extra files are named without
+    being read at all.  Enumeration is bounded, bound to
+    each directory's pinned identity (see _walk_bounded),
+    and an unreadable directory or file is an explicit
+    diagnostic, never a bare permission traceback in
+    check/build.
     """
+    root = _normalize_root(root)
     onx_dir = os.path.join(root, ".onx")
     base = os.path.join(root, INSTALL_DIR)
-    if os.path.lexists(onx_dir):
-        if os.path.islink(onx_dir) or not os.path.isdir(onx_dir):
+
+    def pinned_listdir(components, path, what_en, what_ar):
+        # Enumeration bound to the pinned directory: the
+        # listing is taken by path, so its identity is
+        # checked against the descriptor chain from the
+        # project root (see _listdir_bounded) -- a .onx or
+        # packages component swapped for a link to an
+        # identical tree outside cannot hide the real
+        # tree's extra entries behind its listing.
+        def pin_failed(e):
             _err("ONX-E7402",
-                 '".onx" in the project is a symlink or not a '
+                 f"{what_en} is missing or a "
+                 f"symlink/junction; run onx pkg install",
+                 f"{what_ar} مفقود أو رابط رمزي؛ شغّل "
+                 f"onx pkg install",
+                 "run onx pkg install",
+                 "شغّل onx pkg install")
+        with _pinned_dir(root, components,
+                         on_error=pin_failed) as fd:
+            return _listdir_bounded(
+                path, "ONX-E7402", what_en, what_ar,
+                root_fd=fd)
+
+    if os.path.lexists(onx_dir):
+        if _is_link(onx_dir) or not os.path.isdir(onx_dir):
+            _err("ONX-E7402",
+                 '".onx" in the project is a symlink/junction or not a '
                  "directory; refusing to trust an installed "
                  "tree reached through it",
-                 '".onx" في المشروع رابط رمزي أو مش مجلد؛ رفض '
+                 '".onx" في المشروع رابط رمزي أو junction أو مش مجلد؛ رفض '
                  "الثقة في شجرة مثبتة بتوصل من خلاله",
                  "replace .onx with a real directory, then run "
                  "onx pkg install",
                  "استبدل .onx بمجلد حقيقي وبعدين شغّل "
                  "onx pkg install")
-        try:
-            onx_entries = sorted(os.listdir(onx_dir))
-        except OSError as e:
-            _err("ONX-E7402",
-                 f"cannot read installed packages ({e})",
-                 f"مش قادر يقرأ الحزم المثبتة ({e})",
-                 "run onx pkg install",
-                 "شغّل onx pkg install")
+        onx_entries = pinned_listdir(
+            [".onx"], onx_dir, '".onx"', '".onx"')
         for entry in onx_entries:
             if entry != "packages":
                 _err("ONX-E7402",
@@ -1463,9 +5031,9 @@ def _installed_files(root, packages):
                      "ما تشيله", data={"package": entry})
     if not packages:
         if os.path.lexists(base):
-            if os.path.islink(base) or not os.path.isdir(base):
+            if _is_link(base) or not os.path.isdir(base):
                 _err("ONX-E7402",
-                     f"{INSTALL_DIR} exists but is a symlink "
+                     f"{INSTALL_DIR} exists but is a symlink/junction "
                      f"or not a directory, while {LOCK_NAME} "
                      f"locks zero packages; refusing unverified "
                      f"content",
@@ -1475,7 +5043,9 @@ def _installed_files(root, packages):
                      "remove it deliberately, then run "
                      "onx pkg install",
                      "شيله بقصد وبعدين شغّل onx pkg install")
-            entries = sorted(os.listdir(base))
+            entries = pinned_listdir(
+                [".onx", "packages"], base,
+                "installed packages", "الحزم المثبتة")
             if entries:
                 _err("ONX-E7402",
                      f'installed packages contain unexpected '
@@ -1490,7 +5060,26 @@ def _installed_files(root, packages):
                      "شيله بقصد وبعدين شغّل onx pkg install",
                      data={"package": entries[0]})
         return
-    if not os.path.isdir(base) or os.path.islink(base):
+    if _is_link(base):
+        # A link to an identical copy is still a link:
+        # naming it "missing" sent the user to install
+        # over a tree that is present but reached through
+        # a symlink/junction verify must not trust.
+        _err("ONX-E7402",
+             f"{INSTALL_DIR} is a symlink/junction, not a "
+             f"real installed tree; refusing to trust an "
+             f"installed tree reached through a link -- "
+             f"replace it with a real directory, then run "
+             f"onx pkg install deliberately",
+             f"{INSTALL_DIR} رابط رمزي أو junction، مش شجرة "
+             f"مثبتة حقيقية؛ رفض الثقة في شجرة مثبتة بتوصل "
+             f"من خلال رابط — استبدله بمجلد حقيقي وبعدين "
+             f"شغّل onx pkg install بقصد",
+             "replace .onx/packages with a real directory, "
+             "then run onx pkg install",
+             "استبدل .onx/packages بمجلد حقيقي وبعدين شغّل "
+             "onx pkg install")
+    if not os.path.isdir(base):
         _err("ONX-E7401",
              f"packages are locked but not installed "
              f"({INSTALL_DIR} is missing); run onx pkg install "
@@ -1500,14 +5089,9 @@ def _installed_files(root, packages):
              "run onx pkg install",
              "شغّل onx pkg install")
     expected = {pkg["name"]: pkg for pkg in packages}
-    try:
-        entries = sorted(os.listdir(base))
-    except OSError as e:
-        _err("ONX-E7402",
-             f"cannot read installed packages ({e})",
-             f"مش قادر يقرأ الحزم المثبتة ({e})",
-             "run onx pkg install",
-             "شغّل onx pkg install")
+    entries = pinned_listdir(
+        [".onx", "packages"], base,
+        "installed packages", "الحزم المثبتة")
     for entry in entries:
         if entry not in expected:
             _err("ONX-E7402",
@@ -1520,88 +5104,385 @@ def _installed_files(root, packages):
                  "onx pkg install",
                  "شيله بقصد وبعدين شغّل onx pkg install",
                  data={"package": entry})
+    installed_bytes = 0
+    walk_budget = {"entries": 0}
+    # One locked-file character budget for the whole
+    # verification, shared by every package (see
+    # _charge_file_chars): resetting it per package let
+    # each package spend the declared total again.
+    file_budget = {"file_chars": 0}
     for name, pkg in sorted(expected.items()):
         pkg_root = os.path.join(base, name)
-        if os.path.islink(pkg_root) or not os.path.isdir(pkg_root):
+        if _is_link(pkg_root) or not os.path.isdir(pkg_root):
             _err("ONX-E7402",
                  f'installed package "{name}" is missing or a '
-                 f"symlink; run onx pkg install",
+                 f"symlink/junction; run onx pkg install",
                  f'الحزمة المثبتة "{name}" مفقودة أو رابط رمزي؛ '
                  f"شغّل onx pkg install",
                  "run onx pkg install",
                  "شغّل onx pkg install", data={"package": name})
-        expected_dirs = set()
-        for rel in pkg["file_hashes"]:
-            parts = rel.split("/")[:-1]
-            for i in range(1, len(parts) + 1):
-                expected_dirs.add("/".join(parts[:i]))
-        found = {}
-        found_dirs = set()
-        for dirpath, dirnames, filenames in os.walk(pkg_root):
-            dirnames.sort()
-            for dirname in dirnames:
-                full = os.path.join(dirpath, dirname)
-                rel = os.path.relpath(
-                    full, pkg_root).replace(os.sep, "/")
-                if os.path.islink(full):
-                    _err("ONX-E7402",
-                         f'installed package "{name}" contains '
-                         f'symlinked directory "{rel}"; refusing '
-                         f"unverified code",
-                         f'الحزمة المثبتة "{name}" فيها مجلد رابط '
-                         f'رمزي "{rel}"؛ رفض كود غير متحقق منه',
-                         "run onx pkg install",
-                         "شغّل onx pkg install",
-                         data={"package": name})
-                found_dirs.add(rel)
-            for filename in sorted(filenames):
-                full = os.path.join(dirpath, filename)
-                rel = os.path.relpath(
-                    full, pkg_root).replace(os.sep, "/")
-                limit = MAX_MANIFEST_BYTES \
-                    if rel == MANIFEST_NAME else MAX_FILE_BYTES
-                try:
-                    raw = _read_regular(
-                        full, rel, max_bytes=limit,
-                        code="ONX-E7402")
-                except PackageError:
-                    # Oversize or non-regular installed content
-                    # is a changed entry, named below with the
-                    # rest, not a separate silent path.
-                    raw = None
-                    found[rel] = None
-                    continue
-                found[rel] = _sha256(raw) if raw is not None \
-                    else None
-        changed = sorted(
-            rel for rel in set(found) | set(pkg["file_hashes"])
-            if found.get(rel) != pkg["file_hashes"].get(rel))
-        changed += sorted(
-            rel + "/" for rel in found_dirs - expected_dirs)
-        changed += sorted(
-            rel + "/" for rel in expected_dirs - found_dirs)
-        if changed:
+        # Hash relative to the package root pinned by
+        # descriptor chain from the project root: a
+        # .onx/packages/<name> component swapped for a
+        # link to an identical tree outside is refused,
+        # never hashed as the installed package.
+        def pin_failed(e, name=name):
             _err("ONX-E7402",
-                 f'installed package "{name}" does not match '
-                 f'{LOCK_NAME} (changed: '
-                 f'{", ".join(changed)}); content was tampered '
-                 f"with after install and nothing is repaired "
-                 f"silently -- run onx pkg install deliberately",
-                 f'الحزمة المثبتة "{name}" مش مطابقة لـ'
-                 f'{LOCK_NAME} (اتغيّر: {", ".join(changed)})؛ '
-                 f"محتوى اتعبث فيه بعد التثبيت ومفيش إصلاح صامت "
-                 f"— شغّل onx pkg install بقصد",
-                 "run onx pkg install deliberately",
-                 "شغّل onx pkg install بقصد",
-                 data={"package": name})
+                 f'installed package "{name}" is missing or a '
+                 f"symlink/junction; run onx pkg install",
+                 f'الحزمة المثبتة "{name}" مفقودة أو رابط رمزي؛ '
+                 f"شغّل onx pkg install",
+                 "run onx pkg install",
+                 "شغّل onx pkg install", data={"package": name})
+        with _pinned_dir(root, [".onx", "packages", name],
+                         on_error=pin_failed) as pkg_fd:
+            def expected_too_large(name=name):
+                _err("ONX-E7402",
+                     f'installed package "{name}" locked '
+                     f"directory paths carry more than "
+                     f"the declared "
+                     f"{MAX_PACKAGE_DIR_CHARS} path "
+                     f"characters in total; refusing "
+                     f"before materializing them all -- "
+                     f"run onx pkg install deliberately",
+                     f'مسارات مجلدات الحزمة المثبتة '
+                     f'"{name}" المقفولة شايلة أكتر من '
+                     f"حد حروف المسار المعلن "
+                     f"{MAX_PACKAGE_DIR_CHARS} حرف "
+                     f"إجمالًا؛ رفض قبل تجسيدها كلها — "
+                     f"شغّل onx pkg install بقصد",
+                     "run onx pkg install deliberately",
+                     "شغّل onx pkg install بقصد",
+                     data={"package": name})
+            expected_dirs = _expected_dirs(
+                pkg["file_hashes"],
+                refuse=expected_too_large)
+            found = {}
+            found_dirs = set()
+            pending_rels = {}
+            extras_sample = []
+            extras_count = 0
+            for dirpath, dirnames, filenames, walk_node in _walk_bounded(
+                    pkg_root, "ONX-E7402",
+                    f'installed package "{name}"',
+                    f'الحزمة المثبتة "{name}"',
+                    budget=walk_budget, root_fd=pkg_fd):
+                dir_rel, dir_depth = _walk_dir_rel(
+                    pending_rels, walk_node, ("", 0))
+                for dirname in dirnames:
+                    # Depth/character budget before rel is
+                    # built or retained in found_dirs: a
+                    # planted comb (deep, or shallow with
+                    # long names) is refused early, not
+                    # after quadratic path materialization.
+                    if _charge_dir_components(
+                            walk_budget, dir_depth + 1,
+                            _child_rel_len(dir_rel, dirname)):
+                        _err("ONX-E7402",
+                             f'installed package "{name}" '
+                             f"directory paths carry more "
+                             f"than the declared "
+                             f"{MAX_PACKAGE_DIR_COMPONENTS} "
+                             f"path components or "
+                             f"{MAX_PACKAGE_DIR_CHARS} path "
+                             f"characters in total; "
+                             f"refusing unverified content "
+                             f"before materializing their "
+                             f"relative paths -- run onx pkg "
+                             f"install deliberately",
+                             f'مسارات مجلدات الحزمة المثبتة '
+                             f'"{name}" شايلة أكتر من حد '
+                             f"مكونات/حروف المسار المعلن "
+                             f"{MAX_PACKAGE_DIR_COMPONENTS} "
+                             f"مكوّن / "
+                             f"{MAX_PACKAGE_DIR_CHARS} حرف "
+                             f"إجمالًا؛ رفض محتوى غير متحقق "
+                             f"قبل تجسيد مساراته النسبية — "
+                             f"شغّل onx pkg install بقصد",
+                             "run onx pkg install "
+                             "deliberately",
+                             "شغّل onx pkg install بقصد",
+                             data={"package": name})
+                    full = os.path.join(dirpath, dirname)
+                    rel = _child_rel(dir_rel, dirname)
+                    pending_rels[(id(walk_node),
+                                  dirname)] = \
+                        (rel, dir_depth + 1)
+                    if _is_link(full):
+                        _err("ONX-E7402",
+                             f'installed package "{name}" contains '
+                             f'symlinked/junction directory "{rel}"; refusing '
+                             f"unverified code",
+                             f'الحزمة المثبتة "{name}" فيها مجلد رابط '
+                             f'رمزي "{rel}"؛ رفض كود غير متحقق منه',
+                             "run onx pkg install",
+                             "شغّل onx pkg install",
+                             data={"package": name})
+                    found_dirs.add(rel)
+                for filename in filenames:
+                    full = os.path.join(dirpath, filename)
+                    rel_len = _child_rel_len(
+                        dir_rel, filename)
+                    rel = _child_rel(dir_rel, filename)
+                    if rel not in pkg["file_hashes"]:
+                        # Unexpected extra: named as changed
+                        # below without its bytes being
+                        # read.  Its path length charges
+                        # the shared extra-file budget
+                        # before the path is retained, and
+                        # only a bounded sample (the
+                        # diagnostic's own display cap) is
+                        # kept -- the rest are counted, so
+                        # a comb of extras is refused at
+                        # the declared limit instead of
+                        # being retained and sorted whole.
+                        extras_count += 1
+                        if _charge_file_chars(
+                                walk_budget, rel_len,
+                                extra=True):
+                            _err("ONX-E7402",
+                                 f'installed package '
+                                 f'"{name}" contains '
+                                 f"unexpected extra files "
+                                 f"whose paths carry more "
+                                 f"than the declared "
+                                 f"{MAX_PACKAGE_DIR_CHARS} "
+                                 f"path characters in "
+                                 f"total (first extras: "
+                                 f"{_display_list(extras_sample)}); "
+                                 f"refusing unverified "
+                                 f"content before "
+                                 f"materializing every "
+                                 f"extra path -- run onx "
+                                 f"pkg install deliberately",
+                                 f'الحزمة المثبتة "{name}" '
+                                 f"فيها ملفات زائدة غير "
+                                 f"متوقعة مساراتها شايلة "
+                                 f"أكتر من حد حروف المسار "
+                                 f"المعلن "
+                                 f"{MAX_PACKAGE_DIR_CHARS} "
+                                 f"حرف إجمالًا؛ رفض محتوى "
+                                 f"غير متحقق منه قبل تجسيد "
+                                 f"كل مسار زائد — شغّل onx "
+                                 f"pkg install بقصد",
+                                 "run onx pkg install "
+                                 "deliberately",
+                                 "شغّل onx pkg install بقصد",
+                                 data={"package": name})
+                        if len(extras_sample) < 50:
+                            extras_sample.append(rel)
+                        continue
+                    if _charge_file_chars(
+                            file_budget, rel_len):
+                        _err("ONX-E7402",
+                             f'installed package "{name}" '
+                             f"locked file paths carry "
+                             f"more than the declared "
+                             f"{MAX_LOCKED_FILE_CHARS} path "
+                             f"characters in total across "
+                             f"all packages; refusing "
+                             f"unverified content before "
+                             f"materializing them all -- "
+                             f"run onx pkg install "
+                             f"deliberately",
+                             f'مسارات ملفات الحزمة المثبتة '
+                             f'"{name}" المقفولة شايلة أكتر '
+                             f"من حد حروف المسار المعلن "
+                             f"{MAX_LOCKED_FILE_CHARS} حرف "
+                             f"إجمالًا عبر كل الحزم؛ رفض "
+                             f"محتوى غير متحقق منه قبل "
+                             f"تجسيدها كلها — شغّل "
+                             f"onx pkg install بقصد",
+                             "run onx pkg install "
+                             "deliberately",
+                             "شغّل onx pkg install بقصد",
+                             data={"package": name})
+                    limit = MAX_MANIFEST_BYTES \
+                        if rel == MANIFEST_NAME else MAX_FILE_BYTES
+                    try:
+                        st = os.lstat(full)
+                    except (OSError, ValueError) as e:
+                        _err("ONX-E7402",
+                             f'cannot read installed package '
+                             f'"{name}" file "{rel}" '
+                             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+                             f'مش قادر يقرأ ملف الحزمة المثبتة '
+                             f'"{name}" ‏"{rel}" '
+                             f"({getattr(e, 'strerror', None) or type(e).__name__})",
+                             "fix the file's permissions, then "
+                             "run onx pkg verify",
+                             "صلّح صلاحيات الملف وبعدين شغّل "
+                             "onx pkg verify",
+                             data={"package": name,
+                                   "kind": "unreadable"})
+                    if stat.S_ISREG(st.st_mode) and \
+                            st.st_size <= limit and \
+                            installed_bytes + st.st_size \
+                            > MAX_TOTAL_PACKAGE_BYTES:
+                        _err("ONX-E7402",
+                             f'installed packages exceed the '
+                             f"declared {MAX_TOTAL_PACKAGE_BYTES}"
+                             f"-byte total limit across all "
+                             f"packages; content was tampered with "
+                             f"after install and the excess was "
+                             f"refused from its size, without "
+                             f"being read",
+                             f"الحزم المثبتة عدّت حد الإجمالي المعلن "
+                             f"{MAX_TOTAL_PACKAGE_BYTES} بايت عبر "
+                             f"كل الحزم؛ محتوى اتعبث فيه بعد "
+                             f"التثبيت والزيادة اترفضت من حجمها من "
+                             f"غير ما تتقرأ",
+                             "run onx pkg install deliberately",
+                             "شغّل onx pkg install بقصد",
+                             data={"package": name})
+                    try:
+                        digest, size = _hash_regular_file(
+                            pkg_root, rel, rel, limit,
+                            code="ONX-E7402", root_fd=pkg_fd)
+                    except PackageError as e:
+                        if e.data.get("kind") == "unreadable":
+                            # A permission error is named as
+                            # itself, never a bare traceback and
+                            # never disguised as a hash change.
+                            raise
+                        # Oversize or non-regular installed
+                        # content is a changed entry, named below
+                        # with the rest, not a separate path.
+                        found[rel] = _CHANGED
+                        continue
+                    installed_bytes += size
+                    found[rel] = digest
+            changed = sorted(
+                rel for rel in set(found) | set(pkg["file_hashes"])
+                if found.get(rel) != pkg["file_hashes"].get(rel))
+            changed += sorted(extras_sample)
+            # Extras past the sample are counted, not
+            # listed; the count rides beside the display
+            # list so its cap cannot hide it (60 extras
+            # used to read as 50 plus "and 1 more").
+            hidden_extras = extras_count - len(extras_sample)
+            changed += sorted(
+                rel + "/" for rel in found_dirs - expected_dirs)
+            changed += sorted(
+                rel + "/" for rel in expected_dirs - found_dirs)
+            if changed:
+                _err("ONX-E7402",
+                     f'installed package "{name}" does not match '
+                     f'{LOCK_NAME} (changed: '
+                     f'{_display_changed(changed, hidden_extras)}); '
+                     f"content was tampered with after install "
+                     f"and nothing is "
+                     f"repaired silently -- run onx pkg install "
+                     f"deliberately",
+                     f'الحزمة المثبتة "{name}" مش مطابقة لـ'
+                     f'{LOCK_NAME} (اتغيّر: '
+                     f'{_display_changed(changed, hidden_extras)})؛ '
+                     f'محتوى اتعبث فيه '
+                     f"بعد التثبيت ومفيش إصلاح صامت — شغّل "
+                     f"onx pkg install بقصد",
+                     "run onx pkg install deliberately",
+                     "شغّل onx pkg install بقصد",
+                     data={"package": name})
+    # The base and .onx listings are taken again after
+    # every package walk: an extra entry planted (or a
+    # component swapped and restored) while hashing was
+    # under way is named here, not left beside a verified
+    # tree because the first listing predated it.
+    if pinned_listdir([".onx", "packages"], base,
+                      "installed packages",
+                      "الحزم المثبتة") != entries or \
+            pinned_listdir([".onx"], onx_dir,
+                           '".onx"', '".onx"') != \
+            ["packages"]:
+        _err("ONX-E7402",
+             f"{INSTALL_DIR} changed during verification "
+             f"(its entries moved while the installed tree "
+             f"was being hashed); refusing to build against "
+             f"a tree that moved during verification -- "
+             f"run onx pkg verify again",
+             f"{INSTALL_DIR} اتغيّر أثناء التحقق (مداخله "
+             f"اتحرّكت أثناء بصم الشجرة المثبتة)؛ رفض "
+             f"البناء ضد شجرة اتحرّكت أثناء التحقق — "
+             f"شغّل onx pkg verify تاني",
+             "run onx pkg verify again",
+             "شغّل onx pkg verify تاني")
 
 
 def module_map(root, packages, base=None):
     """{package name: entry module path} under an install base."""
+    root = _normalize_root(root)
     base = base or os.path.join(root, INSTALL_DIR)
     return {pkg["name"]: os.path.join(base, pkg["name"],
                                       pkg["name"] + ".onx")
             for pkg in packages}
+
+
+def _decode_held_source(pkg, rel, raw, path):
+    """Held package bytes as compiler source text.
+
+    Exactly the normalization reading the file would apply:
+    one leading BOM, CRLF/CR to LF.  Non-UTF-8 held bytes
+    are refused from the held bytes themselves, before any
+    language check or build could read a different file by
+    path instead.
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        _err("ONX-E7401",
+             f'package "{pkg["name"]}" file "{rel}" '
+             f"is not valid UTF-8; it was refused "
+             f"from its held bytes, before any "
+             f"language check could read a different "
+             f"file by path",
+             f'ملف الحزمة "{pkg["name"]}" ‏"{rel}" مش '
+             f"UTF-8 صالحًا؛ اترفض من بايتاته المحتجزة "
+             f"قبل ما أي فحص لغة يقرأ ملفًا تاني "
+             f"بالمسار",
+             "save the file as UTF-8",
+             "احفظ الملف بصيغة UTF-8",
+             file=path, data={"package": pkg["name"]})
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _held_sources(packages, pkg_root):
+    """(source_overrides, held_sources) for held packages.
+
+    Keyed the way the compiler keys source overrides (by
+    realpath of the module file under each package's
+    source/staged/installed root), carrying every .onx
+    file's retained bytes -- the very bytes that were
+    hashed into / verified against the lock -- so a check
+    or build importing a package compiles those bytes,
+    never whatever the installed path resolves to when
+    the compiler happens to open it.  A file swapped on
+    disk after verification (and swapped back before any
+    later re-verification) therefore cannot change what
+    was built or checked.  Each package root's realpath
+    is computed once and cached across packages sharing
+    a root spelling.
+    """
+    overrides = {}
+    held = {}
+    realpath_cache = {}
+    for pkg in packages:
+        root = pkg_root[pkg["name"]]
+        root_real = realpath_cache.get(root)
+        if root_real is None:
+            root_real = os.path.realpath(root)
+            realpath_cache[root] = root_real
+        for rel in sorted(pkg["files"]):
+            if not rel.endswith(".onx"):
+                continue
+            raw = pkg["files"][rel]
+            path = os.path.join(root, *rel.split("/"))
+            key = os.path.join(root_real, *rel.split("/"))
+            overrides[key] = _decode_held_source(
+                pkg, rel, raw, path)
+            held[key] = raw
+    return overrides, held
 
 
 def import_context(root_manifest, packages, root_dir=None,
@@ -1618,24 +5499,44 @@ def import_context(root_manifest, packages, root_dir=None,
     dependency cannot be used by a tree that never declared
     it.  Internal modules of the same package and stdlib
     modules stay importable (stdlib shadowing is refused in
-    package_files and again in the compiler).
+    package_files and again in the compiler).  The context
+    also carries ``source_overrides`` / ``held_sources``
+    for every package file (see _held_sources): build and
+    check compile the verified held bytes, not a re-read
+    of the installed tree by path.
     """
+    if root_dir is not None:
+        root_dir = _normalize_root(root_dir)
     if entry_of is not None:
-        entries = {pkg["name"]: entry_of(pkg)
-                   for pkg in packages}
-        pkg_root = {pkg["name"]: os.path.dirname(entry_of(pkg))
-                    for pkg in packages}
+        # entry_of once per package: it is a path join the
+        # caller supplies, and a dense graph must not pay
+        # it (or a realpath of the same root) twice.
+        entries = {}
+        pkg_root = {}
+        for pkg in packages:
+            entry = entry_of(pkg)
+            entries[pkg["name"]] = entry
+            pkg_root[pkg["name"]] = os.path.dirname(entry)
     else:
         entries = module_map(root_dir, packages, base=base)
         install_base = base or os.path.join(root_dir, INSTALL_DIR)
         pkg_root = {pkg["name"]: os.path.join(install_base,
                                               pkg["name"])
                     for pkg in packages}
+    realpath_cache = {}
+
+    def cached_realpath(path):
+        real = realpath_cache.get(path)
+        if real is None:
+            real = os.path.realpath(path)
+            realpath_cache[path] = real
+        return real
+
     importers = []
     if root_dir is not None:
         importers.append({
             "name": root_manifest["name"],
-            "root": os.path.realpath(root_dir),
+            "root": cached_realpath(root_dir),
             "allowed": {dep["name"] for dep in
                         root_manifest["dependencies"]},
             "is_package": False,
@@ -1643,40 +5544,239 @@ def import_context(root_manifest, packages, root_dir=None,
     for pkg in packages:
         importers.append({
             "name": pkg["name"],
-            "root": os.path.realpath(pkg_root[pkg["name"]]),
+            "root": cached_realpath(pkg_root[pkg["name"]]),
             "allowed": {dep["name"] for dep in
                         pkg["manifest"]["dependencies"]},
             "is_package": True,
         })
-    return {"entries": entries, "importers": importers}
+    overrides, held = _held_sources(packages, pkg_root)
+    return {"entries": entries, "importers": importers,
+            "source_overrides": overrides,
+            "held_sources": held}
 
 
-def verify_installed(root, display_root=None):
+def _verify_installed(root, display_root=None):
     """Lock + installed tree verified; return (manifest, ctx).
 
     This is the gate build/check/run pass before compiling a
     project that declares packages: tampering anywhere fails
     here, before any build, with a package diagnostic.  The
     context carries the per-importer declared-dependency
-    sets, so ghost imports fail in the compiler too.
+    sets, so ghost imports fail in the compiler too, and
+    the held verified bytes as source overrides, so the
+    compile that follows is bound to the bytes this gate
+    verified rather than re-reading the installed tree.
+    It also carries ``protected_expected`` -- the exact
+    project-manifest and lock bytes proven canonical
+    inside the lock comparison (see _verify_lock_full) --
+    and ``protected_fingerprints`` for every protected
+    path (see _protected_fingerprints), captured before
+    and after the installed-tree hash and compared: a
+    source, lock or installed file corrupted or
+    metadata-tampered while the installed tree was being
+    hashed, or a package lock planted in that window,
+    refuses here instead of verify succeeding beside the
+    junk, and the build snapshot taken at this gate binds
+    every protected path to gate truth, not to a later
+    re-read.
+    The project root's directory identity is snapshotted
+    around the whole gate (lock check and installed tree
+    alike), so a root swapped between the two -- or
+    swapped and restored during either -- aborts instead
+    of returning a context for a tree that moved.  The
+    belt behind the explicit validations: a malformed
+    manifest/lock/path that still surfaces as a ValueError
+    or UnicodeError (a surrogate lock component, a
+    non-UTF-8 name) leaves here as a package diagnostic,
+    never as a traceback in check/build.  The detail is the
+    exception type only, so a hostile value cannot inject
+    terminal controls through str(e).
     """
-    root_manifest, packages = verify_lock(root, display_root)
-    _installed_files(root, packages)
-    context = import_context(root_manifest, packages,
-                             root_dir=root)
+    root, display_root = _normalize_roots(root, display_root)
+    root_snapshot = _project_root_identity(root)
+    # Root manifest/lock and .onx fingerprints before
+    # the lock check itself: metadata tamper in that
+    # window is compared below, never blessed by the
+    # fingerprint taken after it.
+    root_fingerprints_before = {
+        key: fingerprint for key, fingerprint in
+        _protected_fingerprints(root, []).items()}
+    malformed = None
+    try:
+        root_manifest, root_raw, packages, lock_raw = \
+            _verify_lock_full(root, display_root)
+        fingerprints_before = _protected_fingerprints(
+            root, packages)
+        # Source fingerprints captured during resolution
+        # bind the lock-check window too: the fingerprint
+        # taken now must equal the one resolution took
+        # before/during its reads, for every source path.
+        for pkg in packages:
+            for rel, fingerprint in pkg.get(
+                    "source_fingerprints", {}).items():
+                key = (pkg["name"], "source", rel)
+                if fingerprints_before.get(key) != \
+                        fingerprint:
+                    _err("ONX-E7402",
+                         f'package "{pkg["name"]}" source '
+                         f'"{rel or "."}" changed during '
+                         f"package verification (its "
+                         f"identity, metadata or existence "
+                         f"moved after resolution); "
+                         f"refusing to build against a "
+                         f"tree that moved during "
+                         f"verification -- run onx pkg "
+                         f"verify again",
+                         f'مصدر الحزمة "{pkg["name"]}" '
+                         f'"{rel or "."}" اتغيّر أثناء '
+                         f"التحقق من الحزم (هويته أو "
+                         f"ميتاداتاه أو وجوده اتحرّك بعد "
+                         f"الحلّ)؛ رفض البناء ضد شجرة "
+                         f"اتحرّكت أثناء التحقق — شغّل "
+                         f"onx pkg verify تاني",
+                         "run onx pkg verify again",
+                         "شغّل onx pkg verify تاني",
+                         data={"package": pkg["name"]})
+        def refuse_changed(fingerprints_now):
+            # Every protected fingerprint must still
+            # equal the one taken before the installed
+            # hash (and the root ones the ones taken
+            # before the lock check).  A source/lock
+            # corrupted in any window after those
+            # captures -- hashing, or building the
+            # import context below -- is named here,
+            # with the junk left exactly as found,
+            # never blessed.
+            changed_keys = [
+                key for key in fingerprints_before
+                if fingerprints_now.get(key) !=
+                fingerprints_before[key]]
+            changed_keys += [
+                key for key in root_fingerprints_before
+                if fingerprints_now.get(key) !=
+                root_fingerprints_before[key]
+                and key not in changed_keys]
+            if changed_keys:
+                shown = _display_changed_keys(changed_keys)
+                _err("ONX-E7402",
+                     f"protected package content changed "
+                     f"during verification ({shown}); "
+                     f"refusing to build against a tree "
+                     f"that moved while it was being "
+                     f"verified -- run onx pkg verify again",
+                     f"محتوى حزم محمي اتغيّر أثناء التحقق "
+                     f"({shown})؛ رفض البناء ضد شجرة "
+                     f"اتحرّكت أثناء التحقق منها — شغّل "
+                     f"onx pkg verify تاني",
+                     "run onx pkg verify again",
+                     "شغّل onx pkg verify تاني")
+
+        _installed_files(root, packages)
+        fingerprints_after = _protected_fingerprints(
+            root, packages)
+        refuse_changed(fingerprints_after)
+        context = import_context(root_manifest, packages,
+                                 root_dir=root)
+        # import_context is a window too: corrupting
+        # onx.lock inside it, after fingerprints_after,
+        # used to return verify success beside junk.
+        # Re-fingerprint after it and refuse the same
+        # way; the context carries these final
+        # fingerprints, so the build snapshot binds
+        # exactly what was last proven.
+        fingerprints_final = _protected_fingerprints(
+            root, packages)
+        refuse_changed(fingerprints_final)
+        context["protected_expected"] = {
+            "root_manifest_raw": root_raw,
+            "lock_raw": lock_raw}
+        context["protected_fingerprints"] = \
+            fingerprints_final
+        _check_project_root_identity(
+            root, root_snapshot, display_root)
+    except PackageError:
+        raise
+    except (ValueError, UnicodeError) as e:
+        # Extracted and raised outside the except block:
+        # the original traceback's frames hold the resolved
+        # package bytes, which chaining would retain.
+        malformed = type(e).__name__
+    if malformed is not None:
+        _err("ONX-E7402",
+             f"package verification failed: malformed "
+             f"package input ({malformed}); fix "
+             f"{MANIFEST_NAME}/{LOCK_NAME} or run onx pkg "
+             f"lock deliberately -- nothing was built "
+             f"against unverified packages",
+             f"التحقق من الحزم فشل: مدخل حزم مشوّه "
+             f"({malformed})؛ صلّح "
+             f"{MANIFEST_NAME}/{LOCK_NAME} أو شغّل onx pkg "
+             f"lock بقصد — مفيش بناء ضد حزم غير متحقق منها",
+             "fix onx.toml/onx.lock or run onx pkg lock "
+             "deliberately",
+             "صلّح onx.toml/onx.lock أو شغّل onx pkg lock "
+             "بقصد")
     return root_manifest, context, packages
+
+
+def verify_installed(root, display_root=None):
+    """_verify_installed, freeing package bytes on error.
+
+    Every error path -- a PackageError, a malformed-input
+    belt error, anything else -- leaves with its traceback
+    frames cleared, so holding the diagnostic never
+    retains the resolved package bytes.
+    """
+    try:
+        return _verify_installed(root, display_root)
+    except BaseException as e:
+        _free_error_frames(e)
+        raise
 
 
 def _check_packages(packages, entry_of, check_fn,
                     root_manifest=None):
     """Run the language check over every package file.
 
-    check_fn(path, context, package_name) checks the file as
-    an imported module (never as an entry) and raises on
-    failure; it may return a contract-count dict.  Every .onx
-    file is checked, not only the entry, so a broken or
-    entry-shaped helper cannot hide.  The context's importer
-    roots are the very trees being checked (source at lock,
+    The check runs on the held bytes, not on whatever a
+    path resolves to when the checker opens it: every
+    .onx file's retained bytes are handed to check_fn as
+    its fourth argument (check_fn(path, context,
+    package_name, raw_bytes); a legacy three-argument
+    check_fn is still called with three), and the context
+    carries ``source_overrides`` -- {realpath: source
+    text} for every package file, in the compiler's own
+    override shape -- plus ``held_sources`` --
+    {realpath: raw bytes} -- so imports of internal
+    modules and declared dependencies are judged from
+    the same retained bytes that were hashed, even if a
+    file is swapped on disk during the check and swapped
+    back before the post-check re-verification.  The path
+    argument remains only as the file's name and import
+    base.  The context also carries ``resolve_only_held``:
+    in that mode the compiler refuses any local import
+    candidate whose real path is not one of the held
+    overrides (the checked entry file and the stdlib
+    excepted; a locked package entry is held like every
+    other package file), so a module planted
+    beside a package file during the check -- or reached
+    through a directory swapped for a symlink to outside
+    -- is never read from disk and blessed, however
+    briefly it existed.  As a belt for a checker that
+    still reads by path, every checked file's identity
+    (device, inode, ctime, mtime, size, nlink) and every
+    package directory's identity (link, device, inode,
+    ctime -- the root and each subdirectory holding a
+    checked file) is snapshotted before the check and
+    re-verified after it: a swap-and-restore of a file
+    or a whole directory during the check changes ctime
+    even when the bytes end identical, and aborts instead
+    of blessing bytes that were never checked together.  Every .onx file
+    is checked as an imported module (never as an
+    entry), not only the entry, so a broken or
+    entry-shaped helper cannot hide; check_fn may return
+    a contract-count dict.  The context's importer roots
+    are the very trees being checked (source at lock,
     staged copy at install), so ghost and stdlib-shadow
     imports are judged where the code actually sits.
     """
@@ -1686,23 +5786,133 @@ def _check_packages(packages, entry_of, check_fn,
     context = import_context(root_manifest or {"name": "",
                                                "dependencies": []},
                              packages, entry_of=entry_of)
+    # The context already carries the held bytes for
+    # every package file (import_context / _held_sources,
+    # keyed by realpath); here only the checked-file and
+    # checked-directory inventories for the identity
+    # snapshot below are built.
+    checked_files = []  # (pkg, rel, path, raw)
+    checked_dirs = {}   # path -> (pkg, rel)
     for pkg in packages:
-        pkg_root = os.path.dirname(entry_of(pkg))
+        entry = context["entries"][pkg["name"]]
+        pkg_root = os.path.dirname(entry)
+        checked_dirs.setdefault(pkg_root, (pkg, "."))
+        seen_dir_rels = set()
         for rel in sorted(pkg["files"]):
             if not rel.endswith(".onx"):
                 continue
-            counts = check_fn(
-                os.path.join(pkg_root, *rel.split("/")),
-                context, pkg["name"])
-            if counts:
-                for key in totals:
-                    totals[key] += counts.get(key, 0)
+            # Ancestor directories, each recorded once per
+            # package: a seen directory's ancestors were
+            # recorded with it, so only missing prefixes
+            # are joined -- never every prefix of every
+            # file (quadratic in depth for a deep tree).
+            parts = rel.split("/")
+            for depth in range(len(parts) - 1, 0, -1):
+                dir_rel = "/".join(parts[:depth])
+                if dir_rel in seen_dir_rels:
+                    break
+                seen_dir_rels.add(dir_rel)
+                checked_dirs.setdefault(
+                    os.path.join(pkg_root, *parts[:depth]),
+                    (pkg, dir_rel))
+            raw = pkg["files"][rel]
+            path = os.path.join(pkg_root, *rel.split("/"))
+            checked_files.append((pkg, rel, path, raw))
+    context["resolve_only_held"] = True
+
+    def identity(path):
+        try:
+            st = os.lstat(path)
+        except (OSError, ValueError):
+            return None
+        return (st.st_dev, st.st_ino, st.st_ctime_ns,
+                st.st_mtime_ns, st.st_size, st.st_nlink)
+
+    before = [(pkg, rel, path, identity(path))
+              for pkg, rel, path, _raw in checked_files]
+    dirs_before = [(pkg, rel, path, _dir_identity(path))
+                   for path, (pkg, rel) in
+                   checked_dirs.items()]
+    # A check_fn that accepts the held bytes gets them; a
+    # legacy three-argument checker keeps its contract
+    # (and the identity snapshot below still binds it).
+    accepts_bytes = False
+    try:
+        parameters = list(
+            inspect.signature(check_fn).parameters.values())
+        positional = [
+            parameter for parameter in parameters
+            if parameter.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+        accepts_bytes = len(positional) >= 4 or any(
+            parameter.kind ==
+            inspect.Parameter.VAR_POSITIONAL
+            for parameter in parameters)
+    except (TypeError, ValueError):
+        accepts_bytes = False
+    for pkg, rel, path, raw in checked_files:
+        if accepts_bytes:
+            counts = check_fn(path, context, pkg["name"], raw)
+        else:
+            counts = check_fn(path, context, pkg["name"])
+        if counts:
+            for key in totals:
+                totals[key] += counts.get(key, 0)
+    for pkg, rel, path, identity_before in before:
+        if identity(path) != identity_before:
+            _err("ONX-E7402",
+                 f'package "{pkg["name"]}" file "{rel}" '
+                 f"changed during the package check (its "
+                 f"identity on disk moved while the held "
+                 f"bytes were being checked); refusing to "
+                 f"lock or install bytes that were not "
+                 f"checked together -- run onx pkg lock "
+                 f"or install again",
+                 f'ملف الحزمة "{pkg["name"]}" ‏"{rel}" اتغيّر '
+                 f"أثناء فحص الحزم (هويته على القرص اتحرّكت "
+                 f"أثناء فحص البايتات المحتجزة)؛ رفض قفل أو "
+                 f"تثبيت بايتات ما اتفحصتش معًا — شغّل "
+                 f"onx pkg lock أو install تاني",
+                 "run onx pkg lock or install again",
+                 "شغّل onx pkg lock أو install تاني",
+                 file=path, data={"package": pkg["name"]})
+    for pkg, rel, path, identity_before in dirs_before:
+        if _dir_identity(path) != identity_before:
+            _err("ONX-E7402",
+                 f'package "{pkg["name"]}" directory '
+                 f'"{rel}" changed during the package '
+                 f"check (its identity on disk moved while "
+                 f"the held bytes were being checked); "
+                 f"refusing to lock or install bytes that "
+                 f"were not checked together -- run onx "
+                 f"pkg lock or install again",
+                 f'مجلد الحزمة "{pkg["name"]}" ‏"{rel}" '
+                 f"اتغيّر أثناء فحص الحزم (هويته على القرص "
+                 f"اتحرّكت أثناء فحص البايتات المحتجزة)؛ "
+                 f"رفض قفل أو تثبيت بايتات ما اتفحصتش "
+                 f"معًا — شغّل onx pkg lock أو install تاني",
+                 "run onx pkg lock or install again",
+                 "شغّل onx pkg lock أو install تاني",
+                 file=path, data={"package": pkg["name"]})
     return totals
 
 
-def cmd_lock(root, display_root=None, check_fn=None):
-    """Resolve, check every package, write onx.lock atomically."""
-    display_root = display_root or root
+def _cmd_lock(root, display_root=None, check_fn=None):
+    """Resolve, check every package, write onx.lock atomically.
+
+    The check is a long window: sources are re-resolved and
+    compared after it, immediately before writing, so a
+    source or manifest changed during the check aborts the
+    lock instead of writing hashes for bytes that were
+    never checked together.  The project root's directory
+    identity is snapshotted around the whole check and
+    re-checked immediately before the lock is written, so
+    a root swapped during the check (and swapped back)
+    aborts instead of writing the lock into a moved tree.
+    """
+    root, display_root = _normalize_roots(root, display_root)
+    root_snapshot = _project_root_identity(root)
     root_manifest, root_raw, packages = resolve(root, display_root)
     totals = _check_packages(
         packages,
@@ -1710,6 +5920,68 @@ def cmd_lock(root, display_root=None, check_fn=None):
                                  pkg["name"] + ".onx"),
         check_fn, root_manifest=root_manifest)
     document = lock_document(root_manifest, root_raw, packages)
+    # Source fingerprints (own lock included) from before
+    # the check: planting or corrupting a package's own
+    # onx.lock during the check changes no locked hash --
+    # it is ignored content -- so the document comparison
+    # alone would bless it here while install refused it
+    # (or the reverse).  Both compare these.
+    fingerprints_before = {
+        pkg["name"]: pkg.get("source_fingerprints")
+        for pkg in packages}
+    # Free the first resolved copy (up to the declared total
+    # of retained package bytes) before resolving again: the
+    # document above carries only hashes, so re-resolution
+    # peaks at one copy in memory, never two.
+    del packages
+    # The wrapped error is raised outside the except block
+    # from extracted fields only: chaining it (from e, or
+    # even the implicit __context__) would retain e's
+    # traceback, whose resolve frames hold a whole resolved
+    # copy of the package bytes for as long as the caller
+    # holds the diagnostic.
+    changed_error = None
+    try:
+        root_manifest, root_raw, packages = resolve(
+            root, display_root)
+    except PackageError as e:
+        changed_error = (e.code, e.message_en, e.message_ar,
+                         e.file, e.data)
+    if changed_error is not None:
+        code, detail_en, detail_ar, file, data = changed_error
+        raise PackageError(
+            code,
+            f"package sources changed during the package "
+            f"check ({detail_en}); {LOCK_NAME} was not "
+            f"written -- run onx pkg lock again so the "
+            f"checked bytes are the locked bytes",
+            f"مصادر الحزم اتغيّرت أثناء فحص الحزم "
+            f"({detail_ar})؛ {LOCK_NAME} ما اتكتبش — "
+            f"شغّل onx pkg lock تاني عشان البايتات "
+            f"المفحوصة تبقى المقفولة",
+            "run onx pkg lock again",
+            "شغّل onx pkg lock تاني",
+            file=file, data=data) from None
+    if lock_document(root_manifest, root_raw, packages) \
+            != document or {
+                pkg["name"]: pkg.get(
+                    "source_fingerprints")
+                for pkg in packages} != \
+            fingerprints_before:
+        _err("ONX-E7402",
+             f"package sources changed during the package "
+             f"check; {LOCK_NAME} was not written -- run "
+             f"onx pkg lock again so the checked bytes are "
+             f"the locked bytes",
+             f"مصادر الحزم اتغيّرت أثناء فحص الحزم؛ "
+             f"{LOCK_NAME} ما اتكتبش — شغّل onx pkg lock "
+             f"تاني عشان البايتات المفحوصة تبقى المقفولة",
+             "run onx pkg lock again",
+             "شغّل onx pkg lock تاني",
+             file=os.path.join(display_root, LOCK_NAME))
+    _check_project_root_identity(root, root_snapshot,
+                                 display_root,
+                                 operation="lock")
     payload = _lock_bytes(document)
     if len(payload) > MAX_LOCK_BYTES:
         _err("ONX-E7401",
@@ -1723,44 +5995,664 @@ def cmd_lock(root, display_root=None, check_fn=None):
              "reduce the number of packages or files",
              "قلّل عدد الحزم أو الملفات")
     lock_path = os.path.join(root, LOCK_NAME)
-    fd, tmp = tempfile.mkstemp(prefix=".onx-lock-", dir=root)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(payload)
-        os.replace(tmp, lock_path)
-    except BaseException:
+    lock_display = os.path.join(display_root, LOCK_NAME)
+    # Previous lock state, captured before the write so
+    # a post-write re-verification failure (below) can
+    # put it back instead of leaving a new lock beside
+    # junk sources it no longer describes.
+    previous_fp = _path_fingerprint(
+        lock_path, raw_limit=MAX_LOCK_BYTES)
+    root_manifest_before = _path_fingerprint(
+        os.path.join(root, MANIFEST_NAME))
+    previous_raw = previous_fp.get("raw")
+    previous_exists = bool(previous_fp.get("exists"))
+    # Pin the project root by descriptor and bind the
+    # temp creation and the replace to it: writing by
+    # path let a root swapped in the mkstemp/replace
+    # window receive the lock in a victim tree.  The
+    # pinned directory must be the root identity
+    # snapshotted around the whole check.
+    root_fd = None
+    if _supports_dir_fd():
         try:
-            os.unlink(tmp)
+            root_fd = os.open(
+                root, os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_CLOEXEC", 0))
         except OSError:
-            if os.path.lexists(tmp):
+            root_fd = None
+        if root_fd is not None and root_snapshot is not None:
+            info = os.fstat(root_fd)
+            if (info.st_dev, info.st_ino) != \
+                    (root_snapshot[5], root_snapshot[6]):
+                os.close(root_fd)
+                root_fd = None
+                _check_project_root_identity(
+                    root, root_snapshot, display_root,
+                    operation="lock")
+                _err("ONX-E7402",
+                     f'the project root "{display_root}" '
+                     f"changed during the package check; "
+                     f"refusing to write {LOCK_NAME} into "
+                     f"a swapped root; nothing was written",
+                     f'جذر المشروع "{display_root}" اتغيّر '
+                     f"أثناء فحص الحزم؛ رفض كتابة "
+                     f"{LOCK_NAME} في جذر متبدّل؛ مفيش حاجة "
+                     f"اتكتبت",
+                     "retry deliberately",
+                     "حاول تاني بقصد",
+                     file=lock_display)
+    # A write failure (permissions, a full disk, a vanished
+    # root) is a package diagnostic, never a raw OSError:
+    # extracted to its detail string and raised outside
+    # the except block, unchained.
+    write_detail = None
+    fd = tmp = None
+    try:
+        tmp_dir = root
+        if root_fd is not None and os.path.isdir(
+                "/proc/self/fd"):
+            # mkstemp has no dir_fd form; creating the
+            # temp through the pinned descriptor's proc
+            # path keeps it inside the verified root
+            # even if the root spelling is swapped
+            # during the call.
+            tmp_dir = f"/proc/self/fd/{root_fd}"
+        fd, tmp = tempfile.mkstemp(prefix=".onx-lock-",
+                                    dir=tmp_dir)
+    except OSError as e:
+        write_detail = getattr(e, "strerror", None) or \
+            type(e).__name__
+    if write_detail is not None:
+        if root_fd is not None:
+            os.close(root_fd)
+        _write_err(f'"{lock_display}"', f'"{lock_display}"',
+                   write_detail, file=lock_display)
+    tmp_name = os.path.basename(tmp)
+    pending = None
+    orphan_tmp = False
+    installed_identity = None
+    try:
+        # mkstemp creates 0600 whatever the umask; the lock
+        # is a project file other tools and teammates read,
+        # so its mode is 0644 masked by the umask (0600
+        # under umask 077, 0644 under 022 or 000), set on
+        # the descriptor before the rename so the lock
+        # never appears with the temp file's mode and a
+        # swapped temp path is never chmodded instead.
+        if hasattr(os, "fchmod"):
+            current_umask = os.umask(0)
+            os.umask(current_umask)
+            os.fchmod(fd, 0o644 & ~current_umask)
+        with os.fdopen(fd, "wb") as f:
+            fd = None
+            f.write(payload)
+        if root_fd is not None:
+            os.replace(tmp_name, LOCK_NAME,
+                       src_dir_fd=root_fd,
+                       dst_dir_fd=root_fd)
+            info = os.stat(LOCK_NAME, dir_fd=root_fd,
+                           follow_symlinks=False)
+        else:
+            os.replace(tmp, lock_path)
+            info = os.lstat(lock_path)
+        installed_identity = (info.st_dev, info.st_ino)
+    except BaseException as e:
+        pending = e
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if root_fd is not None:
+                os.unlink(tmp_name, dir_fd=root_fd)
+            else:
+                os.unlink(tmp)
+        except OSError:
+            orphan_tmp = os.path.lexists(tmp)
+    if orphan_tmp:
+        if root_fd is not None:
+            os.close(root_fd)
+        # Raised outside the except block, unchained, so
+        # the diagnostic retains no traceback but its own.
+        del pending
+        raise PackageError(
+            "ONX-E7401",
+            f'lock failed and its temporary file '
+            f'"{tmp_name}" could not be '
+            f"removed; it was left in place rather "
+            f"than hidden -- remove it deliberately",
+            f"القفل فشل وملفه المؤقت "
+            f'"{tmp_name}" ما اتشالش؛ اتساب '
+            f"في مكانه بدل ما يستخبى — شيله بقصد",
+            "remove the temporary file deliberately",
+            "شيل الملف المؤقت بقصد") from None
+    if pending is not None:
+        if root_fd is not None:
+            os.close(root_fd)
+        if isinstance(pending, OSError):
+            detail = getattr(pending, "strerror", None) or \
+                type(pending).__name__
+            del pending
+            _write_err(f'"{lock_display}"',
+                       f'"{lock_display}"', detail,
+                       file=lock_display)
+        raise pending
+    # Post-write re-verification: the mkstemp/write/
+    # replace window is after the re-resolve comparison
+    # above, so corrupting a package source inside
+    # mkstemp used to succeed with source junk beside
+    # the new lock.  Compare the root manifest and
+    # every source fingerprint again (a corrupted
+    # source moves its ctime even with bytes/mode/mtime
+    # restored, and no second resolved copy of every
+    # package file is retained), bind the
+    # lock bytes on disk to the payload and the root
+    # identity to its snapshot; on any move, put the
+    # previous lock back (or remove the new one when
+    # none existed, only while it is still the inode
+    # this write installed) and fail explicitly.
+    def root_identity_intact():
+        # Writing the lock legitimately moves the root
+        # directory's ctime/mtime, so after the write
+        # only identity (dev/ino, link shape) binds --
+        # a swapped root still mismatches.
+        if root_snapshot is None:
+            return True
+        now = _project_root_identity(root)
+        if now is None:
+            return False
+        return all(now[index] == root_snapshot[index]
+                   for index in range(len(now))
+                   if index not in (2, 7))
+
+    post_detail = None
+    try:
+        if not root_identity_intact():
+            post_detail = (
+                "the project root changed during the "
+                "lock write")
+        lock_now = _path_fingerprint(
+            lock_path, raw_limit=MAX_LOCK_BYTES)
+        if post_detail is not None:
+            pass
+        elif lock_now.get("raw") != payload or (
+                installed_identity is not None and
+                (lock_now.get("dev"), lock_now.get("ino"))
+                != installed_identity):
+            post_detail = (
+                f"{LOCK_NAME} on disk is not the lock "
+                f"this operation wrote")
+        elif _path_fingerprint(
+                os.path.join(root, MANIFEST_NAME)) != \
+                root_manifest_before or not \
+                _source_fingerprints_unchanged(
+                    root, packages):
+            post_detail = (
+                "package sources changed during the "
+                "lock write")
+    except PackageError as e:
+        post_detail = e.message_en
+    if post_detail is not None:
+        restored = False
+        try:
+            if not root_identity_intact():
                 raise PackageError(
-                    "ONX-E7401",
-                    f'lock failed and its temporary file '
-                    f'"{os.path.basename(tmp)}" could not be '
-                    f"removed; it was left in place rather "
-                    f"than hidden -- remove it deliberately",
-                    f"القفل فشل وملفه المؤقت "
-                    f'"{os.path.basename(tmp)}" ما اتشالش؛ اتساب '
-                    f"في مكانه بدل ما يستخبى — شيله بقصد",
-                    "remove the temporary file deliberately",
-                    "شيل الملف المؤقت بقصد")
-        raise
+                    "ONX-E7402",
+                    "project root changed during the "
+                    "lock write",
+                    "جذر المشروع اتغيّر أثناء كتابة القفل",
+                    "retry deliberately",
+                    "حاول تاني بقصد")
+            if previous_exists and previous_raw is not None:
+                tmp_dir = root
+                if root_fd is not None and os.path.isdir(
+                        "/proc/self/fd"):
+                    tmp_dir = f"/proc/self/fd/{root_fd}"
+                rfd, rtmp = tempfile.mkstemp(
+                    prefix=".onx-lock-", dir=tmp_dir)
+                try:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(
+                            rfd, stat.S_IMODE(
+                                previous_fp["mode"]))
+                    with os.fdopen(rfd, "wb") as f:
+                        rfd = None
+                        f.write(previous_raw)
+                    if root_fd is not None:
+                        os.replace(
+                            os.path.basename(rtmp),
+                            LOCK_NAME,
+                            src_dir_fd=root_fd,
+                            dst_dir_fd=root_fd)
+                    else:
+                        os.replace(rtmp, lock_path)
+                except BaseException:
+                    if rfd is not None:
+                        try:
+                            os.close(rfd)
+                        except OSError:
+                            pass
+                    try:
+                        if root_fd is not None:
+                            os.unlink(
+                                os.path.basename(rtmp),
+                                dir_fd=root_fd)
+                        else:
+                            os.unlink(rtmp)
+                    except OSError:
+                        pass
+                    raise
+                restored = _path_fingerprint(
+                    lock_path,
+                    raw_limit=MAX_LOCK_BYTES).get(
+                        "raw") == previous_raw
+            elif not previous_exists:
+                if root_fd is not None:
+                    info = os.stat(
+                        LOCK_NAME, dir_fd=root_fd,
+                        follow_symlinks=False)
+                else:
+                    info = os.lstat(lock_path)
+                if installed_identity is not None and \
+                        (info.st_dev, info.st_ino) == \
+                        installed_identity:
+                    if root_fd is not None:
+                        os.unlink(LOCK_NAME,
+                                  dir_fd=root_fd)
+                    else:
+                        os.unlink(lock_path)
+                    restored = not os.path.lexists(
+                        lock_path)
+        except (OSError, PackageError):
+            restored = False
+        if root_fd is not None:
+            os.close(root_fd)
+        restored_en = (
+            f"the previous {LOCK_NAME} was restored"
+            if restored and previous_exists else
+            f"the new {LOCK_NAME} was removed"
+            if restored else
+            f"the new {LOCK_NAME} was left in place and "
+            f"must not be trusted")
+        restored_ar = (
+            f"{LOCK_NAME} السابق اترجّع"
+            if restored and previous_exists else
+            f"{LOCK_NAME} الجديد اتشال"
+            if restored else
+            f"{LOCK_NAME} الجديد اتساب في مكانه ومينفعش "
+            f"الاعتماد عليه")
+        _err("ONX-E7402",
+             f"package sources or {LOCK_NAME} changed "
+             f"during the lock write ({post_detail}); "
+             f"{restored_en} -- run onx pkg lock again "
+             f"so the checked bytes are the locked bytes",
+             f"مصادر الحزم أو {LOCK_NAME} اتغيّرت أثناء "
+             f"كتابة القفل؛ {restored_ar} — شغّل "
+             f"onx pkg lock تاني عشان البايتات المفحوصة "
+             f"تبقى المقفولة",
+             "run onx pkg lock again",
+             "شغّل onx pkg lock تاني",
+             file=lock_display)
+    if root_fd is not None:
+        os.close(root_fd)
     return root_manifest, packages, totals, []
 
+def cmd_lock(root, display_root=None, check_fn=None):
+    """_cmd_lock, freeing package bytes on every error.
 
-def _previous_tree_inventory(onx_dir):
-    """Names of the previous installed packages, or refuse.
+    A resolve failure, a check_fn failure, a changed-source
+    wrap and a lock-write failure alike leave with their
+    traceback frames cleared (see _free_error_frames), so
+    the diagnostic the caller holds retains no package
+    bytes.  Success returns the packages deliberately.
+    """
+    try:
+        return _cmd_lock(root, display_root, check_fn)
+    except BaseException as e:
+        _free_error_frames(e)
+        raise
 
-    Install replaces the previous tree, so what is there must
-    be exactly a package-shaped tree an earlier install could
-    have written: real directories named as packages, holding
-    only onx.toml and .onx regular files, no symlinks, no
-    hidden or empty directories, and nothing else anywhere in
-    ``.onx``.  Anything else is somebody's content, not ours
-    to delete: the install refuses by name and leaves every
-    byte exactly as found.  A symlink or plain file where the
-    packages directory belongs is refused the same way, never
-    moved aside and orphaned.
+
+def _inventory_packages_base(base, display_prefix):
+    """(names, fingerprint) of a package-shaped tree, or refuse.
+
+    What is there must be exactly a tree an earlier install
+    could have written: real directories named as packages
+    (at most MAX_PACKAGES of them), each holding only a
+    root onx.toml and importable .onx regular files with
+    portable components, no symlinks or
+    hard links, no hidden or empty directories, and no
+    case/normalization collision between files or their
+    directories.  The declared shape limits bind here too,
+    counted as the inventory walks: per package and across
+    all packages together the file-count and byte limits,
+    the per-file size limits, one path at most
+    MAX_PACKAGE_PATH_DEPTH components / MAX_PORTABLE_PATH_CHARS
+    characters, and every fingerprinted path together at
+    most MAX_TOTAL_PACKAGE_COMPONENTS components -- charged
+    arithmetically from depth/length before the relative
+    path string is built, so a previous tree of deep paths
+    cannot amplify a bounded enumeration into unbounded
+    fingerprint strings.  Anything else is somebody's
+    content, not ours to delete: refuse by name and leave
+    every byte exactly as found.  The fingerprint (relative
+    path, kind, size, mtime, inode, ctime, mode, nlink)
+    lets install prove the tree it is about to replace or delete
+    is the tree it inventoried, so content changed or added
+    during the language check is detected instead of
+    silently deleted -- inode and ctime included because a
+    file replaced during the check can carry the same size
+    and a restored mtime, but not the same inode or ctime.
+    Enumeration is bounded; an unreadable entry is named,
+    not skipped.
+    """
+    def refuse(what_en, what_ar):
+        _err("ONX-E7404",
+             f"refusing to install over {what_en}; install "
+             f"never silently deletes earlier content, so it "
+             f"was left exactly as found -- remove it "
+             f"deliberately and run onx pkg install again",
+             f"رفض التثبيت فوق {what_ar}؛ التثبيت مش بيحذف "
+             f"محتوى سابق بصمت أبدًا، فاتساب زي ما اتلقى "
+             f"بالضبط — شيله بقصد وشغّل onx pkg install تاني",
+             "remove the named content deliberately, then "
+             "run onx pkg install",
+             "شيل المحتوى المسمى بقصد وبعدين شغّل "
+             "onx pkg install")
+
+    def fingerprint_entry(full, rel, kind):
+        try:
+            st = os.lstat(full)
+        except (OSError, ValueError) as e:
+            refuse(
+                f'"{display_prefix}/{rel}", which cannot be '
+                f"read "
+                f"({getattr(e, 'strerror', None) or type(e).__name__})",
+                f'"{display_prefix}/{rel}" ومش قادر يتقرأ '
+                f"({getattr(e, 'strerror', None) or type(e).__name__})")
+        return (rel, kind, st.st_size, st.st_mtime_ns,
+                st.st_ino, st.st_ctime_ns,
+                stat.S_IMODE(st.st_mode), st.st_nlink)
+
+    stdlib = _stdlib_names()
+    names = []
+    fingerprint = []
+    total_files = 0
+    total_bytes = 0
+    total_file_components = 0
+    total_components = 0
+    total_chars = 0
+
+    def charge_path(entry, depth, internal_len, is_file=False):
+        """Path-shape budget, charged before rel is built.
+
+        ``depth`` / ``internal_len`` describe the path
+        inside its package (the shape package_files and
+        the lock declare).  File paths charge the lock's
+        own component budget; every fingerprinted path
+        (directory prefixes and package name included)
+        charges the previous-tree fingerprint budget, in
+        components and in characters -- a shallow tree of
+        long names retains as many fingerprint characters
+        as a deep comb, and depth alone never sees it.
+        """
+        nonlocal total_components, total_file_components
+        nonlocal total_chars
+        if depth > MAX_PACKAGE_PATH_DEPTH or \
+                internal_len > MAX_PORTABLE_PATH_CHARS:
+            refuse(
+                f'previous installed package "{entry}", '
+                f"whose paths exceed the declared "
+                f"path-shape limits "
+                f"({MAX_PACKAGE_PATH_DEPTH} components, "
+                f"{MAX_PORTABLE_PATH_CHARS} characters); "
+                f"no install writes such a tree",
+                f'الحزمة المثبتة السابقة "{entry}" ومساراتها '
+                f"فوق حدود شكل المسار المعلنة "
+                f"({MAX_PACKAGE_PATH_DEPTH} مكوّن، "
+                f"{MAX_PORTABLE_PATH_CHARS} حرف)؛ مفيش تثبيت "
+                f"بيكتب شجرة كده")
+        total_components += depth + 1
+        total_chars += len(entry) + 1 + internal_len \
+            if internal_len else len(entry)
+        if total_components > MAX_PREVIOUS_TREE_COMPONENTS \
+                or total_chars > MAX_PREVIOUS_TREE_CHARS:
+            refuse(
+                f'the previous installed tree, whose paths '
+                f"carry more than the declared "
+                f"{MAX_PREVIOUS_TREE_COMPONENTS} path "
+                f"components or "
+                f"{MAX_PREVIOUS_TREE_CHARS} path "
+                f"characters in total across all packages; "
+                f"no install writes such a tree",
+                f"الشجرة المثبتة السابقة ومساراتها شايلة أكتر "
+                f"من حد مكونات/حروف المسار المعلن "
+                f"{MAX_PREVIOUS_TREE_COMPONENTS} مكوّن / "
+                f"{MAX_PREVIOUS_TREE_CHARS} حرف إجمالًا عبر "
+                f"كل الحزم؛ مفيش تثبيت بيكتب شجرة كده")
+        if is_file:
+            total_file_components += depth
+            if total_file_components > \
+                    MAX_TOTAL_PACKAGE_COMPONENTS:
+                refuse(
+                    f'the previous installed tree, whose '
+                    f"file paths carry more than the "
+                    f"declared "
+                    f"{MAX_TOTAL_PACKAGE_COMPONENTS} path "
+                    f"components in total across all "
+                    f"packages; no install writes such a "
+                    f"tree",
+                    f"الشجرة المثبتة السابقة ومسارات ملفاتها "
+                    f"شايلة أكتر من حد مكونات المسار المعلن "
+                    f"{MAX_TOTAL_PACKAGE_COMPONENTS} إجمالًا "
+                    f"عبر كل الحزم؛ مفيش تثبيت بيكتب شجرة كده")
+
+    def claim(claims, parts, is_dir, rel):
+        """One claimed path prefix, folded like the lock's.
+
+        "Sub/helper.onx" beside "sub/other.onx" is one
+        directory on a case/normalization-insensitive
+        filesystem: no install writes both, so the tree
+        holding both is not ours to delete.  The trie is
+        bounded by the component budget charged above.
+        """
+        children = claims
+        for depth, part in enumerate(parts, 1):
+            dir_here = depth < len(parts) or is_dir
+            key = unicodedata.normalize(
+                "NFC", part).casefold()
+            node = children.get(key)
+            if node is None:
+                node = [part, dir_here, {}]
+                children[key] = node
+            elif node[1] != dir_here or node[0] != part:
+                refuse(
+                    f'"{display_prefix}/{rel}", which '
+                    f"collides with another previous-tree "
+                    f"path in letter case or Unicode "
+                    f"normalization; no install writes "
+                    f"such a tree",
+                    f'"{display_prefix}/{rel}" وبيتصادم مع '
+                    f"مسار تاني في الشجرة السابقة في حالة "
+                    f"الأحرف أو تطبيع يونيكود؛ مفيش تثبيت "
+                    f"بيكتب شجرة كده")
+            children = node[2]
+
+    # The base directory itself is fingerprinted by inode
+    # and mode (rel "."): an empty packages tree planted,
+    # removed, swapped or chmodded during the language
+    # check changes the fingerprint even though it holds
+    # no package names, so it is never silently deleted
+    # by the swap.  Size, times and nlink are normalized
+    # away: moving the tree aside and deleting its
+    # children change them, and the post-move inventory
+    # must still match -- its mode none of those moves.
+    try:
+        base_st = os.lstat(base)
+    except (OSError, ValueError) as e:
+        refuse(
+            f'"{display_prefix}", which cannot be read '
+            f"({getattr(e, 'strerror', None) or type(e).__name__})",
+            f'"{display_prefix}" ومش قادر يتقرأ '
+            f"({getattr(e, 'strerror', None) or type(e).__name__})")
+    fingerprint.append(
+        (".", "dir", 0, 0, base_st.st_ino, 0,
+         stat.S_IMODE(base_st.st_mode), 0))
+    walk_budget = {"entries": 0}
+    for entry in _listdir_bounded(
+            base, "ONX-E7404", f'"{display_prefix}"',
+            f'"{display_prefix}"'):
+        if len(names) >= MAX_PACKAGES:
+            refuse(
+                f'the previous installed tree, which holds '
+                f"more than the declared {MAX_PACKAGES}"
+                f"-package limit; no install writes such "
+                f"a tree",
+                f"الشجرة المثبتة السابقة وفيها أكتر من حد "
+                f"الحزم المعلن {MAX_PACKAGES}؛ مفيش تثبيت "
+                f"بيكتب شجرة كده")
+        pkg_root = os.path.join(base, entry)
+        if _is_link(pkg_root) or \
+                not os.path.isdir(pkg_root) or \
+                len(entry) > 64 or \
+                not _NAME_RE.match(entry) or \
+                entry in _RESERVED_NAMES or entry in stdlib:
+            refuse(f'unexpected "{display_prefix}/{entry}"',
+                   f'"{display_prefix}/{entry}" غير المتوقع')
+        names.append(entry)
+        charge_path(entry, 0, 0)
+        fingerprint.append(
+            fingerprint_entry(pkg_root, entry, "dir"))
+        pending_rels = {}
+        claims = {}
+        pkg_files = 0
+        pkg_bytes = 0
+        for dirpath, dirnames, filenames, walk_node in _walk_bounded(
+                pkg_root, "ONX-E7404",
+                f'previous installed package "{entry}"',
+                f'الحزمة المثبتة السابقة "{entry}"',
+                budget=walk_budget):
+            if walk_node[0] is None:
+                dir_rel, dir_depth, dir_len = \
+                    entry, 0, len(entry)
+            else:
+                dir_rel, dir_depth, dir_len = \
+                    pending_rels.pop(
+                        (id(walk_node[0]), walk_node[1]))
+            if not dirnames and not filenames:
+                refuse(
+                    f'empty directory '
+                    f'"{display_prefix}/{dir_rel}"',
+                    f'المجلد الفارغ '
+                    f'"{display_prefix}/{dir_rel}"')
+            for dirname in dirnames:
+                child_depth = dir_depth + 1
+                child_len = dir_len + 1 + len(dirname)
+                charge_path(entry, child_depth,
+                            child_len - len(entry) - 1)
+                full = os.path.join(dirpath, dirname)
+                rel = _child_rel(dir_rel, dirname)
+                pending_rels[(id(walk_node), dirname)] = \
+                    (rel, child_depth, child_len)
+                if _is_link(full) or \
+                        dirname.startswith(".") or \
+                        not _is_portable_component(dirname):
+                    refuse(f'"{display_prefix}/{rel}"',
+                           f'"{display_prefix}/{rel}"')
+                claim(claims, rel.split("/")[1:], True, rel)
+                fingerprint.append(
+                    fingerprint_entry(full, rel, "dir"))
+            for filename in filenames:
+                file_depth = dir_depth + 1
+                file_len = dir_len + 1 + len(filename)
+                charge_path(entry, file_depth,
+                            file_len - len(entry) - 1,
+                            is_file=True)
+                full = os.path.join(dirpath, filename)
+                rel = _child_rel(dir_rel, filename)
+                stem = filename[:-4] \
+                    if filename.endswith(".onx") else None
+                if _is_link(full) or \
+                        not os.path.isfile(full) or \
+                        not _is_portable_component(filename) or \
+                        (filename == MANIFEST_NAME and
+                         dirpath != pkg_root) or \
+                        (filename != MANIFEST_NAME and (
+                            stem is None or len(stem) > 64 or
+                            not _NAME_RE.match(stem) or
+                            stem in _RESERVED_NAMES or
+                            stem in stdlib or stem == "main")):
+                    refuse(f'"{display_prefix}/{rel}"',
+                           f'"{display_prefix}/{rel}"')
+                pkg_files += 1
+                total_files += 1
+                if pkg_files > MAX_PACKAGE_FILES or \
+                        total_files > MAX_TOTAL_PACKAGE_FILES:
+                    refuse(
+                        f'previous installed package '
+                        f'"{entry}", which holds more than '
+                        f"the declared file limits "
+                        f"({MAX_PACKAGE_FILES} files per "
+                        f"package, "
+                        f"{MAX_TOTAL_PACKAGE_FILES} total); "
+                        f"no install writes such a tree",
+                        f'الحزمة المثبتة السابقة "{entry}" '
+                        f"وفيها أكتر من حدود الملفات المعلنة "
+                        f"({MAX_PACKAGE_FILES} ملف لكل حزمة، "
+                        f"{MAX_TOTAL_PACKAGE_FILES} إجمالًا)؛ "
+                        f"مفيش تثبيت بيكتب شجرة كده")
+                claim(claims, rel.split("/")[1:], False, rel)
+                entry_fingerprint = fingerprint_entry(
+                    full, rel, "file")
+                if entry_fingerprint[-1] > 1:
+                    # A hard link is another name for a file
+                    # outside the tree: not ours to delete.
+                    refuse(
+                        f'"{display_prefix}/{rel}", which '
+                        f"is a hard link",
+                        f'"{display_prefix}/{rel}" وهو رابط '
+                        f"صلب")
+                size = entry_fingerprint[2]
+                size_limit = MAX_MANIFEST_BYTES \
+                    if filename == MANIFEST_NAME \
+                    else MAX_FILE_BYTES
+                pkg_bytes += size
+                total_bytes += size
+                if size > size_limit or \
+                        pkg_bytes > MAX_PACKAGE_BYTES or \
+                        total_bytes > MAX_TOTAL_PACKAGE_BYTES:
+                    refuse(
+                        f'previous installed package '
+                        f'"{entry}", which holds more than '
+                        f"the declared size limits "
+                        f"({MAX_FILE_BYTES} bytes per file, "
+                        f"{MAX_PACKAGE_BYTES} per package, "
+                        f"{MAX_TOTAL_PACKAGE_BYTES} total); "
+                        f"no install writes such a tree",
+                        f'الحزمة المثبتة السابقة "{entry}" '
+                        f"وفيها أكتر من حدود الحجم المعلنة "
+                        f"({MAX_FILE_BYTES} بايت لكل ملف، "
+                        f"{MAX_PACKAGE_BYTES} لكل حزمة، "
+                        f"{MAX_TOTAL_PACKAGE_BYTES} إجمالًا)؛ "
+                        f"مفيش تثبيت بيكتب شجرة كده")
+                fingerprint.append(entry_fingerprint)
+        # A previous package missing its manifest or entry
+        # module is still package-shaped here: install is
+        # the deliberate repair for a tampered installed
+        # tree, so that shape is replaced (and reported),
+        # never a reason to refuse the repair.
+    return names, tuple(sorted(fingerprint))
+
+def _previous_tree_state(onx_dir, allow=()):
+    """(names, fingerprint) of the previous tree, or refuse.
+
+    ``allow`` names entries install itself owns right now
+    (its staging tree), so the previous tree can be
+    re-inventoried immediately before replacement, after
+    the language check, with staging already present.
+    Nothing else anywhere in ``.onx`` is accepted.
     """
     def refuse(what_en, what_ar):
         _err("ONX-E7404",
@@ -1777,167 +6669,1544 @@ def _previous_tree_inventory(onx_dir):
              "onx pkg install")
 
     if not os.path.lexists(onx_dir):
-        return []
-    for entry in sorted(os.listdir(onx_dir)):
+        return [], ()
+    if _is_link(onx_dir) or not os.path.isdir(onx_dir):
+        refuse('".onx", which is a symlink/junction or not a '
+               "directory",
+               '".onx" وهو رابط رمزي أو junction أو مش مجلد')
+    for entry in _listdir_bounded(
+            onx_dir, "ONX-E7404", '".onx"', '".onx"'):
+        if entry in allow:
+            continue
         if entry != "packages":
             refuse(f'unexpected ".onx/{entry}"',
                    f'".onx/{entry}" غير المتوقع')
     base = os.path.join(onx_dir, "packages")
     if not os.path.lexists(base):
-        return []
-    if os.path.islink(base) or not os.path.isdir(base):
-        refuse('".onx/packages", which is a symlink or not a '
+        return [], ()
+    if _is_link(base) or not os.path.isdir(base):
+        refuse('".onx/packages", which is a symlink/junction or not a '
                "directory",
-               '".onx/packages" وهو رابط رمزي أو مش مجلد')
-    names = []
-    for entry in sorted(os.listdir(base)):
-        pkg_root = os.path.join(base, entry)
-        if os.path.islink(pkg_root) or \
-                not os.path.isdir(pkg_root) or \
-                not _NAME_RE.match(entry):
-            refuse(f'unexpected ".onx/packages/{entry}"',
-                   f'".onx/packages/{entry}" غير المتوقع')
-        names.append(entry)
-        for dirpath, dirnames, filenames in os.walk(pkg_root):
-            dirnames.sort()
-            if not dirnames and not filenames:
-                rel = os.path.relpath(dirpath, base).replace(
-                    os.sep, "/")
-                refuse(f'empty directory ".onx/packages/{rel}"',
-                       f'المجلد الفارغ ".onx/packages/{rel}"')
-            for dirname in dirnames:
-                full = os.path.join(dirpath, dirname)
-                rel = os.path.relpath(full, base).replace(
-                    os.sep, "/")
-                if os.path.islink(full) or \
-                        dirname.startswith("."):
-                    refuse(f'".onx/packages/{rel}"',
-                           f'".onx/packages/{rel}"')
-            for filename in sorted(filenames):
-                full = os.path.join(dirpath, filename)
-                rel = os.path.relpath(full, base).replace(
-                    os.sep, "/")
-                if os.path.islink(full) or \
-                        not os.path.isfile(full) or \
-                        (filename != MANIFEST_NAME and
-                         not filename.endswith(".onx")):
-                    refuse(f'".onx/packages/{rel}"',
-                           f'".onx/packages/{rel}"')
+               '".onx/packages" وهو رابط رمزي أو junction أو مش مجلد')
+    return _inventory_packages_base(base, ".onx/packages")
+
+
+def _previous_tree_inventory(onx_dir, allow=()):
+    """Names of the previous installed packages, or refuse."""
+    names, _fingerprint = _previous_tree_state(onx_dir, allow)
     return names
 
 
-def cmd_install(root, display_root=None, check_fn=None):
+def _verify_locked_base(base, packages, abort, label_en,
+                        label_ar_pkg, label_ar_pkgs,
+                        base_fd=None):
+    """A packages base is exactly the locked tree, or abort.
+
+    Every byte is re-fingerprinted against the lock, with
+    bounded enumeration and no reading of unexpected
+    extras.  Run on the staged tree before replacement and
+    on the installed tree after the swap, before the
+    previous tree is deleted: a file changed, added or
+    deleted in either window is detected instead of being
+    installed (or left installed) as if it were the
+    checked, locked code.  Hashing is relative to each
+    package root pinned by descriptor chain from
+    ``base_fd`` (the pinned staging/.onx descriptor the
+    caller holds), never by re-walking the base path.
+    """
+    if _is_link(base) or not os.path.isdir(base):
+        abort(f"the {label_en} packages tree changed "
+              f"during install",
+              f"شجرة {label_ar_pkgs} اتغيّرت أثناء التثبيت")
+    entries = _listdir_bounded(
+        base, "ONX-E7402", f"the {label_en} packages",
+        label_ar_pkgs, root_fd=base_fd)
+    if entries != sorted(pkg["name"] for pkg in packages):
+        abort(
+            f"the {label_en} packages "
+            f"{_display_list(entries)} do not match "
+            f"{LOCK_NAME}",
+            f"{label_ar_pkgs} {_display_list(entries)} مش "
+            f"مطابقة لـ{LOCK_NAME}")
+    total_bytes = 0
+    walk_budget = {"entries": 0}
+    # Shared across every package, as in _installed_files.
+    file_budget = {"file_chars": 0}
+    for pkg in packages:
+        name = pkg["name"]
+        pkg_root = os.path.join(base, name)
+        if _is_link(pkg_root) or \
+                not os.path.isdir(pkg_root):
+            abort(f'{label_en} package "{name}" is missing '
+                  f"or a symlink/junction",
+                  f'{label_ar_pkg} "{name}" مفقودة أو رابط '
+                  f"رمزي", package=name)
+        def pin_failed(e, name=name):
+            abort(f'{label_en} package "{name}" is missing '
+                  f"or a symlink/junction",
+                  f'{label_ar_pkg} "{name}" مفقودة أو رابط '
+                  f"رمزي", package=name)
+        with _pinned_dir(base, [name], root_fd=base_fd,
+                         on_error=pin_failed) as pkg_fd:
+            def expected_too_large(name=name):
+                abort(
+                    f'{label_en} package "{name}" locked '
+                    f"directory paths carry more than "
+                    f"the declared "
+                    f"{MAX_PACKAGE_DIR_CHARS} path "
+                    f"characters in total; refusing "
+                    f"before materializing them all",
+                    f'مسارات مجلدات {label_ar_pkg} '
+                    f'"{name}" المقفولة شايلة أكتر من '
+                    f"حد حروف المسار المعلن "
+                    f"{MAX_PACKAGE_DIR_CHARS} حرف "
+                    f"إجمالًا؛ رفض قبل تجسيدها كلها",
+                    package=name)
+            expected_dirs = _expected_dirs(
+                pkg["file_hashes"],
+                refuse=expected_too_large)
+            found = {}
+            found_dirs = set()
+            pending_rels = {}
+            extras_sample = []
+            extras_count = 0
+            for dirpath, dirnames, filenames, walk_node in _walk_bounded(
+                    pkg_root, "ONX-E7402",
+                    f'{label_en} package "{name}"',
+                    f'{label_ar_pkg} "{name}"',
+                    budget=walk_budget, root_fd=pkg_fd):
+                dir_rel, dir_depth = _walk_dir_rel(
+                    pending_rels, walk_node, ("", 0))
+                for dirname in dirnames:
+                    # Same depth/character budget as the
+                    # installed verify walk, before
+                    # rel/found_dirs.
+                    if _charge_dir_components(
+                            walk_budget, dir_depth + 1,
+                            _child_rel_len(dir_rel, dirname)):
+                        abort(
+                            f'{label_en} package "{name}" '
+                            f"directory paths carry more "
+                            f"than the declared "
+                            f"{MAX_PACKAGE_DIR_COMPONENTS} "
+                            f"path components or "
+                            f"{MAX_PACKAGE_DIR_CHARS} path "
+                            f"characters in total; "
+                            f"refusing before materializing "
+                            f"their relative paths",
+                            f'مسارات مجلدات {label_ar_pkg} '
+                            f'"{name}" شايلة أكتر من حد '
+                            f"مكونات/حروف المسار المعلن "
+                            f"{MAX_PACKAGE_DIR_COMPONENTS} "
+                            f"مكوّن / "
+                            f"{MAX_PACKAGE_DIR_CHARS} حرف "
+                            f"إجمالًا؛ رفض قبل تجسيد "
+                            f"مساراتها النسبية", package=name)
+                    full = os.path.join(dirpath, dirname)
+                    rel = _child_rel(dir_rel, dirname)
+                    pending_rels[(id(walk_node),
+                                  dirname)] = \
+                        (rel, dir_depth + 1)
+                    if _is_link(full):
+                        abort(
+                            f'{label_en} package "{name}" '
+                            f'contains symlinked/junction directory '
+                            f'"{rel}"',
+                            f'{label_ar_pkg} "{name}" فيها مجلد '
+                            f'رابط رمزي "{rel}"', package=name)
+                    found_dirs.add(rel)
+                for filename in filenames:
+                    full = os.path.join(dirpath, filename)
+                    rel_len = _child_rel_len(
+                        dir_rel, filename)
+                    rel = _child_rel(dir_rel, filename)
+                    if rel not in pkg["file_hashes"]:
+                        # Same extra-file budget and
+                        # bounded sample as the installed
+                        # verify walk (see
+                        # _charge_file_chars): extras are
+                        # counted and charged before any
+                        # retention, never sorted whole.
+                        extras_count += 1
+                        if _charge_file_chars(
+                                walk_budget, rel_len,
+                                extra=True):
+                            abort(
+                                f'{label_en} package '
+                                f'"{name}" contains '
+                                f"unexpected extra files "
+                                f"whose paths carry more "
+                                f"than the declared "
+                                f"{MAX_PACKAGE_DIR_CHARS} "
+                                f"path characters in "
+                                f"total (first extras: "
+                                f"{_display_list(extras_sample)}); "
+                                f"refusing before "
+                                f"materializing every "
+                                f"extra path",
+                                f'{label_ar_pkg} "{name}" '
+                                f"فيها ملفات زائدة غير "
+                                f"متوقعة مساراتها شايلة "
+                                f"أكتر من حد حروف المسار "
+                                f"المعلن "
+                                f"{MAX_PACKAGE_DIR_CHARS} "
+                                f"حرف إجمالًا؛ رفض قبل "
+                                f"تجسيد كل مسار زائد",
+                                package=name)
+                        if len(extras_sample) < 50:
+                            extras_sample.append(rel)
+                        continue
+                    if _charge_file_chars(
+                            file_budget, rel_len):
+                        abort(
+                            f'{label_en} package "{name}" '
+                            f"locked file paths carry "
+                            f"more than the declared "
+                            f"{MAX_LOCKED_FILE_CHARS} path "
+                            f"characters in total across "
+                            f"all packages; refusing "
+                            f"before materializing them "
+                            f"all",
+                            f'مسارات ملفات {label_ar_pkg} '
+                            f'"{name}" المقفولة شايلة أكتر '
+                            f"من حد حروف المسار المعلن "
+                            f"{MAX_LOCKED_FILE_CHARS} حرف "
+                            f"إجمالًا عبر كل الحزم؛ رفض "
+                            f"قبل تجسيدها كلها",
+                            package=name)
+                    limit = MAX_MANIFEST_BYTES \
+                        if rel == MANIFEST_NAME else MAX_FILE_BYTES
+                    try:
+                        digest, size = _hash_regular_file(
+                            pkg_root, rel, rel, limit,
+                            code="ONX-E7402", root_fd=pkg_fd)
+                    except PackageError:
+                        found[rel] = _CHANGED
+                        continue
+                    total_bytes += size
+                    if total_bytes > MAX_TOTAL_PACKAGE_BYTES:
+                        abort(
+                            f"the {label_en} packages exceed "
+                            f"the declared "
+                            f"{MAX_TOTAL_PACKAGE_BYTES}-byte "
+                            f"total limit across all packages",
+                            f"{label_ar_pkgs} عدّت حد الإجمالي "
+                            f"المعلن {MAX_TOTAL_PACKAGE_BYTES} "
+                            f"بايت عبر كل الحزم", package=name)
+                    found[rel] = digest
+            changed = sorted(
+                rel for rel in set(found) | set(pkg["file_hashes"])
+                if found.get(rel) != pkg["file_hashes"].get(rel))
+            changed += sorted(extras_sample)
+            # Extras past the sample are counted, not
+            # listed; the count rides beside the display
+            # list so its cap cannot hide it (60 extras
+            # used to read as 50 plus "and 1 more").
+            hidden_extras = extras_count - len(extras_sample)
+            changed += sorted(
+                rel + "/" for rel in found_dirs - expected_dirs)
+            changed += sorted(
+                rel + "/" for rel in expected_dirs - found_dirs)
+            if changed:
+                abort(
+                    f'{label_en} package "{name}" does not '
+                    f"match {LOCK_NAME} (changed: "
+                    f"{_display_changed(changed, hidden_extras)})",
+                    f'{label_ar_pkg} "{name}" مش مطابقة '
+                    f"لـ{LOCK_NAME} (اتغيّر: "
+                    f"{_display_changed(changed, hidden_extras)})",
+                    package=name)
+    # The base listing is taken again after every package
+    # walk, bound to the same pinned descriptor: an entry
+    # planted or swapped while hashing was under way is
+    # caught here, not left beside a verified tree.
+    if _listdir_bounded(
+            base, "ONX-E7402",
+            f"the {label_en} packages", label_ar_pkgs,
+            root_fd=base_fd) != entries:
+        abort(f"the {label_en} packages tree changed "
+              f"during install",
+              f"شجرة {label_ar_pkgs} اتغيّرت أثناء التثبيت")
+
+
+def _xattrs_of(path):
+    """{name: value} extended attributes, or None.
+
+    None means "not observable here" -- the platform has
+    no listxattr (Windows), reading them failed, or they
+    exceed the declared capture bound (64 names, 64 KiB
+    of values) -- and callers compare only a captured
+    dict, never claim an unobservable attribute set was
+    verified.  Where they are observable, a setxattr
+    planted during a check is compared by name and
+    value, not merely inferred from ctime.  Declared
+    limit: on a platform without listxattr, extended
+    attributes (alternate data streams included) are
+    outside this identity, and a chmod round-trip that
+    restores the mode may also leave ctime unmoved
+    there (Windows ctime is creation time, compared
+    exactly as recorded); the mode/inode/bytes checks
+    still bind.
+    """
+    listxattr = getattr(os, "listxattr", None)
+    getxattr = getattr(os, "getxattr", None)
+    if listxattr is None or getxattr is None:
+        return None
+    try:
+        names = listxattr(path, follow_symlinks=False)
+        if len(names) > 64:
+            return None
+        attrs = {}
+        total = 0
+        for name in names:
+            value = getxattr(path, name,
+                             follow_symlinks=False)
+            total += len(name) + len(value)
+            if total > 64 * 1024:
+                return None
+            attrs[name] = value
+        return attrs
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _dir_mode_identity(path):
+    """(dev, ino, mode, ctime, mtime) of a real directory.
+
+    The ``.onx`` directory itself is in no tree fingerprint
+    (the previous-tree inventory starts at ``.onx/packages``),
+    so a chmod of ``.onx`` during the language check used
+    to pass install and stay.  Install records this when it
+    pins/creates ``.onx`` (re-baselined after the staging
+    directory is created inside it, which legitimately
+    moves its times) and re-checks it before the swap.
+    ctime/mtime ride along: a chmod round-trip that
+    restores the mode, a utime, or a setxattr during the
+    check moves ctime on POSIX and used to pass beside a
+    successful install with the planted metadata left
+    behind.  At final verification only (dev, ino, mode)
+    and the captured xattrs compare against this record,
+    because the swap and cleanup legitimately move
+    ``.onx`` times; a fresh full identity taken after
+    cleanup binds the final verification window itself.
+    """
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError):
+        return None
+    if _is_link(path) or not stat.S_ISDIR(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino, stat.S_IMODE(st.st_mode),
+            st.st_ctime_ns, st.st_mtime_ns)
+
+
+def _created_path(base, rel):
+    """(path, display) of a created rel under ``base``."""
+    if rel == "packages":
+        return base, ".onx/packages"
+    if rel.startswith("packages/"):
+        inner = rel[len("packages/"):]
+        return (os.path.join(base, *inner.split("/")),
+                ".onx/packages/" + inner)
+    return None
+
+
+def _refresh_created(base, created):
+    """Re-baseline created identities; return xattrs by rel.
+
+    _write_tree records each entry at creation, before
+    its children exist and before a file's bytes are
+    written, so creation-time mtime/ctime cannot bind
+    the check window.  Once the staged tree is complete
+    (and again immediately after the swap rename, which
+    legitimately moves the base directory's ctime), the
+    inventory is refreshed from the tree as it stands:
+    inode, mode, mtime, ctime and captured xattrs from
+    that moment are what _created_entry_changed then
+    compares, so a chmod round-trip, utime or setxattr
+    during the language check is named instead of
+    passing beside a successful install.  The refresh
+    window itself is the declared limit: metadata moved
+    between the swap rename and this re-baseline (the
+    first step after it) is not distinguishable from
+    the rename's own ctime move.
+    """
+    xattrs = {}
+    for index, entry in enumerate(created or ()):
+        located = _created_path(base, entry[0])
+        if located is None:
+            continue
+        path, _display = located
+        try:
+            st = os.lstat(path)
+        except (OSError, ValueError):
+            continue
+        created[index] = _entry_identity(
+            entry[0], entry[1], st)
+        xattrs[entry[0]] = _xattrs_of(path)
+    return xattrs
+
+
+def _created_entry_changed(base, created, xattrs=None):
+    """Display rel of a created entry whose identity moved.
+
+    ``created`` is _write_tree's inventory of the staged
+    tree (rels under ``packages/``), re-baselined by
+    _refresh_created once staged (and after the swap);
+    ``base`` is where that tree sits now -- the staged
+    base, or ``.onx/packages`` after the swap.  Hash
+    verification cannot see a chmod of the packages base
+    or a staged directory/file, and the language check's
+    identity snapshot covers only package roots and
+    checked files, not the base: inode, mode, mtime,
+    ctime and captured xattrs are compared here, so a
+    chmodded (even chmodded back), utime'd, setxattr'd
+    or replaced entry is named instead of being
+    installed (or left installed) as if untouched.
+    """
+    for entry in created or ():
+        rel, kind = entry[0], entry[1]
+        mtime, ino = entry[3], entry[4]
+        ctime, mode = entry[5], entry[6]
+        located = _created_path(base, rel)
+        if located is None:
+            continue
+        path, display = located
+        try:
+            st = os.lstat(path)
+        except (OSError, ValueError):
+            return display
+        if _is_link(path) or st.st_ino != ino or \
+                stat.S_IMODE(st.st_mode) != mode or \
+                st.st_mtime_ns != mtime or \
+                st.st_ctime_ns != ctime or \
+                (kind == "dir") != stat.S_ISDIR(st.st_mode):
+            return display
+        if xattrs is not None:
+            recorded = xattrs.get(rel)
+            if recorded is not None and \
+                    _xattrs_of(path) != recorded:
+                return display
+    return None
+
+
+def _verify_staged_tree(staging, staged_base, packages,
+                        staging_fd=None, created=None,
+                        created_xattrs=None):
+    """The staged tree is exactly the locked tree, or abort.
+
+    Run after writing staging and again after the language
+    check, immediately before replacement.
+    """
+    def abort(detail_en, detail_ar, package=None):
+        _err("ONX-E7402",
+             f"{detail_en}; install aborted, previous tree "
+             f"untouched",
+             f"{detail_ar}؛ التثبيت اتوقف والشجرة السابقة "
+             f"زي ما هي",
+             "retry onx pkg install",
+             "حاول onx pkg install تاني",
+             data={"package": package} if package else None)
+
+    if _is_link(staging) or not os.path.isdir(staging):
+        abort("the staging tree changed during install",
+              "شجرة المرحلة اتغيّرت أثناء التثبيت")
+    entries = _listdir_bounded(
+        staging, "ONX-E7402", "the staging tree",
+        "شجرة المرحلة", root_fd=staging_fd)
+    if entries != ["packages"]:
+        abort(
+            f"the staging tree contains unexpected "
+            f"{_display_list(entries)}",
+            f"شجرة المرحلة فيها غير المتوقع "
+            f"{_display_list(entries)}")
+    # Hash from the pinned staging descriptor: the base
+    # is its "packages" child, reached without following
+    # any component of the staging path spelling.
+    with _pinned_dir(staging, ["packages"],
+                     root_fd=staging_fd) as base_fd:
+        _verify_locked_base(staged_base, packages, abort,
+                            "staged", "الحزمة المرحلية",
+                            "الحزم المرحلية",
+                            base_fd=base_fd)
+    # Metadata after hashes: a deleted/added file moves
+    # its parent directory's times, and the hash verdict
+    # names that file itself; the metadata check then
+    # names what hashes cannot see (chmod round-trip,
+    # utime, setxattr on the base or an entry).
+    changed_entry = _created_entry_changed(
+        staged_base, created, created_xattrs)
+    if changed_entry is not None:
+        abort(f"the staging tree changed during install "
+              f"(\"{changed_entry}\" was chmodded or "
+              f"replaced after it was staged)",
+              f"شجرة المرحلة اتغيّرت أثناء التثبيت "
+              f"(\"{changed_entry}\" صلاحياته اتغيّرت أو "
+              f"اتستبدل بعد ما اتجهّز)")
+    if _listdir_bounded(
+            staging, "ONX-E7402", "the staging tree",
+            "شجرة المرحلة",
+            root_fd=staging_fd) != ["packages"]:
+        abort("the staging tree changed during install",
+              "شجرة المرحلة اتغيّرت أثناء التثبيت")
+
+
+def _verify_installed_base(target_base, packages,
+                           onx_fd=None, created=None,
+                           created_xattrs=None):
+    """The just-swapped installed tree matches the lock.
+
+    Run after the swap and before the previous tree is
+    deleted, while it can still be restored: a tree changed
+    in the swap window must not be left installed with the
+    rollback copy already gone.
+    """
+    def abort(detail_en, detail_ar, package=None):
+        _err("ONX-E7402", detail_en, detail_ar,
+             "retry onx pkg install",
+             "حاول onx pkg install تاني",
+             data={"package": package} if package else None)
+
+    with _pinned_dir(os.path.dirname(target_base),
+                     ["packages"],
+                     root_fd=onx_fd) as base_fd:
+        _verify_locked_base(target_base, packages, abort,
+                            "installed", "الحزمة المثبتة",
+                            "الحزم المثبتة",
+                            base_fd=base_fd)
+    # Metadata after hashes, as in _verify_staged_tree.
+    changed_entry = _created_entry_changed(
+        target_base, created, created_xattrs)
+    if changed_entry is not None:
+        abort(f"the installed tree changed during install "
+              f"(\"{changed_entry}\" was chmodded or "
+              f"replaced after it was staged)",
+              f"الشجرة المثبتة اتغيّرت أثناء التثبيت "
+              f"(\"{changed_entry}\" صلاحياته اتغيّرت أو "
+              f"اتستبدل بعد ما اتجهّز)")
+
+
+def _final_install_verify(root, packages, created=None,
+                          created_xattrs=None):
+    """Final .onx inventory + installed verify, or abort.
+
+    Run after the previous tree is deleted and staging is
+    cleaned up, immediately before install returns
+    success: .onx must hold exactly the packages tree
+    (even with zero locked packages, where the empty
+    packages directory install wrote must still be there),
+    and that tree must still match the lock byte for
+    byte.  Content changed, added or deleted during the
+    cleanup deletions is named here instead of install
+    reporting success beside unverified content; it is
+    left exactly as found.
+    """
+    def abort(detail_en, detail_ar, data=None):
+        _err("ONX-E7402",
+             f"final verification after install cleanup "
+             f"failed: {detail_en}; the content was left "
+             f"exactly as found -- remove the named "
+             f"content deliberately, then run "
+             f"onx pkg install again",
+             f"التحقق الأخير بعد تنضيف التثبيت فشل: "
+             f"{detail_ar}؛ المحتوى اتساب زي ما اتلقى "
+             f"بالضبط — شيل المحتوى المسمى بقصد وبعدين "
+             f"شغّل onx pkg install تاني",
+             "remove the named content deliberately, then "
+             "run onx pkg install again",
+             "شيل المحتوى المسمى بقصد وبعدين شغّل "
+             "onx pkg install تاني", data=data)
+
+    onx_dir = os.path.join(root, ".onx")
+    if _is_link(onx_dir) or not os.path.isdir(onx_dir):
+        abort('".onx" is missing, a symlink/junction or not a '
+              "directory after install cleanup",
+              '".onx" مفقود أو رابط رمزي أو junction أو مش مجلد بعد '
+              "تنضيف التثبيت")
+    entries = _listdir_bounded(
+        onx_dir, "ONX-E7402", '".onx"', '".onx"')
+    if entries != ["packages"]:
+        abort(f'".onx" contains '
+              f'{_display_list(entries) or "nothing"} '
+              f"after install cleanup, not exactly the "
+              f"installed packages tree",
+              f'".onx" فيه '
+              f'{_display_list(entries) or "لا شيء"} بعد '
+              f"تنضيف التثبيت، مش شجرة الحزم المثبتة بس")
+    base = os.path.join(root, INSTALL_DIR)
+    if _is_link(base) or not os.path.isdir(base):
+        abort(f'"{INSTALL_DIR}" is missing, a '
+              f"symlink/junction or not a directory after "
+              f"install cleanup",
+              f'"{INSTALL_DIR}" مفقود أو رابط رمزي أو junction أو مش '
+              f"مجلد بعد تنضيف التثبيت")
+    # Hash-verify the installed tree itself (extras,
+    # empty directories and tampered bytes included),
+    # wrapped from extracted fields so the diagnostic
+    # retains no verification traceback.
+    detail = None
+    try:
+        _installed_files(root, packages)
+    except PackageError as e:
+        detail = (e.message_en, e.message_ar, e.data)
+    if detail is not None:
+        abort(detail[0], detail[1], data=detail[2])
+    # Metadata after hashes, as in _verify_staged_tree:
+    # a file deleted during cleanup moves its parent
+    # directory's times, and the hash verdict above
+    # names that file; this names metadata-only tamper.
+    changed_entry = _created_entry_changed(
+        base, created, created_xattrs)
+    if changed_entry is not None:
+        abort(f'"{changed_entry}" was chmodded or replaced '
+              f"during install cleanup",
+              f'"{changed_entry}" صلاحياته اتغيّرت أو اتستبدل '
+              f"أثناء تنضيف التثبيت")
+
+
+def _pin_onx_dir(root, onx_dir):
+    """(root_fd, onx_fd) with .onx pinned, or (None, None).
+
+    The project root is opened once (its own spelling is
+    the caller's choice and may be a link), then ".onx"
+    is opened relative to that descriptor with
+    O_NOFOLLOW, created exclusively relative to it when
+    absent, and held for the whole install: staging is
+    created inside the pinned directory, the swap renames
+    relative to it, and cleanup removes relative to it,
+    so a .onx swapped for a symlink after the previous
+    tree was inventoried is refused at the pin instead
+    of redirecting staging, the swap or the deletion
+    outside the project.  Write failures are raised as
+    OSError for the caller to name; a .onx that is a link
+    or not a directory is refused by name here too, in
+    case it changed after the caller's own check.
+    Windows has no dir_fd/O_NOFOLLOW: (None, None) and
+    the caller keeps the path-based flow with its link
+    checks.
+    """
+    if not _supports_dir_fd():
+        return None, None
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | \
+        getattr(os, "O_CLOEXEC", 0)
+    root_fd = os.open(root, flags)
+    try:
+        try:
+            onx_fd = os.open(
+                ".onx", flags | os.O_NOFOLLOW,
+                dir_fd=root_fd)
+        except FileNotFoundError:
+            os.mkdir(".onx", 0o777, dir_fd=root_fd)
+            onx_fd = os.open(
+                ".onx", flags | os.O_NOFOLLOW,
+                dir_fd=root_fd)
+    except (OSError, ValueError) as e:
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
+        if getattr(e, "errno", None) in \
+                (errno.ELOOP, errno.ENOTDIR, errno.EEXIST):
+            _err("ONX-E7404",
+                 '".onx" in the project is a symlink/junction '
+                 "or not a directory; refusing to install "
+                 "through it (packages install inside the "
+                 "project only); it was left exactly as "
+                 "found",
+                 '".onx" في المشروع رابط رمزي أو junction أو '
+                 "مش مجلد؛ رفض التثبيت من خلاله (الحزم "
+                 "بتتثبت جوه المشروع بس)؛ اتساب زي ما اتلقى "
+                 "بالضبط",
+                 "replace .onx with a real directory",
+                 "استبدل .onx بمجلد حقيقي")
+        raise
+    return root_fd, onx_fd
+
+
+def _create_staging_dir(onx_dir, onx_fd):
+    """(staging_path, staging_fd) created inside pinned .onx.
+
+    The staging directory is created exclusively by
+    relative mkdir under the pinned .onx descriptor with
+    an unguessable name and 0700 mode (mkdtemp's
+    contract, which has no dir_fd form), then pinned by
+    descriptor itself; the path spelling is kept only
+    for naming and for the Windows fallback, where
+    mkdtemp under the checked .onx path is used as
+    before.
+    """
+    if onx_fd is None:
+        return tempfile.mkdtemp(prefix=".staging-",
+                                 dir=onx_dir), None
+    for _attempt in range(100):
+        name = ".staging-" + os.urandom(8).hex()
+        try:
+            os.mkdir(name, 0o700, dir_fd=onx_fd)
+        except FileExistsError:
+            continue
+        try:
+            staging_fd = os.open(
+                name,
+                os.O_RDONLY | os.O_NOFOLLOW |
+                getattr(os, "O_DIRECTORY", 0) |
+                getattr(os, "O_CLOEXEC", 0),
+                dir_fd=onx_fd)
+        except BaseException:
+            try:
+                os.rmdir(name, dir_fd=onx_fd)
+            except OSError:
+                pass
+            raise
+        return os.path.join(onx_dir, name), staging_fd
+    raise OSError(errno.EEXIST,
+                  "cannot create a staging directory")
+
+
+def _rename_in_onx(src_name, dst_name, onx_fd,
+                   src_fd=None, src_path=None, dst_path=None):
+    """Rename inside the pinned .onx, or by path on Windows.
+
+    With descriptors, both names are resolved relative
+    to pinned directories (the staging descriptor for
+    the staged packages tree, the .onx descriptor for
+    everything else), so no component of a path spelling
+    is followed at swap time.
+    """
+    if onx_fd is not None:
+        os.replace(src_name, dst_name,
+                   src_dir_fd=src_fd if src_fd is not None
+                   else onx_fd,
+                   dst_dir_fd=onx_fd)
+    else:
+        os.replace(src_path, dst_path)
+
+
+def _cmd_install(root, display_root=None, check_fn=None):
     """Install the locked packages into .onx/packages.
 
     The staged copy is hash-verified and language-checked
-    before it replaces the previous tree; on any failure the
-    previous tree is untouched and staging is removed (a
-    staging tree that cannot be removed is named in an
-    error, never orphaned silently).  Unknown earlier
-    content refuses the install by name (see
-    _previous_tree_inventory); replacing a previous
-    package-shaped tree is reported by package name in the
-    returned list, never silent.
+    before it replaces the previous tree.  The check is the
+    long window a concurrent writer could use, so after it
+    the lock and its sources are re-verified, the previous
+    tree is re-inventoried and the staged tree is
+    re-fingerprinted, all immediately before replacement:
+    anything changed, added or deleted during the check
+    aborts the install with the previous tree untouched
+    instead of being installed or silently deleted -- the
+    ``.onx`` directory's own identity/mode and the staged
+    entries' recorded modes included, so a chmod of
+    ``.onx`` or of the staged packages base during the
+    check is named, not left behind a successful install.
+    After
+    the swap the installed tree is verified against the
+    lock once more before the previous tree is deleted, so
+    a change in the swap window restores the previous tree
+    (the changed tree preserved under a named .failed-
+    directory) instead of deleting the rollback copy under
+    it; the moved-aside previous tree is also inventoried
+    once more before deletion.  After the previous tree is
+    deleted and staging is cleaned up, .onx is inventoried
+    one final time and the installed tree verified against
+    the lock once more before success is returned, so
+    content changed or added during that cleanup is named
+    instead of install reporting success beside it.  A
+    write failure anywhere (permissions, a full disk) is a
+    package diagnostic, never a raw OSError.  On any
+    failure the previous tree is untouched and staging is
+    removed; a staging or previous tree that cannot be
+    removed is named in the error even when the install
+    also failed for another reason, never orphaned
+    silently.  Unknown earlier content refuses
+    the install by name (see _previous_tree_state);
+    replacing a previous package-shaped tree is reported
+    by package name in the returned list, never silent.
     """
-    display_root = display_root or root
+    root, display_root = _normalize_roots(root, display_root)
     root_manifest, packages = verify_lock(root, display_root)
     onx_dir = os.path.join(root, ".onx")
-    if os.path.islink(onx_dir) or (os.path.lexists(onx_dir)
+    if _is_link(onx_dir) or (os.path.lexists(onx_dir)
                                    and not os.path.isdir(onx_dir)):
         _err("ONX-E7404",
-             '".onx" in the project is a symlink or not a '
+             '".onx" in the project is a symlink/junction or not a '
              "directory; refusing to install through it "
              "(packages install inside the project only); it "
              "was left exactly as found",
-             '".onx" في المشروع رابط رمزي أو مش مجلد؛ رفض '
+             '".onx" في المشروع رابط رمزي أو junction أو مش مجلد؛ رفض '
              "التثبيت من خلاله (الحزم بتتثبت جوه المشروع بس)؛ "
              "اتساب زي ما اتلقى بالضبط",
              "replace .onx with a real directory",
              "استبدل .onx بمجلد حقيقي")
-    replaced = _previous_tree_inventory(onx_dir)
-    os.makedirs(onx_dir, exist_ok=True)
-    staging = tempfile.mkdtemp(prefix=".staging-", dir=onx_dir)
-    failure = None
+    root_fd = onx_fd = staging_fd = None
+    onx_identity = None
+    onx_xattrs = None
+    staging_xattrs = None
+    # The previous packages base itself: its fingerprint
+    # entry normalizes times away (the post-move inventory
+    # must still match), so a chmod round-trip, utime or
+    # setxattr of the base during the check used to pass
+    # install and stay.  Its full identity and captured
+    # xattrs are recorded before the inventory and
+    # re-checked before the swap; nothing install itself
+    # does before the swap touches the previous base.
+    previous_base = os.path.join(root, INSTALL_DIR)
+    previous_base_identity = _dir_mode_identity(
+        previous_base)
+    previous_base_xattrs = _xattrs_of(previous_base) \
+        if previous_base_identity is not None else None
     try:
-        staged_base = os.path.join(staging, "packages")
-        os.makedirs(staged_base)
-        _write_tree(staged_base, packages)
-        # Verify the staged bytes are exactly the locked bytes.
-        for pkg in packages:
-            for rel, raw in sorted(pkg["files"].items()):
-                target = os.path.join(staged_base, pkg["name"],
-                                      *rel.split("/"))
-                with open(target, "rb") as f:
-                    if _sha256(f.read()) != \
-                            pkg["file_hashes"][rel]:
-                        _err("ONX-E7402",
-                             f'staged package "{pkg["name"]}" '
-                             f'file "{rel}" does not match '
-                             f"{LOCK_NAME}; install aborted, "
-                             f"previous tree untouched",
-                             f'ملف الحزمة المرحلية "{pkg["name"]}" '
-                             f'"{rel}" مش مطابق لـ{LOCK_NAME}؛ '
-                             f"التثبيت اتوقف والشجرة السابقة زي ما هي",
-                             "retry onx pkg install",
-                             "حاول onx pkg install تاني",
-                             data={"package": pkg["name"]})
-        totals = _check_packages(
-            packages,
-            lambda pkg: os.path.join(staged_base, pkg["name"],
-                                     pkg["name"] + ".onx"),
-            check_fn, root_manifest=root_manifest)
-        target_base = os.path.join(root, INSTALL_DIR)
-        previous = None
-        if os.path.lexists(target_base):
-            previous = tempfile.mkdtemp(prefix=".previous-",
-                                         dir=onx_dir)
-            os.rmdir(previous)
-            os.replace(target_base, previous)
+        replaced, replaced_fingerprint = _previous_tree_state(
+            onx_dir)
+        # An existing but empty packages tree is reported as
+        # replaced, never deleted silently: it may be our own
+        # zero-package install or a planted directory, and
+        # either way its removal is named in the result.
+        replaced_report = replaced if replaced or \
+            not replaced_fingerprint else \
+            ["(empty .onx/packages tree)"]
+        # Creating .onx and the staging tree are writes: a
+        # failure is a package diagnostic, never a raw OSError.
+        write_detail = None
+        staging = None
+        # Exactly what _write_tree creates in staging, for
+        # bare item-by-item cleanup (never a recursive delete
+        # of whatever staging holds by cleanup time).
+        staging_created = []
         try:
-            os.replace(staged_base, target_base)
-        except BaseException:
-            if previous is not None and \
-                    not os.path.lexists(target_base):
-                os.replace(previous, target_base)
-                previous = None
-            raise
-        if previous is not None:
-            shutil.rmtree(previous, ignore_errors=True)
-            if os.path.lexists(previous):
+            # Pin .onx by descriptor and create staging
+            # relative to it: a .onx swapped after the
+            # inventory above is refused at the pin, and
+            # staging is born inside the pinned directory,
+            # never wherever the .onx path spelling would
+            # resolve by creation time.
+            root_fd, onx_fd = _pin_onx_dir(root, onx_dir)
+            if onx_fd is None:
+                os.makedirs(onx_dir, exist_ok=True)
+            staging, staging_fd = _create_staging_dir(
+                onx_dir, onx_fd)
+            # .onx itself (dev, ino, mode, ctime, mtime,
+            # xattrs), baselined after staging is created
+            # inside it -- that creation legitimately moves
+            # .onx times, so recording before it would
+            # refuse every install.  A chmod (even back),
+            # utime, setxattr or swap of .onx during the
+            # check is re-checked before the swap and at
+            # final verification, instead of passing beside
+            # the fingerprinted tree with the planted
+            # metadata left behind.
+            onx_identity = _dir_mode_identity(onx_dir)
+            onx_xattrs = _xattrs_of(onx_dir)
+        except OSError as e:
+            write_detail = getattr(e, "strerror", None) or \
+                type(e).__name__
+        if write_detail is not None:
+            _write_err('the staging tree in ".onx"',
+                       'شجرة المرحلة في ".onx"', write_detail)
+        # Root identity around the language check: taken
+        # after .onx/staging creation (which may legitimately
+        # move the root's ctime) and re-checked immediately
+        # before the swap, so a project root swapped during
+        # the check and swapped back aborts with the
+        # previous tree untouched.
+        root_snapshot = _project_root_identity(root)
+        failure = None
+        result = None
+
+        def onx_entry_exists(entry_name):
+            """Existence inside the pinned .onx, not by path."""
+            if onx_fd is None:
+                return os.path.lexists(
+                    os.path.join(onx_dir, entry_name))
+            try:
+                os.stat(entry_name, dir_fd=onx_fd,
+                        follow_symlinks=False)
+            except OSError:
+                return False
+            return True
+
+        try:
+            staged_base = os.path.join(staging, "packages")
+            # _write_tree creates staged_base itself, every
+            # component exclusively through dir_fd/O_NOFOLLOW
+            # (see there): nothing pre-existing in the fresh
+            # staging tree is followed, truncated or reused.
+            _write_tree(staging, packages, staging_created,
+                        staging_fd=staging_fd)
+            # Baseline the staged entries' metadata now
+            # that the tree is complete (see
+            # _refresh_created): the check window that
+            # follows must not move any of it.
+            staging_xattrs = _refresh_created(
+                staged_base, staging_created)
+            # Verify the staged bytes are exactly the locked
+            # bytes, before and after the language check.
+            _verify_staged_tree(staging, staged_base, packages,
+                                staging_fd=staging_fd,
+                                created=staging_created,
+                                created_xattrs=staging_xattrs)
+            totals = _check_packages(
+                packages,
+                lambda pkg: os.path.join(staged_base, pkg["name"],
+                                         pkg["name"] + ".onx"),
+                check_fn, root_manifest=root_manifest)
+            # Re-verify the lock and its sources after the
+            # check: a source or lock changed during the check
+            # aborts instead of installing against a stale lock.
+            # The first resolved copy is freed before that
+            # re-verification (only its summary is kept for the
+            # comparison), so the retained package bytes peak at
+            # one copy, never two; the re-verified copy is the
+            # one installed and returned.
+            # Source fingerprints ride in the summary:
+            # planting/corrupting a package's own
+            # onx.lock during the check changes no digest
+            # (ignored content) and used to pass install
+            # silently while lock refused it -- both
+            # compare these now, consistently.
+            summary = [(pkg["name"], pkg["version"],
+                        pkg["source"], pkg["digest"],
+                        pkg.get("source_fingerprints"))
+                       for pkg in packages]
+            del packages
+            # Extracted fields, raised outside the except
+            # block: chaining would retain the verification
+            # traceback and the resolved package bytes in its
+            # frames (see cmd_lock).
+            changed_error = None
+            try:
+                root_manifest_now, packages_now = verify_lock(
+                    root, display_root)
+            except PackageError as e:
+                changed_error = (e.code, e.message_en,
+                                 e.message_ar, e.file, e.data)
+            if changed_error is not None:
+                code, detail_en, detail_ar, file, data = \
+                    changed_error
+                raise PackageError(
+                    code,
+                    f"package sources or {LOCK_NAME} changed "
+                    f"during the package check "
+                    f"({detail_en}); install aborted, "
+                    f"previous tree untouched -- run onx pkg "
+                    f"install again so the checked bytes are "
+                    f"the installed bytes",
+                    f"مصادر الحزم أو {LOCK_NAME} اتغيّرت أثناء "
+                    f"فحص الحزم ({detail_ar})؛ التثبيت اتوقف "
+                    f"والشجرة السابقة زي ما هي — شغّل onx pkg "
+                    f"install تاني عشان البايتات المفحوصة تبقى "
+                    f"المثبتة",
+                    "run onx pkg install again",
+                    "شغّل onx pkg install تاني",
+                    file=file, data=data) from None
+            if root_manifest_now != root_manifest or \
+                    [(pkg["name"], pkg["version"], pkg["source"],
+                      pkg["digest"],
+                      pkg.get("source_fingerprints"))
+                     for pkg in packages_now] != \
+                    summary:
+                _err("ONX-E7402",
+                     f"package sources or {LOCK_NAME} changed "
+                     f"during the package check; install "
+                     f"aborted, previous tree untouched -- run "
+                     f"onx pkg install again so the checked "
+                     f"bytes are the installed bytes",
+                     f"مصادر الحزم أو {LOCK_NAME} اتغيّرت أثناء "
+                     f"فحص الحزم؛ التثبيت اتوقف والشجرة السابقة "
+                     f"زي ما هي — شغّل onx pkg install تاني عشان "
+                     f"البايتات المفحوصة تبقى المثبتة",
+                     "run onx pkg install again",
+                     "شغّل onx pkg install تاني")
+            root_manifest = root_manifest_now
+            packages = packages_now
+            del root_manifest_now, packages_now, summary
+            # Re-inventory the previous tree immediately before
+            # replacement: unknown content added during the
+            # check refuses by name, and a package-shaped change
+            # is detected by fingerprint instead of deleted.
+            replaced_now, fingerprint_now = _previous_tree_state(
+                onx_dir, allow={os.path.basename(staging)})
+            if replaced_now != replaced or \
+                    fingerprint_now != replaced_fingerprint or \
+                    (previous_base_identity is not None and
+                     (_dir_mode_identity(previous_base) !=
+                      previous_base_identity or
+                      (previous_base_xattrs is not None and
+                       _xattrs_of(previous_base) !=
+                       previous_base_xattrs))):
+                _err("ONX-E7404",
+                     f"the previous installed tree changed "
+                     f"during the package check (now: "
+                     f"{_display_list(replaced_now) or 'empty'}); "
+                     f"refusing to replace a tree that changed "
+                     f"after it was inventoried -- run onx pkg "
+                     f"install again",
+                     f"الشجرة المثبتة السابقة اتغيّرت أثناء فحص "
+                     f"الحزم (دلوقتي: "
+                     f"{_display_list(replaced_now) or 'فاضية'})؛ "
+                     f"رفض استبدال شجرة اتغيّرت بعد جردها — شغّل "
+                     f"onx pkg install تاني",
+                     "run onx pkg install again",
+                     "شغّل onx pkg install تاني")
+            # Re-fingerprint staging last, closest to the swap.
+            _verify_staged_tree(staging, staged_base, packages,
+                                staging_fd=staging_fd,
+                                created=staging_created,
+                                created_xattrs=staging_xattrs)
+            if _dir_mode_identity(onx_dir) != onx_identity or \
+                    (onx_xattrs is not None and
+                     _xattrs_of(onx_dir) != onx_xattrs):
+                _err("ONX-E7404",
+                     "\".onx\" changed during the package "
+                     "check (its directory identity or "
+                     "permissions moved after install pinned "
+                     "it); refusing to install beside a "
+                     "changed .onx -- previous tree "
+                     "untouched, run onx pkg install again",
+                     "\".onx\" اتغيّر أثناء فحص الحزم (هوية "
+                     "مجلده أو صلاحياته اتحرّكت بعد ما "
+                     "التثبيت ثبّته)؛ رفض التثبيت جنب .onx "
+                     "متغيّر — الشجرة السابقة زي ما هي، شغّل "
+                     "onx pkg install تاني",
+                     "restore .onx permissions deliberately, "
+                     "then run onx pkg install again",
+                     "رجّع صلاحيات .onx بقصد وبعدين شغّل "
+                     "onx pkg install تاني")
+            _check_project_root_identity(
+                root, root_snapshot, display_root,
+                operation="install")
+            target_base = os.path.join(root, INSTALL_DIR)
+            previous = None
+            if onx_entry_exists("packages"):
+                # Moving the previous tree aside is a write: a
+                # failure is a package diagnostic, never a raw
+                # OSError, and an empty .previous- directory it
+                # created is removed or named, never orphaned.
+                # With a pinned .onx the rename is relative
+                # to it under an unguessable name that was
+                # never pre-created, so no empty directory
+                # window exists at all.
+                move_detail = None
+                try:
+                    if onx_fd is not None:
+                        previous = os.path.join(
+                            onx_dir, ".previous-" +
+                            os.urandom(8).hex())
+                    else:
+                        previous = tempfile.mkdtemp(
+                            prefix=".previous-", dir=onx_dir)
+                        os.rmdir(previous)
+                    _rename_in_onx(
+                        "packages",
+                        os.path.basename(previous), onx_fd,
+                        src_path=target_base,
+                        dst_path=previous)
+                except OSError as e:
+                    move_detail = getattr(e, "strerror", None) \
+                        or type(e).__name__
+                if move_detail is not None:
+                    orphan = None
+                    if onx_fd is None and \
+                            previous is not None and \
+                            os.path.lexists(previous) and \
+                            os.path.lexists(target_base):
+                        try:
+                            os.rmdir(previous)
+                        except OSError:
+                            orphan = os.path.basename(previous)
+                    orphan_en = (
+                        f'; the empty directory '
+                        f'".onx/{orphan}" could not be removed '
+                        f"and was left in place, named here -- "
+                        f"remove it deliberately") \
+                        if orphan else ""
+                    orphan_ar = (
+                        f'؛ والمجلد الفارغ ".onx/{orphan}" ما '
+                        f"اتشالش واتساب في مكانه واتسمّى هنا — "
+                        f"شيله بقصد") if orphan else ""
+                    _err("ONX-E7401",
+                         f"cannot move the previous installed "
+                         f"tree aside ({move_detail}); install "
+                         f"aborted, previous tree untouched"
+                         f"{orphan_en}",
+                         f"مش قادر ينقل الشجرة المثبتة السابقة "
+                         f"على جنب ({move_detail})؛ التثبيت اتوقف "
+                         f"والشجرة السابقة زي ما هي{orphan_ar}",
+                         "fix the directory's permissions or "
+                         "free disk space, then retry",
+                         "صلّح صلاحيات المجلد أو فضّي مساحة قرص "
+                         "وبعدين حاول تاني")
+            # Wrapped swap errors are raised outside the except
+            # block from extracted fields, unchained, so the
+            # diagnostic retains no traceback but its own (the
+            # replace/rollback tracebacks hold this frame, with
+            # the resolved package bytes in it).
+            pending = None
+            swap_error = None   # (kind, error type name)
+            try:
+                _rename_in_onx(
+                    "packages", "packages", onx_fd,
+                    src_fd=staging_fd,
+                    src_path=staged_base,
+                    dst_path=target_base)
+            except BaseException as e:
+                if previous is not None and \
+                        onx_entry_exists("packages"):
+                    swap_error = ("left", type(e).__name__)
+                elif previous is not None:
+                    try:
+                        _rename_in_onx(
+                            os.path.basename(previous),
+                            "packages", onx_fd,
+                            src_path=previous,
+                            dst_path=target_base)
+                    except BaseException:
+                        swap_error = ("unrestored",
+                                      type(e).__name__)
+                    else:
+                        previous = None
+                        pending = e
+                else:
+                    pending = e
+            if swap_error is not None:
+                kind, error_name = swap_error
+                if kind == "unrestored":
+                    detail_en = (
+                        f"install failed ({error_name}) and the "
+                        f"previous tree could not be restored; "
+                        f"it was left at "
+                        f'".onx/{os.path.basename(previous)}" '
+                        f"and named here rather than orphaned "
+                        f"silently -- restore it deliberately")
+                    detail_ar = (
+                        f"التثبيت فشل ({error_name}) والشجرة "
+                        f"السابقة ما اترجعتش؛ اتسابت في "
+                        f'".onx/{os.path.basename(previous)}" '
+                        f"واتسمّت هنا بدل ما تبقى يتيمة بصمت — "
+                        f"رجّعها بقصد")
+                else:
+                    detail_en = (
+                        f"install failed ({error_name}) and the "
+                        f"previous tree was left at "
+                        f'".onx/{os.path.basename(previous)}" '
+                        f"rather than overwritten or orphaned "
+                        f"silently -- restore it deliberately")
+                    detail_ar = (
+                        f"التثبيت فشل ({error_name}) والشجرة "
+                        f"السابقة اتسابت في "
+                        f'".onx/{os.path.basename(previous)}" '
+                        f"بدل ما تتكتب فوقها أو تبقى يتيمة بصمت "
+                        f"— رجّعها بقصد")
+                raise PackageError(
+                    "ONX-E7401", detail_en, detail_ar,
+                    "restore the named previous tree "
+                    "deliberately",
+                    "رجّع الشجرة السابقة المسماة بقصد") from None
+            if pending is not None:
+                if isinstance(pending, OSError):
+                    # The swap write failed and the previous
+                    # tree was restored (or never existed): a
+                    # package diagnostic, never a raw OSError.
+                    detail = getattr(pending, "strerror", None) \
+                        or type(pending).__name__
+                    del pending
+                    _write_err(
+                        'the installed tree ".onx/packages"',
+                        'الشجرة المثبتة ".onx/packages"', detail)
+                raise pending
+            # Verify the installed tree after the swap, before
+            # the previous tree is deleted: a tree changed in
+            # the swap window is caught while the previous tree
+            # can still be restored, instead of the rollback
+            # copy being deleted under a changed install.  The
+            # changed tree is moved aside under a named
+            # .failed- directory, never silently deleted.
+            # The swap rename legitimately moved the base
+            # directory's ctime: re-baseline the created
+            # metadata at its installed location as the
+            # first step after the swap, so the verify
+            # below and final verification bind every
+            # later metadata move (see _refresh_created
+            # for the declared refresh-window limit).
+            staging_xattrs = _refresh_created(
+                target_base, staging_created)
+            verify_error = None
+            try:
+                _verify_installed_base(
+                    target_base, packages, onx_fd=onx_fd,
+                    created=staging_created,
+                    created_xattrs=staging_xattrs)
+            except PackageError as e:
+                verify_error = (e.message_en, e.message_ar,
+                                e.data)
+            if verify_error is not None:
+                detail_en, detail_ar, data = verify_error
+                had_previous = previous is not None
+                failed = None
+                rollback_failed = False
+                try:
+                    if onx_entry_exists("packages"):
+                        if onx_fd is not None:
+                            failed = os.path.join(
+                                onx_dir, ".failed-" +
+                                os.urandom(8).hex())
+                        else:
+                            failed = tempfile.mkdtemp(
+                                prefix=".failed-",
+                                dir=onx_dir)
+                            os.rmdir(failed)
+                        _rename_in_onx(
+                            "packages",
+                            os.path.basename(failed), onx_fd,
+                            src_path=target_base,
+                            dst_path=failed)
+                    if previous is not None:
+                        _rename_in_onx(
+                            os.path.basename(previous),
+                            "packages", onx_fd,
+                            src_path=previous,
+                            dst_path=target_base)
+                        previous = None
+                except BaseException:
+                    rollback_failed = True
+                if rollback_failed:
+                    locations = []
+                    if previous is not None and \
+                            onx_entry_exists(
+                                os.path.basename(previous)):
+                        locations.append(
+                            f'".onx/'
+                            f'{os.path.basename(previous)}" '
+                            f"(previous tree)")
+                    if failed is not None and \
+                            onx_entry_exists(
+                                os.path.basename(failed)):
+                        locations.append(
+                            f'".onx/{os.path.basename(failed)}" '
+                            f"(changed tree)")
+                    if onx_entry_exists("packages"):
+                        locations.append(
+                            '".onx/packages" (changed tree)')
+                    _err("ONX-E7401",
+                         f"installed tree changed during "
+                         f"replacement ({detail_en}) and the "
+                         f"previous tree could not be restored; "
+                         f"nothing was deleted -- restore "
+                         f"deliberately from "
+                         f"{', '.join(locations) or 'the trees in .onx'}",
+                         f"الشجرة المثبتة اتغيّرت أثناء الاستبدال "
+                         f"({detail_ar}) والشجرة السابقة ما "
+                         f"اترجعتش؛ مفيش حاجة اتحذفت — رجّع بقصد "
+                         f"من {', '.join(locations) or 'الشجر في .onx'}",
+                         "restore the named tree deliberately, "
+                         "then run onx pkg install again",
+                         "رجّع الشجرة المسماة بقصد وبعدين شغّل "
+                         "onx pkg install تاني", data=data)
+                restored_en = "the previous tree was restored" \
+                    if had_previous else \
+                    "no previous tree existed, so nothing is " \
+                    "installed"
+                restored_ar = "الشجرة السابقة اترجعت" \
+                    if had_previous else \
+                    "مكنش فيه شجرة سابقة، فمفيش حاجة مثبتة"
+                failed_en = (
+                    f'; the changed tree was left at '
+                    f'".onx/{os.path.basename(failed)}" rather '
+                    f"than deleted or orphaned silently -- "
+                    f"remove it deliberately") \
+                    if failed is not None else \
+                    "; the changed tree is gone"
+                failed_ar = (
+                    f'؛ الشجرة المتغيّرة اتسابت في '
+                    f'".onx/{os.path.basename(failed)}" بدل ما '
+                    f"تتحذف أو تبقى يتيمة بصمت — شيلها بقصد") \
+                    if failed is not None else \
+                    "؛ الشجرة المتغيّرة مش موجودة"
+                _err("ONX-E7402",
+                     f"installed tree changed during "
+                     f"replacement ({detail_en}); {restored_en}"
+                     f"{failed_en} -- run onx pkg install again",
+                     f"الشجرة المثبتة اتغيّرت أثناء الاستبدال "
+                     f"({detail_ar})؛ {restored_ar}{failed_ar} — "
+                     f"شغّل onx pkg install تاني",
+                     "remove the named changed tree "
+                     "deliberately, then run onx pkg install "
+                     "again",
+                     "شيل الشجرة المتغيّرة المسماة بقصد وبعدين "
+                     "شغّل onx pkg install تاني", data=data)
+            if previous is not None:
+                # Inventory the moved-aside tree once more
+                # before deleting it: content that appeared in
+                # the swap window is preserved and named, never
+                # silently deleted.
+                inventory_error = None
+                try:
+                    _names, fingerprint = \
+                        _inventory_packages_base(
+                            previous,
+                            f".onx/{os.path.basename(previous)}")
+                except PackageError as e:
+                    inventory_error = (e.message_en,
+                                       e.message_ar, e.data)
+                if inventory_error is not None:
+                    detail_en, detail_ar, data = inventory_error
+                    raise PackageError(
+                        "ONX-E7401",
+                        f"packages are installed, but the "
+                        f"previous tree at "
+                        f'".onx/{os.path.basename(previous)}" '
+                        f"contains content install does not "
+                        f"delete ({detail_en}); it was left "
+                        f"in place and named here rather than "
+                        f"orphaned silently -- remove it "
+                        f"deliberately",
+                        f"الحزم اتثبتت، بس الشجرة السابقة في "
+                        f'".onx/{os.path.basename(previous)}" '
+                        f"فيها محتوى التثبيت مش بيحذفه "
+                        f"({detail_ar})؛ اتسابت في مكانها "
+                        f"واتسمّت هنا بدل ما تبقى يتيمة بصمت — "
+                        f"شيلها بقصد",
+                        "remove the named previous tree "
+                        "deliberately",
+                        "شيل الشجرة السابقة المسماة بقصد",
+                        data=data) from None
+                if fingerprint != replaced_fingerprint:
+                    _err("ONX-E7401",
+                         f"packages are installed, but the "
+                         f"previous tree at "
+                         f'".onx/{os.path.basename(previous)}" '
+                         f"changed during replacement; it was "
+                         f"left in place and named here rather "
+                         f"than deleted or orphaned silently -- "
+                         f"remove it deliberately",
+                         f"الحزم اتثبتت، بس الشجرة السابقة في "
+                         f'".onx/{os.path.basename(previous)}" '
+                         f"اتغيّرت أثناء الاستبدال؛ اتسابت في "
+                         f"مكانها واتسمّت هنا بدل ما تتحذف أو "
+                         f"تبقى يتيمة بصمت — شيلها بقصد",
+                         "remove the named previous tree "
+                         "deliberately",
+                         "شيل الشجرة السابقة المسماة بقصد")
+                # Bare deletion of exactly the fingerprinted
+                # entries, item by item (see _remove_bare_tree):
+                # content added or swapped in since the
+                # inventory above is preserved and named below,
+                # never recursively deleted sight unseen.
+                _remove_bare_tree(previous, fingerprint,
+                                  exact_files=True,
+                                  parent_fd=onx_fd)
+                if onx_entry_exists(
+                        os.path.basename(previous)):
+                    _err("ONX-E7401",
+                         f"packages are installed, but the "
+                         f"previous tree at "
+                         f'".onx/{os.path.basename(previous)}" '
+                         f"could not be removed; it was left in "
+                         f"place and named here rather than "
+                         f"orphaned silently -- remove it "
+                         f"deliberately",
+                         f"الحزم اتثبتت، بس الشجرة السابقة في "
+                         f'".onx/{os.path.basename(previous)}" ما '
+                         f"اتشالتش؛ اتسابت في مكانها واتسمّت هنا "
+                         f"بدل ما تبقى يتيمة بصمت — شيلها بقصد",
+                         "remove the named previous tree "
+                         "deliberately",
+                         "شيل الشجرة السابقة المسماة بقصد")
+            result = (root_manifest, packages, totals,
+                      replaced_report)
+        except BaseException as e:
+            failure = e
+            # Drop the resolved copy before re-raising: the
+            # failure's traceback holds this frame, and its
+            # locals must not retain the package bytes for as
+            # long as the caller holds the diagnostic.
+            packages = root_manifest = result = None
+        # Staging cleanup always runs, and an orphan staging
+        # tree is named even when the install also failed for
+        # another reason (double failure): the combined error
+        # preserves the original failure and names the orphan.
+        # Cleanup deletes exactly the entries _write_tree
+        # created, item by item (see _remove_bare_tree):
+        # anything added to staging since -- by the check or
+        # anyone else -- is preserved and named, never
+        # recursively deleted sight unseen.
+        _remove_bare_tree(staging, staging_created,
+                          parent_fd=onx_fd)
+        if onx_entry_exists(os.path.basename(staging)):
+            orphan = os.path.basename(staging)
+            if failure is None:
                 _err("ONX-E7401",
-                     f"packages are installed, but the "
-                     f"previous tree at "
-                     f'".onx/{os.path.basename(previous)}" '
-                     f"could not be removed; it was left in "
-                     f"place and named here rather than "
-                     f"orphaned silently -- remove it "
-                     f"deliberately",
-                     f"الحزم اتثبتت، بس الشجرة السابقة في "
-                     f'".onx/{os.path.basename(previous)}" ما '
-                     f"اتشالتش؛ اتسابت في مكانها واتسمّت هنا بدل "
-                     f"ما تبقى يتيمة بصمت — شيلها بقصد",
-                     "remove the named previous tree "
-                     "deliberately",
-                     "شيل الشجرة السابقة المسماة بقصد")
-        return root_manifest, packages, totals, replaced
-    except BaseException as e:
-        failure = e
-        raise
+                     f"packages are installed, but the staging "
+                     f'tree ".onx/{orphan}" could not be removed; '
+                     f"it was left in place and named here "
+                     f"rather than orphaned silently -- remove "
+                     f"it deliberately",
+                     f"الحزم اتثبتت، بس شجرة المرحلة "
+                     f'".onx/{orphan}" ما اتشالتش؛ اتسابت في '
+                     f"مكانها واتسمّت هنا بدل ما تبقى يتيمة بصمت "
+                     f"— شيلها بقصد",
+                     "remove the named staging tree deliberately",
+                     "شيل شجرة المرحلة المسماة بقصد")
+            # The combined error is built from extracted fields
+            # and raised unchained after dropping the original
+            # failure: chaining it would retain its traceback
+            # (check_fn and resolve frames, package bytes
+            # included) for as long as the caller holds the
+            # diagnostic.  Its message is preserved in full.
+            if isinstance(failure, PackageError):
+                fields = (failure.code, failure.message_en,
+                          failure.message_ar, failure.fix_en,
+                          failure.fix_ar, failure.file,
+                          failure.data)
+                failure = None
+                packages = root_manifest = result = None
+                code, detail_en, detail_ar, fix_en, fix_ar, \
+                    file, data = fields
+                raise PackageError(
+                    code,
+                    f'{detail_en}; also the staging '
+                    f'tree ".onx/{orphan}" could not be removed '
+                    f"and was left in place, named here rather "
+                    f"than orphaned silently -- remove it "
+                    f"deliberately",
+                    f'{detail_ar}؛ وكمان شجرة المرحلة '
+                    f'".onx/{orphan}" ما اتشالتش واتسابت في '
+                    f"مكانها واتسمّت هنا بدل ما تبقى يتيمة بصمت "
+                    f"— شيلها بقصد",
+                    fix_en + "; remove the named staging "
+                    "tree deliberately",
+                    fix_ar + "؛ شيل شجرة المرحلة "
+                    "المسماة بقصد",
+                    file=file, data=data) from None
+            if isinstance(failure, Exception):
+                fields = (type(failure).__name__,
+                          _short_slot(str(failure), 500))
+                failure = None
+                packages = root_manifest = result = None
+                error_name, detail = fields
+                raise PackageError(
+                    "ONX-E7401",
+                    f"install failed ({error_name}: "
+                    f"{detail}); also the "
+                    f"staging tree "
+                    f'".onx/{orphan}" could not be removed and '
+                    f"was left in place, named here rather than "
+                    f"orphaned silently -- remove it "
+                    f"deliberately",
+                    f"التثبيت فشل ({error_name}: "
+                    f"{detail})؛ وكمان "
+                    f"شجرة المرحلة "
+                    f'".onx/{orphan}" ما اتشالتش واتسابت في '
+                    f"مكانها واتسمّت هنا بدل ما تبقى يتيمة بصمت "
+                    f"— شيلها بقصد",
+                    "fix the install failure, then remove the "
+                    "named staging tree deliberately",
+                    "صلّح فشل التثبيت وبعدين شيل شجرة المرحلة "
+                    "المسماة بقصد") from None
+            failure.add_note(
+                f'staging tree ".onx/{orphan}" could not be '
+                f"removed and was left in place")
+        if failure is not None:
+            raise failure
+        # The .onx at the project root must still be the
+        # directory pinned for the whole install, with the
+        # mode and xattrs it had then: swapped for another
+        # (even identical) tree, chmodded or setxattr'd
+        # during cleanup, it is named here instead of
+        # success being reported beside a tree install
+        # never wrote.  Only (dev, ino, mode) compare
+        # against the pre-check record here -- the swap
+        # and cleanup legitimately moved .onx ctime/mtime
+        # -- and a fresh full identity taken now binds
+        # the final verification window below.  The path
+        # identity covers the no-descriptor platform too.
+        onx_final_identity = _dir_mode_identity(onx_dir)
+        onx_same = onx_final_identity is not None and \
+            onx_identity is not None and \
+            onx_final_identity[:3] == onx_identity[:3] and \
+            (onx_xattrs is None or
+             _xattrs_of(onx_dir) == onx_xattrs)
+        if onx_same and root_fd is not None \
+                and onx_fd is not None:
+            try:
+                onx_now = os.stat(
+                    ".onx", dir_fd=root_fd,
+                    follow_symlinks=False)
+                onx_same = onx_now.st_ino == \
+                    os.fstat(onx_fd).st_ino and \
+                    stat.S_ISDIR(onx_now.st_mode)
+            except OSError:
+                onx_same = False
+        if not onx_same:
+            _err("ONX-E7402",
+                 "final verification after install "
+                 "cleanup failed: \".onx\" changed "
+                 "during install cleanup; the content "
+                 "was left exactly as found -- remove "
+                 "the named content deliberately, then "
+                 "run onx pkg install again",
+                 "التحقق الأخير بعد تنضيف التثبيت فشل: "
+                 "\".onx\" اتغيّر أثناء تنضيف التثبيت؛ "
+                 "المحتوى اتساب زي ما اتلقى بالضبط — "
+                 "شيل المحتوى المسمى بقصد وبعدين شغّل "
+                 "onx pkg install تاني",
+                 "remove the named content "
+                 "deliberately, then run onx pkg "
+                 "install again",
+                 "شيل المحتوى المسمى بقصد وبعدين شغّل "
+                 "onx pkg install تاني")
+        # Final inventory + verify, after the previous tree
+        # was deleted and staging cleaned up, before success
+        # is returned: content changed or added during those
+        # deletions fails here by name instead of install
+        # reporting success beside it.
+        _final_install_verify(root, result[1],
+                              created=staging_created,
+                              created_xattrs=staging_xattrs)
+        if _dir_mode_identity(onx_dir) != \
+                onx_final_identity or \
+                (onx_xattrs is not None and
+                 _xattrs_of(onx_dir) != onx_xattrs):
+            _err("ONX-E7402",
+                 "final verification after install "
+                 "cleanup failed: \".onx\" changed "
+                 "during install cleanup; the content "
+                 "was left exactly as found -- remove "
+                 "the named content deliberately, then "
+                 "run onx pkg install again",
+                 "التحقق الأخير بعد تنضيف التثبيت فشل: "
+                 "\".onx\" اتغيّر أثناء تنضيف التثبيت؛ "
+                 "المحتوى اتساب زي ما اتلقى بالضبط — "
+                 "شيل المحتوى المسمى بقصد وبعدين شغّل "
+                 "onx pkg install تاني",
+                 "remove the named content "
+                 "deliberately, then run onx pkg "
+                 "install again",
+                 "شيل المحتوى المسمى بقصد وبعدين شغّل "
+                 "onx pkg install تاني")
+        return result
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
-        if os.path.lexists(staging) and failure is None:
-            _err("ONX-E7401",
-                 f"packages are installed, but the staging "
-                 f'tree ".onx/{os.path.basename(staging)}" '
-                 f"could not be removed; it was left in place "
-                 f"and named here rather than orphaned "
-                 f"silently -- remove it deliberately",
-                 f"الحزم اتثبتت، بس شجرة المرحلة "
-                 f'".onx/{os.path.basename(staging)}" ما '
-                 f"اتشالتش؛ اتسابت في مكانها واتسمّت هنا بدل ما "
-                 f"تبقى يتيمة بصمت — شيلها بقصد",
-                 "remove the named staging tree deliberately",
-                 "شيل شجرة المرحلة المسماة بقصد")
+        for fd in (staging_fd, onx_fd, root_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def cmd_install(root, display_root=None, check_fn=None):
+    """_cmd_install, freeing package bytes on every error.
+
+    A verify failure, a check_fn failure, a staging/swap/
+    cleanup failure and the final-verification failure
+    alike leave with their traceback frames cleared (see
+    _free_error_frames), so the diagnostic the caller
+    holds retains no package bytes.  Success returns the
+    packages deliberately.
+    """
+    try:
+        return _cmd_install(root, display_root, check_fn)
+    except BaseException as e:
+        _free_error_frames(e)
+        raise
 
 
 def cmd_verify(root, display_root=None):
