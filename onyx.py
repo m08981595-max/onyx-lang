@@ -159,6 +159,7 @@ if __name__ == "__main__" and _argv_is_check(sys.argv[1:]):
     _remove_own_cache()
     _atexit.register(_remove_own_cache)
 
+import collections.abc
 import diagnostics
 import formatter
 import packages as _packages
@@ -166,6 +167,7 @@ import frontend as ir
 import verifier
 import functools
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -176,6 +178,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 
 VERSION = "0.1.0"
 # Declared source-size cap (SECURITY-AUDIT.md F4): one .onx
@@ -459,12 +462,20 @@ class OnyxError(Exception):
                 fix_ar=fix_ar, code=code, hint=hint, file=file,
                 data=data, scrub_paths=scrub_paths)
         self.code = self.diagnostic.code
+        # The human text is capped at the same declared
+        # long-name bound as the structured diagnostic
+        # (diagnostics.cap_long_names): a 50000-char type
+        # name must not flood stderr whole per error
+        # either.  Path slots stay exact for scrubbing.
         text = f"line {line}: " if line else ""
-        text += message
+        text += diagnostics.cap_long_names(message, scrub_paths)
         if col:
             text += f" (column {col})"
         if fix_en:
-            text += f"; fix: {fix_en} / إصلاح: {fix_ar}"
+            text += (f"; fix: "
+                     f"{diagnostics.cap_long_names(fix_en, scrub_paths)}"
+                     f" / إصلاح: "
+                     f"{diagnostics.cap_long_names(fix_ar, scrub_paths)}")
         super().__init__(text)
 
 
@@ -490,6 +501,94 @@ def _report_error(text, message=None, code=None, hint=None, file=None,
         _record_diagnostic(diagnostics.make_diagnostic(
             msg, code=code, hint=hint, file=file, data=data,
             scrub_paths=scrub_paths))
+
+
+# Post-print success guards: a success line is itself a
+# window -- a stdout writer corrupting onx.lock while
+# cmd_check/cmd_pkg printed "ok", or while the --format
+# json envelope was written, used to return rc=0 with
+# success printed beside junk, because every final
+# re-verification ran BEFORE the printing.  A command
+# that is about to print success registers a guard
+# (label, check) whose check re-verifies the bound
+# snapshot/tree read-only (or restore-or-refuse, for
+# build/test/emit) and returns a detail string when
+# the tree moved, None when it is intact.  The command
+# runs its own guard right after printing; main runs
+# every registered guard again before the JSON
+# envelope is built and after it is written, so
+# corruption during any success printing -- text,
+# captured, or envelope -- ends rc!=0 with an explicit
+# correction instead of a blessed junk tree.  The
+# registry is cleared at each main() entry, so a guard
+# from an earlier in-process command never judges a
+# later one.
+_success_guards = []
+
+
+def _register_success_guard(label, check):
+    # The reported set dedupes one failure across the
+    # command's own post-print run and main's pre/post
+    # envelope runs: the same junk named three times
+    # is one diagnostic, while a NEW change after a
+    # passing run still reports.
+    guard = (label, check, set())
+    _success_guards.append(guard)
+    return guard
+
+
+def _run_success_guard(guard):
+    """(detail, scrub_paths) when the tree moved, else None.
+
+    A guard check returns None (intact), a detail
+    string, or (detail, scrub_paths) naming the paths
+    its detail quotes, so the JSON envelope scrubs
+    them exactly like every other diagnostic.
+    """
+    _label, check, reported = guard
+    try:
+        result = check()
+    except Exception as e:  # noqa: BLE001 - a guard that
+        # cannot re-verify must fail the success, never
+        # bless it by crashing past the check.
+        detail = (f"re-verification after printing "
+                  f"failed ({type(e).__name__})")
+        if detail in reported:
+            return None
+        reported.add(detail)
+        return detail, []
+    if not result:
+        return None
+    if isinstance(result, tuple):
+        detail, scrub = result[0], list(result[1])
+    else:
+        detail, scrub = result, []
+    if detail in reported:
+        return None
+    reported.add(detail)
+    return detail, scrub
+
+
+def _run_success_guards():
+    """[(label, detail, scrub_paths)] for moved guards."""
+    failures = []
+    for guard in list(_success_guards):
+        outcome = _run_success_guard(guard)
+        if outcome:
+            failures.append(
+                (guard[0], outcome[0], outcome[1]))
+    return failures
+
+
+def _success_guard_message(label, detail):
+    return (
+        f"error: protected content changed during "
+        f"{label} success printing/reporting ({detail}); "
+        f"the success printed above must not be trusted "
+        f"-- run onx pkg verify, then retry / محتوى محمي "
+        f"اتغيّر أثناء طباعة نجاح {label}؛ النجاح اللي "
+        f"اتطبع فوق مينفعش الاعتماد عليه، شغّل "
+        f"onx pkg verify وحاول تاني")
 
 
 def _record_contracts(compiler):
@@ -648,6 +747,65 @@ def _path_key(path):
     return os.path.normcase(_canonical_path(path))
 
 
+def _is_windows_path_spelling(text):
+    """True for a drive/UNC spelling, on any platform.
+
+    ``C:\\...``, ``C:/...`` and ``\\\\server\\share\\...``
+    name Windows locations even where this process runs
+    on POSIX (stored importer roots, unit cases); a
+    backslash anywhere else in a POSIX path is a plain
+    name character and must not turn the path Windows.
+    """
+    return bool(re.match(r"[A-Za-z]:[\\/]", text)) or \
+        text.startswith("\\\\")
+
+
+def _path_within(path, root):
+    """True when ``path`` is ``root`` or under it, by component.
+
+    Both spellings are canonicalized first (the same
+    _canonical_path snapshot/clash comparisons use), so
+    an extended-length ``\\\\?\\C:\\proj`` root contains
+    ``C:\\proj\\main.onx`` and the reverse, and an
+    extended UNC root contains its plain UNC children;
+    comparing the raw spellings saw two different trees
+    for one directory.  A Windows drive/UNC spelling
+    also folds case and treats both separators alike,
+    on any platform.  An empty root contains nothing:
+    it used to prefix-match every path, so a missing
+    importer root claimed the whole filesystem.
+
+    The prefix is ``root`` plus a separator -- unless the
+    root already ends with one, as a filesystem root does
+    (``/`` on POSIX, ``C:\\`` on Windows): appending another
+    separator there spells ``//`` / ``C:\\\\``, which no real
+    child path starts with, so a project sitting at the
+    filesystem root matched no importer tree at all and its
+    declared imports read as ghosts.
+    """
+    if not path or not root:
+        return False
+    path = _canonical_path(str(path))
+    root = _canonical_path(str(root))
+    if _is_windows_path_spelling(path) or \
+            _is_windows_path_spelling(root):
+        folded_path = path.replace("/", "\\").casefold()
+        folded_root = root.replace("/", "\\").casefold()
+        if folded_path == folded_root or \
+                folded_path == folded_root.rstrip("\\"):
+            return True
+        prefix = folded_root \
+            if folded_root.endswith("\\") \
+            else folded_root + "\\"
+        return folded_path.startswith(prefix)
+    if path == root:
+        return True
+    separators = [os.sep] + ([os.altsep] if os.altsep else [])
+    prefix = root if root.endswith(tuple(separators)) \
+        else root + os.sep
+    return path.startswith(prefix)
+
+
 def _is_regular_file(path):
     try:
         return stat.S_ISREG(os.stat(path).st_mode)
@@ -715,7 +873,79 @@ def _read_regular_bytes(path, max_bytes=SOURCE_FILE_LIMIT_BYTES):
         os.close(fd)
 
 
-def _write_restored_bytes(path, data):
+def _open_verified_parent(path, expected_parent_inode=None):
+    """(parent_fd, name) bound to the recorded parent.
+
+    Every restore creation/unlink/write is relative to
+    this descriptor (openat), never by full path after
+    a check: swapping the parent directory at the
+    moment the parent was opened used to redirect a
+    recreated directory, an exclusive byte write, or
+    an unlink into a sole victim directory (its mtime
+    moved, a protected file appeared inside it, a
+    victim name was deleted).  The opened directory
+    must be ``expected_parent_inode`` -- the recorded
+    parent component, or the inode this restore itself
+    recreated -- checked on the descriptor before any
+    operation relative to it; a mismatch raises and
+    the victim is left exactly as found.  With no
+    recorded identity, the parent identity is captured
+    immediately before the open, so a swap at the open
+    itself still mismatches.  A parent reached through
+    a link opens its target directory (the expected
+    identity is that target's, captured by the caller
+    after verifying the link).  Returns parent_fd None
+    only where dir_fd is unavailable (Windows), after
+    the same identity check by stat; the caller then
+    keeps the path-based form as a declared platform
+    limit.
+    """
+    parent = os.path.dirname(path) or "."
+    name = os.path.basename(path)
+    if expected_parent_inode is None:
+        try:
+            info = os.stat(parent)
+        except OSError:
+            info = None
+        if info is not None and stat.S_ISDIR(info.st_mode):
+            expected_parent_inode = (info.st_dev,
+                                     info.st_ino)
+    if not hasattr(os, "O_NOFOLLOW") or \
+            not os.supports_dir_fd:
+        if expected_parent_inode is not None and \
+                expected_parent_inode[1]:
+            info = os.stat(parent)
+            if info.st_ino and (info.st_dev, info.st_ino) \
+                    != expected_parent_inode:
+                raise OSError(
+                    f"{parent} is a different directory "
+                    f"than the snapshot recorded; "
+                    f"refusing to operate inside it")
+        return None, name
+    fd = os.open(parent, os.O_RDONLY
+                 | getattr(os, "O_DIRECTORY", 0)
+                 | getattr(os, "O_CLOEXEC", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or (
+                expected_parent_inode is not None
+                and expected_parent_inode[1]
+                and info.st_ino
+                and (info.st_dev, info.st_ino)
+                != expected_parent_inode):
+            raise OSError(
+                f"{parent} is a different directory "
+                f"than the snapshot recorded; refusing "
+                f"to operate inside it")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, name
+
+
+def _write_restored_bytes(path, data, expected_inode=None,
+                          exclusive=False,
+                          parent_identity=None):
     """Write snapshot bytes back; raise OSError, never hang.
 
     The caller unlinks a planted link/FIFO/directory first;
@@ -724,19 +954,87 @@ def _write_restored_bytes(path, data):
     in at the last moment fails explicitly -- ENXIO with no
     reader, or the fstat check with one -- instead of
     blocking the restore forever or writing into a pipe.
+    The truncate happens only after the fstat identity
+    check: with ``expected_inode`` the opened file must
+    still be the snapshotted inode, and with
+    ``exclusive`` the file must be created by this open,
+    so a hard link to an outside victim swapped in at
+    the last moment is refused by identity, never
+    truncated or written through.  Restore never writes
+    contents it did not snapshot.  Returns the written
+    file's (st_dev, st_ino) from the descriptor itself,
+    so the metadata repair that follows can bind to the
+    very inode written -- a victim hard link swapped in
+    between the byte write and the metadata repair is
+    then refused by identity, never chmodded, utime'd
+    or setxattr'd.  The create/write itself is
+    relative to the verified parent descriptor (see
+    _open_verified_parent): an exclusive create by
+    full path wrote the protected file inside a victim
+    directory swapped in at the open.
     """
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC \
+    flags = os.O_WRONLY | os.O_CREAT \
+        | (os.O_EXCL if exclusive else 0) \
         | getattr(os, "O_NONBLOCK", 0) \
         | getattr(os, "O_BINARY", 0) \
         | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o666)
+    parent_fd, name = _open_verified_parent(
+        path, parent_identity)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        if parent_fd is not None:
+            fd = os.open(name, flags, 0o666,
+                         dir_fd=parent_fd)
+        else:
+            fd = os.open(path, flags, 0o666)
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise OSError(f"{path} is not a regular file")
+        if expected_inode is not None and \
+                expected_inode[1] and info.st_ino and \
+                (info.st_dev, info.st_ino) != expected_inode:
+            raise OSError(
+                f"{path} is a different file than the "
+                f"snapshot recorded; refusing to write "
+                f"through it")
+        os.ftruncate(fd, 0)
         view = memoryview(data)
         while view:
             written = os.write(fd, view)
             view = view[written:]
+        return (info.st_dev, info.st_ino)
+    finally:
+        os.close(fd)
+
+
+def _chmod_recorded_inode(path, expected_inode, mode):
+    """chmod only the recorded inode, through a descriptor.
+
+    The read-only retry used to lstat-check the path and
+    then os.chmod it by path: a hard link to an outside
+    victim swapped in between the check and the chmod
+    took the recorded mode on the victim.  Opening
+    no-follow and checking (st_dev, st_ino) on the
+    descriptor before fchmod binds the repair to the
+    recorded file itself; anything else raises and is
+    left exactly as found.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
+        | getattr(os, "O_BINARY", 0) \
+        | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if expected_inode is not None and \
+                expected_inode[1] and info.st_ino and \
+                (info.st_dev, info.st_ino) != expected_inode:
+            raise OSError(
+                f"{path} is a different file than the "
+                f"snapshot recorded; refusing to chmod it")
+        os.fchmod(fd, mode)
     finally:
         os.close(fd)
 
@@ -870,10 +1168,22 @@ def _fix_family_text(message):
         (rf"\bin on an?\s+{idd}+", "in on a X"),
         (rf"\bcannot index an?\s+{idd}+", "cannot index a X"),
         (rf"\bis\s+{idd}+$", "is X"),
-        # name slots in copy/annotation/module advice
-        (rf"{idd}+\.copy\(\)", "X.copy()"),
+        # name slots in copy/annotation/module advice.
+        # The copy/module slots are anchored to the start
+        # of a name run (not preceded by a name character):
+        # unanchored, the engine retried the greedy run at
+        # every position inside a long type name repeated
+        # in the Arabic half (the Arabic slot below runs
+        # last), which is quadratic in the name length --
+        # one E2004 with a 20000-char struct name took
+        # seconds.  Anchored, each run is tried once and
+        # backtracks over itself only: linear.  A dotted
+        # name (helper.field.copy()), a path component
+        # (dir/helper.onx) and a hyphenated file name
+        # still match whole from their run start.
+        (rf"(?<!{idd}){idd}+\.copy\(\)", "X.copy()"),
         (rf"\be\.g\.\s+{idd}+:", "e.g. X:"),
-        (rf"{idf}+\.(?:onx|onyx)(?!{idc})", "X.onx"),
+        (rf"(?<!{idf}){idf}+\.(?:onx|onyx)(?!{idc})", "X.onx"),
         (rf"\buse\s+{idd}+\.<name>", "use X.<name>"),
         # the Arabic half repeats the name unquoted too
         (r"(إسناد|اكتب|حالة|حالات|تحويل|يطبع|تحط)\s+"
@@ -1783,6 +2093,4045 @@ class _CollectBoundReached(Exception):
     """
 
 
+def _real_isinstance(value, classes):
+    """True when value's actual type is `classes`.
+
+    isinstance() consults the __class__ attribute, so a
+    claimed dict whose __class__ property answers
+    _FrozenSourceOverrides (or dict/str/tuple) passes
+    isinstance for a type it is not: a claimed map with
+    no merged_over was adopted as the real type in
+    wrap/update and past the frozen gate in
+    _validate_source_overrides, and a
+    FakeTuple/FakeStr reached the
+    base type's slots and threw their raw TypeError.
+    issubclass(type(value), ...) never asks the object,
+    so every real-type judgement in the overrides code
+    goes through here."""
+    return issubclass(type(value), classes)
+
+
+def _plain_override_str(value):
+    """The actual characters of a str, as a plain str.
+
+    A str subclass can store one text (222) and expose
+    another (999) through __str__/__repr__/__eq__/
+    __hash__/encode; str(value) and value.encode() answer
+    the exposure.  str.__str__ answers the storage, as an
+    exact str whose equality, hash, and encoding are the
+    stored text's own.  A value that merely claims str
+    through __class__ is not a str at all and is left as
+    it stands for the caller's validation to refuse."""
+    if type(value) is str:
+        return value
+    return str.__str__(value) \
+        if _real_isinstance(value, str) else value
+
+
+def _plain_override_scalar(value):
+    """(True, plain) for a real str/int/float/bytes/
+    bool/None value, plain-ified from actual storage;
+    (False, None) for anything else.  Bool is left bool
+    (it is never a valid identity part, and plain-ifying
+    it to 1 would launder it into one)."""
+    if value is None or type(value) is bool:
+        return True, value
+    if _real_isinstance(value, str):
+        return True, _plain_override_str(value)
+    if _real_isinstance(value, int):
+        return True, value if type(value) is int \
+            else int.__int__(value)
+    if _real_isinstance(value, float):
+        return True, value if type(value) is float \
+            else float.__float__(value)
+    if _real_isinstance(value, bytes):
+        return True, value if type(value) is bytes \
+            else bytes.__bytes__(value)
+    return False, None
+
+
+def _plain_override_data(value):
+    """A plain copy of a str/tuple/list/int value, from
+    its actual storage: EvilStr/EvilTuple/EvilInt objects
+    store 222 and expose 999 through iteration,
+    indexing, equality, and hashing, so every key, text,
+    and identity is converted through the base type's
+    own slots when it is validated or frozen.  Anything
+    else -- including a value merely claiming str/tuple
+    through __class__, which is not that type at all --
+    is left as it stands for the caller's validation to
+    judge.  Containers are copied iteratively with a
+    memo, never recursively: a cyclic value
+    (cyc = []; cyc.append(cyc)) used to throw a raw
+    RecursionError where the caller's non-str TypeError
+    belongs, and a deeply nested one likewise; a cycle
+    is preserved as a plain cycle and shared parts stay
+    shared, so validation still judges the value it was
+    handed."""
+    if value is None or type(value) in (
+            str, int, float, bytes, bool):
+        return value
+    if type(value) is tuple and all(
+            part is None or type(part) in (
+                str, int, float, bytes, bool)
+            for part in value):
+        # An exact identity tuple is already plain;
+        # the iterative copy below was the hot path of
+        # every merge at 800 pairs.
+        return value
+    if type(value) is list and all(
+            part is None or type(part) in (
+                str, int, float, bytes, bool)
+            for part in value):
+        return list(value)
+    is_scalar, plain = _plain_override_scalar(value)
+    if is_scalar:
+        return plain
+    if not _real_isinstance(value, (tuple, list)):
+        return value
+    memo = {}
+    results = []
+    stack = [(value, False)]
+    while stack:
+        current, expanded = stack.pop()
+        if expanded:
+            count = tuple.__len__(current) \
+                if _real_isinstance(current, tuple) \
+                else list.__len__(current)
+            children = results[len(results) - count:] \
+                if count else []
+            del results[len(results) - count:]
+            if _real_isinstance(current, tuple):
+                plain = tuple(children)
+                memo[id(current)] = plain
+                results.append(plain)
+            else:
+                placeholder = memo[id(current)]
+                placeholder.extend(children)
+                results.append(placeholder)
+            continue
+        is_scalar, plain = _plain_override_scalar(current)
+        if is_scalar:
+            results.append(plain)
+            continue
+        if not _real_isinstance(current, (tuple, list)):
+            results.append(current)
+            continue
+        if id(current) in memo:
+            results.append(memo[id(current)])
+            continue
+        if _real_isinstance(current, list):
+            # Placeholder first, so a list containing
+            # itself (or a tuple containing it) copies
+            # as a plain cycle instead of recursing.
+            memo[id(current)] = []
+            parts = list(list.__iter__(current))
+        else:
+            parts = list(tuple.__iter__(current))
+        stack.append((current, True))
+        for part in reversed(parts):
+            stack.append((part, False))
+    return results[0]
+
+
+def _deeply_plain_override(value):
+    """True when value is exact plain data all the way
+    down: exact str/int/float/bytes/bool/None, or an
+    exact tuple/list of deeply plain parts.  Only such
+    a value may be compared with == without asking
+    foreign code: a foreign key's __eq__ can throw or
+    mutate the map being scanned, and a tuple holding
+    one asks it just the same."""
+    seen = set()
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if current is None or type(current) in (
+                str, int, float, bytes, bool):
+            continue
+        if type(current) in (tuple, list):
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            stack.extend(current)
+            continue
+        return False
+    return True
+
+
+# The real MRO / namespace / name of a class, read
+# through `type`'s own descriptors: attribute lookup
+# on a class is subject to its metaclass, whose
+# __mro__/__dict__/__name__ property can forge the
+# answer (a forged __mro__ excluding the subclass
+# that carries a forged __dict__ property bypassed
+# the forgery check and read the forged storage).
+_TYPE_MRO_DESCRIPTOR = type.__dict__["__mro__"]
+_TYPE_DICT_DESCRIPTOR = type.__dict__["__dict__"]
+_TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
+_GETSET_OBJCLASS_DESCRIPTOR = \
+    types.GetSetDescriptorType.__dict__["__objclass__"]
+_GETSET_NAME_DESCRIPTOR = \
+    types.GetSetDescriptorType.__dict__["__name__"]
+# Pairs materialized from an iterable or a mapping's
+# items() are bounded: an evil sequence whose
+# __getitem__ answers a pair forever (no __len__, no
+# IndexError) hung list()/dict() in the constructor.
+# A real dict/list/tuple/set is read from its actual
+# storage, finite by construction, and is not bounded
+# here; each pair is shape-checked as it is consumed,
+# before the next one is asked for.
+_PAIR_LIMIT = 100000
+
+
+def _safe_type_name(value):
+    """type(value)'s real name, never a metaclass
+    __name__ answer (which can throw, lie, or be
+    huge) in an error message."""
+    try:
+        name = _TYPE_NAME_DESCRIPTOR.__get__(type(value))
+    except Exception:
+        return "object"
+    if type(name) is not str:
+        return "object"
+    return name[:128]
+
+
+def _shallow_plain(value):
+    """True for plain data small enough to repr in an
+    error message: bounded depth, nodes, text length,
+    and integer size, judged iteratively so a deeply
+    nested or cyclic value answers False instead of
+    recursing."""
+    stack = [(value, 0)]
+    nodes = 0
+    while stack:
+        current, depth = stack.pop()
+        nodes += 1
+        if nodes > 32 or depth > 4:
+            return False
+        if current is None or type(current) in (
+                float, bool):
+            continue
+        if type(current) is int:
+            if current.bit_length() > 4096:
+                return False
+            continue
+        if type(current) in (str, bytes):
+            if len(current) > 256:
+                return False
+            continue
+        if type(current) in (tuple, list):
+            stack.extend(
+                (part, depth + 1) for part in current)
+            continue
+        return False
+    return True
+
+
+def _key_label(value, kind="key"):
+    """A key named in an error message without asking
+    its __repr__: a shallow plain washed key reprs as
+    itself (a spelling, an identity tuple); anything
+    else -- a foreign key whose __repr__ throws or
+    lies, a deeply nested or huge plain key whose
+    repr recurses or floods -- is type and length
+    only, the length read through the base type's
+    slot when there is one, never __len__."""
+    washed = _plain_override_data(value)
+    if _shallow_plain(washed):
+        return repr(washed)
+    length = None
+    if _real_isinstance(value, str):
+        length = str.__len__(value)
+    elif _real_isinstance(value, tuple):
+        length = tuple.__len__(value)
+    elif _real_isinstance(value, list):
+        length = list.__len__(value)
+    elif _real_isinstance(value, bytes):
+        length = bytes.__len__(value)
+    elif _real_isinstance(value, dict):
+        length = dict.__len__(value)
+    elif _real_isinstance(value, (set, frozenset)):
+        length = len(value) if type(value) in (
+            set, frozenset) else None
+    name = _safe_type_name(value)
+    if length is None:
+        return f"<{name} {kind}>"
+    return f"<{name} {kind} len={length}>"
+
+
+def _safe_value(value):
+    """A stored value safe to hand out in a view, a
+    repr, or an equality answer: washed plain when it
+    is plain data, else its safe label -- a foreign
+    value planted raw in the storage is never asked
+    its __repr__/__eq__ by our own answers."""
+    washed = _plain_override_data(value)
+    return washed if _deeply_plain_override(washed) \
+        else _key_label(value, kind="value")
+
+
+def _key_error_arg(value):
+    """The KeyError argument for a missing key: the
+    shallow plain key itself, else its safe label, so
+    str(KeyError) never runs an evil or deep repr."""
+    washed = _plain_override_data(value)
+    return washed if _shallow_plain(washed) \
+        else _key_label(value)
+
+
+def _plain_keys_equal(left, right):
+    """Equality of two deeply plain keys without
+    asking foreign code and without recursing: a
+    deeply nested tuple key's == recursed raw, and a
+    tuple holding a foreign part asked its __eq__.
+    Numeric keys merge across int/float/bool exactly
+    as dict merges them, nested parts included."""
+    if not _deeply_plain_override(left) or not _deeply_plain_override(right):
+        return False
+    stack = [(left, right)]
+    seen = set()
+    while stack:
+        first, second = stack.pop()
+        if first is second:
+            continue
+        if type(first) in (int, float, bool) and \
+                type(second) in (int, float, bool):
+            if first != second:
+                return False
+            continue
+        if type(first) is not type(second):
+            return False
+        if type(first) in (tuple, list):
+            if len(first) != len(second):
+                return False
+            pair = (id(first), id(second))
+            if pair in seen:
+                continue
+            seen.add(pair)
+            stack.extend(zip(first, second))
+            continue
+        if first != second:
+            return False
+    return True
+
+
+def _washed_plain_key(key):
+    """(True, washed, hash) for a key whose washed
+    form is deeply plain and hashable; (False,
+    washed, None) otherwise, without ever asking the
+    original key's __hash__/__eq__: a foreign key is
+    not plain data, however its hash/eq claim a real
+    spelling or identity, and a washed tuple holding
+    a list (or nested past the hash recursion limit)
+    cannot be a dict key at all."""
+    if key is None or type(key) in (
+            str, int, float, bytes, bool):
+        return True, key, hash(key)
+    washed = _plain_override_data(key)
+    if not _deeply_plain_override(washed):
+        return False, washed, None
+    try:
+        return True, washed, hash(washed)
+    except MemoryError:
+        raise
+    except Exception:
+        return False, washed, None
+
+
+def _plain_map_from_pairs(pairs, reject_bad_key=False,
+                          last_wins=True,
+                          check_pair=None,
+                          wash_values=True):
+    """A plain dict built only from washed plain
+    keys, duplicates merged over the washed
+    plain keys alone -- never by
+    inserting into a dict a foreign or unwashed
+    EvilKey already stands in, whose stateful
+    hash/eq merged its 999 over the genuine entry
+    (explicit, identity, and registered maps alike),
+    and never by inserting the foreign key itself,
+    whose hash/eq would be asked by the next genuine
+    store.  A non-deeply-plain washed key is refused
+    (reject_bad_key) or dropped, unasked either way.
+    check_pair(washed_key, value) may refuse a pair
+    by raising, or drop it by returning False, as
+    each pair is consumed.  Values are washed plain
+    unless wash_values is False (rebuilding a live
+    mapping in place preserves its values exactly).
+    """
+    out = []
+    # Index over the washed plain keys only: they are
+    # exact plain data, so a dict lookup asks no foreign
+    # hash/eq, and hash-colliding plain keys (int keys
+    # sharing one hash) merge in C instead of a Python
+    # equality scan per bucket entry (1600 colliding
+    # keys were quadratic).  Numeric keys merge across
+    # int/float/bool exactly as dict merges them, and a
+    # NaN key merges only with itself, as the scan did.
+    index = {}
+    for key, value in pairs:
+        washed_key = key if key is None or type(key) in (
+            str, int, float, bytes, bool) \
+            else _plain_override_data(key)
+        washed_value = value if not wash_values or \
+            value is None or type(value) in (
+                str, int, float, bytes, bool) \
+            else _plain_override_data(value)
+        if check_pair is not None and check_pair(
+                washed_key, washed_value) is False:
+            continue
+        ok, washed_key, _hash_value = \
+            _washed_plain_key(washed_key)
+        if not ok:
+            if reject_bad_key:
+                raise TypeError(
+                    "source override key must be plain "
+                    "data (a spelling or (st_dev, "
+                    f"st_ino) identity), not "
+                    f"{_key_label(key)}")
+            continue
+        position = index.get(washed_key)
+        if position is None:
+            index[washed_key] = len(out)
+            out.append((washed_key, washed_value))
+        elif last_wins:
+            out[position] = (
+                out[position][0], washed_value)
+    try:
+        return dict(out)
+    except MemoryError:
+        raise
+    except Exception:
+        raise TypeError(
+            "source override key must be plain data") \
+            from None
+
+
+def _rebuild_plain_mapping(mapping, plain_map):
+    """Replace a live mapping's entries with a plain
+    map's, by actual scan: clear, then insert only
+    washed plain keys, so no planted key's hash/eq
+    is asked by the rebuild itself.  The old entries
+    are held until the rebuild is complete: releasing
+    a planted EvilStr value mid-rebuild ran its
+    weakref finalizer inside the clear, and the
+    finalizer replaced the identity binding (or
+    re-added the identity being removed) before the
+    remaining entries landed.  Held here, it runs
+    when this frame returns, where the caller's
+    binding/content enforcement re-imposes the
+    intended state."""
+    _keepalive = list(dict.items(mapping))
+    dict.clear(mapping)
+    for key, value in dict.items(plain_map):
+        dict.__setitem__(mapping, key, value)
+
+
+def _washed_pair(pair):
+    """One (key, text) pair, washed plain, shape-
+    checked before anything else is consumed: a real
+    tuple/list pair is judged by its actual storage;
+    any other pair is iterated for at most three
+    items, so an evil sequence pair answering forever
+    is refused instead of unpacked forever."""
+    if type(pair) in (tuple, list):
+        if len(pair) != 2:
+            raise TypeError(
+                "source override entry must be a "
+                "(key, text) pair, not "
+                f"{_key_label(pair)}")
+        return _plain_override_data(pair[0]), _plain_override_data(pair[1])
+    washed = _plain_override_data(pair)
+    if type(washed) in (tuple, list):
+        if len(washed) != 2:
+            raise TypeError(
+                "source override entry must be a "
+                "(key, text) pair, not "
+                f"{_key_label(pair)}")
+        return washed[0], washed[1]
+    try:
+        iterator = iter(pair)
+    except TypeError:
+        raise TypeError(
+            "source override entry must be a "
+            "(key, text) pair, not "
+            f"{_key_label(pair)}") from None
+    items = []
+    for item in iterator:
+        items.append(item)
+        if len(items) > 2:
+            raise TypeError(
+                "source override entry must be a "
+                "(key, text) pair, not "
+                f"{_key_label(pair)}")
+    if len(items) != 2:
+        raise TypeError(
+            "source override entry must be a "
+            "(key, text) pair, not "
+            f"{_key_label(pair)}")
+    return _plain_override_data(items[0]), _plain_override_data(items[1])
+
+
+def _bounded_washed_pairs(source):
+    """Washed (key, text) pairs from a dict's actual
+    storage, a real container's actual storage, a
+    mapping's items(), or an iterable/sequence --
+    the last two bounded (see _PAIR_LIMIT) and each
+    pair shape-checked as consumed, so an evil
+    sequence __getitem__ answering a pair forever
+    is refused at the bound instead of hanging
+    list()/dict() in the constructor."""
+    if _real_isinstance(source, dict):
+        for pair in dict.items(source):
+            yield _washed_pair(pair)
+        return
+    bounded = True
+    if _real_isinstance(source, list):
+        iterable = list.__iter__(source)
+        bounded = False
+    elif _real_isinstance(source, tuple):
+        iterable = tuple.__iter__(source)
+        bounded = False
+    elif _real_isinstance(source, set):
+        iterable = set.__iter__(source)
+        bounded = False
+    elif _real_isinstance(source, frozenset):
+        iterable = frozenset.__iter__(source)
+        bounded = False
+    elif _real_isinstance(
+            source, collections.abc.Mapping):
+        iterable = source.items()
+    else:
+        iterable = source
+    count = 0
+    for pair in iterable:
+        count += 1
+        if bounded and count > _PAIR_LIMIT:
+            raise TypeError(
+                "source overrides from an iterable or "
+                f"mapping must have at most "
+                f"{_PAIR_LIMIT} entries")
+        yield _washed_pair(pair)
+
+
+def _namespace_entry(base, name):
+    """(present, entry) for `name` in a class namespace,
+    scanned by genuine plain name: a namespace lookup
+    by hash/eq could ask a planted EvilStr/foreign key
+    claiming the name, exactly as an instance-storage
+    lookup could."""
+    namespace = _TYPE_DICT_DESCRIPTOR.__get__(base)
+    for key, entry in namespace.items():
+        if type(key) is str and key == name:
+            return True, entry
+    return False, None
+
+
+def _protocol_attr(obj, name, getattr_fallback=False):
+    """(present, value) for a protocol attribute, read
+    without ever asking a planted key or a lying
+    __getattribute__: actual instance storage first
+    (see _actual_override_attr), then the type
+    namespace entry in MRO order, binding a descriptor
+    found there (a function, a property) through its
+    own type's __get__.  A foreign key in the instance
+    storage claiming `merged_over` with value None
+    used to be asked its hash/eq by the getattr that
+    judged the protocol, demoting a held identity map
+    to a plain map that fell through to disk; the
+    namespace read never consults that key, and a
+    genuine instance entry answers before it.  With
+    getattr_fallback (identity/registration only) a
+    shape whose real storage hides behind a forged
+    __dict__ descriptor still answers its stored
+    attribute through one getattr, as before; a
+    throwing property/descriptor propagates for the
+    caller to wrap."""
+    present, value = _actual_override_attr(obj, name)
+    if present:
+        return True, value
+    for base in _TYPE_MRO_DESCRIPTOR.__get__(type(obj)):
+        present, entry = _namespace_entry(base, name)
+        if not present:
+            continue
+        for entry_base in _TYPE_MRO_DESCRIPTOR.__get__(
+                type(entry)):
+            has_get, getter = _namespace_entry(
+                entry_base, "__get__")
+            if has_get:
+                return True, getter(entry, obj, type(obj))
+        return True, entry
+    if getattr_fallback:
+        value = getattr(obj, name, None)
+        return value is not None, value
+    return False, None
+
+
+def _real_merged_over_name(captured):
+    """True when `captured` is one of the two real
+    map types' own merged_over bound to an instance
+    of that type (or a subclass): the compiler cannot
+    isinstance the LSP type (and the LSP snapshot
+    cannot isinstance the frozen type), so a real map
+    whose registration map was deleted is otherwise
+    indistinguishable from a claimed protocol shape
+    that never carried one.  A claimed shape merely
+    borrowing the honest merged_over function is not
+    the real type -- its MRO carries neither real
+    name -- and spoofing a real name in the MRO only
+    earns a refusal."""
+    try:
+        func = getattr(captured, "__func__", None)
+        qualname = getattr(
+            func if func is not None else captured,
+            "__qualname__", None)
+    except (KeyboardInterrupt, MemoryError):
+        # Deliberately raw: an interrupt is the user's,
+        # and wrapping an allocation failure only masks
+        # it.  Every other BaseException from foreign
+        # code (SystemExit included) is a protocol
+        # failure, never its raw exception.
+        raise
+    except BaseException as exc:
+        raise TypeError(
+            "source override protocol failed "
+            f"({_safe_type_name(exc)}); refusing "
+            "to fall back to the file on disk") \
+            from None
+    if qualname not in (
+            "_SourceOverrides.merged_over",
+            "_FrozenSourceOverrides.merged_over"):
+        return False
+    try:
+        owner = getattr(captured, "__self__", None)
+    except (KeyboardInterrupt, MemoryError):
+        raise
+    except BaseException as exc:
+        raise TypeError(
+            "source override protocol failed "
+            f"({_safe_type_name(exc)}); refusing "
+            "to fall back to the file on disk") \
+            from None
+    if owner is None:
+        return False
+    return any(
+        _TYPE_NAME_DESCRIPTOR.__get__(base) in (
+            "_SourceOverrides",
+            "_FrozenSourceOverrides")
+        for base in _TYPE_MRO_DESCRIPTOR.__get__(
+            type(owner)))
+
+
+def _actual_override_instance_dict(obj):
+    """obj's real instance __dict__, or None.
+
+    `object.__getattribute__(obj, "__dict__")` is not
+    actual storage when a subclass replaces `__dict__`
+    itself with a descriptor: a property posing as
+    `__dict__` answers a forged storage (999) over the
+    held one (333), and every reader that trusted it
+    took the forgery.  The genuine `__dict__` slot is
+    the getset descriptor a base class in the MRO
+    carries in its own namespace; a subclass property
+    (or a descriptor borrowed from an unrelated type,
+    whose __objclass__ is not in the MRO) is skipped,
+    and the base descriptor reads the real storage.
+    The MRO and each namespace are read through
+    `type`'s own descriptors, never attribute lookup:
+    a metaclass __mro__ property forging the MRO
+    without the subclass that carries the forged
+    __dict__ (or a metaclass __dict__ forging every
+    namespace) bypassed the forgery check entirely
+    and the fallback read the forged storage.  When
+    no genuine descriptor survives in the real MRO
+    there is no storage to trust here: None, and the
+    caller's one getattr fallback reads the attribute
+    itself from real storage instead."""
+    cls = type(obj)
+    mro = _TYPE_MRO_DESCRIPTOR.__get__(cls)
+    forged = False
+    for base in mro:
+        present, descriptor = _namespace_entry(
+            base, "__dict__")
+        if not present:
+            continue
+        # Only the genuine __dict__ getset descriptor
+        # reads storage: a __weakref__ descriptor (or
+        # any other getset) renamed __dict__ in a
+        # subclass -- its __objclass__ a base in the
+        # MRO, so the old check accepted it -- answered
+        # a weakref/None and the search stopped there,
+        # never reaching the genuine descriptor in the
+        # base.  Anything that is not the genuine slot
+        # is a forgery to skip, not an answer.
+        if type(descriptor) is \
+                types.GetSetDescriptorType and \
+                _GETSET_NAME_DESCRIPTOR.__get__(
+                    descriptor) == "__dict__" and \
+                any(candidate is
+                    _GETSET_OBJCLASS_DESCRIPTOR.__get__(
+                        descriptor)
+                    for candidate in mro):
+            try:
+                storage = descriptor.__get__(obj, cls)
+            except (TypeError, AttributeError):
+                continue
+            if _real_isinstance(storage, dict):
+                return storage
+            continue
+        forged = True
+    if forged:
+        return None
+    try:
+        storage = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        return None
+    return storage \
+        if _real_isinstance(storage, dict) else None
+
+
+def _override_key_claims(key, plain_key):
+    """Always False: a stored key's masquerade claim
+    is never probed.  Asking a reversed EvilStr's
+    __eq__ whether it claims plain_key ran foreign
+    code inside deletion/assignment -- it flipped the
+    winner to its 999 by mutating the map mid-scan,
+    or threw SystemExit straight out of pop/setitem
+    (only Exception was caught).  The claim needs no
+    answer: every rebuild washes a kept masquerade to
+    its stored fake key, where it can no longer claim
+    the real key through any lookup, and a foreign
+    key is dropped unasked by the same rebuild.  The
+    entry therefore survives under its stored name,
+    judged by storage exactly as lookup judges it."""
+    return False
+
+
+def _genuine_override_key(key, plain_key):
+    """True when a stored key really is plain_key,
+    judged by its washed actual storage: an EvilKey
+    storing the real spelling and exposing a fake one
+    is genuine, a reversed one storing the fake is
+    not, and a foreign object merely claiming equality
+    with a str/tuple key is not either.  The comparison
+    itself never asks foreign code and never recurses:
+    a washed key (or a tuple holding a foreign part)
+    that is not deeply plain is not genuine, full
+    stop -- comparing it with == ran a foreign __eq__
+    that could throw out of a plain get or mutate the
+    map mid-scan, and a deeply nested plain key's ==
+    recursed raw."""
+    if key is plain_key:
+        return _deeply_plain_override(plain_key)
+    if type(key) in (str, int, float, bytes, bool) \
+            and type(plain_key) in \
+            (str, int, float, bytes, bool):
+        # Exact plain scalars compare as themselves,
+        # numeric kinds merging as dict merges them;
+        # no foreign code, no washing scan.  This is
+        # the hot path of every lookup scan.
+        if type(key) in (int, float, bool) and \
+                type(plain_key) in (int, float, bool):
+            return key == plain_key
+        return type(key) is type(plain_key) \
+            and key == plain_key
+    washed = _plain_override_data(key)
+    if not _deeply_plain_override(washed) or \
+            not _deeply_plain_override(plain_key):
+        return False
+    return _plain_keys_equal(washed, plain_key)
+
+
+def _drop_foreign_override_keys(mapping):
+    """Rebuild a live mapping from washed plain keys
+    only, by actual scan, without ever hashing or
+    comparing a planted key.
+
+    A foreign key claiming a plain key through
+    stateful hash/eq would otherwise merge a later
+    genuine store into its entry (dict.__setitem__
+    asks the stored key) or be merged over by one,
+    and an unwashed EvilKey kept by an earlier
+    rebuild did exactly that: storing an unrelated
+    spelling rebuilt the map, re-inserted the
+    EvilKey as it stood, and its claimed equality
+    merged its 999 over the genuine entry.  Such a
+    key is never a spelling, an identity, or an
+    attribute name, so dropping it loses no entry
+    this code could ever answer for; a real-subclass
+    (EvilKey/EvilTuple) entry is kept under its
+    washed stored key, first genuine entry winning
+    exactly as the lookup scan answered it.  The
+    rebuild always runs -- an early return when
+    nothing foreign stood left the unwashed EvilKey
+    for the next plain store to merge into."""
+    plain_map = _plain_map_from_pairs(
+        list(dict.items(mapping)), last_wins=False,
+        wash_values=False)
+    _rebuild_plain_mapping(mapping, plain_map)
+
+
+def _exact_plain_key(key):
+    """True for a key that is exact plain data of a
+    shallow shape (a spelling, an identity tuple):
+    its hash/eq are the plain type's own, so a dict
+    operation over only such keys asks no foreign
+    code.  A subclass key, a foreign key, a tuple
+    holding either, or a deeply nested tuple answers
+    False and takes the washed-rebuild path."""
+    if key is None or type(key) in (
+            str, int, float, bytes, bool):
+        return True
+    if type(key) is tuple and len(key) <= 4:
+        return all(part is None or type(part) in (
+            str, int, float, bytes, bool)
+            for part in key)
+    return False
+
+
+_EXACT_SCALAR_TYPES = frozenset(
+    (str, int, float, bytes, bool, type(None)))
+
+
+def _all_exact_plain_keys(mapping):
+    """True when every stored key is exact plain data
+    a dict operation may hash/compare in C without
+    asking foreign code: exact scalar keys, or exact
+    tuple keys whose parts are exact scalars (or
+    tuples, which a shallow plain key's comparison
+    never descends into).  Judged by the set of key
+    types, a C-level scan with no per-key Python
+    call: the per-key genuine scan made every get /
+    setitem / pop quadratic in map size (800 keys,
+    hundreds of thousands of genuine-key calls).  A
+    subclass, foreign, or mixed scalar+tuple key
+    answers False and takes the genuine scan."""
+    key_types = set(map(type, dict.keys(mapping)))
+    if key_types <= _EXACT_SCALAR_TYPES:
+        return True
+    if key_types == {tuple}:
+        part_types = set(map(
+            type, itertools.chain.from_iterable(
+                dict.keys(mapping))))
+        return part_types <= \
+            _EXACT_SCALAR_TYPES | {tuple}
+    return False
+
+
+def _lookup_plain_entry(mapping, plain_key,
+                        default=None):
+    """plain_key's genuine entry, judged by actual
+    storage in both evil directions (see the map
+    types' _lookup_plain): a dict lookup when every
+    stored key is exact plain (no planted hash/eq
+    can be asked, no masquerade can win), else the
+    genuine scan, first genuine entry winning."""
+    if not _deeply_plain_override(plain_key):
+        return default
+    if _exact_plain_key(plain_key) and \
+            _all_exact_plain_keys(mapping):
+        missing = object()
+        value = dict.get(mapping, plain_key, missing)
+        return default if value is missing else value
+    return _lookup_plain_scan(mapping, plain_key,
+                              default)
+
+
+def _lookup_plain_scan(mapping, plain_key,
+                       default=None):
+    for key, text in list(dict.items(mapping)):
+        if type(key) is str and type(plain_key) is str:
+            if key == plain_key:
+                return text
+            continue
+        if _genuine_override_key(key, plain_key):
+            return text
+    return default
+
+
+def _pop_plain_entry(mapping, plain_key,
+                     default=None):
+    """Pop plain_key's genuine entry (see the map
+    types' _pop_plain): dict.pop when only exact
+    plain keys stand, else a washed rebuild of the
+    remaining entries, masquerades kept washed to
+    their stored fake key, foreign keys dropped
+    unasked."""
+    if not _deeply_plain_override(plain_key):
+        return default
+    if _exact_plain_key(plain_key) and \
+            _all_exact_plain_keys(mapping):
+        missing = object()
+        value = dict.pop(mapping, plain_key, missing)
+        return default if value is missing else value
+    missing = object()
+    value = missing
+    keep = []
+    for key, text in list(dict.items(mapping)):
+        if type(key) is str and \
+                type(plain_key) is str:
+            genuine = key == plain_key
+        else:
+            genuine = _genuine_override_key(
+                key, plain_key)
+        if genuine:
+            if value is missing:
+                value = text
+        else:
+            keep.append((key, text))
+    _rebuild_plain_mapping(
+        mapping,
+        _plain_map_from_pairs(
+            keep, last_wins=False,
+            wash_values=False))
+    return default if value is missing else value
+
+
+def _store_plain_entry(mapping, plain_key, value):
+    """Store plain_key's entry without asking a
+    planted key's hash/eq (see the map types'
+    _store_plain).  The replaced value is held until
+    the store lands: releasing a planted EvilStr
+    mid-store ran its weakref finalizer inside the
+    operation, replacing the identity binding before
+    the caller's enforcement could re-impose it."""
+    ok, washed_key, _hash = _washed_plain_key(
+        plain_key)
+    if not ok:
+        raise TypeError(
+            "source override key must be plain "
+            "data (a spelling or (st_dev, st_ino) "
+            f"identity), not {_key_label(plain_key)}")
+    _keepalive = _lookup_plain_entry(
+        mapping, washed_key)
+    if _exact_plain_key(washed_key) and \
+            _all_exact_plain_keys(mapping):
+        dict.__setitem__(mapping, washed_key, value)
+        return
+    _pop_plain_entry(mapping, washed_key)
+    dict.__setitem__(mapping, washed_key, value)
+
+
+def _actual_override_attr(obj, name):
+    """(present, value) for `name` in obj's actual
+    instance storage, never through a property or an
+    overridden __getattribute__ posing as it: a lying
+    subclass stores the held identity map (222) in its
+    __dict__ and answers 999 to attribute reads, and
+    validation/freezing must take the storage, not the
+    answer.  A claimed protocol shape with no instance
+    storage (a class attribute or a property) is read
+    through getattr by the caller, exactly once, and
+    copied before anything else is read.  The storage
+    dict itself is read past a forged `__dict__`
+    descriptor (see _actual_override_instance_dict),
+    and an entry whose key merely masquerades as
+    `name` (reversed EvilKey: stored fake, exposing
+    `name`) is not presence: it is deleted from the
+    real storage by washed rebuild, so a caller's
+    getattr fallback cannot resurrect it through the
+    instance-dict lookup its eq would win.  A foreign
+    key in the storage is dropped unasked by the
+    same rebuild."""
+    storage = _actual_override_instance_dict(obj)
+    if storage is None:
+        return False, None
+    snapshot = list(dict.items(storage))
+    for key, value in snapshot:
+        if _genuine_override_key(key, name):
+            return True, value
+    # Rebuild washed: a masquerade key is kept under
+    # its stored fake name (its __eq__ is never asked,
+    # see _override_key_claims), a foreign key dropped
+    # unasked, so no later lookup can resurrect either
+    # as `name`.
+    _rebuild_plain_mapping(
+        storage,
+        _plain_map_from_pairs(
+            snapshot, last_wins=False,
+            wash_values=False))
+    return False, None
+
+
+
+def _storage_entry(obj, name):
+    """(present, value) for `name` in obj's actual
+    instance storage, by genuine plain name, without
+    rebuilding the storage or asking a planted key:
+    the read-only probe the shadow/binding checks
+    use, where _actual_attr's washed rebuild would
+    itself release a planted value's finalizer."""
+    storage = _actual_override_instance_dict(obj)
+    if storage is None:
+        return False, None
+    for key, value in list(dict.items(storage)):
+        if _genuine_override_key(key, name):
+            return True, value
+    return False, None
+
+
+def _merged_over_shadowed(obj):
+    """True when `merged_over` is shadowed on a map
+    carrying the real protocol shape: an instance
+    entry over the type's own merged_over, or a
+    plain non-callable namespace entry (a subclass's
+    `merged_over = None`) over a real map type's.
+
+    Shadowing demoted a held identity map to a plain
+    map in the compiler (caller identity 333 lost to
+    the package 999, third spelling to disk) while
+    the LSP merge, reading actual storage, still
+    answered 333 -- the same map, opposite winners
+    by channel, preserved through pickle.  Deleting
+    `_explicit_identities` and shadowing with a
+    lambda likewise hid the real type from the
+    deleted-registration refusal.  A claimed shape
+    in real form (identity and/or registration maps
+    in actual storage) is judged the same: its
+    protocol merged_over belongs on its type, never
+    in instance storage.  A foreign/masquerade key
+    claiming the name is not presence (genuine scan,
+    unasked), a descriptor entry (property, custom
+    method) is not a plain shadow, and a plain dict
+    carrying no protocol map is not shadowed."""
+    storage = _actual_override_instance_dict(obj)
+    identity_present = registered_present = False
+    merged_present = False
+    if storage is not None:
+        for key in list(dict.keys(storage)):
+            if _genuine_override_key(
+                    key, "_identity_texts"):
+                identity_present = True
+            elif _genuine_override_key(
+                    key, "_explicit_identities"):
+                registered_present = True
+            elif _genuine_override_key(
+                    key, "merged_over"):
+                merged_present = True
+    mro = _TYPE_MRO_DESCRIPTOR.__get__(type(obj))
+    real_base = any(
+        _TYPE_NAME_DESCRIPTOR.__get__(base) in (
+            "_SourceOverrides",
+            "_FrozenSourceOverrides")
+        for base in mro)
+    real_shape = real_base or identity_present or \
+        registered_present
+    if merged_present and real_shape:
+        return True
+    if not real_shape:
+        return False
+    for base in mro:
+        present, entry = _namespace_entry(
+            base, "merged_over")
+        if not present:
+            continue
+        for entry_base in \
+                _TYPE_MRO_DESCRIPTOR.__get__(
+                    type(entry)):
+            has_get, _getter = _namespace_entry(
+                entry_base, "__get__")
+            if has_get:
+                return False
+        return not callable(entry)
+    return False
+
+
+def _check_merged_over_shadow(obj):
+    if _merged_over_shadowed(obj):
+        raise TypeError(
+            "source override merged_over must not "
+            "be shadowed on an identity-resolving "
+            "map; refusing to demote it to a plain "
+            "map and fall back to the file on disk")
+
+
+def _enforce_protocol_state(obj, identity_live,
+                            registered_live,
+                            fixes=()):
+    """Re-impose the protocol bindings (and the
+    affected entries in `fixes`: (mapping, key,
+    present, value)) after foreign code may have
+    run inside an operation.
+
+    A mapping whose items() replaced or deleted the
+    `_identity_texts` / `_explicit_identities`
+    binding during update left the writeback in the
+    old, unbound dict while reads took the planted
+    binding (999 over the held 333, or a silently
+    broken map); a weakref finalizer of a planted
+    EvilStr value did the same inside pop/setitem,
+    resurrecting a popped identity or overriding
+    the text just stored.  The captured live maps
+    are therefore rebound into actual storage and
+    the affected entries re-applied, then verified
+    after the planted objects held during the
+    rebind are released -- releasing them is what
+    runs the finalizer, which may plant again, so
+    the loop repeats (bounded) until the state
+    stands as intended."""
+    missing = object()
+    for _attempt in range(100):
+        keepalive = []
+        storage = _actual_override_instance_dict(obj)
+        for name, live in (
+                ("_identity_texts", identity_live),
+                ("_explicit_identities",
+                 registered_live)):
+            if live is None:
+                continue
+            if storage is not None:
+                present, current = _storage_entry(
+                    obj, name)
+                if not present or current is not live:
+                    if present:
+                        keepalive.append(current)
+                    dict.__setitem__(
+                        storage, name, live)
+            else:
+                object.__setattr__(obj, name, live)
+        for mapping, key, present, value in fixes:
+            current = _lookup_plain_entry(
+                mapping, key, missing)
+            if present:
+                if current is missing or \
+                        current is not value:
+                    if current is not missing:
+                        keepalive.append(current)
+                    _store_plain_entry(
+                        mapping, key, value)
+            elif current is not missing:
+                keepalive.append(current)
+                _pop_plain_entry(mapping, key)
+        del keepalive
+        storage = _actual_override_instance_dict(obj)
+        if storage is not None:
+            bound = True
+            for name, live in (
+                    ("_identity_texts",
+                     identity_live),
+                    ("_explicit_identities",
+                     registered_live)):
+                if live is None:
+                    continue
+                present, current = _storage_entry(
+                    obj, name)
+                if not present or current is not live:
+                    bound = False
+                    break
+            if not bound:
+                continue
+        settled = True
+        for mapping, key, present, value in fixes:
+            current = _lookup_plain_entry(
+                mapping, key, missing)
+            if present:
+                if current is missing or \
+                        current is not value:
+                    settled = False
+                    break
+            elif current is not missing:
+                settled = False
+                break
+        if settled:
+            return
+    raise TypeError(
+        "source override protocol state kept "
+        "changing under foreign finalizers; "
+        "refusing to answer from a planted map")
+
+
+def _enforce_plain_maps(obj, identity_live,
+                        registered_live, intended):
+    """Write every intended plain map back into its
+    live mapping and rebind the protocol maps,
+    verified after planted objects are released
+    (see _enforce_protocol_state): update/clear
+    writeback, where a finalizer or an evil items()
+    may have replaced a binding, deleted it, or
+    mutated a live map's contents after the
+    snapshots were taken.  `intended` is
+    ((live mapping, plain map), ...)."""
+    for _attempt in range(100):
+        keepalive = []
+        for mapping, plain_map in intended:
+            keepalive.extend(
+                dict.values(mapping))
+            keepalive.extend(
+                dict.keys(mapping))
+            _rebuild_plain_mapping(mapping, plain_map)
+        storage = _actual_override_instance_dict(obj)
+        for name, live in (
+                ("_identity_texts", identity_live),
+                ("_explicit_identities",
+                 registered_live)):
+            if live is None:
+                continue
+            if storage is not None:
+                present, current = _storage_entry(
+                    obj, name)
+                if not present or current is not live:
+                    if present:
+                        keepalive.append(current)
+                    dict.__setitem__(
+                        storage, name, live)
+            else:
+                object.__setattr__(obj, name, live)
+        del keepalive
+        storage = _actual_override_instance_dict(obj)
+        if storage is not None:
+            bound = True
+            for name, live in (
+                    ("_identity_texts",
+                     identity_live),
+                    ("_explicit_identities",
+                     registered_live)):
+                if live is None:
+                    continue
+                present, current = _storage_entry(
+                    obj, name)
+                if not present or current is not live:
+                    bound = False
+                    break
+            if not bound:
+                continue
+        settled = True
+        for mapping, plain_map in intended:
+            if tuple(map(id, dict.keys(mapping))) != \
+                    tuple(map(
+                        id, dict.keys(plain_map))) or \
+                    tuple(map(
+                        id, dict.values(mapping))) != \
+                    tuple(map(
+                        id, dict.values(plain_map))):
+                settled = False
+                break
+        if settled:
+            return
+    raise TypeError(
+        "source override protocol state kept "
+        "changing under foreign finalizers; "
+        "refusing to answer from a planted map")
+
+
+def _valid_override_identity(identity):
+    """True for a (st_dev, st_ino) file identity with a
+    usable inode: st_ino 0 would make every file on a
+    device one file, and bool is not an inode.  Judged
+    by actual tuple/int storage: an EvilTuple storing
+    (dev, ino) and exposing another pair, or an EvilInt
+    storing 0 and displaying nonzero, is the stored
+    pair.  A value merely claiming tuple/int through
+    __class__ is not one: it answers False here, never
+    the base slot's raw TypeError."""
+    if type(identity) is tuple and \
+            len(identity) == 2 and \
+            type(identity[0]) is int and \
+            type(identity[1]) is int:
+        return identity[1] != 0
+    return _real_isinstance(identity, tuple) and \
+        tuple.__len__(identity) == 2 and \
+        all(_real_isinstance(part, int) and
+            not _real_isinstance(part, bool)
+            for part in tuple.__iter__(identity)) and \
+        _plain_override_data(
+            tuple.__getitem__(identity, 1)) != 0
+
+
+def _override_file_identity(path):
+    """(st_dev, st_ino) for `path`, or None when it
+    cannot be statted or reports no inode.  Stat never
+    opens the file, so a FIFO candidate cannot block
+    the lookup.  The path is plain-ified from actual
+    storage first, so an EvilStr spelling stats the
+    file it stores, not the one it displays."""
+    if not _real_isinstance(path, str):
+        return None
+    path = _plain_override_data(path)
+    if not path:
+        return None
+    try:
+        result = os.stat(path)
+    except (OSError, ValueError, UnicodeEncodeError):
+        return None
+    if not result.st_ino:
+        return None
+    return (result.st_dev, result.st_ino)
+
+
+def _is_source_overrides(value):
+    """True for the LSP's _SourceOverrides (lsp.py), the one
+    identity-resolving overrides map: identified by its
+    explicit protocol -- a dict carrying an
+    `_identity_texts` dict plus `merged_over` -- never by
+    dict subclassing alone, and never by the attribute
+    names alone either: a duck-typed object whose
+    `_identity_texts` is not a dict, or that is not a dict
+    at all, does not speak the protocol -- refused by
+    _validate_source_overrides when it claims an identity
+    map it does not carry as a dict or is not even a
+    mapping, treated as a plain map when it claims no
+    identity map at all.  The compiler cannot
+    import lsp (the server receives this module injected,
+    so importing it here would load the compiler twice),
+    so the protocol is the contract.
+
+    This probe re-reads the attributes it judges, so
+    _merge_source_overrides does not use it on a side it
+    is about to merge: _validate_source_overrides reads
+    each protocol attribute exactly once (actual instance
+    storage first) and freezes the answer before reading
+    the next, because a stateful property that answers
+    this probe with the held text and the adoption with
+    a swapped one (222, then 999) must not move the
+    merged winner.  Attribute access here can itself
+    raise on a shape spoof (a property posing as
+    `_identity_texts` or `merged_over`); a caller that
+    probes wraps it in an OnyxError."""
+    if not _real_isinstance(value, dict):
+        return False
+    try:
+        _present, identity_texts = _protocol_attr(
+            value, "_identity_texts",
+            getattr_fallback=True)
+        if not _real_isinstance(identity_texts, dict):
+            return False
+        _present, merged_over = _protocol_attr(
+            value, "merged_over")
+        return callable(merged_over)
+    except (KeyboardInterrupt, MemoryError):
+        raise
+    except BaseException:
+        return False
+
+
+def _overrides_protocol_error(side, side_ar, exc):
+    return OnyxError(
+        f"type mismatch: {side} source overrides failed "
+        f"their protocol ({_safe_type_name(exc)}); refusing "
+        f"to fall back to the file on disk / عدم تطابق "
+        f"نوع: تجاوزات مصدر {side_ar} فشلت في بروتوكولها "
+        f"({_safe_type_name(exc)})؛ رفض الرجوع للملف اللي "
+        f"على القرص",
+        fix_en="pass a dict mapping each module path "
+               "to its source text",
+        fix_ar="مرّر قاموس بيربط كل مسار وحدة بنص "
+               "مصدرها")
+
+
+class _FrozenSourceOverrides(dict):
+    """An honest identity-resolving overrides map: the
+    one fixed snapshot shape _merge_source_overrides
+    hands to `merged_over`, and the frozen shape it
+    adopts the result in.
+
+    This type is never a subclass of a protocol side's
+    or a merged result's own type.  Subclassing the
+    untrusted type to preserve isinstance inherited
+    everything the snapshot namespace did not override:
+    lying helpers (_identity_map answering 999 over
+    stored 222), __setattr__/__getattribute__ rewriting
+    the frozen maps as they were stored, a lying dict
+    API (pop/update/setdefault answering 999), and an
+    __init_subclass__ that ran -- and could poison the
+    snapshot type -- the moment the subclass was
+    created; the dynamically created type also could
+    not pickle at all.  The frozen map is therefore
+    always exactly this type, defined here, picklable,
+    with the whole dict API honest and identity-
+    consistent, and plain `_identity_texts` /
+    `_explicit_identities` storage frozen from actual
+    storage at construction.  A snapshot may carry a
+    manually captured `merged_over` function (run on
+    the snapshot, never on the original side); the
+    compiler's snapshots and adopted map never do --
+    their merge is the honest one here, and a side's
+    custom merged_over is never called by the
+    compiler.  A captured function is not pickled: a
+    restored snapshot merges honestly.
+
+    Lookup judges the actual dict storage first (exact
+    spelling), then the actual `_identity_texts`
+    storage by the candidate's (st_dev, st_ino)
+    identity -- the LSP map's semantics, with no
+    overridden `get` / `__contains__` / `items` in
+    between: a merged result whose `get` answered 999
+    over validated storage holding the held 222 used
+    to compile the 999, because the live result object
+    was adopted as it stood.  Keys, texts, and
+    identities are plain str/tuple/int from actual
+    storage, so an EvilStr/EvilTuple/EvilKey storing
+    222 cannot expose 999 once frozen; the reversed
+    forms storing a fake and exposing the real key
+    are ignored by lookup for the real key and washed
+    to their stored fake name by every rebuild
+    (their __eq__ is never asked), and a
+    `__dict__` descriptor on a subclass forging the
+    whole instance storage is bypassed for the base
+    type's real slot.  Real-type judgements never ask
+    isinstance, which consults __class__: a claimed
+    dict whose __class__ property answers this type
+    (with no merged_over) is a claimed map, explicit
+    only in wrap/update and past no gate in
+    _validate_source_overrides, exactly as a claim
+    without the spoof is.  A corrupted identity map
+    and a non-str text mutated into the storage are
+    refused at read, as the LSP map refuses them, and
+    clear judges both protocol maps before clearing
+    anything.
+
+    Construction and mutation judge texts and
+    identities exactly as the LSP map's do: a non-str
+    explicit or identity text and an invalid
+    (st_dev, st_ino) identity are refused at
+    construction and by `__setitem__`/`update`/
+    `setdefault` alike, keyword entries are explicit
+    entries as `dict` takes them, and wrapping a map
+    of this real type inherits its identity texts and
+    registrations (from actual storage) unless they
+    are passed explicitly.  Wrapping, `update`, `|`,
+    and `__ror__` adopt identity state only from this
+    real type; a claimed protocol shape -- the LSP
+    map included, which this module cannot isinstance
+    -- is an explicit map there, exactly as the LSP
+    map treats a claimed shape.  The protocol shape
+    is adopted only by `merged_over` and the
+    compiler's merge, the cross-type channels."""
+
+    def __init__(self, items=(), identity_texts=None,
+                 explicit_identities=None,
+                 _merged_over_func=None, **kwargs):
+        # Foreign code in the arguments (a mapping's
+        # items(), a protocol getter) that throws --
+        # SystemExit included -- answers a TypeError,
+        # never its raw exception; KeyboardInterrupt
+        # and MemoryError stay raw deliberately.
+        try:
+            _FrozenSourceOverrides._init_inner(self, items, identity_texts, explicit_identities,
+                _merged_over_func, **kwargs)
+        except TypeError:
+            raise
+        except (KeyboardInterrupt, MemoryError):
+            raise
+        except BaseException as exc:
+            raise TypeError(
+                "source override protocol failed "
+                f"({_safe_type_name(exc)}); refusing "
+                "to fall back to the file on disk") \
+                from None
+
+    def _init_inner(self, items=(), identity_texts=None,
+                 explicit_identities=None,
+                 _merged_over_func=None, **kwargs):
+        # Keyword entries are explicit entries, exactly
+        # as dict and the LSP map take them;
+        # identity_texts and explicit_identities above
+        # are the reserved names.  A single map of this
+        # real type bequeaths its identity texts and
+        # registrations unless they are passed
+        # explicitly, so wrapping a frozen/adopted map
+        # never silently drops identity resolution --
+        # the LSP wrap's rule, which this constructor
+        # used to miss.  The bequest is read from the
+        # source's actual instance storage and frozen
+        # plain: a lying subclass's helpers, property,
+        # __getattribute__, or forged __dict__ descriptor
+        # answering 999 over stored 333 is never
+        # consulted.  A claimed protocol shape bequeaths
+        # nothing here.
+        if identity_texts is not None and \
+                not _real_isinstance(identity_texts, dict):
+            raise TypeError(
+                "source override identity texts must be "
+                f"a dict, not "
+                f"{_safe_type_name(identity_texts)}")
+        if explicit_identities is not None and \
+                not _real_isinstance(explicit_identities, dict):
+            raise TypeError(
+                "source override explicit identities "
+                f"must be a dict, not "
+                f"{_safe_type_name(explicit_identities)}")
+        inherited_identity = None
+        inherited_registered = None
+        if _real_isinstance(items, _FrozenSourceOverrides):
+            if identity_texts is None:
+                inherited_identity = self._actual_map(
+                    _FrozenSourceOverrides._identity_map(
+                        items))
+            if explicit_identities is None:
+                inherited_registered = self._actual_map(
+                    _FrozenSourceOverrides._registered_map(
+                        items))
+        # Pairs consumed bounded, each shape-checked as
+        # it arrives, and built only from washed plain
+        # keys by genuine scan: an evil sequence whose
+        # __getitem__ answers a pair forever hung
+        # list(items) here, and a foreign key whose
+        # stateful hash/eq claims a genuine spelling
+        # merged its 999 over the genuine entry when
+        # inserted beside it.  A dict argument is read
+        # from its actual storage; a mapping answers
+        # through items(), bounded the same way.
+        # Identity/registered frozen BEFORE the explicit
+        # items are consumed: a mapping whose items()
+        # rewrites the identity dict it was handed
+        # alongside (cross-mutation) must not move the
+        # frozen winner from 222 to 999.
+        frozen_identity = self._actual_map(identity_texts) \
+            if identity_texts is not None \
+            else inherited_identity
+        frozen_registered = self._actual_map(
+            explicit_identities) \
+            if explicit_identities is not None \
+            else inherited_registered
+        def explicit_pairs():
+            yield from _bounded_washed_pairs(items)
+            for key, text in kwargs.items():
+                yield (_plain_override_data(key),
+                       _plain_override_data(text))
+        explicit = _plain_map_from_pairs(
+            explicit_pairs(), reject_bad_key=True)
+        # Every value is source text and every identity
+        # a valid (st_dev, st_ino), judged here exactly
+        # as the LSP constructor judges them: a None
+        # accepted here read back through .get as
+        # absence and fell through to disk, and an
+        # identity keyed by anything else could never
+        # match a statted file, hiding a caller bug
+        # behind a winner that never wins.
+        for key, text in explicit.items():
+            if not _real_isinstance(text, str):
+                raise TypeError(
+                    f"source override for {_key_label(key)} must "
+                    f"be str, not {_safe_type_name(text)}")
+        for identity, text in \
+                (frozen_identity or {}).items():
+            if not _valid_override_identity(identity):
+                raise TypeError(
+                    "source override identity text key "
+                    "must be a (st_dev, st_ino) tuple, "
+                    f"not {_key_label(identity)}")
+            if not _real_isinstance(text, str):
+                raise TypeError(
+                    "source override identity text must "
+                    f"be str, not {_safe_type_name(text)}")
+        for spelling, identity in \
+                (frozen_registered or {}).items():
+            if not _valid_override_identity(identity):
+                raise TypeError(
+                    "source override explicit identity "
+                    f"for {_key_label(spelling)} must be a "
+                    f"(st_dev, st_ino) tuple, not "
+                    f"{_key_label(identity)}")
+        # Register each explicit spelling's identity
+        # now, while it can still be statted, exactly as
+        # the LSP constructor does: a registration handed
+        # in (copy/merge, or inherited) wins over
+        # statting again, because the spelling may since
+        # have been unlinked or recreated, and popping
+        # the last spelling after unlink must still
+        # remove its identity text.
+        registered = dict(frozen_registered or {})
+        for key in explicit:
+            # Plain washed maps/keys throughout: dict
+            # lookup/store ask no foreign code and keep
+            # construction linear (a scan + rebuild per
+            # spelling was quadratic at 800 pairs).
+            if _real_isinstance(key, str) and \
+                    registered.get(key) is None:
+                identity = _override_file_identity(key)
+                if identity is not None:
+                    registered[key] = identity
+        dict.__init__(self, explicit)
+        object.__setattr__(
+            self, "_identity_texts",
+            frozen_identity
+            if frozen_identity is not None else {})
+        object.__setattr__(
+            self, "_explicit_identities", registered)
+        # This type's own merged_over is never a
+        # captured function: carrying it made a snapshot
+        # dispatch merged_over into itself forever.
+        # func=None is the honest merge.
+        if _merged_over_func is \
+                _FrozenSourceOverrides.merged_over:
+            _merged_over_func = None
+        object.__setattr__(
+            self, "_merged_over_func", _merged_over_func)
+
+
+    def __setattr__(self, name, value):
+        # Assigning either protocol map freezes a plain
+        # copy of its actual storage at assignment time,
+        # so an EvilKey/EvilTuple planted by assignment
+        # cannot expose its display value to later reads.
+        if name in ("_identity_texts",
+                    "_explicit_identities") and \
+                _real_isinstance(value, dict):
+            value = _FrozenSourceOverrides._actual_map(
+                value)
+        object.__setattr__(self, name, value)
+
+    @staticmethod
+    def _actual_map(value):
+        """A plain-dict copy of a dict's actual storage,
+        built only from washed plain keys with
+        duplicates merged by genuine scan.  A foreign
+        key whose stateful hash/eq claims a genuine
+        spelling or identity is refused with a
+        TypeError, never inserted -- inserting it (or
+        inserting the genuine key beside it) asked its
+        hash/eq and merged its 999 over the genuine
+        entry, in the explicit, identity, and
+        registered maps alike."""
+        return _plain_map_from_pairs(
+            list(dict.items(value)),
+            reject_bad_key=True)
+
+    @staticmethod
+    def _checked_text(text, key=None, identity=False):
+        """A stored text judged at read time, plain,
+        exactly as the LSP map judges it: a non-str
+        mutated into the storage afterwards (a claimed
+        str through __class__ included) is a TypeError
+        at every read that would answer it, never a
+        None get beside a True `in` falling through to
+        disk.  The key is named by safe label, never
+        its repr."""
+        plain = _plain_override_data(text)
+        if not _real_isinstance(plain, str):
+            if identity:
+                raise TypeError(
+                    "source override identity text must "
+                    f"be str, not {_safe_type_name(plain)}")
+            raise TypeError(
+                f"source override for {_key_label(key)} "
+                f"must be str, not "
+                f"{_safe_type_name(plain)}")
+        return plain
+
+    @staticmethod
+    def _valid_identity(identity):
+        return _valid_override_identity(identity)
+
+    @staticmethod
+    def _lookup_plain(mapping, plain_key, default=None):
+        # Judged by actual storage in both evil
+        # directions, exactly as the other map type's
+        # lookup: an EvilKey storing the spelling and
+        # lying about its hash hides the entry from
+        # the plain hash, and a reversed EvilKey
+        # storing a fake spelling and exposing the
+        # real one through eq wins the plain fast
+        # path for an entry that is not the real
+        # key's at all.  _lookup_plain_entry answers
+        # by dict lookup only when every stored key
+        # is exact plain (no planted hash/eq can be
+        # asked, no masquerade can win), else by the
+        # genuine scan; a non-deeply-plain key answers
+        # the default unasked.
+        return _lookup_plain_entry(
+            mapping, plain_key, default)
+
+
+    @staticmethod
+    def _pop_plain(mapping, plain_key, default=None):
+        # Pop plain_key's genuine entry by actual
+        # storage: a reversed EvilKey claiming
+        # plain_key is kept only washed to its stored
+        # fake key (its __eq__ is never asked), so
+        # storing the genuine key afterwards cannot
+        # merge into it and a later lookup cannot
+        # resurrect it as plain_key.  Deletion is
+        # dict.pop only when exact plain keys stand,
+        # else a washed rebuild of the remaining
+        # entries, never dict.pop on a planted key:
+        # an EvilKey whose hash throws made pop, del,
+        # setitem, and popitem throw its raw
+        # RuntimeError.  Foreign keys are dropped
+        # unasked by the rebuild.
+        return _pop_plain_entry(
+            mapping, plain_key, default)
+
+
+    @classmethod
+    def _store_plain(cls, mapping, plain_key, value):
+        # Store without asking a planted key's
+        # hash/eq: the pop rebuild drops foreign keys
+        # unasked and washes EvilKeys (a masquerade
+        # to its stored fake key, its __eq__ unasked),
+        # so the plain store cannot merge into a
+        # planted entry.
+        _store_plain_entry(mapping, plain_key, value)
+
+
+    def _identity_map(self):
+        # Actual instance storage, never a property
+        # or __getattribute__ answer; internal
+        # callers reach this through the class so a
+        # subclass override of the helper itself is
+        # never dispatched either.  A shadowed
+        # merged_over is refused here, at every read
+        # of the identity map, so no channel (get,
+        # merge, copy, pickle) demotes the held map
+        # to plain/disk while another answers 333.
+        _check_merged_over_shadow(self)
+        _present, identity_texts = _actual_override_attr(
+            self, "_identity_texts")
+        if not _real_isinstance(identity_texts, dict):
+            raise TypeError(
+                "source override identity texts must "
+                f"be a dict, not "
+                f"{_safe_type_name(identity_texts)}")
+        return identity_texts
+
+
+    def _registered_map(self):
+        _present, registered = _actual_override_attr(
+            self, "_explicit_identities")
+        if not _real_isinstance(registered, dict):
+            raise TypeError(
+                "source override explicit identities "
+                f"must be a dict, not "
+                f"{_safe_type_name(registered)}")
+        return registered
+
+    @classmethod
+    def _identity_for(cls, key, registered):
+        plain_key = _plain_override_data(key)
+        identity = cls._lookup_plain(
+            registered, plain_key) \
+            if _real_isinstance(registered, dict) else None
+        if _valid_override_identity(identity):
+            return _plain_override_data(identity)
+        return _override_file_identity(plain_key)
+
+    def _first_spelling_of(self, identity, registered):
+        # First explicit spelling of `identity`, in
+        # explicit order: registrations consulted by
+        # dict lookup (exact plain spelling keys) or
+        # one plain registered map, statting only
+        # unregistered spellings, cached per call.
+        # Rebuilding the registered map through the
+        # genuine scan on every call made a single
+        # setitem/pop quadratic in map size.
+        if _real_isinstance(registered, dict) and \
+                _all_exact_plain_keys(registered):
+            registered_plain = registered
+        elif _real_isinstance(registered, dict):
+            registered_plain = _plain_map_from_pairs(
+                list(dict.items(registered)),
+                last_wins=False)
+        else:
+            registered_plain = {}
+        stat_cache = {}
+        for other in dict.keys(self):
+            plain_other = _plain_override_data(other)
+            if type(plain_other) is not str:
+                ok, plain_other, _hash = \
+                    _washed_plain_key(plain_other)
+                if not ok:
+                    continue
+            ident = registered_plain.get(plain_other) \
+                if type(plain_other) is str else None
+            if _FrozenSourceOverrides._valid_identity(ident):
+                ident = _plain_override_data(ident)
+            elif type(plain_other) is str:
+                if plain_other not in stat_cache:
+                    stat_cache[plain_other] = \
+                        _override_file_identity(
+                            plain_other)
+                ident = stat_cache[plain_other]
+            else:
+                ident = None
+            if ident == identity:
+                return plain_other
+        return None
+
+    def _is_first_spelling_of(self, plain_key,
+                              identity, registered):
+        """True when plain_key is the first explicit
+        spelling of `identity`: the scan stops at
+        plain_key itself, so replacing a spelling
+        never scans (or stats) the spellings after
+        it, and no registered map is rebuilt."""
+        if _real_isinstance(registered, dict) and \
+                _all_exact_plain_keys(registered):
+            registered_plain = registered
+        elif _real_isinstance(registered, dict):
+            registered_plain = _plain_map_from_pairs(
+                list(dict.items(registered)),
+                last_wins=False)
+        else:
+            registered_plain = {}
+        stat_cache = {}
+        for other in dict.keys(self):
+            plain_other = _plain_override_data(other)
+            if type(plain_other) is str and \
+                    plain_other == plain_key:
+                return True
+            if type(plain_other) is not str:
+                ok, plain_other, _hash = \
+                    _washed_plain_key(plain_other)
+                if not ok:
+                    continue
+                if plain_other == plain_key:
+                    return True
+            ident = registered_plain.get(plain_other) \
+                if type(plain_other) is str else None
+            if _FrozenSourceOverrides._valid_identity(ident):
+                ident = _plain_override_data(ident)
+            elif type(plain_other) is str:
+                if plain_other not in stat_cache:
+                    stat_cache[plain_other] = \
+                        _override_file_identity(
+                            plain_other)
+                ident = stat_cache[plain_other]
+            else:
+                ident = None
+            if ident == identity:
+                return False
+        return False
+
+
+    @classmethod
+    def _frozen_registrations(cls, registered):
+        """Registrations frozen from actual storage:
+        only valid identities, built only from washed
+        plain spelling keys by genuine scan.  A foreign
+        spelling key claiming a genuine spelling is
+        dropped unasked, never inserted to merge its
+        fake identity over the genuine registration."""
+        if not _real_isinstance(registered, dict):
+            return {}
+        return _plain_map_from_pairs(
+            (key, identity_value)
+            for key, identity_value in
+            dict.items(registered)
+            if _valid_override_identity(identity_value))
+
+    @classmethod
+    def _side_snapshot_storage(cls, side):
+        """Identity/registration data frozen from
+        actual storage (or a plain namespace dict)
+        with no foreign code run, or None for a
+        non-dict side.
+
+        Both merge sides are frozen this way before
+        either side's protocol getter or items() is
+        allowed to run: a package getter (or a
+        weakref finalizer inside its items())
+        rewriting the caller's identity dict before
+        the caller was read flipped the winner from
+        the held 333 to 999.  A property-backed map
+        is not captured here -- reading it is the
+        foreign code this freeze precedes -- and is
+        read, once and frozen immediately, by
+        _side_snapshot_inner, caller side first."""
+        if not _real_isinstance(side, dict):
+            return None
+        result = {"shadowed":
+                  _merged_over_shadowed(side)}
+        mro = _TYPE_MRO_DESCRIPTOR.__get__(type(side))
+        for name, key in (
+                ("_identity_texts", "identity"),
+                ("_explicit_identities",
+                 "registered")):
+            present, value = _storage_entry(side, name)
+            if not present:
+                for base in mro:
+                    found, entry = _namespace_entry(
+                        base, name)
+                    if not found:
+                        continue
+                    if _real_isinstance(entry, dict):
+                        present, value = True, entry
+                    break
+            result[key + "_present"] = present
+            result[key + "_value"] = value
+            if present and _real_isinstance(
+                    value, dict):
+                result[key] = cls._actual_map(value) \
+                    if key == "identity" else \
+                    cls._frozen_registrations(value)
+            else:
+                result[key] = None
+        return result
+
+    @classmethod
+    def _side_snapshot(cls, side, prefrozen=None):
+        """(identity texts, registrations) frozen from
+        one read of each protocol attribute, each copied
+        the moment it is read.
+
+        Judging the protocol shape and then re-reading
+        `_identity_texts` / `_explicit_identities` for
+        the adoption let a stateful property answer the
+        shape check with the held text (222) and the
+        adoption with a swapped one (999); reading both
+        attributes and only then copying let the second
+        getter (`_explicit_identities`, or `merged_over`
+        itself) rewrite the dict the first one handed
+        over before the copy.  Each attribute is
+        therefore read exactly once here -- actual
+        instance storage first, then the type namespace,
+        never a getattr a planted foreign key claiming
+        `merged_over` could answer (see _protocol_attr)
+        -- and frozen from its actual dict storage
+        before the next attribute is read; the merge
+        works only on the frozen copies.  Storage data
+        may arrive prefrozen by
+        _side_snapshot_storage, taken from both sides
+        before any foreign code ran.  The real
+        type's maps come from its actual instance
+        storage, never through a lying subclass's
+        property, helper, or __getattribute__, and a
+        real map whose identity (or registration) map
+        was deleted or set to None is refused here
+        exactly as the caller side refuses it, on
+        either side of the merge -- demoting it to a
+        plain map silently fell through to disk.  A
+        shadowed merged_over (instance entry, or a
+        subclass's plain non-callable) on a map in
+        real shape is refused the same way, never
+        demoted.  The
+        protocol gate for a claimed dict is: its one
+        identity read is a dict and its one
+        `merged_over` read is callable -- a claimed
+        identity without that shape freezes to nothing,
+        on either side, unless it carries the rest of
+        the real shape (a callable `merged_over` plus a
+        registration dict) with the identity map itself
+        deleted/None, which is a broken real map, not
+        a claim, and is refused the same way.  A
+        throwing protocol property is wrapped in a
+        TypeError, never its raw exception -- SystemExit
+        and every other BaseException included, except
+        KeyboardInterrupt (the user's interrupt) and
+        MemoryError, which stay raw deliberately."""
+        try:
+            return cls._side_snapshot_inner(
+                side, prefrozen)
+        except TypeError:
+            raise
+        except (KeyboardInterrupt, MemoryError):
+            raise
+        except BaseException as exc:
+            raise TypeError(
+                "source override protocol failed "
+                f"({_safe_type_name(exc)}); refusing "
+                "to fall back to the file on disk") \
+                from None
+
+
+    @classmethod
+    def _side_snapshot_inner(cls, side, prefrozen=None):
+        if prefrozen is None:
+            prefrozen = cls._side_snapshot_storage(side)
+        if prefrozen is not None and \
+                prefrozen["shadowed"]:
+            _check_merged_over_shadow(side)
+        if _real_isinstance(side, _FrozenSourceOverrides):
+            # The real type: a deleted/None/non-dict
+            # identity or registration map refuses,
+            # caller and package alike.
+            if prefrozen["identity"] is None:
+                _FrozenSourceOverrides._identity_map(side)
+            if prefrozen["registered"] is None and \
+                    not prefrozen["registered_present"]:
+                _FrozenSourceOverrides._registered_map(side)
+            if prefrozen["registered_present"] and \
+                    not _real_isinstance(
+                        prefrozen["registered_value"],
+                        dict):
+                _FrozenSourceOverrides._registered_map(side)
+            return prefrozen["identity"], \
+                prefrozen["registered"] or {}
+        if not _real_isinstance(side, dict):
+            return {}, {}
+        if prefrozen["identity_present"]:
+            identity_texts = \
+                prefrozen["identity_value"]
+            identity = prefrozen["identity"]
+        else:
+            _present, identity_texts = _protocol_attr(
+                side, "_identity_texts",
+                getattr_fallback=True)
+            identity = cls._actual_map(identity_texts) \
+                if _real_isinstance(
+                    identity_texts, dict) else None
+        # Frozen now, before `merged_over` is read: that
+        # getter (or the registration getter after it)
+        # rewriting this very dict cannot move the copy.
+        merged_present, merged_over = _protocol_attr(
+            side, "merged_over")
+        if identity is None or not callable(merged_over):
+            if merged_present and \
+                    not callable(merged_over) and \
+                    (identity is not None or
+                     prefrozen["identity_present"] or
+                     prefrozen["registered_present"]):
+                # merged_over present but shadowed to a
+                # non-callable on a map carrying the
+                # protocol maps: refused, never demoted
+                # to plain/disk.
+                raise TypeError(
+                    "source override merged_over must "
+                    "not be shadowed on an "
+                    "identity-resolving map; refusing "
+                    "to demote it to a plain map and "
+                    "fall back to the file on disk")
+            if identity is None and \
+                    callable(merged_over) and \
+                    _real_merged_over_name(merged_over):
+                raise TypeError(
+                    "source override identity texts "
+                    "must be a dict, not "
+                    f"{_safe_type_name(identity_texts)}")
+            if identity is None and \
+                    callable(merged_over):
+                if prefrozen["registered_present"]:
+                    registered = \
+                        prefrozen["registered_value"]
+                else:
+                    _present, registered = \
+                        _protocol_attr(
+                            side,
+                            "_explicit_identities",
+                            getattr_fallback=True)
+                if _real_isinstance(registered, dict):
+                    raise TypeError(
+                        "source override identity texts "
+                        "must be a dict, not "
+                        f"{_safe_type_name(identity_texts)}")
+            return {}, {}
+        if prefrozen["registered_present"]:
+            registered = prefrozen["registered_value"]
+            registrations = prefrozen["registered"]
+        else:
+            _present, registered = _protocol_attr(
+                side, "_explicit_identities",
+                getattr_fallback=True)
+            registrations = \
+                cls._frozen_registrations(registered)
+        if _real_merged_over_name(merged_over) and \
+                not _real_isinstance(registered, dict):
+            raise TypeError(
+                "source override explicit identities "
+                "must be a dict, not "
+                f"{_safe_type_name(registered)}")
+        return identity, registrations or {}
+
+
+    def _plain_explicit_map(self):
+        """The explicit map as a plain dict snapshot:
+        washed plain keys/values, foreign keys dropped
+        unasked, first genuine entry winning -- the
+        basis for keys/items/values/iter/len/repr/eq,
+        so none of them asks a planted foreign key's
+        hash/eq/repr or hands it out raw."""
+        return _plain_map_from_pairs(
+            list(dict.items(self)), last_wins=False)
+
+    def keys(self):
+        return _FrozenSourceOverrides._plain_explicit_map(self).keys()
+
+    def items(self):
+        plain_map = _FrozenSourceOverrides._plain_explicit_map(self)
+        return {key: _safe_value(value)
+                 for key, value in plain_map.items()}.items()
+
+    def values(self):
+        plain_map = _FrozenSourceOverrides._plain_explicit_map(self)
+        return {key: _safe_value(value)
+                 for key, value in plain_map.items()}.values()
+
+    def __iter__(self):
+        return iter(_FrozenSourceOverrides._plain_explicit_map(self))
+
+    def __len__(self):
+        return len(_FrozenSourceOverrides._plain_explicit_map(self))
+
+    def __repr__(self):
+        plain_map = _FrozenSourceOverrides._plain_explicit_map(self)
+        parts = [
+            f"{_key_label(key)}: "
+            f"{_key_label(_safe_value(value), kind='value')}"
+            for key, value in plain_map.items()]
+        return "{" + ", ".join(parts) + "}"
+
+    def __eq__(self, other):
+        if not _real_isinstance(other, dict):
+            return NotImplemented
+        mine = _FrozenSourceOverrides._plain_explicit_map(self)
+        theirs = _plain_map_from_pairs(
+            list(dict.items(other)), last_wins=False)
+        if len(mine) != len(theirs):
+            return False
+        missing = object()
+        for key, value in mine.items():
+            other_value = theirs.get(key, missing)
+            if other_value is missing:
+                return False
+            washed = _plain_override_data(value)
+            other_washed = _plain_override_data(other_value)
+            if _deeply_plain_override(washed) and \
+                    _deeply_plain_override(other_washed):
+                if not _plain_keys_equal(
+                        washed, other_washed):
+                    return False
+            elif value is not other_value:
+                return False
+        return True
+
+    __hash__ = None
+
+    @classmethod
+    def fromkeys(cls, iterable, value=None):
+        try:
+            return cls._fromkeys_inner(iterable, value)
+        except TypeError:
+            raise
+        except (KeyboardInterrupt, MemoryError):
+            raise
+        except BaseException as exc:
+            raise TypeError(
+                "source override protocol failed "
+                f"({_safe_type_name(exc)}); refusing "
+                "to fall back to the file on disk") \
+                from None
+
+    @classmethod
+    def _fromkeys_inner(cls, iterable, value=None):
+        """A new map with every key mapped to `value`
+        (a source text, judged as the constructor
+        judges it).  Keys are consumed bounded when
+        the iterable is not a real container -- an evil
+        sequence answering a key forever is refused at
+        the bound instead of hanging dict.fromkeys --
+        each key washed plain and judged as consumed,
+        and construction is the linear constructor,
+        never a per-key __setitem__ rebuild (800 keys
+        took seconds through the inherited fromkeys)."""
+        plain_value = _plain_override_data(value)
+        if not _real_isinstance(plain_value, str):
+            raise TypeError(
+                "source override text must be str, not "
+                f"{_safe_type_name(plain_value)}")
+        if _real_isinstance(iterable, dict):
+            keys = list(dict.keys(iterable))
+            bounded = False
+        elif _real_isinstance(iterable, list):
+            keys = list(list.__iter__(iterable))
+            bounded = False
+        elif _real_isinstance(iterable, tuple):
+            keys = list(tuple.__iter__(iterable))
+            bounded = False
+        elif _real_isinstance(iterable, (set, frozenset)):
+            keys = list(set.__iter__(iterable)) \
+                if _real_isinstance(iterable, set) \
+                else list(frozenset.__iter__(iterable))
+            bounded = False
+        else:
+            keys = iterable
+            bounded = True
+        pairs = []
+        count = 0
+        for key in keys:
+            count += 1
+            if bounded and count > _PAIR_LIMIT:
+                raise TypeError(
+                    "source overrides from an iterable "
+                    f"must have at most {_PAIR_LIMIT} "
+                    "entries")
+            plain_key = _plain_override_data(key)
+            ok, plain_key, _hash = \
+                _washed_plain_key(plain_key)
+            if not ok:
+                raise TypeError(
+                    "source override key must be plain "
+                    "data (a spelling or (st_dev, "
+                    f"st_ino) identity), not "
+                    f"{_key_label(key)}")
+            pairs.append((plain_key, plain_value))
+        return _FrozenSourceOverrides(pairs)
+
+
+    @classmethod
+    def _identity_for_plain(cls, key, registered):
+        """_identity_for over a plain washed registered
+        map: a dict lookup, not a scan per spelling
+        (the merge/promotion loops were quadratic)."""
+        identity = registered.get(key) \
+            if _real_isinstance(registered, dict) else None
+        if cls._valid_identity(identity):
+            return _plain_override_data(identity)
+        if _real_isinstance(key, str):
+            return _override_file_identity(key)
+        return None
+
+    def get(self, key, default=None):
+        plain_key = _plain_override_data(key)
+        missing = object()
+        value = self._lookup_plain(
+            self, plain_key, missing)
+        if value is not missing:
+            return _FrozenSourceOverrides._checked_text(value, plain_key)
+        identity = _override_file_identity(plain_key)
+        if identity is not None:
+            # _identity_map, never a swallowing storage
+            # read: a corrupted (None/deleted/non-dict)
+            # identity map is refused here exactly as
+            # the LSP map refuses it, not silently read
+            # as no identity winner (disk).
+            winner = self._lookup_plain(
+                _FrozenSourceOverrides._identity_map(
+                    self),
+                identity, missing)
+            if winner is not missing:
+                return _FrozenSourceOverrides._checked_text(
+                    winner, identity=True)
+        return default
+
+    def __contains__(self, key):
+        plain_key = _plain_override_data(key)
+        missing = object()
+        value = self._lookup_plain(
+            self, plain_key, missing)
+        if value is not missing:
+            _FrozenSourceOverrides._checked_text(value, plain_key)
+            return True
+        identity = _override_file_identity(plain_key)
+        if identity is None:
+            return False
+        winner = self._lookup_plain(
+            _FrozenSourceOverrides._identity_map(self),
+            identity, missing)
+        if winner is missing:
+            return False
+        _FrozenSourceOverrides._checked_text(winner, identity=True)
+        return True
+
+    def __getitem__(self, key):
+        missing = object()
+        value = _FrozenSourceOverrides.get(
+            self, key, missing)
+        if value is missing:
+            raise KeyError(_key_error_arg(key))
+        return value
+
+    def __setitem__(self, key, text):
+        # Replacing the first explicit spelling moves
+        # an identity text mirroring its old text, a
+        # declared winner stands, registrations follow
+        # the spelling.  A non-str text is refused
+        # here, as at construction: a None stored by
+        # mutation read back as absence (disk).  The
+        # intended entries are decided from snapshots
+        # taken before any store, then re-imposed by
+        # _enforce_protocol_state: releasing a planted
+        # EvilStr old value runs its weakref finalizer
+        # inside the store, and the finalizer replaced
+        # the identity binding with a planted 999 over
+        # the text just stored.
+        plain_key = _plain_override_data(key)
+        plain_text = _plain_override_data(text)
+        if not _real_isinstance(plain_text, str):
+            raise TypeError(
+                f"source override for {_key_label(plain_key)} must "
+                f"be str, not {_safe_type_name(plain_text)}")
+        ok, plain_key, _hash = \
+            _washed_plain_key(plain_key)
+        if not ok:
+            raise TypeError(
+                "source override key must be plain "
+                "data (a spelling or (st_dev, st_ino) "
+                f"identity), not {_key_label(key)}")
+        identity_texts = \
+            _FrozenSourceOverrides._identity_map(self)
+        registered = \
+            _FrozenSourceOverrides._registered_map(self)
+        missing = object()
+        old_text = self._lookup_plain(
+            self, plain_key, missing)
+        present = old_text is not missing
+        old_plain = _plain_override_data(old_text) \
+            if present else missing
+        known = _FrozenSourceOverrides._identity_for(
+            plain_key, registered)
+        current = _override_file_identity(plain_key) \
+            if _real_isinstance(plain_key, str) else None
+        first_known = present and known is not None and \
+            _FrozenSourceOverrides._is_first_spelling_of(
+                self, plain_key, known, registered)
+        first_current = present and \
+            current is not None and \
+            _FrozenSourceOverrides._is_first_spelling_of(
+                self, plain_key, current, registered)
+        known_winner = self._lookup_plain(
+            identity_texts, known, missing) \
+            if known is not None else missing
+        current_winner = self._lookup_plain(
+            identity_texts, current, missing) \
+            if current is not None else missing
+        mirror_known = first_known and \
+            _plain_keys_equal(
+                _plain_override_data(known_winner),
+                old_plain)
+        mirror_current = first_current and \
+            _plain_keys_equal(
+                _plain_override_data(current_winner),
+                old_plain)
+        identity = current if current is not None \
+            else known
+        fixes = [(self, plain_key, True, plain_text),
+                 (registered, plain_key,
+                  identity is not None, identity)]
+        if mirror_known:
+            if current is None or current == known:
+                fixes.append((identity_texts, known,
+                              True, plain_text))
+            else:
+                fixes.append((identity_texts, known,
+                              False, None))
+                if current_winner is missing:
+                    fixes.append(
+                        (identity_texts, current,
+                         True, plain_text))
+                else:
+                    fixes.append(
+                        (identity_texts, current,
+                         True, current_winner))
+        elif mirror_current:
+            fixes.append((identity_texts, current,
+                          True, plain_text))
+        else:
+            if known is not None and \
+                    known_winner is not missing:
+                fixes.append((identity_texts, known,
+                              True, known_winner))
+            if current is not None and \
+                    current != known and \
+                    current_winner is not missing:
+                fixes.append((identity_texts, current,
+                              True, current_winner))
+        # Release the planted old value before the
+        # stores, so its finalizer runs inside this
+        # operation, where enforcement answers it,
+        # not after return.
+        del old_text
+        try:
+            self._store_plain(self, plain_key, plain_text)
+            if identity is not None:
+                self._store_plain(
+                    registered, plain_key, identity)
+            else:
+                self._pop_plain(registered, plain_key)
+            if mirror_known:
+                if current is None or current == known:
+                    self._store_plain(
+                        identity_texts, known, plain_text)
+                else:
+                    self._pop_plain(identity_texts, known)
+                    if current_winner is missing:
+                        self._store_plain(
+                            identity_texts, current,
+                            plain_text)
+            elif mirror_current:
+                self._store_plain(
+                    identity_texts, current, plain_text)
+        finally:
+            _enforce_protocol_state(
+                self, identity_texts, registered, fixes)
+
+
+    def update(self, *args, **kwargs):
+        # A refused update restores the pre-update
+        # state whole: foreign items() that replaced
+        # a protocol binding (or mutated a live map)
+        # and then threw -- SystemExit included --
+        # left the planted binding standing behind
+        # the refusal.  The refusal itself is a
+        # TypeError, never the raw exception;
+        # KeyboardInterrupt and MemoryError stay raw.
+        identity_live = registered_live = None
+        pre_state = None
+        if len(args) <= 1:
+            try:
+                identity_live = \
+                    _FrozenSourceOverrides._identity_map(self)
+                registered_live = \
+                    _FrozenSourceOverrides._registered_map(self)
+                pre_state = (
+                    (self, _plain_map_from_pairs(
+                        list(dict.items(self)),
+                        last_wins=False,
+                        wash_values=False)),
+                    (identity_live,
+                     _plain_map_from_pairs(
+                         list(dict.items(
+                             identity_live)),
+                         last_wins=False,
+                         wash_values=False)),
+                    (registered_live,
+                     _plain_map_from_pairs(
+                         list(dict.items(
+                             registered_live)),
+                         last_wins=False,
+                         wash_values=False)))
+            except BaseException:
+                identity_live = registered_live = None
+                pre_state = None
+        try:
+            return _FrozenSourceOverrides._update_batch(self, *args, **kwargs)
+        except BaseException as exc:
+            if pre_state is not None:
+                _enforce_plain_maps(
+                    self, identity_live,
+                    registered_live, pre_state)
+            if isinstance(exc, TypeError):
+                raise
+            if isinstance(
+                    exc, (KeyboardInterrupt,
+                          MemoryError)):
+                raise
+            raise TypeError(
+                "source override protocol failed "
+                f"({_safe_type_name(exc)}); refusing "
+                "to fall back to the file on disk") \
+                from None
+
+    def _update_batch(self, *args, **kwargs):
+        """Insert every pair, identity-consistent, in
+        one linear batch.
+
+        Sequential __setitem__ per pair rescanned and
+        rebuilt the whole map for every spelling
+        (800 pairs took 4-11s); the batch below
+        replicates its semantics exactly -- explicit
+        position/value, registration by stat, identity
+        mirroring when the first spelling of a file is
+        replaced, bequeathed identity/registrations
+        from the real type applied after the pairs --
+        over plain snapshot indexes, writing the live
+        maps back once.  Everything is judged before
+        anything is written: a non-str text or foreign
+        key late in the update refuses the whole
+        update, and the snapshots are taken before the
+        pairs are consumed, so an evil mapping whose
+        items() rewrites this map's identity (or the
+        other side's) cannot move the winner.  Pairs
+        from a non-container iterable/mapping are
+        bounded and judged as consumed."""
+        if len(args) > 1:
+            raise TypeError(
+                "expected at most 1 argument, got "
+                f"{len(args)}")
+        other = args[0] if args else None
+        if _real_isinstance(other, _FrozenSourceOverrides):
+            other_identity = self._actual_map(
+                _FrozenSourceOverrides._identity_map(other))
+            other_registered = \
+                self._frozen_registrations(
+                    _FrozenSourceOverrides._registered_map(other))
+        else:
+            other_identity = {}
+            other_registered = {}
+        identity_live = _FrozenSourceOverrides._identity_map(self)
+        registered_live = _FrozenSourceOverrides._registered_map(self)
+        explicit = _plain_map_from_pairs(
+            list(dict.items(self)), last_wins=False)
+        identity_texts = _plain_map_from_pairs(
+            list(dict.items(identity_live)),
+            last_wins=False)
+        registered = _plain_map_from_pairs(
+            list(dict.items(registered_live)),
+            last_wins=False)
+        pairs = []
+        source_pairs = _bounded_washed_pairs(other) \
+            if args else ()
+        for key, text in source_pairs:
+            if not _real_isinstance(text, str):
+                raise TypeError(
+                    f"source override for "
+                    f"{_key_label(key)} must be str, "
+                    f"not {_safe_type_name(text)}")
+            ok, _washed, _hash = _washed_plain_key(key)
+            if not ok:
+                raise TypeError(
+                    "source override key must be plain "
+                    "data (a spelling or (st_dev, "
+                    f"st_ino) identity), not "
+                    f"{_key_label(key)}")
+            pairs.append((key, text))
+        pairs.extend(
+            (_plain_override_data(key), _plain_override_data(text))
+            for key, text in kwargs.items())
+        for key, text in pairs:
+            if not _real_isinstance(text, str):
+                raise TypeError(
+                    f"source override for {_key_label(key)} must "
+                    f"be str, not {_safe_type_name(text)}")
+            ok, _washed, _hash = _washed_plain_key(key)
+            if not ok:
+                raise TypeError(
+                    "source override key must be plain "
+                    "data (a spelling or (st_dev, "
+                    f"st_ino) identity), not "
+                    f"{_key_label(key)}")
+        for identity, text in other_identity.items():
+            if not self._valid_identity(identity):
+                raise TypeError(
+                    "source override identity text key "
+                    "must be a (st_dev, st_ino) tuple, "
+                    f"not {_key_label(identity)}")
+            if not _real_isinstance(text, str):
+                raise TypeError(
+                    "source override identity text must "
+                    f"be str, not {_safe_type_name(text)}")
+        stat_cache = {}
+
+        def current_identity(key):
+            if not _real_isinstance(key, str):
+                return None
+            if key not in stat_cache:
+                stat_cache[key] = _override_file_identity(key)
+            return stat_cache[key]
+
+        def known_identity(key):
+            reg = registered.get(key)
+            if self._valid_identity(reg):
+                return _plain_override_data(reg)
+            return current_identity(key)
+
+        positions = {key: index for index, key
+                      in enumerate(explicit)}
+        next_position = len(positions)
+        spellings = {}
+        assignment = {}
+        first_cache = {}
+        for key in explicit:
+            ident = known_identity(key)
+            assignment[key] = ident
+            if ident is not None:
+                spellings.setdefault(ident, {})[key] = \
+                    positions[key]
+
+        def first_of(ident):
+            if ident in first_cache:
+                return first_cache[ident]
+            group = spellings.get(ident)
+            first = min(group, key=group.get) \
+                if group else None
+            first_cache[ident] = first
+            return first
+
+        missing = object()
+        for key, text in pairs:
+            old_text = explicit.get(key, missing)
+            present = old_text is not missing
+            known = known_identity(key)
+            current = current_identity(key)
+            first_known = present and known is not None \
+                and first_of(known) == key
+            first_current = present and \
+                current is not None \
+                and first_of(current) == key
+            if not present:
+                positions[key] = next_position
+                next_position += 1
+            explicit[key] = text
+            ident = current if current is not None \
+                else known
+            if ident is not None:
+                registered[key] = ident
+            else:
+                registered.pop(key, None)
+            old_ident = assignment.get(key)
+            if old_ident != ident:
+                if old_ident is not None:
+                    group = spellings.get(old_ident)
+                    if group is not None:
+                        group.pop(key, None)
+                    if first_cache.get(old_ident) == key:
+                        first_cache.pop(old_ident, None)
+                if ident is not None:
+                    group = spellings.setdefault(ident, {})
+                    group[key] = positions[key]
+                    cached = first_cache.get(ident, missing)
+                    if cached is missing:
+                        # Group may predate the batch;
+                        # its first spelling is by
+                        # explicit position, not this key.
+                        first_cache[ident] = min(
+                            group, key=group.get)
+                    elif cached is None or \
+                            positions[key] < \
+                            positions[cached]:
+                        first_cache[ident] = key
+                assignment[key] = ident
+            elif ident is not None and key not in \
+                    spellings.get(ident, {}):
+                group = spellings.setdefault(ident, {})
+                group[key] = positions[key]
+                if ident not in first_cache:
+                    first_cache[ident] = min(
+                        group, key=group.get)
+            if first_known and _plain_keys_equal(
+                    _plain_override_data(identity_texts.get(
+                        known, missing)),
+                    _plain_override_data(old_text)):
+                if current is None or current == known:
+                    identity_texts[known] = text
+                else:
+                    identity_texts.pop(known, None)
+                    if current not in identity_texts:
+                        identity_texts[current] = text
+            elif first_current and _plain_keys_equal(
+                    _plain_override_data(identity_texts.get(
+                        current, missing)),
+                    _plain_override_data(old_text)):
+                identity_texts[current] = text
+        for key, identity in other_registered.items():
+            if key in explicit:
+                registered[key] = identity
+        identity_texts.update(other_identity)
+        # Writeback enforced, bindings included: an
+        # evil items() that replaced or deleted a
+        # protocol binding during consumption left
+        # the old writeback in an unbound dict while
+        # reads took the planted binding.
+        _enforce_plain_maps(
+            self, identity_live, registered_live,
+            ((self, explicit),
+             (identity_live, identity_texts),
+             (registered_live, registered)))
+
+
+    def setdefault(self, key, default=None):
+        plain_key = _plain_override_data(key)
+        plain_default = _plain_override_data(default)
+        if not _real_isinstance(plain_default, str):
+            # Refused even when the key already
+            # resolves: the default is a source text
+            # this map was asked to hold.
+            raise TypeError(
+                f"source override for {_key_label(plain_key)} must "
+                f"be str, not "
+                f"{_safe_type_name(plain_default)}")
+        ok, plain_key, _hash = \
+            _washed_plain_key(plain_key)
+        if not ok:
+            raise TypeError(
+                "source override key must be plain "
+                "data (a spelling or (st_dev, st_ino) "
+                f"identity), not {_key_label(key)}")
+        missing = object()
+        value = self._lookup_plain(
+            self, plain_key, missing)
+        if value is not missing:
+            return _FrozenSourceOverrides._checked_text(
+                value, plain_key)
+        # Presence by identity is presence: a spelling
+        # of a file with an identity winner already
+        # resolves, so setdefault answers the winner
+        # instead of inserting a divergent explicit
+        # text beside it.
+        identity = _override_file_identity(plain_key) \
+            if _real_isinstance(plain_key, str) else None
+        if identity is not None:
+            identity_texts = \
+                _FrozenSourceOverrides._identity_map(self)
+            winner = self._lookup_plain(
+                identity_texts, identity, missing)
+            if winner is not missing:
+                checked = _FrozenSourceOverrides._checked_text(
+                    winner, identity=True)
+                _enforce_protocol_state(
+                    self, identity_texts, None,
+                    [(identity_texts, identity,
+                      True, winner)])
+                return checked
+        _FrozenSourceOverrides.__setitem__(
+            self, plain_key, plain_default)
+        return plain_default
+
+
+    def pop(self, key, *default):
+        """Remove one spelling, identity included.
+
+        Popping the last explicit spelling of a file
+        also removes its identity text, so a third
+        hardlink name cannot resurrect the popped
+        override; popping an unopened spelling
+        removes (and returns) the identity text it
+        resolves through, leaving any explicit
+        spellings in place.  While another explicit
+        spelling remains, the identity winner is
+        kept.  The registered identity is consulted
+        before statting, so popping after unlink
+        still removes the identity text.  Intended
+        entries are re-imposed after the pops: a
+        planted EvilStr value's weakref finalizer,
+        released by the pop, replaced the identity
+        binding with a planted 999 and resurrected
+        the popped winner for a third spelling."""
+        if len(default) > 1:
+            raise TypeError(
+                "pop expected at most 2 arguments, got "
+                f"{len(default) + 1}")
+        plain_key = _plain_override_data(key)
+        identity_texts = \
+            _FrozenSourceOverrides._identity_map(self)
+        registered = \
+            _FrozenSourceOverrides._registered_map(self)
+        missing = object()
+        # The answered text is judged before anything
+        # is removed: a non-str mutated into the
+        # storage refuses the pop whole, entry still
+        # standing, exactly as get refuses it.
+        peek = self._lookup_plain(
+            self, plain_key, missing)
+        checked = None
+        current_peek = _override_file_identity(
+            plain_key) \
+            if _real_isinstance(plain_key, str) else None
+        registered_peek = self._lookup_plain(
+            registered, plain_key)
+        if not _valid_override_identity(registered_peek):
+            registered_peek = None
+        else:
+            registered_peek = _plain_override_data(
+                registered_peek)
+        winners = {}
+        for identity in (current_peek,
+                         registered_peek):
+            if identity is not None and \
+                    identity not in winners:
+                winners[identity] = self._lookup_plain(
+                    identity_texts, identity, missing)
+        if peek is not missing:
+            checked = _FrozenSourceOverrides._checked_text(
+                peek, plain_key)
+        else:
+            for identity in (current_peek,
+                             registered_peek):
+                if identity is not None and \
+                        winners[identity] is not missing:
+                    checked = _FrozenSourceOverrides._checked_text(
+                        winners[identity],
+                        identity=True)
+                    break
+        value = self._pop_plain(self, plain_key, missing)
+        present = value is not missing
+        # Release planted values inside the operation,
+        # where enforcement answers their finalizers.
+        del peek, value
+        registered_identity = self._pop_plain(
+            registered, plain_key)
+        if not _valid_override_identity(registered_identity):
+            registered_identity = None
+        else:
+            registered_identity = _plain_override_data(
+                registered_identity)
+        current_identity = current_peek
+        fixes = [(self, plain_key, False, None),
+                 (registered, plain_key, False, None)]
+        outcome = None
+        if not present:
+            for identity in (current_identity,
+                             registered_identity):
+                if identity is None:
+                    continue
+                fixes.append(
+                    (identity_texts, identity,
+                     False, None))
+                if winners.get(
+                        identity, missing) \
+                        is not missing:
+                    outcome = ("return", checked)
+                    break
+            if outcome is None:
+                outcome = ("return", default[0]) \
+                    if default else ("raise", None)
+        else:
+            identities = {
+                identity for identity in
+                (registered_identity, current_identity)
+                if identity is not None}
+            for identity in identities:
+                remaining = _FrozenSourceOverrides._first_spelling_of(
+                    self, identity, registered) \
+                    is not None
+                if not remaining:
+                    fixes.append(
+                        (identity_texts, identity,
+                         False, None))
+                elif winners.get(
+                        identity, missing) \
+                        is not missing:
+                    fixes.append(
+                        (identity_texts, identity,
+                         True, winners[identity]))
+            outcome = ("return", checked)
+        del winners
+        # Attempt the identity removals themselves:
+        # the washed rebuild is what washes a
+        # masquerade identity key to its stored fake
+        # identity, even when no genuine winner stood.
+        for mapping, fix_key, fix_present, _value \
+                in fixes:
+            if mapping is identity_texts and \
+                    not fix_present:
+                self._pop_plain(
+                    identity_texts, fix_key)
+        _enforce_protocol_state(
+            self, identity_texts, registered, fixes)
+        if outcome[0] == "raise":
+            raise KeyError(_key_error_arg(plain_key))
+        return outcome[1]
+
+
+    def popitem(self):
+        # The last genuine explicit spelling, by actual
+        # scan, exactly as the LSP popitem: a planted
+        # EvilKey whose hash throws is popped through
+        # pop's washed rebuild, never asked its hash,
+        # and a foreign key standing last is dropped
+        # unasked instead of naming a spelling it is
+        # not.
+        for key in reversed(list(dict.keys(self))):
+            ok, plain_key, _hash = \
+                _washed_plain_key(key)
+            if ok:
+                return plain_key, \
+                    _FrozenSourceOverrides.pop(
+                        self, plain_key)
+        _drop_foreign_override_keys(self)
+        raise KeyError(
+            "popitem(): dictionary is empty")
+
+    def __delitem__(self, key):
+        missing = object()
+        if _FrozenSourceOverrides.pop(
+                self, key, missing) is missing:
+            raise KeyError(_key_error_arg(key))
+
+    def clear(self):
+        """Remove every explicit spelling, every
+        identity text, and every registration.
+        Both protocol maps are judged before anything
+        is cleared: with a corrupted identity or
+        registration map, clear used to empty the
+        explicit map and only then throw.  The empty
+        state is enforced after planted values are
+        released, whose finalizers could otherwise
+        replace a binding or re-add an entry."""
+        identity_texts = \
+            _FrozenSourceOverrides._identity_map(self)
+        registered = \
+            _FrozenSourceOverrides._registered_map(self)
+        _enforce_plain_maps(
+            self, identity_texts, registered,
+            ((self, {}), (identity_texts, {}),
+             (registered, {})))
+
+
+    def copy(self):
+        # The exact honest type, built from actual
+        # storage frozen plain: copying a lying
+        # subclass never carries its helpers or
+        # display values, and a shadowed merged_over
+        # is refused by _identity_map.
+        identity_texts = \
+            _FrozenSourceOverrides._identity_map(self)
+        registered = \
+            _FrozenSourceOverrides._registered_map(self)
+        result = _FrozenSourceOverrides(
+            self._actual_map(self),
+            identity_texts=self._actual_map(
+                identity_texts),
+            explicit_identities=self._actual_map(
+                registered))
+        _enforce_protocol_state(
+            self, identity_texts, registered)
+        return result
+
+
+    __copy__ = copy
+
+    def __or__(self, other):
+        if not _real_isinstance(
+                other, collections.abc.Mapping):
+            return NotImplemented
+        merged = _FrozenSourceOverrides.copy(self)
+        _FrozenSourceOverrides.update(merged, other)
+        return merged
+
+    def __ror__(self, other):
+        if not _real_isinstance(
+                other, collections.abc.Mapping):
+            return NotImplemented
+        # The LSP map's __ror__ shape: wrap the other
+        # side (identity inherited only from this real
+        # type; a claimed protocol shape is explicit
+        # only, rejected here exactly as there), then
+        # update with this map.
+        merged = _FrozenSourceOverrides(other)
+        _FrozenSourceOverrides.update(merged, self)
+        return merged
+
+    def __ior__(self, other):
+        _FrozenSourceOverrides.update(self, other)
+        return self
+
+    def __getstate__(self):
+        identity_texts = \
+            _FrozenSourceOverrides._identity_map(self)
+        registered = \
+            _FrozenSourceOverrides._registered_map(self)
+        for key, text in dict.items(self):
+            if not _real_isinstance(text, str):
+                raise TypeError(
+                    f"source override for "
+                    f"{_key_label(key)} must "
+                    f"be str, not {_safe_type_name(text)}")
+        for identity, text in dict.items(identity_texts):
+            if not _valid_override_identity(identity):
+                raise TypeError(
+                    "source override identity text key "
+                    "must be a (st_dev, st_ino) tuple, "
+                    f"not {_key_label(identity)}")
+            if not _real_isinstance(text, str):
+                raise TypeError(
+                    "source override identity text must "
+                    f"be str, not {_safe_type_name(text)}")
+        for identity in dict.values(registered):
+            if not _valid_override_identity(identity):
+                raise TypeError(
+                    "source override explicit identity "
+                    "must be a (st_dev, st_ino) tuple, "
+                    f"not {_key_label(identity)}")
+        return {
+            "_identity_texts": self._actual_map(
+                identity_texts),
+            "_explicit_identities": self._actual_map(
+                registered),
+        }
+
+    def __setstate__(self, state):
+        if not _real_isinstance(state, dict):
+            raise TypeError(
+                "source override state must be a dict, "
+                f"not {_safe_type_name(state)}")
+        _missing = object()
+        if self._lookup_plain(
+                state, "merged_over",
+                _missing) is not _missing:
+            raise TypeError(
+                "source override merged_over must "
+                "not be shadowed on an "
+                "identity-resolving map; refusing "
+                "to restore it from pickle state")
+        identity_texts = self._lookup_plain(
+            state, "_identity_texts", {})
+        if not _real_isinstance(identity_texts, dict):
+            raise TypeError(
+                "source override identity texts must be "
+                f"a dict, not "
+                f"{_safe_type_name(identity_texts)}")
+        frozen_identity = self._actual_map(identity_texts)
+        registered = self._lookup_plain(
+            state, "_explicit_identities", {})
+        if not _real_isinstance(registered, dict):
+            raise TypeError(
+                "source override explicit identities "
+                f"must be a dict, not "
+                f"{_safe_type_name(registered)}")
+        frozen_registered = self._actual_map(registered)
+        for identity, text in frozen_identity.items():
+            if not _valid_override_identity(identity):
+                raise TypeError(
+                    "source override identity text key "
+                    "must be a (st_dev, st_ino) tuple, "
+                    f"not {_key_label(identity)}")
+            if not _real_isinstance(text, str):
+                raise TypeError(
+                    "source override identity text must "
+                    f"be str, not {_safe_type_name(text)}")
+        for identity in frozen_registered.values():
+            if not _valid_override_identity(identity):
+                raise TypeError(
+                    "source override explicit identity "
+                    "must be a (st_dev, st_ino) tuple, "
+                    f"not {_key_label(identity)}")
+        object.__setattr__(
+            self, "_identity_texts", frozen_identity)
+        object.__setattr__(
+            self, "_explicit_identities", frozen_registered)
+        object.__setattr__(
+            self, "_merged_over_func", None)
+
+    def __reduce_ex__(self, protocol):
+        # Exactly this fixed, importable type, rebuilt
+        # through its constructor from plain frozen
+        # copies (validated by __getstate__): pickling a
+        # snapshot or the adopted map roundtrips the
+        # explicit map, identity texts, and registrations
+        # sharing nothing with the original.  A captured
+        # merged_over function is not carried: the
+        # restored map merges honestly.
+        state = _FrozenSourceOverrides.__getstate__(self)
+        return (_FrozenSourceOverrides,
+                (self._actual_map(self),
+                 state["_identity_texts"],
+                 state["_explicit_identities"]))
+
+    def merged_over(self, package_overrides):
+        # Foreign code in either side (a protocol
+        # getter, items(), a captured merged_over)
+        # that throws -- SystemExit included --
+        # answers a TypeError, never its raw
+        # exception; KeyboardInterrupt and
+        # MemoryError stay raw deliberately.
+        try:
+            return _FrozenSourceOverrides._merged_over_inner(
+                self, package_overrides)
+        except TypeError:
+            raise
+        except (KeyboardInterrupt, MemoryError):
+            raise
+        except BaseException as exc:
+            raise TypeError(
+                "source override protocol failed "
+                f"({_safe_type_name(exc)}); refusing "
+                "to fall back to the file on disk") \
+                from None
+
+    def _merged_over_inner(self, package_overrides):
+        """This (caller) map merged over the package
+        side.  A snapshot carrying the protocol side's
+        captured `merged_over` function runs that
+        function on this snapshot (never on the original
+        side); otherwise the honest merge below runs,
+        with the LSP map's merge semantics."""
+        # Only this real type carries a captured
+        # function: merged_over reached unbound on a
+        # claimed/plain caller runs the honest merge
+        # below (the LSP map's answer), never a
+        # _merged_over_func planted in its storage and
+        # never an AttributeError from helpers the
+        # claimed type does not have.
+        if _real_isinstance(
+                self, _FrozenSourceOverrides):
+            _check_merged_over_shadow(self)
+        func = None
+        if _real_isinstance(
+                self, _FrozenSourceOverrides):
+            _present, func = _actual_override_attr(
+                self, "_merged_over_func")
+        if func is not None and func is not \
+                _FrozenSourceOverrides.merged_over:
+            # Never this type's own merged_over: a
+            # snapshot carrying it dispatched into itself
+            # forever (RecursionError) when an adopted
+            # map was reused in a new merge.  func=None
+            # -- or this guard -- is the honest merge.
+            return func(self, package_overrides)
+        return _FrozenSourceOverrides._merged_over_honest(
+            self, package_overrides)
+
+
+    def _merged_over_honest(self, package_overrides):
+        """The honest merge: caller precedence by file
+        identity, explicit keys promoted to identity
+        texts (package underneath, caller over it, first
+        spelling of a file promoted, a declared identity
+        winner never displaced by its own side),
+        registrations consulted before statting again,
+        and identity texts/registrations adopted from
+        the package side only when it speaks the
+        protocol.  Each package protocol attribute is
+        read exactly once and copied before the next is
+        read (see _side_snapshot), every key/text/
+        identity is frozen plain from actual storage,
+        and duplicate keys from a package mapping are
+        deduped last-wins before any promotion."""
+        if package_overrides is not None and not _real_isinstance(
+                package_overrides, collections.abc.Mapping):
+            raise TypeError(
+                "package source overrides must be a "
+                "mapping, not "
+                f"{_safe_type_name(package_overrides)}")
+        if not (_real_isinstance(self, dict) or
+                _real_isinstance(
+                    self, collections.abc.Mapping)):
+            # merged_over reached unbound on a non-map:
+            # a clear TypeError, never the raw descriptor
+            # error dict.items(self) threw.
+            raise TypeError(
+                "caller source overrides must be a "
+                f"mapping, not {_safe_type_name(self)}")
+        # Freeze order against cross-mutation: a dict
+        # side's explicit entries come from actual
+        # storage (no foreign code runs), so they are
+        # frozen first, before any protocol getter can
+        # rewrite that storage; both sides' identity /
+        # registration maps are frozen next, before any
+        # non-dict mapping's items() is consumed, so a
+        # caller mapping whose items() rewrites the
+        # package identity dict (or the reverse) cannot
+        # move a frozen winner.  Materializing once,
+        # bounded and pair-checked as consumed where a
+        # mapping's items() answers: validating one
+        # answer and merging a second would smuggle an
+        # unvalidated text in, and an evil items()
+        # answering forever would hang the merge.
+        caller_items = list(_bounded_washed_pairs(self)) \
+            if _real_isinstance(self, dict) else None
+        package_items = list(_bounded_washed_pairs(
+            package_overrides)) \
+            if _real_isinstance(package_overrides, dict) \
+            else None
+        # Both sides' storage data frozen before any
+        # protocol getter or items() runs on either
+        # side, then the caller snapshot finished
+        # before the package side's foreign code: a
+        # package getter/finalizer rewriting the
+        # caller's identity dict cannot move the
+        # frozen winner.
+        caller_prefrozen = \
+            _FrozenSourceOverrides._side_snapshot_storage(self)
+        package_prefrozen = \
+            _FrozenSourceOverrides._side_snapshot_storage(
+                package_overrides) \
+            if package_overrides is not None else None
+        caller_identity, caller_registered = \
+            _FrozenSourceOverrides._side_snapshot(
+                self, caller_prefrozen)
+        package_identity = {}
+        package_registered = {}
+        if package_overrides is not None:
+            package_identity, package_registered = \
+                _FrozenSourceOverrides._side_snapshot(
+                    package_overrides,
+                    package_prefrozen)
+        if caller_items is None:
+            caller_items = list(
+                _bounded_washed_pairs(self))
+        if package_items is None:
+            package_items = list(_bounded_washed_pairs(
+                package_overrides)) \
+                if package_overrides is not None else []
+        for items, identity_texts in (
+                (package_items, package_identity),
+                (caller_items, caller_identity)):
+            for key, text in items:
+                if not _real_isinstance(text, str):
+                    raise TypeError(
+                        f"source override for {_key_label(key)} "
+                        f"must be str, not "
+                        f"{_safe_type_name(text)}")
+            for identity, text in identity_texts.items():
+                if not _valid_override_identity(identity):
+                    raise TypeError(
+                        "source override identity text "
+                        "key must be a (st_dev, st_ino) "
+                        f"tuple, not {_key_label(identity)}")
+                if not _real_isinstance(text, str):
+                    raise TypeError(
+                        "source override identity text "
+                        "must be str, not "
+                        f"{_safe_type_name(text)}")
+        # Dedupe duplicate keys last-wins before any
+        # promotion or rewriting (first position, last
+        # value), built only from washed plain keys by
+        # genuine scan, exactly as the LSP merge: a
+        # foreign key whose stateful hash/eq claims a
+        # genuine spelling is dropped unasked, never
+        # inserted to merge its 999 over the genuine
+        # entry.  The validation above still judged
+        # every yielded value, duplicates included.
+        package_items = list(_plain_map_from_pairs(
+            package_items).items())
+        caller_items = list(_plain_map_from_pairs(
+            caller_items).items())
+        missing = object()
+
+        def identity_for(key, registrations):
+            return _FrozenSourceOverrides.\
+                _identity_for_plain(key, registrations)
+
+        # Promote the first package explicit spelling of
+        # each file under any package identity winner.
+        package_promotions = []
+        for key, text in package_items:
+            identity = identity_for(
+                key, package_registered)
+            if identity is not None and \
+                    package_identity.get(
+                        identity, missing) is missing:
+                package_promotions.append(
+                    (identity, text))
+        package_promotions = _plain_map_from_pairs(
+            package_promotions, last_wins=False)
+        # Caller texts by identity: the identity text
+        # when there is one, else the first caller
+        # explicit spelling, promoted over whatever the
+        # package side contributed.  Every merge here is
+        # a genuine-scan build from washed plain keys,
+        # never a dict update into a map a planted key
+        # could stand in.
+        caller_promotions = []
+        for key, text in caller_items:
+            identity = identity_for(
+                key, caller_registered)
+            if identity is not None and \
+                    caller_identity.get(
+                        identity, missing) is missing:
+                caller_promotions.append(
+                    (identity, text))
+        caller_promotions = _plain_map_from_pairs(
+            caller_promotions, last_wins=False)
+        identity_texts = _plain_map_from_pairs(
+            list(package_identity.items()) +
+            list(package_promotions.items()) +
+            list(caller_identity.items()) +
+            list(caller_promotions.items()))
+        caller_by_identity = _plain_map_from_pairs(
+            list(caller_identity.items()) +
+            list(caller_promotions.items()))
+        merged_pairs = []
+        registered_pairs = []
+        for key, text in package_items:
+            identity = identity_for(
+                key, package_registered)
+            winner = caller_by_identity.get(
+                identity, missing) \
+                if identity is not None else missing
+            merged_pairs.append((
+                key, text if winner is missing
+                else winner))
+            if identity is not None:
+                registered_pairs.append((key, identity))
+        for key, text in caller_items:
+            merged_pairs.append((key, text))
+            identity = identity_for(
+                key, caller_registered)
+            if identity is not None:
+                registered_pairs.append((key, identity))
+        merged = _plain_map_from_pairs(merged_pairs)
+        merged_registered = _plain_map_from_pairs(
+            registered_pairs)
+        return _honest_overrides_map(
+            merged, identity_texts, merged_registered)
+
+
+def _honest_overrides_map(items, identity_texts,
+                          registered,
+                          merged_over_func=None):
+    """A frozen honest map carrying plain frozen copies
+    of `items`, `identity_texts`, and `registered`,
+    never the dicts themselves, and never an instance
+    of -- or a subclass of -- any untrusted type: the
+    result is always exactly _FrozenSourceOverrides.
+    `merged_over_func`, when handed in, is the captured
+    protocol function a snapshot runs as its
+    `merged_over` (the side's own merge, run on the
+    snapshot); without it the map's merge is the honest
+    one.  Construction never runs a side's constructor,
+    and a frozen result is never the object
+    `merged_over` returned -- returning `self` there
+    used to make compiler.source_overrides the caller
+    object itself, live for every later mutation."""
+    return _FrozenSourceOverrides(
+        items, identity_texts=identity_texts,
+        explicit_identities=registered,
+        _merged_over_func=merged_over_func)
+
+
+class _ValidatedOverrides:
+    """One overrides side, validated and frozen: the
+    explicit items, the identity texts, and the
+    registrations exactly as the single validation
+    read answered them, plus whether the side speaks
+    the protocol and the `merged_over` callable that
+    one read captured.  Nothing downstream re-reads
+    the original side."""
+
+    __slots__ = ("items", "identity_texts", "registered",
+                 "identity_present", "speaks_protocol",
+                 "merged_over", "merged_over_func")
+
+    def __init__(self, items, identity_texts, registered,
+                 identity_present, speaks_protocol,
+                 merged_over, merged_over_func):
+        self.items = items
+        self.identity_texts = identity_texts
+        self.registered = registered
+        self.identity_present = identity_present
+        self.speaks_protocol = speaks_protocol
+        self.merged_over = merged_over
+        self.merged_over_func = merged_over_func
+
+
+def _check_explicit_override(side, side_ar):
+    def check_explicit(key, text):
+        if not _real_isinstance(text, str):
+            slot = _path_slot(key) \
+                if type(key) is str \
+                else _key_label(key)
+            raise OnyxError(
+                f"source override for {slot} needs "
+                f"a string, got "
+                f"{_safe_type_name(text)}; refusing "
+                f"to fall back to the file on disk / "
+                f"تجاوز المصدر لـ{slot} محتاج نص، "
+                f"جت {_safe_type_name(text)}؛ رفض "
+                f"الرجوع للملف اللي على القرص",
+                fix_en="pass the module source as a "
+                       "string",
+                fix_ar="مرّر مصدر الوحدة كنص",
+                scrub_paths=[key]
+                if type(key) is str else None)
+    return check_explicit
+
+
+def _check_identity_override(side, side_ar):
+    def check_identity(identity, text):
+        if not _valid_override_identity(identity):
+            raise OnyxError(
+                f"type mismatch: {side} source "
+                f"overrides identity text key "
+                f"must be a (st_dev, st_ino) "
+                f"tuple, got "
+                f"{_safe_type_name(identity)} / "
+                f"عدم تطابق نوع: مفتاح نص هوية "
+                f"تجاوزات مصدر {side_ar} لازم "
+                f"يكون (st_dev, st_ino)، جت "
+                f"{_safe_type_name(identity)}",
+                fix_en="key identity texts by "
+                       "file identity as "
+                       "(st_dev, st_ino)",
+                fix_ar="خلّي مفاتيح نصوص الهوية "
+                       "هوية الملف كـ "
+                       "(st_dev, st_ino)")
+        if not _real_isinstance(text, str):
+            raise OnyxError(
+                f"source override identity text "
+                f"({side}) needs a string, got "
+                f"{_safe_type_name(text)}; "
+                f"refusing to fall back to the "
+                f"file on disk / نص هوية تجاوز "
+                f"المصدر ({side_ar}) محتاج نص، "
+                f"جت {_safe_type_name(text)}؛ رفض "
+                f"الرجوع للملف اللي على القرص",
+                fix_en="pass the module source "
+                       "as a string",
+                fix_ar="مرّر مصدر الوحدة كنص")
+    return check_identity
+
+
+def _check_registered_override(side, side_ar):
+    def check_registered(spelling, identity):
+        if not _valid_override_identity(identity):
+            raise OnyxError(
+                f"type mismatch: {side} source "
+                f"overrides explicit identity "
+                f"must be a (st_dev, st_ino) "
+                f"tuple, got "
+                f"{_safe_type_name(identity)} / "
+                f"عدم تطابق نوع: هوية تجاوز مصدر "
+                f"{side_ar} الصريحة لازم تكون "
+                f"(st_dev, st_ino)، جت "
+                f"{_safe_type_name(identity)}",
+                fix_en="register each explicit "
+                       "spelling's file identity "
+                       "as (st_dev, st_ino)",
+                fix_ar="سجّل هوية ملف كل تهجئة "
+                       "صريحة كـ (st_dev, st_ino)")
+    return check_registered
+
+
+def _freeze_overrides_storage(value, side, side_ar):
+    """One side's real data frozen with no foreign
+    code run: explicit entries from a dict's actual
+    storage, identity/registration maps from actual
+    instance storage or a plain namespace dict, and
+    the merged_over shadow judgement from storage /
+    namespace entries unbound.
+
+    Both merge sides are frozen this way before
+    either side's protocol getter or items() runs:
+    validating the package side whole first let its
+    merged_over/_identity_texts getter -- or a
+    weakref finalizer of an EvilStr value inside its
+    items() -- rewrite the caller's identity dict
+    before the caller was read, flipping the winner
+    from the held 333 to 999.  Raw entries are held
+    in the result's keepalive until the merge is
+    done, so releasing a planted value cannot run
+    its finalizer mid-freeze either.  A
+    property-backed protocol map is not captured
+    here; _validate_source_overrides reads it once,
+    caller side first, and freezes it immediately."""
+    if value is None:
+        return {"none": True, "keepalive": []}
+    try:
+        if not _real_isinstance(
+                value, collections.abc.Mapping):
+            raise OnyxError(
+                f"type mismatch: {side} source overrides "
+                f"must be a mapping of path to source "
+                f"text, got {_safe_type_name(value)} / عدم "
+                f"تطابق نوع: تجاوزات مصدر {side_ar} لازم "
+                f"تكون خريطة من مسار لنص مصدر، جت "
+                f"{_safe_type_name(value)}",
+                fix_en="pass a dict mapping each module "
+                       "path to its source text",
+                fix_ar="مرّر قاموس بيربط كل مسار وحدة "
+                       "بنص مصدرها")
+        result = {"none": False, "keepalive": [],
+                  "items": None,
+                  "shadowed": _merged_over_shadowed(value)
+                  if _real_isinstance(value, dict)
+                  else False}
+        if _real_isinstance(value, dict):
+            raw_items = list(dict.items(value))
+            result["keepalive"].append(raw_items)
+            result["items"] = list(
+                _plain_map_from_pairs(
+                    (_washed_pair(pair)
+                     for pair in raw_items),
+                    check_pair=_check_explicit_override(
+                        side, side_ar)).items())
+        mro = _TYPE_MRO_DESCRIPTOR.__get__(type(value))
+        for name, key, check in (
+                ("_identity_texts", "identity",
+                 _check_identity_override(
+                     side, side_ar)),
+                ("_explicit_identities", "registered",
+                 _check_registered_override(
+                     side, side_ar))):
+            present, stored = _storage_entry(value, name)
+            if not present:
+                for base in mro:
+                    found, entry = _namespace_entry(
+                        base, name)
+                    if not found:
+                        continue
+                    if _real_isinstance(entry, dict):
+                        present, stored = True, entry
+                    break
+            result[key + "_present"] = present
+            result[key + "_value"] = stored
+            if present and _real_isinstance(
+                    stored, dict):
+                raw = list(dict.items(stored))
+                result["keepalive"].append(raw)
+                result[key] = _plain_map_from_pairs(
+                    raw, check_pair=check)
+            else:
+                result[key] = None
+        return result
+    except OnyxError:
+        raise
+    except (KeyboardInterrupt, MemoryError):
+        raise
+    except BaseException as exc:
+        raise _overrides_protocol_error(
+            side, side_ar, exc) from None
+
+
+def _validate_source_overrides(value, side, side_ar,
+                               capture_merged_over=True,
+                               _prefrozen=None):
+    """Refuse an overrides side that is not a mapping of
+    path to source text, with an OnyxError naming the
+    side and the offending type -- never a raw
+    AttributeError/TypeError from deep in module loading,
+    and never a silent fall-through to disk: a None value
+    used to pass the resolve-only-held membership check
+    (`real in overrides`) and then read back through
+    .get as "no override", so the checked bytes were the
+    disk bytes the held check exists to refuse; bytes/int
+    values escaped as a raw AttributeError on .encode.
+    Identity texts, when the side carries a dict of them,
+    are source text under the same rule, keyed by valid
+    (st_dev, st_ino) identities, and registered explicit
+    identities, when carried, must be (st_dev, st_ino)
+    tuples.
+
+    A dict side is judged by its actual storage
+    (dict.items/dict.values), never by an overridden
+    items() that could hide a non-str value behind a
+    lying answer, and every protocol call -- items() on
+    a non-dict mapping, a property posing as
+    `_identity_texts` -- is wrapped: a shape spoof that
+    throws answers an OnyxError, never its raw
+    exception, SystemExit and every other
+    BaseException included (KeyboardInterrupt and
+    MemoryError stay raw deliberately).
+
+    Returns the side frozen as a _ValidatedOverrides,
+    read exactly once.  Storage data arrives prefrozen
+    by _freeze_overrides_storage -- both merge sides
+    frozen that way before any foreign code runs, so
+    a package getter/finalizer cannot rewrite the
+    caller before it is read -- and any
+    property-backed protocol attribute is read once
+    here (actual instance storage first, so a lying
+    subclass's property answering 999 over stored 222
+    is never consulted) and copied before the next
+    attribute is read.  The protocol judgement (dict +
+    identity dict + callable `merged_over`) is made
+    from the same reads; the callable itself is never
+    called by the merge.  A shadowed merged_over --
+    an instance entry over the type's own, or a
+    subclass's plain non-callable -- on a map in real
+    shape is refused explicitly, never demoted to a
+    plain map that falls through to disk while the
+    LSP merge answers the held text.
+    Validating one answer and merging a second,
+    different one would smuggle an unvalidated text
+    into the merged map, so the merge and the
+    snapshots it hands over are built only from this
+    frozen answer, never by re-reading the side.
+    Every key, text, and identity is frozen to plain
+    str/tuple/int from actual storage, so an
+    EvilStr/EvilTuple/EvilKey storing 222 validates
+    and merges as 222 however it displays.  With
+    capture_merged_over=False (the merged result,
+    whose merge has already run) the `merged_over`
+    attribute is not read at all.  The honest frozen
+    type itself likewise never has its `merged_over`
+    captured: it speaks the protocol with
+    merged_over/func None and the snapshot merges
+    honestly, judged by its actual type, never
+    isinstance."""
+    if _prefrozen is None:
+        _prefrozen = _freeze_overrides_storage(
+            value, side, side_ar)
+    if _prefrozen["none"]:
+        return _ValidatedOverrides(
+            [], {}, {}, False, False, None, None)
+    try:
+        if _prefrozen["shadowed"]:
+            raise OnyxError(
+                f"type mismatch: {side} source "
+                f"overrides merged_over must not be "
+                f"shadowed on an identity-resolving "
+                f"map; refusing to demote it to a "
+                f"plain map and fall back to the file "
+                f"on disk / عدم تطابق نوع: merged_over "
+                f"في تجاوزات مصدر {side_ar} ما ينفعش "
+                f"يتظلّل على خريطة بتحل بالهوية؛ رفض "
+                f"تنزيلها لخريطة عادية والرجوع للملف "
+                f"اللي على القرص",
+                fix_en="carry merged_over on the map "
+                       "type, not in instance storage",
+                fix_ar="خلّي merged_over على نوع "
+                       "الخريطة، مش في تخزين النسخة")
+        items = _prefrozen["items"]
+        if _prefrozen["identity_present"]:
+            identity_attr_present = True
+            identity_texts = _prefrozen["identity_value"]
+            frozen_identity = _prefrozen["identity"] \
+                or {}
+        else:
+            identity_attr_present, identity_texts = \
+                _protocol_attr(
+                    value, "_identity_texts",
+                    getattr_fallback=True)
+            frozen_identity = {}
+            if _real_isinstance(identity_texts, dict):
+                frozen_identity = _plain_map_from_pairs(
+                    list(dict.items(identity_texts)),
+                    check_pair=_check_identity_override(
+                        side, side_ar))
+        if identity_attr_present and \
+                not _real_isinstance(identity_texts, dict):
+            # Claiming the identity protocol with a
+            # non-dict identity map is refused, not
+            # silently demoted to a plain map that loses
+            # identity resolution.
+            raise OnyxError(
+                f"type mismatch: {side} source overrides "
+                f"identity texts must be a dict, got "
+                f"{_safe_type_name(identity_texts)} / عدم "
+                f"تطابق نوع: نصوص هوية تجاوزات مصدر "
+                f"{side_ar} لازم تكون قاموس، جت "
+                f"{_safe_type_name(identity_texts)}",
+                fix_en="carry identity texts in a dict "
+                       "keyed by file identity",
+                fix_ar="احمل نصوص الهوية في قاموس "
+                       "مفاتيحه هوية الملف")
+        identity_present = _real_isinstance(
+            identity_texts, dict)
+        if _prefrozen["registered_present"]:
+            registered_attr_present = True
+            registered = _prefrozen["registered_value"]
+            frozen_registered = \
+                _prefrozen["registered"] or {}
+        else:
+            registered_attr_present, registered = \
+                _protocol_attr(
+                    value, "_explicit_identities",
+                    getattr_fallback=True)
+            frozen_registered = {}
+            if _real_isinstance(registered, dict):
+                frozen_registered = \
+                    _plain_map_from_pairs(
+                        list(dict.items(registered)),
+                        check_pair=
+                        _check_registered_override(
+                            side, side_ar))
+        if registered_attr_present and \
+                not _real_isinstance(registered, dict):
+            raise OnyxError(
+                f"type mismatch: {side} source "
+                f"overrides explicit identities must "
+                f"be a dict, got "
+                f"{_safe_type_name(registered)} / عدم "
+                f"تطابق نوع: هويات تجاوزات مصدر "
+                f"{side_ar} الصريحة لازم تكون قاموس، "
+                f"جت {_safe_type_name(registered)}",
+                fix_en="carry explicit identities in "
+                       "a dict keyed by spelling",
+                       fix_ar="احمل الهويات الصريحة في "
+                       "قاموس مفاتيحه التهجئة")
+        if _real_isinstance(value, _FrozenSourceOverrides) \
+                and (not identity_present or
+                     not registered_attr_present):
+            # The real type with its identity (or
+            # registration) map deleted/None: refused,
+            # caller and package alike -- demoting it
+            # to a plain map silently fell through to
+            # disk, exactly as the LSP side refuses its
+            # real type on either side of its merge.
+            raise OnyxError(
+                f"type mismatch: {side} source overrides "
+                f"identity texts must be a dict, got "
+                f"{_safe_type_name(identity_texts)} / عدم "
+                f"تطابق نوع: نصوص هوية تجاوزات مصدر "
+                f"{side_ar} لازم تكون قاموس، جت "
+                f"{_safe_type_name(identity_texts)}",
+                fix_en="carry identity texts in a dict "
+                       "keyed by file identity",
+                fix_ar="احمل نصوص الهوية في قاموس "
+                       "مفاتيحه هوية الملف")
+        # The protocol judgement from the same reads:
+        # `merged_over` is read from actual storage /
+        # the type namespace (never a getattr a planted
+        # foreign key claiming it could answer), exactly
+        # once.  It is captured only to judge the shape:
+        # the merge itself is always the honest one and
+        # never calls a side's custom merged_over.
+        speaks_protocol = False
+        merged_over = None
+        merged_over_func = None
+        if capture_merged_over and \
+                _real_isinstance(value, dict):
+            if _real_isinstance(
+                    value, _FrozenSourceOverrides):
+                # The honest frozen type itself: it speaks
+                # the protocol, and its merged_over (a
+                # subclass's lying/raising one included)
+                # is never even read; a plain shadow was
+                # refused above from storage/namespace.
+                speaks_protocol = True
+            else:
+                merged_present, captured = \
+                    _protocol_attr(value, "merged_over")
+                if merged_present and \
+                        not callable(captured) and \
+                        (identity_present or
+                         registered_attr_present):
+                    raise OnyxError(
+                        f"type mismatch: {side} source "
+                        f"overrides merged_over must not "
+                        f"be shadowed on an "
+                        f"identity-resolving map; "
+                        f"refusing to demote it to a "
+                        f"plain map and fall back to "
+                        f"the file on disk / عدم تطابق "
+                        f"نوع: merged_over في تجاوزات "
+                        f"مصدر {side_ar} ما ينفعش "
+                        f"يتظلّل على خريطة بتحل "
+                        f"بالهوية؛ رفض تنزيلها لخريطة "
+                        f"عادية والرجوع للملف اللي على "
+                        f"القرص",
+                        fix_en="carry merged_over on "
+                               "the map type, not in "
+                               "instance storage",
+                        fix_ar="خلّي merged_over على "
+                               "نوع الخريطة، مش في "
+                               "تخزين النسخة")
+                if callable(captured) and \
+                        not identity_present and \
+                        _real_isinstance(registered, dict):
+                    # The rest of the real shape (callable
+                    # merged_over plus a registration
+                    # dict) with the identity map itself
+                    # deleted/None: a broken real map
+                    # (the LSP type included), refused
+                    # caller and package alike, never
+                    # demoted to plain/disk.
+                    raise OnyxError(
+                        f"type mismatch: {side} source "
+                        f"overrides identity texts must "
+                        f"be a dict, got "
+                        f"{_safe_type_name(identity_texts)}"
+                        f" / عدم تطابق نوع: نصوص هوية "
+                        f"تجاوزات مصدر {side_ar} لازم "
+                        f"تكون قاموس، جت "
+                        f"{_safe_type_name(identity_texts)}",
+                        fix_en="carry identity texts in "
+                               "a dict keyed by file "
+                               "identity",
+                        fix_ar="احمل نصوص الهوية في "
+                               "قاموس مفاتيحه هوية الملف")
+                if callable(captured) and \
+                        _real_merged_over_name(captured) \
+                        and (not identity_present or
+                             not registered_attr_present):
+                    raise OnyxError(
+                        f"type mismatch: {side} source "
+                        f"overrides identity texts must "
+                        f"be a dict, got "
+                        f"{_safe_type_name(identity_texts)}"
+                        f" / عدم تطابق نوع: نصوص هوية "
+                        f"تجاوزات مصدر {side_ar} لازم "
+                        f"تكون قاموس، جت "
+                        f"{_safe_type_name(identity_texts)}",
+                        fix_en="carry identity texts in "
+                               "a dict keyed by file "
+                               "identity",
+                        fix_ar="احمل نصوص الهوية في "
+                               "قاموس مفاتيحه هوية الملف")
+                if callable(captured) and identity_present:
+                    speaks_protocol = True
+        if items is None:
+            # Non-dict mapping: items() consumed only
+            # after identity/registrations are frozen,
+            # so items() rewriting the identity dict
+            # cannot move the winner.
+            items = list(_plain_map_from_pairs(
+                _bounded_washed_pairs(value),
+                check_pair=_check_explicit_override(
+                    side, side_ar)).items())
+        return _ValidatedOverrides(
+            items, frozen_identity, frozen_registered,
+            identity_present, speaks_protocol,
+            merged_over, merged_over_func)
+    except OnyxError:
+        raise
+    except (KeyboardInterrupt, MemoryError):
+        raise
+    except BaseException as exc:
+        raise _overrides_protocol_error(
+            side, side_ar, exc) from None
+
+
+
+
+def _merge_source_overrides(package_overrides, source_overrides):
+    """Package held overrides under the caller's overrides.
+
+    The caller's text wins for every file it names.  When
+    either side speaks the identity protocol (a dict
+    carrying an `_identity_texts` dict plus `merged_over`,
+    the LSP's _SourceOverrides shape), the honest
+    merge below does the merge -- a side's custom
+    `merged_over` is never called, because a package
+    side's custom one returned its 999 over the
+    caller's held 333: identity texts are
+    copied and caller precedence applies by file
+    identity, so an explicit package key spelled through
+    another hardlink name of an open document cannot read
+    the held bytes over the open winner.  Presence is
+    `is not None`, not truthiness: an empty explicit
+    protocol map carrying only identity texts still
+    resolves by identity, and an empty one with no
+    identity texts is still preserved as an identity-
+    resolving map.  Everything else -- a plain dict, None,
+    or any other mapping subclass, whose custom lookup
+    behaviour is not adopted -- merges into a plain dict.
+    The result shares no mutable state by reference with
+    either input.
+
+    Both sides are validated and frozen first (a mapping
+    of path to source string, identity texts and
+    registrations copied from the single validation
+    read; see _validate_source_overrides), and the
+    honest merge then runs on frozen snapshots of
+    both sides -- the original side objects are
+    never handed to untrusted code, so nothing
+    re-reads a stateful `_identity_texts` /
+    `_explicit_identities` / `merged_over` property
+    after validation.  A
+    claimed identity without the protocol shape is not
+    adopted from either side: its snapshot carries an
+    empty identity map, exactly as the plain wrap
+    already refused a claimed caller identity.  The
+    plain merge and both snapshots are built from the
+    frozen validated items, duplicate keys deduped
+    last-wins by dict construction, so a mapping lying
+    between items() and keys()/__getitem__ cannot leak
+    a text validation never saw.
+
+    Snapshots and the adopted result are always exactly
+    _FrozenSourceOverrides, the one fixed honest type --
+    never an instance or subclass of a side's or the
+    result's own type, whose helpers, __setattr__/
+    __getattribute__, __init_subclass__, and dict API a
+    snapshot would otherwise inherit, and which could
+    not pickle.  isinstance of the caller's type is
+    therefore not preserved; the identity-resolving
+    behaviour is, whole.
+
+    The honest merge result is validated and frozen
+    the same way before it is adopted: it must be a
+    mapping carrying an `_identity_texts` dict of source
+    strings, and the compiler adopts a fresh honest map
+    built from its validated actual items, identity
+    texts, and registrations -- never the live result
+    object, whose lying `get` could answer 999 over
+    storage holding the held 222, whose retained
+    reference could mutate the adopted map after the
+    merge, and which, returned as `self`, used to make
+    compiler.source_overrides the caller object itself.
+    Every protocol call in between is wrapped the same
+    way: a shape spoof that throws answers an OnyxError,
+    never its raw exception."""
+    # Both sides' real data frozen before any
+    # foreign code from either side runs, then the
+    # caller finished before the package side's
+    # getters/items(): a package getter or finalizer
+    # rewriting the caller cannot move the winner.
+    # The prefrozen keepalives stay referenced until
+    # the merge returns.
+    package_prefrozen = _freeze_overrides_storage(
+        package_overrides, "package", "الحزمة")
+    caller_prefrozen = _freeze_overrides_storage(
+        source_overrides, "caller", "المستدعي")
+    caller = _validate_source_overrides(
+        source_overrides, "caller", "المستدعي",
+        _prefrozen=caller_prefrozen)
+    package = _validate_source_overrides(
+        package_overrides, "package", "الحزمة",
+        _prefrozen=package_prefrozen)
+    try:
+        if not package.speaks_protocol and \
+                not caller.speaks_protocol:
+            merged = _plain_map_from_pairs(
+                list(package.items) +
+                list(caller.items))
+            _validate_source_overrides(
+                merged, "merged", "المدمجة")
+            return merged
+        # The honest merge, always: a side's custom
+        # merged_over is never called.  A package side
+        # speaking the protocol with a custom
+        # merged_over returned its 999 over the
+        # caller's held 333 when only the package side
+        # spoke (and a caller's custom merged_over
+        # could do the same in reverse); caller
+        # precedence is an invariant of the frozen
+        # validated data, not of untrusted code.  A
+        # claimed identity without the protocol shape
+        # is not adopted from either side: its snapshot
+        # carries an empty identity map.
+        caller_snapshot = _honest_overrides_map(
+            caller.items,
+            caller.identity_texts
+            if caller.speaks_protocol else {},
+            caller.registered
+            if caller.speaks_protocol else {})
+        package_snapshot = None \
+            if package_overrides is None else \
+            _honest_overrides_map(
+                package.items,
+                package.identity_texts
+                if package.speaks_protocol else {},
+                package.registered
+                if package.speaks_protocol else {})
+        merged = _FrozenSourceOverrides.merged_over(
+            caller_snapshot, package_snapshot)
+        if not _real_isinstance(
+                merged, collections.abc.Mapping):
+            raise OnyxError(
+                f"type mismatch: merged source overrides "
+                f"must be a mapping with an identity-text "
+                f"dict, got {_safe_type_name(merged)} / عدم "
+                f"تطابق نوع: تجاوزات المصدر المدمجة لازم "
+                f"تكون خريطة معاها قاموس نصوص هوية، جت "
+                f"{_safe_type_name(merged)}",
+                fix_en="return the identity-resolving "
+                       "overrides map from merged_over",
+                fix_ar="رجّع خريطة التجاوزات اللي بتحل "
+                       "بالهوية من merged_over")
+        result = _validate_source_overrides(
+            merged, "merged", "المدمجة",
+            capture_merged_over=False)
+        if not result.identity_present:
+            raise OnyxError(
+                f"type mismatch: merged source overrides "
+                f"must be a mapping with an identity-text "
+                f"dict, got {_safe_type_name(merged)} / عدم "
+                f"تطابق نوع: تجاوزات المصدر المدمجة لازم "
+                f"تكون خريطة معاها قاموس نصوص هوية، جت "
+                f"{_safe_type_name(merged)}",
+                fix_en="return the identity-resolving "
+                       "overrides map from merged_over",
+                fix_ar="رجّع خريطة التجاوزات اللي بتحل "
+                       "بالهوية من merged_over")
+        # No merged_over_func: the adopted map is
+        # honest through and through, its own merge
+        # included -- the result's callable ran once,
+        # on the snapshots, and is not adopted live
+        # for a later merge to re-read.
+        return _honest_overrides_map(
+            result.items, result.identity_texts,
+            result.registered)
+    except OnyxError:
+        raise
+    except (KeyboardInterrupt, MemoryError):
+        raise
+    except BaseException as exc:
+        raise _overrides_protocol_error(
+            "merged", "المدمجة", exc) from None
+
+
+
+def _override_source_text(overrides, real, modname, node):
+    """The override text for `real`, or None when the map
+    holds none.
+
+    A dict map is judged by its actual storage, never
+    by its `get`: the exact spelling in dict storage
+    first, then the file's (st_dev, st_ino) identity in
+    the actual `_identity_texts` storage, read once.
+    The adopted map is already a frozen honest map (see
+    _merge_source_overrides), and reading storage here
+    is the second lock: a lying, stateful, or throwing
+    `get` -- answering 999, the missing sentinel, or an
+    exception over storage holding the held text -- is
+    simply not consulted, so it can neither replace
+    the held bytes nor fall through to the disk.  A
+    stored non-str value (mutated in after validation)
+    is refused instead of reading as absence.  Only a
+    non-dict mapping, which has no actual storage to
+    inspect and which the merge never adopts, is asked
+    through a sentinel `get`, wrapped the same way:
+    the refusal is an OnyxError, never the raw
+    exception and never the disk."""
+    missing = object()
+    plain_real = _plain_override_data(real)
+    try:
+        if _real_isinstance(overrides, dict):
+            source = _FrozenSourceOverrides._lookup_plain(
+                overrides, plain_real, missing)
+            if source is missing:
+                present, identity_texts = _protocol_attr(
+                    overrides, "_identity_texts",
+                    getattr_fallback=True)
+                if (present or identity_texts is not None
+                        or _real_isinstance(
+                            overrides,
+                            _FrozenSourceOverrides)) \
+                        and not _real_isinstance(
+                            identity_texts, dict):
+                    # A corrupted identity map (None/
+                    # deleted/non-dict, mutated in after
+                    # validation) is refused, exactly as
+                    # both map types refuse it at read:
+                    # silently reading it as no identity
+                    # winner fell through to disk.
+                    raise err(
+                        node,
+                        f'source overrides for module '
+                        f'"{modname}" carry identity '
+                        f"texts that are not a dict "
+                        f"({_safe_type_name(identity_texts)}); "
+                        f"refusing to fall back to the "
+                        f"file on disk / تجاوزات مصدر "
+                        f'الوحدة "{modname}" شايلة نصوص '
+                        f"هوية مش قاموس "
+                        f"({_safe_type_name(identity_texts)})؛ "
+                        f"رفض الرجوع للملف اللي على القرص",
+                        fix_en="pass the module source "
+                               "as a string",
+                        fix_ar="مرّر مصدر الوحدة كنص")
+                identity = _override_file_identity(
+                    plain_real)
+                if _real_isinstance(identity_texts, dict) and \
+                        identity is not None:
+                    source = _FrozenSourceOverrides.\
+                        _lookup_plain(
+                            identity_texts, identity,
+                            missing)
+        else:
+            source = overrides.get(plain_real, missing)
+    except OnyxError:
+        raise
+    except (KeyboardInterrupt, MemoryError):
+        raise
+    except BaseException as exc:
+        raise err(
+            node,
+            f'source overrides for module "{modname}" '
+            f"failed their protocol "
+            f"({_safe_type_name(exc)}); refusing to fall "
+            f"back to the file on disk / تجاوزات مصدر "
+            f'الوحدة "{modname}" فشلت في بروتوكولها '
+            f"({_safe_type_name(exc)})؛ رفض الرجوع للملف "
+            f"اللي على القرص",
+            fix_en="pass the module source as a string",
+            fix_ar="مرّر مصدر الوحدة كنص") from None
+    if source is missing:
+        return None
+    if not _real_isinstance(source, str):
+        raise err(
+            node,
+            f'source override for module "{modname}" '
+            f"needs a string, got "
+            f"{_safe_type_name(source)}; refusing to fall "
+            f"back to the file on disk / تجاوز مصدر "
+            f'الوحدة "{modname}" محتاج نص، جت '
+            f"{_safe_type_name(source)}؛ رفض الرجوع للملف "
+            f"اللي على القرص",
+            fix_en="pass the module source as a string",
+            fix_ar="مرّر مصدر الوحدة كنص")
+    # Plain from actual storage: an EvilStr planted in
+    # the adopted map after validation compiles its
+    # stored text, never its display.
+    return _plain_override_data(source)
+
+
+def _source_override_is_held(overrides, real, modname,
+                             node):
+    """True when `real` is among the held override bytes,
+    judged by the map's actual content -- never by
+    `real in overrides` or by its `get`.
+
+    A spoof whose __contains__ answers True for a file it
+    does not hold used to pass the resolve-only-held
+    check, after which the load site's get answered the
+    missing sentinel and the compiler read the unheld
+    bytes on disk; a spoof whose get lied the other way
+    (999, the sentinel, an exception, over storage
+    holding the held text) is likewise not consulted.
+    Held is exactly "the actual storage -- exact
+    spelling, or identity text for the file's identity
+    -- answers a source string", which is
+    _override_source_text's own judgement, so resolve
+    and load can never disagree about the same map."""
+    return _override_source_text(
+        overrides, real, modname, node) is not None
+
+
 class Compiler:
     def __init__(self, source, overflow_checks=True, base_dir=None,
                  source_overrides=None, contract_budget=None,
@@ -1810,8 +6159,12 @@ class Compiler:
         # (root project and each package), the exact set of
         # packages that tree's manifest declares -- an import
         # of a locked package outside that set is a ghost
-        # dependency and is refused in _resolve_module.  Empty
-        # for a project without onx.toml, whose import
+        # dependency and is refused in _resolve_module.  It
+        # also carries the held, hash-verified package bytes
+        # as source_overrides (see below), so build/check
+        # compile the verified bytes rather than re-reading
+        # the installed tree by path after verification.
+        # Empty for a project without onx.toml, whose import
         # resolution is exactly as before.  A plain
         # {name: entry} dict is still accepted (entries only,
         # no importer restriction) for direct API callers.
@@ -1825,11 +6178,107 @@ class Compiler:
                 package_modules.get("entry_allowed")
             self.package_entry_name = \
                 package_modules.get("entry_name")
+            # Package-check mode (lock/install): imports
+            # resolve only to the held, hashed bytes in
+            # source_overrides -- never to a local file
+            # that merely exists beside the importer when
+            # the check runs (see _resolve_module).
+            # ``entry_path`` is the exact file the
+            # synthetic package-check entry imports, so a
+            # submodule named after its own package or a
+            # dependency is checked as itself instead of
+            # colliding with that package's entry module.
+            self.package_resolve_only_held = bool(
+                package_modules.get("resolve_only_held"))
+            entry_path = package_modules.get("entry_path")
+            self.package_entry_path = \
+                os.path.realpath(entry_path) \
+                if entry_path else None
+            # The entry file's REAL path: the package gate
+            # and the ghost-import judgement follow the
+            # file itself, never the spelling it was
+            # reached through (a link into a project uses
+            # that project's packages; a link out of one
+            # does not).  Local module resolution still
+            # looks beside the link (base_dir), as declared.
+            entry_file = package_modules.get("entry_file")
+            # Stored as given (absolute): the producer has
+            # already resolved it -- for a directory check
+            # it is <real project>/main.onx, and realpath
+            # here would follow a symlinked main.onx out
+            # of its own project again.
+            self.package_entry_file = \
+                os.path.abspath(entry_file) \
+                if entry_file else None
+            # Files a build output must never destroy: the
+            # project manifest/lock and every locked
+            # package file, source and installed alike
+            # (see _output_clash).
+            self.package_protected_paths = list(
+                package_modules.get("protected_paths") or [])
+            # Protected directory roots an output must
+            # never land inside (.onx, package source
+            # roots; see _output_clash), the entry
+            # source spelling this compile snapshots,
+            # and its gate fingerprint (taken before
+            # package verification, so source metadata
+            # tamper during verification/loading is
+            # stale, never snapshot truth).
+            self.package_protected_dirs = list(
+                package_modules.get("protected_dirs") or [])
+            self._snapshot_source_path = \
+                package_modules.get("snapshot_source_path")
+            self._entry_fingerprint = \
+                package_modules.get("entry_fingerprint")
+            # The protected snapshot taken at the
+            # verification gate itself, before this
+            # compile (see _verified_package_context):
+            # _snapshot_sources merges the source/module
+            # entries into it instead of re-snapshotting
+            # the protected files after compile, so a
+            # manifest/lock/package file corrupted during
+            # compile, generation or any rustc window is
+            # detected against gate truth and restored or
+            # refused with no output, in every window.
+            self._early_snapshot = list(
+                package_modules.get("protected_snapshot")
+                or [])
+            self._early_snapshot_stale = list(
+                package_modules.get(
+                    "protected_snapshot_stale") or [])
+            self._early_snapshot_cache = \
+                package_modules.get(
+                    "protected_snapshot_cache")
+            package_overrides = \
+                package_modules.get("source_overrides")
         else:
             self.package_modules = package_modules or {}
             self.package_importers = []
             self.package_entry_allowed = None
             self.package_entry_name = None
+            self.package_resolve_only_held = False
+            self.package_entry_path = None
+            self.package_entry_file = None
+            self.package_protected_paths = []
+            self.package_protected_dirs = []
+            self._snapshot_source_path = None
+            self._entry_fingerprint = None
+            self._early_snapshot = []
+            self._early_snapshot_stale = []
+            self._early_snapshot_cache = None
+            package_overrides = None
+        # Import-resolution memoization for this compile:
+        # a dense import graph resolves the same module
+        # from the same importer and asks which declared
+        # tree an importer belongs to on every edge, so
+        # successful resolutions, importer lookups and
+        # realpaths are cached per Compiler (one compile
+        # is one snapshot; failures are never cached, so
+        # a module that appears later in the same compile
+        # is still found).
+        self._resolve_cache = {}
+        self._package_importer_cache = {}
+        self._realpath_cache = {}
         self.collected_errors = []
         self._collected_keys = set()
         self._collect_bound_reached = False
@@ -1847,10 +6296,17 @@ class Compiler:
         # ui-reachable function reports its error once (from the
         # Rust pass), never a second JS copy of the same cause.
         self._collect_failed_functions = set()
-        # {realpath: source text} replacing module files on disk;
-        # used only to verify a machine-applicable fix in an
-        # imported module by recompiling, never to build.
-        self.source_overrides = source_overrides or {}
+        # {realpath: source text} replacing module files on
+        # disk.  The package context's held overrides bind
+        # build/check to the verified package bytes; an
+        # explicit caller override (verifying a
+        # machine-applicable fix in an imported module by
+        # recompiling, an open editor document) wins for
+        # the file it names -- by identity as well as by
+        # spelling, when the caller map is the LSP's
+        # _SourceOverrides (see _merge_source_overrides).
+        self.source_overrides = _merge_source_overrides(
+            package_overrides, source_overrides)
         self._ret_sign_cache = {}
         # Milestone 4: every copy the generated Rust performs for
         # a source-level value (explicit .copy() and the implicit
@@ -1877,6 +6333,12 @@ class Compiler:
             # broken state/window cannot hide them.
             for _ui_error_item in self.ui.get("errors", []):
                 self._collect_error(_ui_error_item)
+            if self.ui.get("errors_truncated"):
+                # UI collection stopped at the declared
+                # bound (see _UiErrorList): the count is a
+                # lower bound even if deduplication kept
+                # the collected list itself below it.
+                self._collect_bound_reached = True
         try:
             self.tree, self.test_names = ir.parse_module(source)
         except ir.FrontendSyntaxError as e:
@@ -1900,8 +6362,9 @@ class Compiler:
             node, depth = stack.pop()
             if depth > 200 or (isinstance(node, ir.BoolOp)
                                and len(node.values) > 500):
-                raise err(node, "expression is nested too deeply",
-                          hint="nested")
+                raise self._attach_collected(err(
+                    node, "expression is nested too deeply",
+                    hint="nested"))
             for child in ir.iter_child_nodes(node):
                 # Operator/context leaves carry no source position and
                 # are not nesting; counting them would report the
@@ -1911,8 +6374,9 @@ class Compiler:
         for node in ir.walk(self.tree):
             if isinstance(node, ir.Constant) and isinstance(node.value, str):
                 if any(0xD800 <= ord(c) <= 0xDFFF for c in node.value):
-                    raise err(node, "lone surrogate in string literal is "
-                                    "not supported", hint="surrogate")
+                    raise self._attach_collected(err(
+                        node, "lone surrogate in string literal is "
+                        "not supported", hint="surrogate"))
         # Decision-5 pass graph, filled during generate(): which
         # (function, result-parameter) nodes genuinely handle their
         # parameter (match/return) and which only pass it on, so a
@@ -1958,15 +6422,66 @@ class Compiler:
         # a link planted or retargeted during the test run is
         # detected and undone, exactly like the main source.
         self._module_named_paths = {}
+        # Gate fingerprints captured as each module is
+        # loaded (real path, and each named spelling at
+        # resolution): metadata tamper of a module while
+        # later modules load is stale at the snapshot
+        # below, never recorded as truth by it.
+        self._module_fingerprints = {}
+        self._module_named_fingerprints = {}
+        # Merged source/module/protected snapshot and its
+        # stale list, filled right after _load_modules
+        # when this compile carries a snapshot source
+        # path (every build/run/test/emit/check command,
+        # package project or not); None/[] otherwise.
+        self._build_snapshot = None
+        self._build_snapshot_stale = []
         try:
             self._load_modules()
+            if self._snapshot_source_path:
+                # Merge source/module entries into the
+                # gate snapshot NOW, before collect,
+                # contract verification, validate or
+                # generate: it used to merge after
+                # generate, so chmod/utime/setxattr on
+                # main.onx or a module during generate
+                # was snapshotted as truth and stayed
+                # beside a successful build.  A source/
+                # module already differing from its gate/
+                # load fingerprint is stale here, before
+                # any generation records it as truth.
+                snapshot, stale = _snapshot_sources(
+                    self, self.source,
+                    self._snapshot_source_path)
+                self._build_snapshot = snapshot
+                self._build_snapshot_stale = stale
+                self._early_snapshot = snapshot
+                self._early_snapshot_stale = stale
+                # Stale is recorded, not raised here:
+                # compilation itself produces no output
+                # and held verified bytes still compile
+                # exactly; every output path refuses on
+                # this stale snapshot before writing,
+                # printing or running (check names it
+                # stale, build/test/emit restore-or-
+                # refuse), so tamper is never blessed
+                # beside a successful result.
             self._collect()
             self._check_ui_scope()
-            self._check_exit_in_tests()
-            self._check_param_function_names()
             self._check_transitive_calls()
-            self._infer_signatures()
+            self._check_exit_in_tests()
+            # Structural name/contract-shape rejections
+            # before signature inference: neither check
+            # depends on inferred types, and running
+            # inference first let a contradictory return
+            # (or a call through a shadowing parameter)
+            # surface as "inconsistent types" and bury
+            # the real diagnostic -- a ? in a contract,
+            # or a parameter named like a function --
+            # even in collect mode.
             self._check_propagate_in_contracts()
+            self._check_param_function_names()
+            self._infer_signatures()
         except OnyxError as e:
             self._attach_collected(e)
             raise
@@ -2087,6 +6602,16 @@ class Compiler:
         error._onyx_collected_errors = attached
         error._onyx_attempted_files = set(
             getattr(self, "_attempted_module_files", ()))
+        # The collect-bound flag rides along too: ui
+        # collection may have stopped at the bound before
+        # this structural error (syntax, duplicate
+        # definition, missing import, ui top-level code),
+        # and without the flag the check envelope declared
+        # the collected count exact -- "showing 49 of
+        # 1001; 952 dropped" for a file whose true total
+        # was 1002 -- instead of the lower bound it is.
+        error._onyx_collect_truncated = bool(
+            getattr(self, "_collect_bound_reached", False))
         return error
 
     def _collect_error(self, error):
@@ -2103,11 +6628,25 @@ class Compiler:
         diag = error.diagnostic
         key = (diag.code, diag.file or "", diag.line, diag.col,
                diag.message_en)
-        if key not in self._collected_keys:
-            self._collected_keys.add(key)
-            self.collected_errors.append(error)
-            if len(self.collected_errors) >= COLLECT_ERROR_LIMIT:
-                self._collect_bound_reached = True
+        if key in self._collected_keys:
+            return
+        if len(self.collected_errors) >= COLLECT_ERROR_LIMIT:
+            # The bound is reached only when a further
+            # distinct diagnostic is actually dropped:
+            # exactly COLLECT_ERROR_LIMIT collected errors
+            # is an exact count, not a lower bound, and
+            # must not declare "at least" -- nor, when the
+            # errors came from the ui block (collected in
+            # the constructor, before contract proving),
+            # skip contract verification that a non-ui
+            # file with the same count still gets.  Past
+            # the bound the flag is set here (or by ui
+            # errors_truncated in the constructor) and
+            # contracts are declared skipped for the entry.
+            self._collect_bound_reached = True
+            return
+        self._collected_keys.add(key)
+        self.collected_errors.append(error)
 
     def _check_collect_bound(self):
         if self._collect_bound_reached:
@@ -2164,6 +6703,13 @@ class Compiler:
                     raise err(node, "lone surrogate in string literal is "
                                     "not supported", hint="surrogate")
 
+    def _cached_realpath(self, path):
+        real = self._realpath_cache.get(path)
+        if real is None:
+            real = os.path.realpath(path)
+            self._realpath_cache[path] = real
+        return real
+
     def _package_importer(self, importer_path, importer_dir):
         """The declared tree an importing file belongs to.
 
@@ -2175,23 +6721,42 @@ class Compiler:
         None means the importer is in no declared tree (a
         stdlib file, or a file outside the project).
         """
+        cache_key = (importer_path, importer_dir)
+        if cache_key in self._package_importer_cache:
+            return self._package_importer_cache[cache_key]
         if importer_path is None and \
                 self.package_entry_allowed is not None:
-            return {"name": self.package_entry_name or "package",
+            best = {"name": self.package_entry_name or "package",
                     "root": importer_dir,
                     "allowed": set(self.package_entry_allowed),
                     "is_package": True}
+            self._package_importer_cache[cache_key] = best
+            return best
         if not self.package_importers:
+            self._package_importer_cache[cache_key] = None
             return None
-        target = os.path.realpath(importer_path or importer_dir
-                                  or "")
+        # The entry file (importer_path None) is judged by
+        # its real path, not by the directory spelling it
+        # was reached through: elsewhere/link.onx ->
+        # proj/main.onx imports as proj's project, and
+        # proj/link2.onx -> elsewhere/main.onx does not.
+        # entry_file arrives already resolved (see
+        # _package_context); it is not realpath'ed again,
+        # so a directory check's <project>/main.onx stays
+        # in its project even when main.onx is a link out.
+        if importer_path is None and \
+                self.package_entry_file:
+            target = self.package_entry_file
+        else:
+            target = self._cached_realpath(
+                importer_path or importer_dir or "")
         best = None
         for importer in self.package_importers:
             root = importer["root"]
-            if target == root or target.startswith(
-                    root + os.sep):
+            if _path_within(target, root):
                 if best is None or len(root) > len(best["root"]):
                     best = importer
+        self._package_importer_cache[cache_key] = best
         return best
 
     def _resolve_module(self, modname, importer_dir, node,
@@ -2203,7 +6768,31 @@ class Compiler:
         import -- a locked package the importer's own manifest
         does not declare (transitive and sibling packages
         included), however it was locked for someone else.
+        In package-check mode (resolve_only_held, lock and
+        install) a local candidate whose real path is not
+        among the held source overrides is refused outright
+        -- the checked entry file and the stdlib excepted,
+        a locked package entry being held like every other
+        package file -- so code planted beside a
+        package file during the check, or reached through a
+        directory swapped for a symlink to outside, is never
+        read from disk and blessed as checked.  The
+        synthetic entry that checks one package file imports
+        that exact file (entry_path), so a submodule named
+        after its own package or a dependency is judged as
+        itself, not as a collision with that package's
+        entry module.
+
+        Successful resolutions are memoized per Compiler
+        by (module, importer directory, importer file):
+        a dense import graph asks the same question on
+        many edges, and one compile is one snapshot.
+        Failures are never memoized.
         """
+        cache_key = (modname, importer_dir, importer_path)
+        cached = self._resolve_cache.get(cache_key)
+        if cached is not None:
+            return cached
         candidates = []
         if importer_dir:
             onx_path = os.path.join(importer_dir, modname + ".onx")
@@ -2226,6 +6815,30 @@ class Compiler:
                               "stdlib", modname + ".onx")
         candidates.append(stdlib)
         package_entry = self.package_modules.get(modname)
+        if importer_path is None and \
+                self.package_entry_path is not None and \
+                self.package_entry_allowed and \
+                modname in self.package_entry_allowed:
+            # The synthetic package-check entry imports the
+            # exact file being checked.  Name resolution
+            # alone would collide a submodule named after
+            # its own package (sub/greeter.onx in greeter)
+            # or a dependency (sub/mathlib.onx) with that
+            # package's entry module and refuse the file
+            # for merely existing; the exact path is the
+            # file whose held bytes are being checked.
+            for path in candidates[:-1]:
+                if _is_regular_file(path) and \
+                        self._cached_realpath(path) == \
+                        self.package_entry_path:
+                    named = self._module_named_paths \
+                        .setdefault(
+                            self.package_entry_path, [])
+                    if path not in named:
+                        named.append(path)
+                    self._resolve_cache[cache_key] = \
+                        self.package_entry_path
+                    return self.package_entry_path
         if self.package_importers or \
                 self.package_entry_allowed is not None:
             importer = self._package_importer(importer_path,
@@ -2262,16 +6875,23 @@ class Compiler:
                     modname in importer["allowed"]
                 # A package importing its own entry module by
                 # name from an internal file is internal, not
-                # a ghost (cycles still apply).
+                # a ghost (cycles still apply) -- from a
+                # subdirectory too, where no sibling file
+                # carries the package name: only a sibling
+                # module of that name (a different file than
+                # the entry) makes the import ambiguous,
+                # which the ambiguous-local refusal below
+                # still names.
                 internal_self = importer is not None and \
                     importer.get("is_package") and \
                     importer["name"] == modname and \
-                    any(os.path.realpath(p) ==
-                        os.path.realpath(package_entry)
-                        for p in local_regular)
+                    (not local_regular or
+                     any(self._cached_realpath(p) ==
+                         self._cached_realpath(package_entry)
+                         for p in local_regular))
                 ambiguous_local = bool(local_regular) and \
-                    os.path.realpath(package_entry) not in [
-                        os.path.realpath(p)
+                    self._cached_realpath(package_entry) not in [
+                        self._cached_realpath(p)
                         for p in local_regular]
                 if not allowed and not internal_self and \
                         not ambiguous_local:
@@ -2306,9 +6926,9 @@ class Compiler:
         if package_entry is not None:
             local_exists = any(
                 _is_regular_file(p) for p in candidates[:-1])
-            if local_exists and os.path.realpath(
+            if local_exists and self._cached_realpath(
                     package_entry) not in [
-                    os.path.realpath(p) for p in candidates[:-1]
+                    self._cached_realpath(p) for p in candidates[:-1]
                     if _is_regular_file(p)]:
                 # A local module and a locked package with one
                 # name: silently picking either would run code
@@ -2350,7 +6970,7 @@ class Compiler:
                               f"{modname}.onx file",
                        fix_ar=f"استبدلها بملف {modname}.onx عادي",
                        scrub_paths=[path])
-            error._check_unreadable_cause = os.path.realpath(path)
+            error._check_unreadable_cause = self._cached_realpath(path)
             return error
         local = candidates[:-1]
         for path in local:
@@ -2359,10 +6979,57 @@ class Compiler:
                 raise not_regular(path)
         for path in candidates:
             if _is_regular_file(path):
-                real = os.path.realpath(path)
+                real = self._cached_realpath(path)
+                if self.package_resolve_only_held and \
+                        real != self.package_entry_path and \
+                        real != self._cached_realpath(stdlib) \
+                        and not _source_override_is_held(
+                            self.source_overrides, real,
+                            modname, node):
+                    # No exemption for a locked package
+                    # entry by spelling: its held bytes are
+                    # in the overrides under its real path,
+                    # so an entry candidate resolving
+                    # anywhere else reached there through a
+                    # swapped directory and is refused like
+                    # any other unheld local candidate.
+                    # Package check resolves only to held
+                    # bytes: this candidate exists on disk
+                    # beside the importer but is not one of
+                    # the hashed package files, so reading
+                    # it would bless code that is not in
+                    # the lock -- planted during the check,
+                    # or reached through a swapped
+                    # directory, however briefly.
+                    self._attempted_module_files.add(path)
+                    raise err(
+                        node,
+                        f'import "{modname}" resolves to a '
+                        f"local file that is not in the held "
+                        f"package bytes being checked; "
+                        f"refusing to check code that was "
+                        f"not hashed into the lock -- if "
+                        f'"{modname}" is a real module of '
+                        f"this package, add it to the "
+                        f"package and run onx pkg lock "
+                        f"again / استيراد \"{modname}\" "
+                        f"بيتحل لملف محلي مش في بايتات الحزمة "
+                        f"المحتجزة اللي بتتفحص؛ رفض فحص كود "
+                        f"ما اتحسبتش بصمته في القفل — لو "
+                        f'\"{modname}\" وحدة حقيقية في '
+                        f"الحزمة دي، ضيفها للحزمة وشغّل "
+                        f"onx pkg lock تاني",
+                        fix_en="add the module to the "
+                               "package deliberately, then "
+                               "run onx pkg lock again",
+                        fix_ar="ضيف الوحدة للحزمة بقصد "
+                               "وبعدين شغّل onx pkg lock "
+                               "تاني",
+                        scrub_paths=[path])
                 named = self._module_named_paths.setdefault(real, [])
                 if path not in named:
                     named.append(path)
+                self._resolve_cache[cache_key] = real
                 return real
             if os.path.lexists(path):
                 raise not_regular(path)
@@ -2500,6 +7167,16 @@ class Compiler:
         """
         records = {}   # canonical path or "<main>" -> record
         order = []     # records in dependency order (imports first)
+        # The import chain under resolution, with a memoized
+        # key -> position index: checking "is this module
+        # already in the chain" (and where the cycle starts)
+        # is O(1) per import edge, never a linear scan or a
+        # copied chain list per recursion -- a dense graph
+        # pays that check on every edge.  The chain is the
+        # shared ancestor stack: load appends its key while
+        # resolving its imports and pops it after.
+        chain = []
+        chain_index = {}
 
         def own_names(tree, modname, is_main):
             own, nodes = {}, {}
@@ -2521,10 +7198,10 @@ class Compiler:
                 nodes[stmt.name] = stmt
             return own, nodes
 
-        def load(modname, path, importer_node, chain):
+        def load(modname, path, importer_node):
             key = path or "<main>"
-            if key in chain:
-                nodes = chain[chain.index(key):]
+            if key in chain_index:
+                nodes = chain[chain_index[key]:]
                 if not self.collect_errors:
                     raise self._cycle_error(nodes, importer_node)
                 # Check mode: record this cycle and keep
@@ -2574,9 +7251,86 @@ class Compiler:
                 # unparseable helper was still reached through
                 # this import (see _attempted_module_files).
                 self._attempted_module_files.add(path)
-                source = self.source_overrides.get(
-                    os.path.realpath(path))
+                # Load fingerprint BEFORE the module is
+                # read (see _module_fingerprints): it used
+                # to be captured after read_source, so a
+                # chmod+utime during or right after the
+                # read was recorded as truth and stayed
+                # beside a successful build.  Now metadata
+                # tamper in the read window itself is
+                # stale at the snapshot merge.  Only when
+                # a snapshot will merge it (every command
+                # compile) -- plain compiles pay no
+                # stat/xattr cost.
+                if self._early_snapshot or \
+                        self._snapshot_source_path:
+                    self._module_fingerprints[path] = \
+                        _packages._path_fingerprint(
+                            self._cached_realpath(path))
+                    named_fingerprints = \
+                        self._module_named_fingerprints \
+                        .setdefault(path, {})
+                    for named in \
+                            self._module_named_paths.get(
+                                path, []):
+                        named_fingerprints[named] = \
+                            _packages._path_fingerprint(
+                                named)
+                # The actual storage marks "no override"
+                # (see _override_source_text): a None/
+                # non-str value mutated in after
+                # validation is refused instead of falling
+                # through to the disk bytes, and a lying,
+                # stateful, or throwing get is not
+                # consulted at all.  In resolve-only-held
+                # mode an absent override is itself a
+                # refusal -- the held check at resolve
+                # time judged the same actual content, so
+                # a map mutated between the two must not
+                # read the unheld disk bytes either; only
+                # the checked entry file and the stdlib,
+                # exempt at resolve, read disk.
+                real = self._cached_realpath(path)
+                source = _override_source_text(
+                    self.source_overrides, real, modname,
+                    importer_node)
                 if source is None:
+                    stdlib = os.path.join(
+                        os.path.dirname(
+                            os.path.abspath(__file__)),
+                        "stdlib", modname + ".onx")
+                    if self.package_resolve_only_held and \
+                            real != \
+                            self.package_entry_path and \
+                            real != self._cached_realpath(
+                                stdlib):
+                        raise err(
+                            importer_node,
+                            f'import "{modname}" resolves '
+                            f"to a local file that is not "
+                            f"in the held package bytes "
+                            f"being checked; refusing to "
+                            f"check code that was not "
+                            f"hashed into the lock -- if "
+                            f'"{modname}" is a real module '
+                            f"of this package, add it to "
+                            f"the package and run onx pkg "
+                            f"lock again / استيراد "
+                            f'"{modname}" بيتحل لملف محلي '
+                            f"مش في بايتات الحزمة المحتجزة "
+                            f"اللي بتتفحص؛ رفض فحص كود ما "
+                            f"اتحسبتش بصمته في القفل — لو "
+                            f'"{modname}" وحدة حقيقية في '
+                            f"الحزمة دي، ضيفها للحزمة "
+                            f"وشغّل onx pkg lock تاني",
+                            fix_en="add the module to the "
+                                   "package deliberately, "
+                                   "then run onx pkg lock "
+                                   "again",
+                            fix_ar="ضيف الوحدة للحزمة "
+                                   "بقصد وبعدين شغّل onx "
+                                   "pkg lock تاني",
+                            scrub_paths=[path])
                     source = read_source(path)
                 # surrogatepass: an open-document override can
                 # carry a lone surrogate (JSON \ud800 from an
@@ -2592,27 +7346,50 @@ class Compiler:
                     source.encode("utf-8", "surrogatepass")
                 ).hexdigest()
                 try:
-                    _src, ui = extract_ui(source)
+                    # forbid_ui: presence only, never the
+                    # block's insides.  A ui block in an
+                    # imported module is forbidden as a
+                    # whole, so its internal errors (a bogus
+                    # prop, an undefined name, an unknown
+                    # element) are not collected or reported
+                    # at all -- the one structural ONX-E5004
+                    # below replaces them, instead of the
+                    # first internal error escaping here and
+                    # hiding both it and the importer's own
+                    # errors behind it.
+                    _src, ui = extract_ui(source, forbid_ui=True)
                 except OnyxError as e:
                     # extract_ui rejects a raw NUL / doubled BOM
-                    # (and reports ui-block syntax) before the
-                    # lexer runs, with no file attached: a
-                    # file-less diagnostic means "the entry
-                    # file" downstream, so a helper's NUL used
-                    # to publish on the importer at the helper's
-                    # line/column.  Tag the module file here,
-                    # before any lexing of its text.  The
-                    # has-a-ui-block rejection below is not
-                    # tagged: it is attributed to the import
-                    # statement in the importer, as before.
+                    # before the lexer runs, with no file
+                    # attached: a file-less diagnostic means
+                    # "the entry file" downstream, so a
+                    # helper's NUL used to publish on the
+                    # importer at the helper's line/column.
+                    # Tag the module file here, before any
+                    # lexing of its text.  The has-a-ui-block
+                    # rejection below is not tagged: it is
+                    # attributed to the import statement in
+                    # the importer, as before.
                     if e.diagnostic.file is None:
                         e.diagnostic.file = path
                     raise
                 if ui is not None:
-                    raise err(importer_node,
-                              f'module "{modname}" has a ui block; '
-                              f'imported modules cannot contain ui',
-                              hint="ui")
+                    ui_error = err(
+                        importer_node,
+                        f'module "{modname}" has a ui block; '
+                        f'imported modules cannot contain ui',
+                        hint="ui")
+                    if not self.collect_errors:
+                        raise ui_error
+                    # Check mode: record the one structural
+                    # error and keep loading the module's
+                    # definitions (the ui block blanked
+                    # out), so the importer's own errors
+                    # are still collected in the same run
+                    # instead of hiding behind the helper's
+                    # forbidden ui.
+                    self._collect_error(ui_error)
+                    source = _src
                 try:
                     tree, test_names = ir.parse_module(source)
                 except ir.FrontendSyntaxError as e:
@@ -2704,68 +7481,72 @@ class Compiler:
                       "own_nodes": own_nodes,
                       "from_map": {}, "alias_map": {}, "prefix": ""}
             records[key] = record
-            # Resolve this module's imports (recursively) before
-            # renaming anything, so cycles surface with their chain.
-            for stmt in tree.body:
-                if isinstance(stmt, ir.Import):
-                    for a in stmt.names:
-                        if "." in a.name:
-                            raise err(stmt, "dotted imports are not "
-                                            "supported; import one "
-                                            "local module: import tasks")
-                        if _is_reserved(a.name):
-                            raise err(stmt, f'"{a.name}" is a reserved '
-                                            f'name in ONYX and cannot '
-                                            f'be a module name')
+            chain_index[key] = len(chain)
+            chain.append(key)
+            try:
+                # Resolve this module's imports (recursively) before
+                # renaming anything, so cycles surface with their chain.
+                for stmt in tree.body:
+                    if isinstance(stmt, ir.Import):
+                        for a in stmt.names:
+                            if "." in a.name:
+                                raise err(stmt, "dotted imports are not "
+                                                "supported; import one "
+                                                "local module: import tasks")
+                            if _is_reserved(a.name):
+                                raise err(stmt, f'"{a.name}" is a reserved '
+                                                f'name in ONYX and cannot '
+                                                f'be a module name')
+                            target_path = self._resolve_module(
+                                a.name, mod_dir, stmt,
+                                importer_path=None if key == "<main>"
+                                else key)
+                            self._import_edges.setdefault(
+                                (key, target_path), stmt)
+                            target = load(a.name, target_path, stmt)
+                            local = a.asname or a.name
+                            self._claim_import_name(record, local, stmt)
+                            record["alias_map"][local] = target
+                    elif isinstance(stmt, ir.ImportFrom):
+                        if stmt.level or not stmt.module or \
+                                "." in stmt.module:
+                            raise err(stmt, "only plain local imports are "
+                                            "supported: from tasks import "
+                                            "add_task (no dots, no "
+                                            "relative imports)")
+                        if _is_reserved(stmt.module):
+                            raise err(stmt, f'"{stmt.module}" is a reserved '
+                                            f'name in ONYX and cannot be '
+                                            f'a module name')
                         target_path = self._resolve_module(
-                            a.name, mod_dir, stmt,
+                            stmt.module, mod_dir, stmt,
                             importer_path=None if key == "<main>"
                             else key)
                         self._import_edges.setdefault(
                             (key, target_path), stmt)
-                        target = load(a.name, target_path, stmt,
-                                      chain + [key])
-                        local = a.asname or a.name
-                        self._claim_import_name(record, local, stmt)
-                        record["alias_map"][local] = target
-                elif isinstance(stmt, ir.ImportFrom):
-                    if stmt.level or not stmt.module or \
-                            "." in stmt.module:
-                        raise err(stmt, "only plain local imports are "
-                                        "supported: from tasks import "
-                                        "add_task (no dots, no "
-                                        "relative imports)")
-                    if _is_reserved(stmt.module):
-                        raise err(stmt, f'"{stmt.module}" is a reserved '
-                                        f'name in ONYX and cannot be '
-                                        f'a module name')
-                    target_path = self._resolve_module(
-                        stmt.module, mod_dir, stmt,
-                        importer_path=None if key == "<main>"
-                        else key)
-                    self._import_edges.setdefault(
-                        (key, target_path), stmt)
-                    target = load(stmt.module, target_path, stmt,
-                                  chain + [key])
-                    for a in stmt.names:
-                        if a.name == "*":
-                            raise err(stmt, "from module import * is "
-                                            "not supported; name what "
-                                            "you import so every name "
-                                            "has a visible origin")
-                        if a.name not in target["own"]:
-                            known = ", ".join(sorted(target["own"])) \
-                                or "(nothing)"
-                            raise err(stmt, f'module "{stmt.module}" '
-                                            f'has no "{a.name}"; it '
-                                            f'defines: {known}')
-                        local = a.asname or a.name
-                        self._claim_import_name(record, local, stmt)
-                        record["from_map"][local] = (target, a.name)
+                        target = load(stmt.module, target_path, stmt)
+                        for a in stmt.names:
+                            if a.name == "*":
+                                raise err(stmt, "from module import * is "
+                                                "not supported; name what "
+                                                "you import so every name "
+                                                "has a visible origin")
+                            if a.name not in target["own"]:
+                                known = ", ".join(sorted(target["own"])) \
+                                    or "(nothing)"
+                                raise err(stmt, f'module "{stmt.module}" '
+                                                f'has no "{a.name}"; it '
+                                                f'defines: {known}')
+                            local = a.asname or a.name
+                            self._claim_import_name(record, local, stmt)
+                            record["from_map"][local] = (target, a.name)
+            finally:
+                chain.pop()
+                del chain_index[key]
             order.append(record)
             return record
 
-        main_record = load("<main>", None, None, [])
+        main_record = load("<main>", None, None)
         if self.collect_errors:
             self._collect_import_cycles(records)
             if self._cycle_errors:
@@ -4128,7 +8909,7 @@ class Compiler:
         display = self._copy_file_display(path) if path else None
         self.copy_sites.append((display, line, kind, disp_type(t)))
 
-    def note_borrowed(self, node, name=None):
+    def note_borrowed(self, node, name=None, kind="borrowed"):
         # One entry per split site (file, line, column, result
         # name): loop-body regeneration for the result-obligation
         # fixpoint may generate the same borrowed split more than
@@ -4139,7 +8920,7 @@ class Compiler:
         col = getattr(node, "col_offset", None)
         path = getattr(node, "_onyx_file_path", None)
         display = self._copy_file_display(path) if path else None
-        site = (display, line, col, name)
+        site = (display, line, col, name, kind)
         if site not in self.borrowed_sites:
             self.borrowed_sites.append(site)
 
@@ -4172,9 +8953,8 @@ class Compiler:
             # gone for these splits.
             lines.append(
                 f"borrowed split: {len(borrowed)} site(s) "
-                f"(parts borrow the source text, no per-part "
-                f"allocation):")
-            for display, line, col, name in sorted(
+                f"(no per-part allocation):")
+            for display, line, col, name, kind in sorted(
                     borrowed,
                     key=lambda s: (s[0] or "", s[1],
                                    -1 if s[2] is None else s[2],
@@ -4182,9 +8962,21 @@ class Compiler:
                 where = f"{display} line {line}" if display \
                     else f"line {line}"
                 for_name = f' for "{name}"' if name else ""
-                lines.append(
-                    f"  {where}: split lowered to borrowed parts"
-                    f"{for_name} (no per-part allocation)")
+                if kind == "counted":
+                    # Only len(result) is ever read, so no parts
+                    # exist at all: the count is computed by
+                    # scanning for separators, with no parts
+                    # Vec and no per-part allocation.
+                    lines.append(
+                        f"  {where}: split lowered to borrowed "
+                        f"parts counted without materializing "
+                        f"them{for_name} (no per-part "
+                        f"allocation, no parts list)")
+                else:
+                    lines.append(
+                        f"  {where}: split lowered to borrowed "
+                        f"parts{for_name} (parts borrow the "
+                        f"source text, no per-part allocation)")
         return lines
 
     def generate(self, include_tests=False, test_token=None):
@@ -4722,6 +9514,13 @@ class Ctx:
         self.in_contract = False
         self._temp_counter = 0
         self._reads = set()
+        # (root, index name) -> resolved-index temp, only
+        # while generating one place assignment whose RHS
+        # provably cannot mutate anything (see
+        # _gen_place_assign): repeated pts[j] reads and the
+        # store then share one bounds check.
+        self._index_cse = {}
+        self._last_place_index = None
         # Names poisoned by a failed statement in an enclosing
         # block (collect mode): a nested if/while/for/match
         # body inherits them so its use of such a name is the
@@ -5531,52 +10330,57 @@ class Ctx:
 
     # -- borrowed split (escape analysis) ------------------------------------
     def _split_borrow_ok(self, stmt, result_name, call, depth):
-        """True only when `result_name = source.split(...)` may
-        lower to borrowed parts (Vec<&str>) with identical values,
-        errors and evaluation order.  Purely syntactic and
-        conservative (SPLIT-ESCAPE-DESIGN.md): a closed whitelist
+        """"counted", "borrowed", or None: how
+        `result_name = source.split(...)` may lower with
+        identical values, errors and evaluation order.
+        "counted" when every read of the result is len(result)
+        (or there is no read): no parts are materialized at
+        all, only their count is computed.  "borrowed" when
+        the parts themselves are read but provably never
+        escape: they lower to borrowed parts (Vec<&str>).
+        Purely syntactic and conservative (SPLIT-ESCAPE-DESIGN.md): a closed whitelist
         of result uses, a single binding of the result in the
         whole body, and no write to the source after the
         definition anywhere in the body -- branches, loops, match
         cases and dead code included, because rustc checks dead
-        code too.  Any doubt returns False and the owned lowering
+        code too.  Any doubt returns None and the owned lowering
         runs exactly as before: the analysis never rejects a
         program and never changes an error."""
         if not self.body_stmts:
-            return False
+            return None
         if not isinstance(call, ir.Call) or call.keywords \
                 or len(call.args) > 1:
-            return False
+            return None
         func = call.func
         if not isinstance(func, ir.Attribute) or func.attr != "split" \
                 or not isinstance(func.value, ir.Name):
-            return False
+            return None
         source = func.value.id
         if source == result_name:
-            return False
+            return None
         existing = self.env.get(result_name)
         if existing is not None and existing[1] <= depth:
-            return False  # not a new variable: reassignment/param/loop
+            return None  # not a new variable: reassignment/param/loop
         entry = self.env.get(source)
         if entry is None or entry[0] != "str" or entry[1] > depth:
-            return False
+            return None
         if len(entry) > 4 and not entry[4]:
-            return False  # may be unassigned: owned path errors
+            return None  # may be unassigned: owned path errors
         kind = entry[3] if len(entry) > 3 else "local"
         if kind not in ("local", "param"):
             # param_mut (&mut String) and loop/match str_ref
             # sources stay owned in this version.
-            return False
+            return None
         if call.args:
             sep = call.args[0]
             if any(isinstance(n, ir.Name) and n.id == result_name
                    for n in ir.walk(sep)):
-                return False
+                return None
             if source in self._mutated_roots(sep):
                 # The owned path snapshots the receiver before the
                 # separator mutates it; borrowing the mutated text
                 # would change the parts.
-                return False
+                return None
         # One preorder scan of the whole body, in source order
         # (field order: while test before body, for iter before
         # body, match subject before cases).
@@ -5592,7 +10396,7 @@ class Ctx:
             for child in reversed(list(ir.iter_child_nodes(node))):
                 stack.append((child, node))
         if id(stmt) not in order:
-            return False
+            return None
         def_pos = order[id(stmt)]
         target_node = stmt.targets[0] if isinstance(stmt, ir.Assign) \
             else stmt.target
@@ -5605,7 +10409,7 @@ class Ctx:
                 if isinstance(sub, ir.arg) and \
                         sub.arg in (result_name, source):
                     return True
-            return False
+            return None
 
         # Nested functions/lambdas mentioning either name cancel
         # (they are rejected at generation today; cancelling keeps
@@ -5620,17 +10424,17 @@ class Ctx:
                                  ir.AsyncFor)):
                 if getattr(node, "name", None) in (result_name, source) \
                         or mentions(node):
-                    return False
+                    return None
             if isinstance(node, ir.ExceptHandler) and node.name:
                 if node.name == result_name or (
                         node.name == source
                         and order[id(node)] > def_pos):
-                    return False
+                    return None
             if isinstance(node, ir.alias):
                 bound = node.asname or node.name.split(".")[0]
                 if bound == result_name or (
                         bound == source and order[id(node)] > def_pos):
-                    return False
+                    return None
         # Match-pattern bindings: a plain name or ok(v)/err(e).
         pattern_ids = set()
         for node in nodes:
@@ -5648,9 +10452,9 @@ class Ctx:
                         and isinstance(pattern.args[0], ir.Name):
                     bound = pattern.args[0].id
                 if bound == result_name:
-                    return False
+                    return None
                 if bound == source and order[id(pattern)] > def_pos:
-                    return False
+                    return None
         # Every assignment-like target in the body: the result may
         # be bound only by the definition itself, and the source
         # may not be written after the definition.  Writes before
@@ -5683,9 +10487,9 @@ class Ctx:
                         continue
                     root = self._root_name(place)
                     if root == result_name:
-                        return False
+                        return None
                     if root == source and order[id(place)] > def_pos:
-                        return False
+                        return None
         # Calls after the definition that may write the source: a
         # mut argument, or a mutating method on a place rooted at
         # the source.  A mut call in a loop test / for iter /
@@ -5705,18 +10509,22 @@ class Ctx:
                 for (_pn, _pt, is_mut), arg in zip(sig.params,
                                                    node.args):
                     if is_mut and self._root_name(arg) == source:
-                        return False
+                        return None
                 mut_params = {pn for pn, _pt, is_mut in sig.params
                               if is_mut}
                 for kw in node.keywords:
                     if kw.arg in mut_params and \
                             self._root_name(kw.value) == source:
-                        return False
+                        return None
             elif isinstance(node.func, ir.Attribute) and \
                     node.func.attr in mutating and \
                     self._root_name(node.func.value) == source:
-                return False
-        # Every read of the result must be one of four shapes.
+                return None
+        # Every read of the result must be one of four shapes;
+        # any shape beyond len(result) needs the parts
+        # themselves, so it cancels the counted lowering
+        # (never the borrowed one).
+        counted = True
         for node in nodes:
             if not isinstance(node, ir.Name):
                 continue
@@ -5724,20 +10532,20 @@ class Ctx:
                 if id(node) not in pattern_ids and \
                         not isinstance(node.ctx, ir.Load) and \
                         order[id(node)] > def_pos:
-                    return False
+                    return None
                 continue
             if node.id != result_name or node is target_node:
                 continue
             if id(node) in pattern_ids:
-                return False
+                return None
             if not isinstance(node.ctx, ir.Load):
-                return False
+                return None
             if order[id(node)] <= def_pos:
-                return False  # use before the definition
+                return None  # use before the definition
             ancestor = parent[id(node)]
             while ancestor is not None:
                 if ancestor is stmt:
-                    return False  # mentioned in its own definition
+                    return None  # mentioned in its own definition
                 ancestor = parent[id(ancestor)]
             par = parent[id(node)]
             if isinstance(par, ir.Call) and not par.keywords \
@@ -5747,23 +10555,53 @@ class Ctx:
                     continue
                 if isinstance(par.func, ir.Attribute) \
                         and par.func.attr == "join":
+                    counted = False
                     continue
-                return False
+                return None
             if isinstance(par, ir.Subscript) and par.value is node \
                     and isinstance(par.ctx, ir.Load):
+                counted = False
                 continue
             if isinstance(par, ir.For) and par.iter is node:
+                counted = False
                 continue
-            return False
-        return True
+            return None
+        return "counted" if counted else "borrowed"
 
     def _gen_borrowed_split(self, stmt, name, call, depth):
         """Borrowed-split declaration lines, or None to fall back
         to the owned lowering unchanged."""
-        if not self._split_borrow_ok(stmt, name, call, depth):
+        mode = self._split_borrow_ok(stmt, name, call, depth)
+        if mode is None:
             return None
         source = call.func.value.id
         pad = "    " * (depth + 1)
+        if mode == "counted":
+            # Only len(name) is read (the analysis proved it):
+            # compute the part count by scanning, materialize
+            # nothing.  The separator evaluates exactly as in
+            # the owned path, so its side effects and the
+            # empty-separator failure are unchanged; the source
+            # is a plain name and a separator that mutates it
+            # already cancelled the analysis.  The internal
+            # type stays list_str_ref with kind split_count:
+            # _gen_conversion answers len(name) with the count
+            # itself, and any other read the whitelist somehow
+            # missed would generate list code against an i64
+            # and fail loudly in rustc, never silently.
+            if call.args:
+                lets, refs = self._gen_str_operands(
+                    [call.args[0]], depth,
+                    ["split(sep) needs a string separator"])
+                body = " ".join(lets + [
+                    f"__onyx_split_count({source}.as_str(), "
+                    f"{refs[0]}, {call.lineno})"])
+            else:
+                body = f"__onyx_split_ws_count({source}.as_str())"
+            self.c.note_borrowed(stmt, name, kind="counted")
+            self.env[name] = ["list_str_ref", depth, name,
+                              "split_count", True]
+            return [f"{pad}let {name}: i64 = ({{ {body} }});"]
         if call.args:
             # The separator evaluates exactly as in the owned
             # path (same temps, same order, same type error); the
@@ -6072,6 +10910,20 @@ class Ctx:
                                 "not supported; read it with match, "
                                 "change the copy, and insert it back: "
                                 "d[key] = value")
+            cse = self._index_cse.get(
+                (node.value.id, node.slice.id)) \
+                if isinstance(node.value, ir.Name) \
+                and isinstance(node.slice, ir.Name) else None
+            if cse is not None:
+                # This statement already resolved root[index]
+                # once and nothing generated since can mutate
+                # the list or the index (the caller proved the
+                # RHS pure), so the same checked index is
+                # exact -- one bounds check for every read of
+                # the element and for the store.
+                base = self._place_code(stmt, node.value, depth,
+                                        temps)
+                return f"{base}[{cse}]"
             base = self._place_code(stmt, node.value, depth, temps)
             icode, itype = self.gen_expr(node.slice, depth)
             if itype != "int":
@@ -6086,15 +10938,129 @@ class Ctx:
             temps.append(f"let {raw} = {icode};")
             temps.append(f"let {tmp} = __onyx_index_usize("
                          f"{base}.len(), {raw}, {node.lineno});")
+            if isinstance(node.value, ir.Name) \
+                    and isinstance(node.slice, ir.Name):
+                self._last_place_index = (
+                    (node.value.id, node.slice.id), tmp)
             return f"{base}[{tmp}]"
         raise err(stmt, "unsupported assignment target")
+
+    def _cse_target_key(self, target, depth):
+        """(root, index name, subscript node) when the place
+        target chain is field reads over root[index] with both
+        plain names and root a list, else None.  Only then can
+        one resolved index serve every read of that element
+        and the store."""
+        node = target
+        while isinstance(node, ir.Attribute):
+            node = node.value
+        if not isinstance(node, ir.Subscript) \
+                or not isinstance(node.value, ir.Name) \
+                or not isinstance(node.slice, ir.Name):
+            return None
+        root, index = node.value.id, node.slice.id
+        root_entry = self.env.get(root)
+        index_entry = self.env.get(index)
+        if root_entry is None or index_entry is None \
+                or root_entry[1] > depth or index_entry[1] > depth \
+                or not _is_list(root_entry[0]) \
+                or index_entry[0] != "int" \
+                or index_entry[2] != index \
+                or (len(index_entry) > 4 and not index_entry[4]):
+            return None
+        return root, index, node
+
+    def _rhs_is_pure(self, node):
+        """True when an expression cannot mutate anything or
+        call anything: arithmetic, comparison, boolean and
+        place reads only.  Such an RHS cannot change a list,
+        its length, or an index variable while it runs, so a
+        bounds check resolved before it stays exact."""
+        pure = (ir.BinOp, ir.UnaryOp, ir.BoolOp, ir.Compare,
+                ir.Name, ir.Constant, ir.Attribute, ir.Subscript,
+                ir._Op)
+        return all(isinstance(sub, pure) for sub in ir.walk(node))
+
+    def _same_element_read(self, node, root, index):
+        """True when node is a place chain over root[index]
+        (pts[j], pts[j].x, pts[j].inner.x)."""
+        while isinstance(node, ir.Attribute):
+            node = node.value
+        return isinstance(node, ir.Subscript) \
+            and isinstance(node.value, ir.Name) \
+            and node.value.id == root \
+            and isinstance(node.slice, ir.Name) \
+            and node.slice.id == index
+
+    def _leftmost_is_same_element(self, node, root, index):
+        """True when the first thing evaluating node can fail
+        on is reading root[index]: the leftmost operand,
+        through arithmetic/comparison/boolean/unary nodes, is
+        that element.  Resolving the index before the RHS
+        then preserves the first runtime failure exactly
+        (same message, and the caller also requires the same
+        line), instead of letting an out-of-range target
+        preempt an earlier RHS failure like 1 // 0."""
+        if self._same_element_read(node, root, index):
+            return True
+        if isinstance(node, ir.BinOp):
+            return self._leftmost_is_same_element(
+                node.left, root, index)
+        if isinstance(node, ir.BoolOp):
+            return self._leftmost_is_same_element(
+                node.values[0], root, index)
+        if isinstance(node, ir.Compare):
+            return self._leftmost_is_same_element(
+                node.left, root, index)
+        if isinstance(node, ir.UnaryOp):
+            return self._leftmost_is_same_element(
+                node.operand, root, index)
+        return False
 
     def _gen_place_assign(self, stmt, target, value_node, depth):
         pad = "    " * (depth + 1)
         entry = self._check_mutable_root(stmt, target, depth)
         target_type = self._target_type(stmt, target, depth)
+        # One bounds check for pts[j].x = pts[j].x + pts[j].vx:
+        # when the target is root[index] (plain names), the RHS
+        # is pure (no call can mutate the list or the index),
+        # reads that same element on the same line, and its
+        # leftmost operand is that element (so resolving first
+        # preserves the first failure), every pts[j] in the
+        # statement shares the single resolved index.  Any
+        # doubt keeps the ordinary per-read checks.
+        cse_key = None
+        cse_tmp = None
+        cse_temps = []
+        found = self._cse_target_key(target, depth)
+        if found is not None:
+            root, index, subscript = found
+            if self._rhs_is_pure(value_node) \
+                    and self._leftmost_is_same_element(
+                        value_node, root, index) \
+                    and any(self._same_element_read(sub, root, index)
+                            and sub.lineno == subscript.lineno
+                            for sub in ir.walk(value_node)
+                            if isinstance(sub, ir.Subscript)):
+                base_temps = []
+                base = self._place_code(stmt, subscript.value,
+                                        depth, base_temps)
+                raw = self._fresh_temp()
+                tmp = self._fresh_temp()
+                cse_temps = base_temps + [
+                    f"let {raw} = {index};",
+                    f"let {tmp} = __onyx_index_usize("
+                    f"{base}.len(), {raw}, {subscript.lineno});"]
+                cse_key = (root, index)
+                cse_tmp = tmp
+                self._index_cse[cse_key] = tmp
         # RHS first, like Python: d[k] = d[k] reads before inserting.
-        code, t = self.gen_typed_value(value_node, depth, target_type)
+        try:
+            code, t = self.gen_typed_value(value_node, depth,
+                                           target_type)
+        finally:
+            if cse_key is not None:
+                self._index_cse.pop(cse_key, None)
         self._check_container_store(
             stmt, t, "in a list index, dict key or struct field")
         self._check_list_value(stmt, value_node, t)
@@ -6118,9 +11084,16 @@ class Ctx:
                     f"{val});"])
                 return [f"{pad}{{ {body} }}"]
         temps = []
-        place = self._place_code(stmt, target, depth, temps)
-        body = " ".join([f"let __onyx_val = {code};"] + temps +
-                        [f"{place} = __onyx_val;"])
+        if cse_key is not None:
+            self._index_cse[cse_key] = cse_tmp
+            try:
+                place = self._place_code(stmt, target, depth, temps)
+            finally:
+                self._index_cse.pop(cse_key, None)
+        else:
+            place = self._place_code(stmt, target, depth, temps)
+        body = " ".join(cse_temps + [f"let __onyx_val = {code};"]
+                        + temps + [f"{place} = __onyx_val;"])
         return [f"{pad}{{ {body} }}"]
 
     def _gen_place_aug_assign(self, stmt, depth):
@@ -6144,8 +11117,26 @@ class Ctx:
         # Generating the target again for the store used to run
         # its index expressions a second time.
         temps = []
+        self._last_place_index = None
         place = self._place_code(stmt, target, depth, temps)
         root = self._root_name(target)
+        # pts[j].x += pts[j].vx: the target index is already
+        # resolved above (Python evaluates it once, first);
+        # a pure RHS cannot mutate the list or the index, so
+        # its reads of the same element share that one check.
+        cse_key = None
+        found = self._cse_target_key(target, depth)
+        if found is not None and self._rhs_is_pure(stmt.value) \
+                and self._last_place_index is not None \
+                and self._last_place_index[0] == found[:2]:
+            cse_key = found[:2]
+            self._index_cse[cse_key] = self._last_place_index[1]
+        def gen_rhs():
+            try:
+                return self.gen_expr(stmt.value, depth)
+            finally:
+                if cse_key is not None:
+                    self._index_cse.pop(cse_key, None)
         if target_type == "str" and isinstance(stmt.op, ir.Add):
             rhs = self._fresh_temp()
             if root in self._mutated_roots(stmt.value):
@@ -6158,7 +11149,7 @@ class Ctx:
                 kind = "field read" if isinstance(
                     target, ir.Attribute) else "list element read"
                 self.c.note_copy(target, kind, "str")
-                code, t = self.gen_expr(stmt.value, depth)
+                code, t = gen_rhs()
                 if t not in ("str", "str_ref"):
                     raise err(stmt,
                               "can only append a string to a string")
@@ -6172,7 +11163,7 @@ class Ctx:
                     f"{val}.push_str(&*{rhs});",
                     f"{place} = {val};"])
                 return [f"{pad}{{ {body} }}"]
-            code, t = self.gen_expr(stmt.value, depth)
+            code, t = gen_rhs()
             if t not in ("str", "str_ref"):
                 raise err(stmt, "can only append a string to a string")
             body = " ".join(temps + [
@@ -6181,7 +11172,7 @@ class Ctx:
             return [f"{pad}{{ {body} }}"]
         old = self._fresh_temp()
         rhs = self._fresh_temp()
-        code, t = self.gen_expr(stmt.value, depth)
+        code, t = gen_rhs()
         fake = ir.BinOp(left=target, op=stmt.op, right=stmt.value)
         fake.lineno = stmt.lineno
         fake.col_offset = stmt.col_offset
@@ -6849,6 +11840,52 @@ class Ctx:
         lines.append(f"{pad}}}")
         return lines
 
+    def _borrowed_struct_iter_ok(self, stmt, var, elem):
+        """True when `for var in xs` over list[struct] may
+        borrow each element instead of cloning it: every read
+        of var in the body is a scalar field read (var.x with
+        an int/float/bool/enum field, all Copy through the
+        reference), so the owned copy the cloned lowering
+        makes -- including cloning every String field -- is
+        never observed.  Any other mention (the whole struct
+        escaping, a String/container field, a nested binding
+        of the same name, a nested function) keeps the cloned
+        lowering with its listed copy site."""
+        if not _is_struct(elem):
+            return False
+        fields = dict(self.c.structs[_type_name(elem)]["fields"])
+        stack = list(stmt.body)
+        parents = {}
+        nodes = []
+        while stack:
+            node = stack.pop()
+            nodes.append(node)
+            for child in ir.iter_child_nodes(node):
+                parents[id(child)] = node
+                stack.append(child)
+        for node in nodes:
+            if isinstance(node, (ir.FunctionDef, ir.AsyncFunctionDef,
+                                 ir.Lambda, ir.ClassDef,
+                                 ir.StructDef, ir.EnumDef)):
+                if any(isinstance(sub, ir.Name) and sub.id == var
+                       for sub in ir.walk(node)):
+                    return False
+                continue
+            if isinstance(node, ir.Name) and node.id == var:
+                if not isinstance(node.ctx, ir.Load):
+                    return False
+                par = parents.get(id(node))
+                if not isinstance(par, ir.Attribute) \
+                        or par.value is not node:
+                    return False
+                ftype = fields.get(par.attr)
+                if ftype not in ("int", "float", "bool") \
+                        and not _is_enum(ftype or ""):
+                    return False
+            if isinstance(node, ir.arg) and node.arg == var:
+                return False
+        return True
+
     def _gen_for(self, stmt, depth):
         if not isinstance(stmt.target, ir.Name):
             raise err(stmt, "for loop variable must be a plain name in v0.1")
@@ -6931,8 +11968,15 @@ class Ctx:
                     # Composite elements are owned copies; changing
                     # the loop variable cannot change the list.
                     # Borrowed iteration clones each element (listed
-                    # in the copy report), never the whole list.
-                    if is_ref:
+                    # in the copy report), never the whole list --
+                    # unless the body only reads scalar fields of
+                    # a struct element, where the copy (String
+                    # fields included) is never observed and the
+                    # element borrows instead, with no copy site.
+                    if is_ref and self._borrowed_struct_iter_ok(
+                            stmt, var, elem):
+                        header = f"for {var} in ({code}).iter() {{"
+                    elif is_ref:
                         self.c.note_copy(stmt,
                                          "list element read", elem)
                         header = (f"for {var} in ({code}).iter()"
@@ -8273,11 +13317,80 @@ class Ctx:
         return (f"__onyx_write_file({path}, {content}, {append})",
                 "result<int>")
 
+    def _gen_len_fused(self, node, depth):
+        """len(...) shapes that need no materialized value, or
+        None to generate len(...) the ordinary way.
+
+        - len(parts) where the split escape analysis lowered
+          parts to a counted split: the variable already holds
+          the count.
+        - len(s.upper()) / len(s.lower()): the character count
+          of the case-mapped text, computed by scanning s --
+          no allocated copy, and the count is exactly what
+          len of the built string would measure, expansions
+          and CPython exception chars included (see
+          __onyx_upper_char_count).
+        - len(s.split(sep)) / len(s.split()): the part count,
+          computed by scanning for separators -- no parts
+          list, same empty-separator failure.
+        Receiver and separator evaluate through
+        _gen_str_operands exactly as the unfused method call
+        evaluates them (source order, snapshot clone when a
+        later operand may mutate the receiver root), and the
+        type/arity errors are the method call's own, so a
+        rejected program keeps its error byte for byte."""
+        arg = node.args[0]
+        if isinstance(arg, ir.Name):
+            entry = self.env.get(arg.id)
+            if entry is not None and entry[1] <= depth \
+                    and len(entry) > 3 and entry[3] == "split_count":
+                self._reads.add(arg.id)
+                return entry[2], "int"
+            return None
+        if not isinstance(arg, ir.Call) or arg.keywords \
+                or not isinstance(arg.func, ir.Attribute):
+            return None
+        method = arg.func.attr
+        target = arg.func.value
+        if method in ("upper", "lower"):
+            if arg.args:
+                raise err(arg, f"{method}() takes no arguments")
+            lets, refs = self._gen_str_operands(
+                [target], depth,
+                [f"{method}() needs a string, got {{t}}"])
+            helper = {"upper": "__onyx_upper_char_count",
+                      "lower": "__onyx_lower_char_count"}[method]
+            body = " ".join(lets + [f"{helper}({refs[0]})"])
+            return f"({{ {body} }})", "int"
+        if method == "split":
+            if len(arg.args) > 1:
+                raise err(arg, "split() takes no argument "
+                               "(whitespace) or one separator")
+            if not arg.args:
+                lets, refs = self._gen_str_operands(
+                    [target], depth,
+                    ["split() needs a string, got {t}"])
+                body = " ".join(
+                    lets + [f"__onyx_split_ws_count({refs[0]})"])
+                return f"({{ {body} }})", "int"
+            lets, refs = self._gen_str_operands(
+                [target, arg.args[0]], depth,
+                ["split() needs a string, got {t}",
+                 "split(sep) needs a string separator"])
+            body = " ".join(lets + [
+                f"__onyx_split_count({refs[0]}, {refs[1]}, "
+                f"{arg.lineno})"])
+            return f"({{ {body} }})", "int"
+        return None
+
     def _gen_conversion(self, node, name, depth):
         if len(node.args) != 1:
             raise err(node, f"{name} takes exactly one argument in v0.1")
         code, t = None, None
         if name == "len":
+            fused = self._gen_len_fused(node, depth)
+            if fused is not None:
+                return fused
             code, t, _is_ref = self.gen_borrow(node.args[0], depth)
             if _is_list(t) or _is_dict(t):
                 return f"(({code}).len() as i64)", "int"
@@ -8669,6 +13782,7 @@ fn __onyx_guard(name: &str, line: i64) -> __OnyxGuard {
     });
     __OnyxGuard
 }
+#[cold]
 fn __onyx_fail_line(msg: &str, line: i64) -> ! {
     eprintln!("error: {} (line {})", msg, line);
     std::process::exit(1);
@@ -9887,6 +15001,7 @@ fn __onyx_dict_remove<K: PartialEq, V>(
 fn __onyx_dict_contains<K: PartialEq, V>(d: &Vec<(K, V)>, k: &K) -> bool {
     d.iter().any(|pair| &pair.0 == k)
 }
+#[inline(always)]
 fn __onyx_index_usize(len: usize, index: i64, line: i64) -> usize {
     let n = len as i64;
     let i = if index < 0 { index + n } else { index };
@@ -10100,6 +15215,230 @@ fn __onyx_split_ws_ref<'a>(s: &'a str) -> Vec<&'a str> {
         .filter(|part| !part.is_empty())
         .collect()
 }
+
+fn __onyx_upper_char_count(s: &str) -> i64 {
+    // len(s.upper()) without building the uppercased string:
+    // exactly the character count __onyx_upper would produce,
+    // with no allocation.  ASCII upper is one-to-one, so the
+    // byte length is exact there (one SIMD is_ascii scan, no
+    // second scan of an allocated copy).  Off ASCII, the
+    // exception arms are the same CPython-vs-Rust exceptions
+    // as __onyx_upper (identity mapping, count 1 -- a test
+    // pins the two arm lists equal so they cannot drift), and
+    // every other char contributes its Rust uppercase count,
+    // which is where expansions live (sharp s -> SS counts 2,
+    // ligatures count 2, and so on), exactly as the string
+    // __onyx_upper builds would measure.
+    if s.is_ascii() {
+        return s.len() as i64;
+    }
+    let mut n: i64 = 0;
+    for c in s.chars() {
+        n += match c {
+        '\\u{19b}' => 1,
+        '\\u{264}' => 1,
+        '\\u{277}' => 1,
+        '\\u{27c}' => 1,
+        '\\u{1c8a}' => 1,
+        '\\u{a7cd}' => 1,
+        '\\u{a7cf}' => 1,
+        '\\u{a7d3}' => 1,
+        '\\u{a7d5}' => 1,
+        '\\u{a7db}' => 1,
+        '\\u{ab4b}' => 1,
+        '\\u{ab4c}' => 1,
+        '\\u{10d70}' => 1,
+        '\\u{10d71}' => 1,
+        '\\u{10d72}' => 1,
+        '\\u{10d73}' => 1,
+        '\\u{10d74}' => 1,
+        '\\u{10d75}' => 1,
+        '\\u{10d76}' => 1,
+        '\\u{10d77}' => 1,
+        '\\u{10d78}' => 1,
+        '\\u{10d79}' => 1,
+        '\\u{10d7a}' => 1,
+        '\\u{10d7b}' => 1,
+        '\\u{10d7c}' => 1,
+        '\\u{10d7d}' => 1,
+        '\\u{10d7e}' => 1,
+        '\\u{10d7f}' => 1,
+        '\\u{10d80}' => 1,
+        '\\u{10d81}' => 1,
+        '\\u{10d82}' => 1,
+        '\\u{10d83}' => 1,
+        '\\u{10d84}' => 1,
+        '\\u{10d85}' => 1,
+        '\\u{16ebb}' => 1,
+        '\\u{16ebc}' => 1,
+        '\\u{16ebd}' => 1,
+        '\\u{16ebe}' => 1,
+        '\\u{16ebf}' => 1,
+        '\\u{16ec0}' => 1,
+        '\\u{16ec1}' => 1,
+        '\\u{16ec2}' => 1,
+        '\\u{16ec3}' => 1,
+        '\\u{16ec4}' => 1,
+        '\\u{16ec5}' => 1,
+        '\\u{16ec6}' => 1,
+        '\\u{16ec7}' => 1,
+        '\\u{16ec8}' => 1,
+        '\\u{16ec9}' => 1,
+        '\\u{16eca}' => 1,
+        '\\u{16ecb}' => 1,
+        '\\u{16ecc}' => 1,
+        '\\u{16ecd}' => 1,
+        '\\u{16ece}' => 1,
+        '\\u{16ecf}' => 1,
+        '\\u{16ed0}' => 1,
+        '\\u{16ed1}' => 1,
+        '\\u{16ed2}' => 1,
+        '\\u{16ed3}' => 1,
+        '\\u{1df41}' => 1,
+        '\\u{1df49}' => 1,
+        '\\u{1df4b}' => 1,
+        '\\u{1df4e}' => 1,
+        '\\u{1df52}' => 1,
+        '\\u{1df69}' => 1,
+        '\\u{1df6b}' => 1,
+        '\\u{1df6d}' => 1,
+        '\\u{1df6f}' => 1,
+        '\\u{1df73}' => 1,
+        '\\u{1df75}' => 1,
+        '\\u{1df77}' => 1,
+        '\\u{1df79}' => 1,
+        '\\u{1df7b}' => 1,
+        '\\u{1df7d}' => 1,
+        '\\u{1df7f}' => 1,
+        '\\u{1df95}' => 1,
+        _ => c.to_uppercase().count() as i64,
+        };
+    }
+    n
+}
+fn __onyx_lower_char_count(s: &str) -> i64 {
+    // len(s.lower()) without building the lowercased string:
+    // the same count __onyx_lower would produce, no
+    // allocation.  ASCII lower is one-to-one.  Off ASCII the
+    // exception arms mirror __onyx_lower (identity, count 1;
+    // a test pins the lists equal).  The Greek sigma context
+    // rule in __onyx_lower chooses which sigma to emit, never
+    // how many characters, so sigma counts 1 here through the
+    // default arm; expansions (dotted capital I -> i plus
+    // combining dot) count through to_lowercase().
+    if s.is_ascii() {
+        return s.len() as i64;
+    }
+    let mut n: i64 = 0;
+    for c in s.chars() {
+        n += match c {
+        '\\u{1c89}' => 1,
+        '\\u{a7cb}' => 1,
+        '\\u{a7cc}' => 1,
+        '\\u{a7ce}' => 1,
+        '\\u{a7d2}' => 1,
+        '\\u{a7d4}' => 1,
+        '\\u{a7da}' => 1,
+        '\\u{a7dc}' => 1,
+        '\\u{a7dd}' => 1,
+        '\\u{a7e2}' => 1,
+        '\\u{ab6c}' => 1,
+        '\\u{ab6d}' => 1,
+        '\\u{10d50}' => 1,
+        '\\u{10d51}' => 1,
+        '\\u{10d52}' => 1,
+        '\\u{10d53}' => 1,
+        '\\u{10d54}' => 1,
+        '\\u{10d55}' => 1,
+        '\\u{10d56}' => 1,
+        '\\u{10d57}' => 1,
+        '\\u{10d58}' => 1,
+        '\\u{10d59}' => 1,
+        '\\u{10d5a}' => 1,
+        '\\u{10d5b}' => 1,
+        '\\u{10d5c}' => 1,
+        '\\u{10d5d}' => 1,
+        '\\u{10d5e}' => 1,
+        '\\u{10d5f}' => 1,
+        '\\u{10d60}' => 1,
+        '\\u{10d61}' => 1,
+        '\\u{10d62}' => 1,
+        '\\u{10d63}' => 1,
+        '\\u{10d64}' => 1,
+        '\\u{10d65}' => 1,
+        '\\u{16ea0}' => 1,
+        '\\u{16ea1}' => 1,
+        '\\u{16ea2}' => 1,
+        '\\u{16ea3}' => 1,
+        '\\u{16ea4}' => 1,
+        '\\u{16ea5}' => 1,
+        '\\u{16ea6}' => 1,
+        '\\u{16ea7}' => 1,
+        '\\u{16ea8}' => 1,
+        '\\u{16ea9}' => 1,
+        '\\u{16eaa}' => 1,
+        '\\u{16eab}' => 1,
+        '\\u{16eac}' => 1,
+        '\\u{16ead}' => 1,
+        '\\u{16eae}' => 1,
+        '\\u{16eaf}' => 1,
+        '\\u{16eb0}' => 1,
+        '\\u{16eb1}' => 1,
+        '\\u{16eb2}' => 1,
+        '\\u{16eb3}' => 1,
+        '\\u{16eb4}' => 1,
+        '\\u{16eb5}' => 1,
+        '\\u{16eb6}' => 1,
+        '\\u{16eb7}' => 1,
+        '\\u{16eb8}' => 1,
+        '\\u{1df40}' => 1,
+        '\\u{1df48}' => 1,
+        '\\u{1df4a}' => 1,
+        '\\u{1df4d}' => 1,
+        '\\u{1df51}' => 1,
+        '\\u{1df68}' => 1,
+        '\\u{1df6a}' => 1,
+        '\\u{1df6c}' => 1,
+        '\\u{1df6e}' => 1,
+        '\\u{1df72}' => 1,
+        '\\u{1df74}' => 1,
+        '\\u{1df76}' => 1,
+        '\\u{1df78}' => 1,
+        '\\u{1df7a}' => 1,
+        '\\u{1df7c}' => 1,
+        '\\u{1df7e}' => 1,
+        _ => c.to_lowercase().count() as i64,
+        };
+    }
+    n
+}
+fn __onyx_split_count(s: &str, sep: &str, line: i64) -> i64 {
+    // len(s.split(sep)) without building the parts: Python
+    // split with a non-empty separator yields one more part
+    // than the number of non-overlapping separator matches
+    // (empty text yields one empty part, a trailing separator
+    // yields a trailing empty part), and Rust matches() is
+    // the same non-overlapping left-to-right scan split()
+    // uses, including for overlapping separators ("aaa" on
+    // "aa" is two parts either way).  Same empty-separator
+    // failure and line as __onyx_split.
+    if sep.is_empty() {
+        __onyx_fail_line("split separator must not be empty", line);
+    }
+    if sep.len() == 1 {
+        s.matches(sep.as_bytes()[0] as char).count() as i64 + 1
+    } else {
+        s.matches(sep).count() as i64 + 1
+    }
+}
+fn __onyx_split_ws_count(s: &str) -> i64 {
+    // len(s.split()) without building the parts: the same
+    // Python whitespace set and dropped empty pieces as
+    // __onyx_split_ws, counted instead of collected.
+    s.split(__onyx_is_python_ws)
+        .filter(|part| !part.is_empty())
+        .count() as i64
+}
 """.replace("__OVERFLOW_CHECKS__", "true" if overflow_checks else "false")
 
 
@@ -10166,6 +15505,37 @@ def _ui_name(raw, line, col):
         raise _ui_error(e.message, e.line, e.col, e.fix_en, e.fix_ar)
 
 
+class _UiErrorList(list):
+    """spec["errors"] in check mode, bounded at creation.
+
+    Past the limit the next append raises
+    _CollectBoundReached instead of recording: ui parsing
+    stops there (caught in _parse_ui_block, which returns
+    the partial spec with errors_truncated set) rather
+    than manufacturing thousands of diagnostics -- each
+    classified and literal-scrubbed in diagnostics.py --
+    only for the collector to throw all but the bound
+    away.  One long broken props line repeated a junk
+    token 1600 times and built ~3200 errors that way.
+    Build never appends (it raises the first error), so
+    it never reaches the bound.  The limit is
+    COLLECT_ERROR_LIMIT for a lone block; when a
+    structural error already carries collected errors
+    (see _extract_ui_collect) each further block gets
+    only the remaining bound, so exactly-at-the-bound
+    stays an exact count and one past it is a declared
+    lower bound, across blocks too."""
+
+    def __init__(self, limit=COLLECT_ERROR_LIMIT):
+        super().__init__()
+        self.limit = limit
+
+    def append(self, error):
+        if len(self) >= self.limit:
+            raise _CollectBoundReached
+        super().append(error)
+
+
 class _UiEntry:
     """One raw physical line of the ui block.
 
@@ -10173,21 +15543,29 @@ class _UiEntry:
     triple-quoted string in an action is string content, blank lines
     inside it are content too, and error lines/columns must map back
     to the original file. in_string / bracket_depth mark continuation
-    lines, which belong to the statement above them at any indent."""
+    lines, which belong to the statement above them at any indent.
+    indent is the visual width (a tab counts to the next
+    multiple of four, so a tab-indented element in check
+    mode still nests where it was written); leading_len
+    is the raw character count, which is what columns and
+    raw slices count."""
     __slots__ = ("indent", "text", "line", "raw", "in_string",
-                 "bracket_depth")
+                 "bracket_depth", "leading_len")
 
-    def __init__(self, indent, text, line, raw, in_string, bracket_depth):
+    def __init__(self, indent, text, line, raw, in_string,
+                 bracket_depth, leading_len=None):
         self.indent = indent
         self.text = text
         self.line = line
         self.raw = raw
         self.in_string = in_string
         self.bracket_depth = bracket_depth
+        self.leading_len = indent if leading_len is None \
+            else leading_len
 
     @property
     def col(self):
-        return self.indent + 1
+        return self.leading_len + 1
 
     @property
     def blank(self):
@@ -10206,7 +15584,171 @@ class _UiEntry:
         return bool(self.text) and not self.comment
 
 
-def extract_ui(source, collect_errors=False):
+def _extract_ui_collect(source):
+    """extract_ui in check mode: structural errors carry
+    the ui item errors collected beside them.
+
+    A second ui block, a broken ui header, a raw NUL or a
+    doubled BOM used to escape extract_ui before the
+    block was ever parsed, so every ui item error in the
+    file vanished behind the one structural diagnostic:
+    a block with 60 unknown properties followed by a
+    second block reported one ONX-E6004 and a summary of
+    1 error, and with 1001 properties there was no
+    ONX-W8003 and no at_least lower bound either -- the
+    same loss the syntax/duplicate/import structural
+    paths already fixed by attaching collected errors
+    (Compiler._attach_collected).  Here every valid block
+    is parsed for its item errors (bounded in total by
+    COLLECT_ERROR_LIMIT attached errors, exactly-at-the-
+    bound still exact), every structural error is
+    recorded, and the first structural error raises with
+    the rest -- item errors and further structural
+    errors alike -- attached as _onyx_collected_errors
+    plus _onyx_collect_truncated, so the check envelope
+    counts them honestly in JSON and text.  The declared
+    file-level ordering (BOM/NUL judged before ui
+    internals) decides which error raises, never whether
+    the others count.  For the scan only, leading BOMs
+    are stripped and a raw NUL becomes a space (line and
+    column preserved), so the block behind the file-level
+    error is still found and checked; the structural
+    diagnostic itself is the frontend's own, unchanged.
+    With no structural error this is exactly the old
+    path: the one block's spec, its item errors in
+    spec["errors"], the block blanked out."""
+    raised = None
+    attached = []
+    truncated = False
+
+    def add(error):
+        nonlocal truncated
+        if len(attached) >= COLLECT_ERROR_LIMIT:
+            truncated = True
+        else:
+            attached.append(error)
+
+    def note_structural(error):
+        nonlocal raised
+        if raised is None:
+            raised = error
+        else:
+            add(error)
+
+    scan = source
+    if scan.startswith("\ufeff\ufeff"):
+        try:
+            ir.strip_bom(scan)
+        except ir.FrontendSyntaxError as e:
+            note_structural(OnyxError(
+                e.message, e.line, col=e.col,
+                fix_en=e.fix_en, fix_ar=e.fix_ar))
+        while scan.startswith("\ufeff"):
+            scan = scan[1:]
+    elif scan.startswith("\ufeff"):
+        scan = scan[1:]
+    if "\x00" in scan:
+        try:
+            ir.check_no_nul(scan)
+        except ir.FrontendSyntaxError as e:
+            note_structural(OnyxError(
+                e.message, e.line, col=e.col,
+                fix_en=e.fix_en, fix_ar=e.fix_ar))
+        scan = scan.replace("\x00", " ")
+    lines = scan.split("\n")
+    contexts = _line_contexts(scan)
+
+    def structural(index):
+        inside, depth = contexts.get(index + 1, (False, 0))
+        return not inside and depth == 0
+
+    starts = [i for i, ln in enumerate(lines)
+              if _match_ui_header(ln) and structural(i)]
+    for i, ln in enumerate(lines):
+        if structural(i) and re.match(r"^ui\b", ln) \
+                and not _match_ui_header(ln):
+            if raised is not None and len(attached) \
+                    >= COLLECT_ERROR_LIMIT:
+                # Past the bound: declared, not manufactured.
+                truncated = True
+                break
+            note_structural(_ui_error(
+                'ui syntax is:  ui App:   (a name, then a colon)',
+                i + 1, 1,
+                "write ui App: with a plain name and a colon",
+                "اكتب ui App: باسم بسيط ونقطتين"))
+    for extra in starts[1:]:
+        if raised is not None and len(attached) \
+                >= COLLECT_ERROR_LIMIT:
+            truncated = True
+            break
+        note_structural(_ui_error(
+            "only one ui block per file in v0.1", extra + 1, 1,
+            "remove the second ui block",
+            "شيل بلوك الواجهة التاني"))
+    if not starts and raised is None:
+        return scan, None
+    spec = None
+    end = None
+    for start in starts:
+        if truncated and len(attached) >= COLLECT_ERROR_LIMIT:
+            break
+        raw_name, name_start = _match_ui_header(lines[start])
+        try:
+            name = _ui_name(raw_name, start + 1, name_start + 1)
+        except OnyxError as e:
+            # An invalid ui name is structural, but the
+            # block under it is still checked for its own
+            # item errors instead of hiding them.
+            name = raw_name
+            note_structural(e)
+        end = start + 1
+        while end < len(lines):
+            ln = lines[end]
+            if not ln.strip() or ln[:1] in (" ", "\t") \
+                    or ln.lstrip().startswith("#") \
+                    or not structural(end):
+                end += 1
+                continue
+            break
+        block = lines[start + 1:end]
+        if raised is None and len(starts) == 1:
+            # The ordinary path: the spec carries its item
+            # errors to the constructor, bounded as before.
+            try:
+                spec = _parse_ui_block(
+                    name, block, start + 2, contexts,
+                    collect_errors=True)
+            except OnyxError as e:
+                note_structural(e)
+                for item in getattr(
+                        e, "_onyx_collected_errors", []):
+                    add(item)
+            break
+        remaining = COLLECT_ERROR_LIMIT - len(attached)
+        try:
+            block_spec = _parse_ui_block(
+                name, block, start + 2, contexts,
+                collect_errors=True, error_limit=remaining)
+        except OnyxError as e:
+            note_structural(e)
+            for item in getattr(e, "_onyx_collected_errors", []):
+                add(item)
+            continue
+        for item in block_spec.get("errors", []):
+            add(item)
+        if block_spec.get("errors_truncated"):
+            truncated = True
+    if raised is not None:
+        raised._onyx_collected_errors = attached
+        raised._onyx_collect_truncated = truncated
+        raise raised
+    start = starts[0]
+    blanked = lines[:start] + [""] * (end - start) + lines[end:]
+    return "\n".join(blanked), spec
+
+
+def extract_ui(source, collect_errors=False, forbid_ui=False):
     """Remove a top-level `ui Name:` block; return (source, ui_spec|None).
 
     The BOM is stripped here, once, exactly as the lexer/parser
@@ -10214,9 +15756,26 @@ def extract_ui(source, collect_errors=False):
     line/column below counts from the same stripped text. A raw NUL
     anywhere in the file is rejected here too, so ui text cannot
     smuggle one past the lexer's check.  In check mode
-    (collect_errors) each top-level ui item is a collection
-    unit and its errors land in spec["errors"] instead of
-    hiding the items behind it; build raises the first."""
+    (collect_errors) each top-level ui item -- and, inside
+    a column/row, each nested element and each property --
+    is a collection unit and its errors land in
+    spec["errors"] instead of hiding the items, elements
+    or sibling expressions behind it; build raises the
+    first.  With forbid_ui (an imported module, where ui
+    is forbidden as a whole) only presence is judged: any
+    top-level ui attempt -- valid header or not, however
+    broken inside -- is blanked out unparsed and reported
+    as a marker spec, so the caller raises/records the
+    one structural rejection instead of the block's
+    internal errors.  The BOM/NUL rejection above still
+    comes first: that is a file-level lex error, not a
+    ui-internal one.  In check mode a structural error
+    here (second block, broken header, NUL, doubled BOM)
+    carries the ui item errors collected beside it --
+    see _extract_ui_collect -- instead of dropping them
+    behind the one structural diagnostic."""
+    if collect_errors and not forbid_ui:
+        return _extract_ui_collect(source)
     try:
         # A doubled BOM raises here, before the parser could strip
         # the second one: one BOM in total, like CPython.
@@ -10232,6 +15791,26 @@ def extract_ui(source, collect_errors=False):
         inside, depth = contexts.get(index + 1, (False, 0))
         return not inside and depth == 0
 
+    if forbid_ui:
+        attempts = [i for i, ln in enumerate(lines)
+                    if structural(i) and re.match(r"^ui\b", ln)]
+        if not attempts:
+            return source, None
+        blanked = list(lines)
+        for start in attempts:
+            end = start + 1
+            while end < len(lines):
+                ln = lines[end]
+                if not ln.strip() or ln[:1] in (" ", "\t") \
+                        or ln.lstrip().startswith("#") \
+                        or not structural(end):
+                    end += 1
+                    continue
+                break
+            for index in range(start, end):
+                blanked[index] = ""
+        return "\n".join(blanked), {"errors": [],
+                                     "forbidden": True}
     starts = [i for i, ln in enumerate(lines)
               if _match_ui_header(ln) and structural(i)]
     for i, ln in enumerate(lines):
@@ -10269,26 +15848,46 @@ def extract_ui(source, collect_errors=False):
     return "\n".join(blanked), spec
 
 
-def _ui_entries(block, first_line, contexts=None):
+def _ui_entries(block, first_line, contexts=None, errors=None):
     """Every physical line of the block as a _UiEntry, raw preserved.
 
     Blank and comment lines are kept: dropping them used to shift
     every later error line and delete blank lines inside triple-quoted
-    strings in actions."""
+    strings in actions.  A tab in the indentation is one
+    error per line: build raises it first, as before;
+    check mode (``errors`` given) records it and keeps
+    going -- the line's visual indent (tab to the next
+    multiple of four) still places the element, so the
+    element and its siblings are checked exactly as a
+    misindented element's are, instead of one tab hiding
+    the whole block (and the contracts verdict) behind a
+    single diagnostic."""
     entries = []
     for offset, raw in enumerate(block):
         line = first_line + offset
         in_string, bracket_depth = (contexts or {}).get(line, (False, 0))
         leading = raw[:len(raw) - len(raw.lstrip())]
         if "\t" in leading and raw.strip() and not in_string:
-            raise _ui_error(
+            tab_error = _ui_error(
                 "use spaces, not tabs, for ui indentation", line,
                 leading.index("\t") + 1,
                 "indent with spaces (four per level)",
                 "اعمل المسافة البادئة بمسافات")
-        indent = len(raw) - len(raw.lstrip(" "))
+            if errors is None:
+                raise tab_error
+            errors.append(tab_error)
+        if in_string:
+            # String content: leading whitespace is text,
+            # never indentation; keep the historical
+            # spaces-only count.
+            indent = len(raw) - len(raw.lstrip(" "))
+            leading_len = indent
+        else:
+            indent = len(leading.expandtabs(4))
+            leading_len = len(leading)
         entries.append(_UiEntry(indent, raw.strip(), line, raw,
-                                in_string, bracket_depth))
+                                in_string, bracket_depth,
+                                leading_len=leading_len))
     return entries
 
 
@@ -10312,15 +15911,32 @@ def _safe_int(value, line, col=1):
                         "اكتب الرقم الصحيح بأرقام إنجليزية 0-9")
 
 
-def _parse_props(text, kind, line, base_col=1):
+def _parse_props(text, kind, line, base_col=1, errors=None):
     """Parse `key=value ...`; return (props, positions).
 
     positions[key] = (key_col, value_col, raw_value) in the original
     file, so prop errors point at the offending key/value. base_col is
-    the column of text[0]."""
+    the column of text[0].
+
+    With ``errors`` (check mode) each property is its own
+    collection unit: an unknown, duplicate, unparseable or
+    bad-value property is recorded and parsing resumes at the
+    next property, so one bad prop never hides the props (or
+    the sibling elements) behind it.  Valid props are returned;
+    a known key whose value failed keeps its position, so
+    callers can tell "written but broken" from "absent" and
+    not cascade a missing-prop error on top.  Without
+    ``errors`` the first error raises, as in build."""
     props = {}
     positions = {}
+    seen = set()
     pos = 0
+
+    def record(error):
+        if errors is None:
+            raise error
+        errors.append(error)
+
     while True:
         while pos < len(text) and text[pos] in " \t":
             pos += 1
@@ -10340,76 +15956,137 @@ def _parse_props(text, kind, line, base_col=1):
             r'=("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s]+)',
             text[key_end:]) if raw_key else None
         if not m:
-            raise _ui_error(
-                f"cannot parse {kind} properties near: {text[pos:]!r}",
+            record(_ui_error(
+                # Near-context is capped like text content
+                # (expr_src[:80]): the whole remainder of
+                # the line in every repeated junk error
+                # made the message -- and classifying /
+                # literal-scrubbing it -- quadratic in the
+                # line length.
+                f"cannot parse {kind} properties near: "
+                f"{text[pos:pos + 80]!r}",
                 line, base_col + pos,
                 "write properties as key=value, e.g. padding=24",
-                "اكتب الخصائص بصيغة key=value زي padding=24")
+                "اكتب الخصائص بصيغة key=value زي padding=24"))
+            # Resync at the next plausible key=value property:
+            # the junk between here and there is this one
+            # error, never one error per junk token, and the
+            # properties after it are still checked.  Quoted
+            # spans are skipped whole so a space inside a
+            # string cannot pose as a property boundary.
+            pos += 1
+            while pos < len(text):
+                if text[pos] in "\"'":
+                    quote = text[pos]
+                    pos += 1
+                    while pos < len(text) and text[pos] != quote:
+                        pos += 2 if text[pos] == "\\" else 1
+                    pos += 1
+                    continue
+                if text[pos] in " \t":
+                    start = pos + 1
+                    while start < len(text) \
+                            and text[start] in " \t":
+                        start += 1
+                    raw_next, next_end = _scan_ui_name(text, start)
+                    if raw_next and text[next_end:next_end + 1] == "=":
+                        pos = start
+                        break
+                pos += 1
+            continue
         raw_value = m.group(1)
         key_col = base_col + pos
         value_col = base_col + key_end + m.start(1)
-        key = _ui_name(raw_key, line, key_col)
+        next_pos = key_end + m.end()
+        try:
+            key = _ui_name(raw_key, line, key_col)
+        except OnyxError as e:
+            record(e)
+            pos = next_pos
+            continue
         if key not in UI_PROPS[kind]:
-            raise _ui_error(
+            record(_ui_error(
                 f'unknown {kind} property "{key}"; allowed: '
                 f'{sorted(UI_PROPS[kind])}', line, key_col,
                 f"use one of {sorted(UI_PROPS[kind])}",
-                "استعمل خاصية من المدعومين")
-        if key in props:
-            raise _ui_error(f'duplicate {kind} property "{key}"',
-                            line, key_col)
-        if raw_value[:1] in ("\"", "'"):
-            value = _safe_literal(raw_value, line, value_col)
-        elif re.fullmatch(r"-?[0-9]+", raw_value):
-            value = _safe_int(raw_value, line, value_col)
-        elif re.fullmatch(r"-?[0-9]+\.[0-9]+", raw_value):
-            value = float(raw_value)
-        else:
-            value = raw_value
-        props[key] = value
+                "استعمل خاصية من المدعومين"))
+            pos = next_pos
+            continue
+        if key in seen:
+            record(_ui_error(f'duplicate {kind} property "{key}"',
+                             line, key_col))
+            pos = next_pos
+            continue
+        seen.add(key)
         positions[key] = (key_col, value_col, raw_value)
-        pos = key_end + m.end()
+        try:
+            if raw_value[:1] in ("\"", "'"):
+                value = _safe_literal(raw_value, line, value_col)
+            elif re.fullmatch(r"-?[0-9]+", raw_value):
+                value = _safe_int(raw_value, line, value_col)
+            elif re.fullmatch(r"-?[0-9]+\.[0-9]+", raw_value):
+                value = float(raw_value)
+            else:
+                value = raw_value
+        except OnyxError as e:
+            record(e)
+            pos = next_pos
+            continue
+        props[key] = value
+        pos = next_pos
 
 
-def _check_ui_props(kind, props, line, positions=None):
+def _check_ui_props(kind, props, line, positions=None, errors=None):
+    """Validate prop values.
+
+    With ``errors`` (check mode) every invalid prop value is
+    its own diagnostic and the invalid prop is dropped, so
+    the element (and its siblings) can still be checked and
+    rendered with defaults instead of the first bad value
+    hiding everything behind it -- or crashing the renderer
+    (an invalid ``align`` used to KeyError there).  Without
+    ``errors`` the first invalid value raises, as in build.
+    """
     def value_col(key):
         return positions[key][1] if positions and key in positions else 1
 
+    def check(key, valid, message, fix_en, fix_ar):
+        if key not in props or valid(props[key]):
+            return
+        error = _ui_error(message, line, value_col(key),
+                          fix_en, fix_ar)
+        if errors is None:
+            raise error
+        errors.append(error)
+        del props[key]
+
     for key in ("padding", "gap"):
-        if key in props and not (isinstance(props[key], int)
-                                 and not isinstance(props[key], bool)
-                                 and 0 <= props[key] <= 200):
-            raise _ui_error(f"{key} must be an int between 0 and 200",
-                            line, value_col(key),
-                            f"write {key}=16 (an int from 0 to 200)",
-                            f"اكتب {key}=16 (رقم من 0 لـ200)")
-    if "size" in props and not (isinstance(props["size"], int)
-                                and not isinstance(props["size"], bool)
-                                and 8 <= props["size"] <= 96):
-        raise _ui_error("size must be an int between 8 and 96",
-                        line, value_col("size"),
-                        "write size=20 (an int from 8 to 96)",
-                        "اكتب size=20 (رقم من 8 لـ96)")
-    if "align" in props and props["align"] not in ("start", "center",
-                                                   "end"):
-        raise _ui_error("align must be start, center or end",
-                        line, value_col("align"),
-                        "write align=center", "اكتب align=center")
-    if "weight" in props and props["weight"] not in ("normal", "bold"):
-        raise _ui_error("weight must be normal or bold",
-                        line, value_col("weight"),
-                        "write weight=bold", "اكتب weight=bold")
-    if "style" in props and props["style"] not in ("primary",
-                                                   "secondary"):
-        raise _ui_error("button style must be primary or secondary",
-                        line, value_col("style"),
-                        "write style=secondary for a non-main button",
-                        "اكتب style=secondary للزرار غير الأساسي")
-    if "color" in props and not re.fullmatch(r"#[0-9a-fA-F]{6}",
-                                             str(props["color"])):
-        raise _ui_error("color must be a hex value like #7b1e2b",
-                        line, value_col("color"),
-                        "write color=#7b1e2b", "اكتب color=#7b1e2b")
+        check(key,
+              lambda v: isinstance(v, int)
+              and not isinstance(v, bool) and 0 <= v <= 200,
+              f"{key} must be an int between 0 and 200",
+              f"write {key}=16 (an int from 0 to 200)",
+              f"اكتب {key}=16 (رقم من 0 لـ200)")
+    check("size",
+          lambda v: isinstance(v, int)
+          and not isinstance(v, bool) and 8 <= v <= 96,
+          "size must be an int between 8 and 96",
+          "write size=20 (an int from 8 to 96)",
+          "اكتب size=20 (رقم من 8 لـ96)")
+    check("align", lambda v: v in ("start", "center", "end"),
+          "align must be start, center or end",
+          "write align=center", "اكتب align=center")
+    check("weight", lambda v: v in ("normal", "bold"),
+          "weight must be normal or bold",
+          "write weight=bold", "اكتب weight=bold")
+    check("style", lambda v: v in ("primary", "secondary"),
+          "button style must be primary or secondary",
+          "write style=secondary for a non-main button",
+          "اكتب style=secondary للزرار غير الأساسي")
+    check("color",
+          lambda v: re.fullmatch(r"#[0-9a-fA-F]{6}", str(v)),
+          "color must be a hex value like #7b1e2b",
+          "write color=#7b1e2b", "اكتب color=#7b1e2b")
 
 
 def _surrogate_escape_pos(raw):
@@ -10495,8 +16172,43 @@ def _ui_recovery_placeholder(spec, entry):
 
 
 def _parse_ui_block(name, block, first_line, contexts=None,
-                    collect_errors=False):
-    entries = _ui_entries(block, first_line, contexts)
+                    collect_errors=False, error_limit=None):
+    spec = {"name": name, "title": name, "states": {}, "actions": {},
+            "elements": [], "line": first_line - 1, "col": 1,
+            "errors": _UiErrorList(
+                COLLECT_ERROR_LIMIT if error_limit is None
+                else error_limit),
+            "extra_actions": [],
+            "extra_states": [], "extra_titles": []}
+    try:
+        return _parse_ui_block_into(
+            spec, block, first_line, contexts,
+            collect_errors=collect_errors)
+    except _CollectBoundReached:
+        # The declared collect bound stopped ui parsing
+        # mid-block: the partial spec (elements/states/
+        # actions parsed so far, the bound's worth of
+        # errors) is the result, and errors_truncated
+        # declares the count a lower bound downstream.
+        spec["errors_truncated"] = True
+        return spec
+    except OnyxError as e:
+        # A direct structural raise from inside the block
+        # (an empty block) must not drop the item errors
+        # already collected on the way to it (tab errors
+        # on its lines): they ride on the escaping error,
+        # as collected errors ride on every other
+        # structural error in check mode.
+        if collect_errors and spec["errors"]:
+            e._onyx_collected_errors = list(spec["errors"])
+        raise
+
+
+def _parse_ui_block_into(spec, block, first_line, contexts=None,
+                         collect_errors=False):
+    entries = _ui_entries(
+        block, first_line, contexts,
+        errors=spec["errors"] if collect_errors else None)
     meaningful = [e for e in entries if e.meaningful]
     if not meaningful:
         raise _ui_error("the ui block is empty", first_line - 1, 1,
@@ -10504,10 +16216,6 @@ def _parse_ui_block(name, block, first_line, contexts=None,
                         "lines under ui",
                         "ضيف أسطر واجهة تحت ui")
     base_indent = meaningful[0].indent
-    spec = {"name": name, "title": name, "states": {}, "actions": {},
-            "elements": [], "line": first_line - 1, "col": 1,
-            "errors": [], "extra_actions": [], "extra_states": [],
-            "extra_titles": []}
     seen_window = False
     i = 0
     while i < len(entries):
@@ -10520,10 +16228,23 @@ def _parse_ui_block(name, block, first_line, contexts=None,
             if entry.continuation:
                 raise _structural_error(entry)
             indent, text, line = entry.indent, entry.text, entry.line
-            if indent != base_indent:
-                raise _ui_error("unexpected indentation in ui block",
-                                line, entry.col)
             keyword = text.split(None, 1)[0].rstrip(":")
+            if indent != base_indent:
+                indent_error = _ui_error(
+                    "unexpected indentation in ui block",
+                    line, entry.col)
+                if not collect_errors or keyword in (
+                        "window", "state", "action"):
+                    raise indent_error
+                # A misindented element is still an element:
+                # record the indentation and check it (and
+                # its children) instead of skipping it and
+                # everything nested under it.
+                spec["errors"].append(indent_error)
+                element, i = _parse_ui_element(
+                    entries, i, indent, errors=spec["errors"])
+                spec["elements"].append(element)
+                continue
             if keyword == "window":
                 duplicate_window = seen_window
                 if duplicate_window:
@@ -10543,8 +16264,16 @@ def _parse_ui_block(name, block, first_line, contexts=None,
                 seen_window = True
                 props, positions = _parse_props(
                     text[len("window"):], "window", line,
-                    base_col=entry.col + len("window"))
+                    base_col=entry.col + len("window"),
+                    errors=spec["errors"] if collect_errors
+                    else None)
                 if "title" not in props:
+                    if collect_errors and "title" in positions:
+                        # Written but broken (already
+                        # recorded): a missing-title error on
+                        # top would be cascade.
+                        i += 1
+                        continue
                     raise _ui_error('window needs title="..."', line,
                                     entry.col,
                                     'write window title="My App"',
@@ -10578,7 +16307,7 @@ def _parse_ui_block(name, block, first_line, contexts=None,
                                     "اكتب state count = 0")
                 # The raw line, not entry.text: trailing spaces on the
                 # first line of a triple-quoted value are string content.
-                raw_line = entry.raw[entry.indent:]
+                raw_line = entry.raw[entry.leading_len:]
                 if raw_line.endswith("\r"):
                     raw_line = raw_line[:-1]
                 raw_value = raw_line[var_end + m.start(1):]
@@ -10693,7 +16422,18 @@ def _parse_ui_block(name, block, first_line, contexts=None,
                 else:
                     spec["actions"][action_name] = parsed_action
             elif keyword in ("column", "row", "text", "button"):
-                element, i = _parse_ui_element(entries, i, base_indent)
+                element, i = _parse_ui_element(
+                    entries, i, base_indent,
+                    errors=spec["errors"] if collect_errors
+                    else None)
+                spec["elements"].append(element)
+            elif collect_errors:
+                # Unknown top-level element: recorded by
+                # _parse_ui_element, its indented element
+                # children still checked, siblings resume.
+                element, i = _parse_ui_element(
+                    entries, i, base_indent,
+                    errors=spec["errors"])
                 spec["elements"].append(element)
             else:
                 raise _ui_error(
@@ -10704,9 +16444,11 @@ def _parse_ui_block(name, block, first_line, contexts=None,
             if not collect_errors:
                 raise
             # One top-level ui item is one collection unit
-            # in check mode: a broken window/state line
-            # must not hide independent element/action
-            # errors behind it.  Recovery skips to the next
+            # in check mode (elements collect per nested
+            # element/prop inside _parse_ui_element): a
+            # broken window/state line must not hide
+            # independent element/action errors behind it.
+            # Recovery skips to the next
             # top-level item (bodies/continuations belong
             # to the failed item) and registers a placeholder
             # state/action name where one was written, so
@@ -10732,10 +16474,22 @@ def _parse_ui_block(name, block, first_line, contexts=None,
         if not spec["errors"]:
             spec["errors"].append(error)
     primaries = []
-    _walk_ui_elements(
-        spec["elements"],
-        lambda el: primaries.append(el) if el["kind"] == "button"
-        and el["props"].get("style", "primary") == "primary" else None)
+
+    def note_primary(el):
+        # A button whose style was written but broken
+        # (already recorded, dropped from props) is not
+        # counted primary on a guess: whether it is the
+        # second primary depends on the fix, so counting
+        # it would cascade.
+        if el["kind"] != "button":
+            return
+        if "style" in el.get("prop_positions", {}) \
+                and "style" not in el["props"]:
+            return
+        if el["props"].get("style", "primary") == "primary":
+            primaries.append(el)
+
+    _walk_ui_elements(spec["elements"], note_primary)
     if len(primaries) > 1:
         error = _ui_error(
             "only one primary button per screen in v0.1 (one clear "
@@ -10764,6 +16518,13 @@ def _validate_button(spec, el):
         return
     action = el["props"].get("on_click")
     positions = el.get("prop_positions", {})
+    if not action and "on_click" in positions \
+            and "on_click" not in el["props"]:
+        # Written but broken (already recorded in check
+        # mode): a missing-on_click error would cascade.
+        # An empty on_click="" is in props and still
+        # reports below, as in build.
+        return
     if not action:
         raise _ui_error(
             "every button needs on_click=<action> in v0.1 "
@@ -10826,6 +16587,17 @@ def _parse_action_body(body, action_line, action_col=1):
         if entry.in_string or entry.blank or entry.comment:
             lines.append(entry.raw)
             dedents.append(0)
+        elif "\t" in entry.raw[:entry.leading_len]:
+            # Tab indentation (recorded in check mode;
+            # build already raised): rebuild the line
+            # with its visual indent relative to the
+            # base, so nesting survives, and record the
+            # column shift back to the raw line (a tab
+            # is one raw column but up to four visual).
+            remaining = max(0, entry.indent - base_indent)
+            lines.append(" " * remaining
+                         + entry.raw[entry.leading_len:])
+            dedents.append(entry.leading_len - remaining)
         else:
             dedent = min(base_indent, entry.indent)
             lines.append(entry.raw[dedent:])
@@ -10855,134 +16627,298 @@ def _parse_action_body(body, action_line, action_col=1):
             "col": action_col}
 
 
-def _parse_ui_element(entries, i, indent, depth=0):
-    entry = entries[i]
-    if depth > 100:
-        raise _ui_error("ui elements nested too deeply",
-                        entry.line, entry.col)
-    text, line = entry.text, entry.line
-    keyword = text.split(None, 1)[0].rstrip(":")
-    if keyword in ("column", "row"):
-        if not text.rstrip().endswith(":"):
-            raise _ui_error(
-                f"{keyword} needs a colon and indented children",
-                line, entry.indent + len(text) + 1,
-                f"write {keyword}: and indent its children under it",
-                f"اكتب {keyword}: واعمل مسافة بادئة لعناصره")
-        props, positions = _parse_props(
-            text[len(keyword):].rstrip()[:-1], keyword, line,
-            base_col=entry.col + len(keyword))
-        _check_ui_props(keyword, props, line, positions)
-        body, j = _collect_ui_body(entries, i, indent)
-        children_entries = [e for e in body if e.meaningful]
-        if not children_entries:
-            raise _ui_error(f"{keyword} has no children", line,
-                            entry.col,
-                            f"indent text/button elements under "
-                            f"{keyword}:",
-                            f"حط عناصر text/button تحت {keyword}:")
-        children = []
-        child_indent = children_entries[0].indent
-        k = 0
-        while k < len(body):
-            child_entry = body[k]
-            if not child_entry.meaningful:
+def _parse_ui_children(body, parent_kind, depth, errors,
+                       suppress_continuation=False):
+    """Children of a column/row (or unknown container) body.
+
+    Check mode (``errors`` given): the nested element is the
+    collection unit -- a bad child is recorded and its
+    siblings are still parsed, so their prop and expression
+    errors surface too, however deep the nesting.  Build
+    mode raises the first error exactly as before.
+    """
+    def record(error):
+        if errors is None:
+            raise error
+        errors.append(error)
+
+    meaningful = [e for e in body
+                  if e.meaningful and not e.continuation]
+    if not meaningful:
+        # A body of continuation lines only (a multiline
+        # string/bracket opened by the header): one
+        # structural error for the run, unless the header
+        # already recorded the error that opened it.
+        run = [e for e in body if e.meaningful and e.continuation]
+        if run and not suppress_continuation:
+            record(_structural_error(run[0]))
+        return []
+    child_indent = meaningful[0].indent
+    children = []
+    k = 0
+    while k < len(body):
+        child_entry = body[k]
+        if not child_entry.meaningful:
+            k += 1
+            continue
+        if child_entry.continuation:
+            if not suppress_continuation:
+                record(_structural_error(child_entry))
+            suppress_continuation = False
+            while k < len(body) and body[k].continuation:
                 k += 1
-                continue
-            if child_entry.continuation:
-                raise _structural_error(child_entry)
-            if child_entry.indent != child_indent:
-                raise _ui_error("unexpected indentation in ui block",
-                                child_entry.line, child_entry.col)
-            child_kw = child_entry.text.split(None, 1)[0].rstrip(":")
-            if child_kw not in ("column", "row", "text", "button"):
-                raise _ui_error(
-                    f'unknown ui element "{child_kw}" inside '
-                    f"{keyword}; only column/row/text/button nest, "
-                    "and window/state/action belong directly under ui",
-                    child_entry.line, child_entry.col)
-            child, k = _parse_ui_element(body, k, child_indent,
-                                         depth + 1)
-            children.append(child)
-        return ({"kind": keyword, "props": props, "children": children,
+            continue
+        if child_entry.indent != child_indent:
+            record(_ui_error("unexpected indentation in ui block",
+                             child_entry.line, child_entry.col))
+        child, k = _parse_ui_element(
+            body, k, child_entry.indent, depth + 1,
+            errors=errors, parent_kind=parent_kind)
+        children.append(child)
+    return children
+
+
+def _parse_ui_element(entries, i, indent, depth=0, errors=None,
+                      parent_kind=None):
+    """Parse one ui element; return (element, next_index).
+
+    Check mode (``errors`` given): this element -- however
+    deeply nested -- is the collection unit.  Its own
+    prop/content/unknown errors are recorded, a placeholder
+    keeps its siblings (and its own expression and
+    children) checkable, and parsing resumes at the next
+    sibling: one bad element inside a column never hides
+    the rest of the column.  Build mode (``errors=None``)
+    raises the first error exactly as before.
+    """
+    entry = entries[i]
+    text, line = entry.text, entry.line
+    keyword = text.split(None, 1)[0].rstrip(":") if text else ""
+
+    def record(error):
+        if errors is None:
+            raise error
+        errors.append(error)
+
+    def consume_continuations(j, already_errored):
+        # Continuation lines after this element belong to a
+        # multiline string/bracket its own line opened.
+        # Consume the run so siblings resume cleanly; it is
+        # a structural error of its own only when the
+        # element line itself recorded none.
+        if errors is None:
+            return j
+        first = None
+        while j < len(entries) and entries[j].continuation:
+            if first is None and entries[j].meaningful:
+                first = entries[j]
+            j += 1
+        if first is not None and not already_errored:
+            errors.append(_structural_error(first))
+        return j
+
+    if depth > 100:
+        record(_ui_error("ui elements nested too deeply",
+                         entry.line, entry.col))
+        _body, j = _collect_ui_body(entries, i, entry.indent)
+        return ({"kind": "column", "props": {}, "children": [],
                  "line": line, "col": entry.col,
+                 "prop_positions": {}}, j)
+    if keyword in ("column", "row"):
+        errors_before = len(errors) if errors is not None else 0
+        props_text = text[len(keyword):]
+        if props_text.rstrip().endswith(":"):
+            props_text = props_text.rstrip()[:-1]
+        else:
+            record(_ui_error(
+                f"{keyword} needs a colon and indented children",
+                line, entry.col + len(text),
+                f"write {keyword}: and indent its children under it",
+                f"اكتب {keyword}: واعمل مسافة بادئة لعناصره"))
+            # Props before a stray colon are still checked;
+            # text after it belongs to this same error.
+            props_text = props_text.split(":", 1)[0]
+        props, positions = _parse_props(
+            props_text, keyword, line,
+            base_col=entry.col + len(keyword), errors=errors)
+        _check_ui_props(keyword, props, line, positions,
+                        errors=errors)
+        body, j = _collect_ui_body(entries, i, entry.indent)
+        if not any(e.meaningful for e in body):
+            record(_ui_error(
+                f"{keyword} has no children", line, entry.col,
+                f"indent text/button elements under {keyword}:",
+                f"حط عناصر text/button تحت {keyword}:"))
+            children = []
+        else:
+            children = _parse_ui_children(
+                body, keyword, depth, errors,
+                suppress_continuation=(
+                    errors is not None
+                    and len(errors) > errors_before))
+        return ({"kind": keyword, "props": props,
+                 "children": children, "line": line,
+                 "col": entry.col,
                  "prop_positions": positions}, j)
     if keyword in ("text", "button"):
+        errors_before = len(errors) if errors is not None else 0
         rest_full = text[len(keyword):]
         leading = len(rest_full) - len(rest_full.lstrip())
         rest = rest_full.strip()
         rest_col = entry.col + len(keyword) + leading
+        expr = None
+        expr_src = None
+        props_src = ""
+        props_col = rest_col
+
+        def placeholder():
+            return ir.Constant(value="", lineno=line,
+                               col_offset=rest_col - 1)
+
+        def salvage_props():
+            # Trailing key=value props after broken content
+            # are still checked: button Save on_click=go
+            # reports the label, not a phantom missing
+            # on_click on top of it.
+            for match in re.finditer(r"[ \t]", rest):
+                start = match.end()
+                raw_key, key_end = _scan_ui_name(rest, start)
+                if raw_key and rest[key_end:key_end + 1] == "=":
+                    return rest[start:], rest_col + start
+            return "", rest_col
+
         if rest.startswith(('"""', "'''", 'f"""', "f'''")):
-            raise _ui_error(
+            record(_ui_error(
                 f"{keyword} content must be a single-line string in "
                 "v0.1 (no triple-quoted string here)", line, rest_col,
                 f'write {keyword} "..." on one line',
-                f'اكتب {keyword} "..." في سطر واحد')
-        m = re.match(r'^(f?"(?:\\.|[^"\\])*"|f?\'(?:\\.|[^\'\\])*\')'
-                     r'\s*(.*)$', rest, re.DOTALL)
-        if m:
-            expr_src, props_src = m.group(1), m.group(2)
-            props_col = rest_col + m.start(2)
-        elif keyword == "text":
-            # A state name captured by the lexer scan (combining
-            # marks included), or a plain number.
-            raw_name, name_end = _scan_ui_name(rest, 0)
-            m = None if raw_name else re.match(
-                r"^-?[0-9]+(?:\.[0-9]+)?", rest)
-            if raw_name:
-                expr_end = name_end
-            elif m:
-                expr_end = m.end()
-            else:
-                raise _ui_error(
-                    "text needs a string, a state name or an f-string, "
-                    'e.g. text "hello" size=20', line, rest_col,
-                    'write text "hello" or text f"count: {count}"',
-                    'اكتب text "hello" أو text f"count: {count}"')
-            expr_src = rest[:expr_end]
-            props_start = expr_end
-            while props_start < len(rest) and rest[props_start] in " \t":
-                props_start += 1
-            props_src = rest[props_start:]
-            props_col = rest_col + props_start
+                f'اكتب {keyword} "..." في سطر واحد'))
+            # Props after a same-line closing triple quote
+            # are still this element's props.
+            quote = rest[1:4] if rest[:1] == "f" else rest[:3]
+            opening = 4 if rest[:1] == "f" else 3
+            closing = rest.find(quote, opening)
+            if closing != -1:
+                props_src = rest[closing + 3:]
+                props_col = rest_col + closing + 3
+            expr = placeholder()
         else:
-            raise _ui_error(
-                'button needs a label string, e.g. '
-                'button "Save" on_click=save', line, rest_col,
-                'write button "Save" on_click=save',
-                'اكتب button "Save" on_click=save')
-        props, positions = _parse_props(props_src, keyword, line,
-                                        base_col=props_col)
-        _check_ui_props(keyword, props, line, positions)
-        try:
-            expr = ir.parse_expression(expr_src)
-        except (RecursionError, MemoryError):
-            raise _ui_error("expression is nested too deeply",
-                            line, rest_col)
-        except ir.FrontendSyntaxError as e:
-            raise _ui_error(
-                f"cannot parse {keyword} content: {expr_src[:80]!r} "
-                f"({e.message})", line + e.line - 1,
-                rest_col + e.col - 1, e.fix_en, e.fix_ar)
-        # Shift the expression to its original line/column so later
-        # ui errors (type, depth, undefined name) point into the file,
-        # never at line 1 of the snippet.
-        for node in ir.walk(expr):
-            node.lineno += line - 1
-            node.col_offset += rest_col - 1
-        if keyword == "button" and not (isinstance(expr, ir.Constant)
-                                        and isinstance(expr.value, str)):
-            raise _ui_error(
-                "a button label must be a plain string in v0.1",
-                line, rest_col,
-                'write button "Save" on_click=save',
-                'اكتب button "Save" on_click=save')
-        return ({"kind": keyword, "props": props, "expr": expr,
-                 "line": line, "col": entry.col,
-                 "expr_col": rest_col,
-                 "prop_positions": positions}, i + 1)
-    raise _ui_error(f'unknown ui element "{keyword}"', line, entry.col)
-
+            m = re.match(
+                r'^(f?"(?:\\.|[^"\\])*"|f?\'(?:\\.|[^\'\\])*\')'
+                r'\s*(.*)$', rest, re.DOTALL)
+            if m:
+                expr_src, props_src = m.group(1), m.group(2)
+                props_col = rest_col + m.start(2)
+            elif keyword == "text":
+                # A state name captured by the lexer scan
+                # (combining marks included), or a plain
+                # number.
+                raw_name, name_end = _scan_ui_name(rest, 0)
+                m = None if raw_name else re.match(
+                    r"^-?[0-9]+(?:\.[0-9]+)?", rest)
+                if raw_name:
+                    expr_end = name_end
+                elif m:
+                    expr_end = m.end()
+                else:
+                    record(_ui_error(
+                        "text needs a string, a state name or an "
+                        'f-string, e.g. text "hello" size=20',
+                        line, rest_col,
+                        'write text "hello" or text '
+                        'f"count: {count}"',
+                        'اكتب text "hello" أو text '
+                        'f"count: {count}"'))
+                    expr = placeholder()
+                    props_src, props_col = salvage_props()
+                    expr_end = None
+                if expr_end is not None:
+                    expr_src = rest[:expr_end]
+                    props_start = expr_end
+                    while props_start < len(rest) \
+                            and rest[props_start] in " \t":
+                        props_start += 1
+                    props_src = rest[props_start:]
+                    props_col = rest_col + props_start
+            else:
+                record(_ui_error(
+                    'button needs a label string, e.g. '
+                    'button "Save" on_click=save', line, rest_col,
+                    'write button "Save" on_click=save',
+                    'اكتب button "Save" on_click=save'))
+                expr = placeholder()
+                props_src, props_col = salvage_props()
+        props, positions = _parse_props(
+            props_src, keyword, line, base_col=props_col,
+            errors=errors)
+        _check_ui_props(keyword, props, line, positions,
+                        errors=errors)
+        if expr is None:
+            try:
+                expr = ir.parse_expression(expr_src)
+            except (RecursionError, MemoryError):
+                record(_ui_error(
+                    "expression is nested too deeply",
+                    line, rest_col))
+                expr = placeholder()
+            except ir.FrontendSyntaxError as e:
+                record(_ui_error(
+                    f"cannot parse {keyword} content: "
+                    f"{expr_src[:80]!r} ({e.message})",
+                    line + e.line - 1, rest_col + e.col - 1,
+                    e.fix_en, e.fix_ar))
+                expr = placeholder()
+            else:
+                # Shift the expression to its original
+                # line/column so later ui errors (type,
+                # depth, undefined name) point into the
+                # file, never at line 1 of the snippet.
+                for node in ir.walk(expr):
+                    node.lineno += line - 1
+                    node.col_offset += rest_col - 1
+                if keyword == "button" and not (
+                        isinstance(expr, ir.Constant)
+                        and isinstance(expr.value, str)):
+                    record(_ui_error(
+                        "a button label must be a plain string "
+                        "in v0.1", line, rest_col,
+                        'write button "Save" on_click=save',
+                        'اكتب button "Save" on_click=save'))
+                    expr = placeholder()
+        element = {"kind": keyword, "props": props, "expr": expr,
+                   "line": line, "col": entry.col,
+                   "expr_col": rest_col,
+                   "prop_positions": positions}
+        return element, consume_continuations(
+            i + 1,
+            errors is not None and len(errors) > errors_before)
+    if parent_kind in ("column", "row"):
+        message = (
+            f'unknown ui element "{keyword}" inside '
+            f"{parent_kind}; only column/row/text/button nest, "
+            "and window/state/action belong directly under ui")
+    elif parent_kind is None:
+        message = (
+            f'unknown ui element "{keyword}"; v0.1 supports '
+            "window, state, column, row, text, button, action")
+    else:
+        message = f'unknown ui element "{keyword}"'
+    record(_ui_error(message, line, entry.col))
+    body, j = _collect_ui_body(entries, i, entry.indent)
+    if keyword in ("window", "state", "action"):
+        # Misplaced, not unknown: its body is not elements,
+        # so it is skipped as one unit and siblings resume.
+        children = []
+    else:
+        # An unknown container's indented element children
+        # are still checked: hiding them would let one
+        # unknown wrapper swallow every error inside it.
+        children = _parse_ui_children(
+            body, keyword, depth, errors,
+            suppress_continuation=True)
+    return ({"kind": "column", "props": {}, "children": children,
+             "line": line, "col": entry.col,
+             "prop_positions": {}}, j)
 
 # -- JavaScript generation for actions and the functions they call ----------
 JS_HELPERS = r"""
@@ -11174,14 +17110,23 @@ class JsGen:
                 lambda _v=_val, _l=_l, _c=_c: _scan(_v, _l, _c))
         def _scan_elements(elements):
             for el in elements:
-                _scan(el.get("props", {}), el.get("line"),
-                      el.get("col", 1))
+                # Per element in check mode: one element's
+                # lone surrogate is its own diagnostic and
+                # must not hide sibling element/action
+                # errors behind it (children still scanned).
+                _collect_scan(lambda el=el: _scan(
+                    el.get("props", {}), el.get("line"),
+                    el.get("col", 1)))
                 if "expr" in el:
                     for node in ir.walk(el["expr"]):
                         if isinstance(node, ir.Constant) and isinstance(node.value, str):
-                            _scan(node.value,
-                                  getattr(node, "lineno", el.get("line")),
-                                  getattr(node, "col_offset", 0) + 1)
+                            _collect_scan(
+                                lambda node=node, el=el: _scan(
+                                    node.value,
+                                    getattr(node, "lineno",
+                                            el.get("line")),
+                                    getattr(node, "col_offset", 0)
+                                    + 1))
                 _scan_elements(el.get("children", []))
         def _depth_check(node):
             # The error points at the deepest node itself (its original
@@ -11200,15 +17145,21 @@ class JsGen:
         def _el_depth(elements, d=0):
             for el in elements:
                 if d > 101:
-                    raise _ui_error("ui elements nested too deeply",
-                                    el.get("line", 1), el.get("col", 1))
+                    def _too_deep(el=el):
+                        raise _ui_error(
+                            "ui elements nested too deeply",
+                            el.get("line", 1), el.get("col", 1))
+                    _collect_scan(_too_deep)
+                    continue
                 if "expr" in el:
-                    _depth_check(el["expr"])
+                    _collect_scan(
+                        lambda el=el: _depth_check(el["expr"]))
                 _el_depth(el.get("children", []), d + 1)
         _el_depth(compiler.ui.get("elements", []))
         for _act in compiler.ui.get("actions", {}).values():
             for _st in _act["stmts"]:
-                _depth_check(_st)
+                _collect_scan(
+                    lambda _st=_st: _depth_check(_st))
         for _name, _act in compiler.ui.get("extra_actions", []):
             for _st in _act["stmts"]:
                 _collect_scan(
@@ -11218,10 +17169,12 @@ class JsGen:
             for node in ir.walk(ir.Module(body=action["stmts"],
                                             )):
                 if isinstance(node, ir.Constant) and isinstance(node.value, str):
-                    _scan(node.value,
-                          action.get("line_offset", 0)
-                          + getattr(node, "lineno", 1),
-                          getattr(node, "col_offset", 0) + 1)
+                    _collect_scan(
+                        lambda _v=node.value,
+                        _l=action.get("line_offset", 0)
+                        + getattr(node, "lineno", 1),
+                        _c=getattr(node, "col_offset", 0) + 1:
+                        _scan(_v, _l, _c))
         for _name, action in compiler.ui.get("extra_actions", []):
             for node in ir.walk(ir.Module(body=action["stmts"])):
                 if isinstance(node, ir.Constant) and \
@@ -12925,6 +18878,181 @@ def rustc_build(rust_source, output_path, overflow_checks=True,
 TEST_RUNNER_TIMEOUT_SECONDS = 120
 
 
+DISPLAY_PATH_CHARS_LIMIT = 200
+
+
+def _path_slot_capped(path, limit=DISPLAY_PATH_CHARS_LIMIT):
+    """_path_slot with the path itself capped at ``limit``.
+
+    A path longer than the declared limit keeps its head
+    and tail with the full length declared between them,
+    so one 10000-character path cannot flood a message
+    the count cap alone allowed (50 such paths printed
+    500864 characters).  The full path still rides in
+    scrub_paths, and the JSON envelope maps this capped
+    slot to the capped display form, so scrubbing stays
+    exact for the form actually printed.
+    """
+    return _path_slot(_capped_path_text(path, limit))
+
+
+def _capped_path_text(path, limit=DISPLAY_PATH_CHARS_LIMIT):
+    """The capped inner text _path_slot_capped quotes."""
+    text = str(path)
+    if len(text) <= limit:
+        return text
+    marker = f"...[truncated, {len(text)} chars]..."
+    keep = max(limit - len(marker), 0)
+    head = keep // 2
+    tail = keep - head
+    return text[:head] + marker + (
+        text[-tail:] if tail else "")
+
+
+def _display_path_list(paths, cap=50):
+    """Bounded path list for a diagnostic: 50 + count.
+
+    A 300-file tamper used to print one 21847-character
+    line naming every path; every snapshot message now
+    shows at most ``cap`` paths, each capped at the
+    declared DISPLAY_PATH_CHARS_LIMIT characters, and
+    names how many more there are (the total always,
+    whenever anything was cut by count or by length),
+    like the package diagnostics already did.  The full
+    list still rides in scrub_paths/data.
+    """
+    shown = ", ".join(
+        _path_slot_capped(p) for p in paths[:cap])
+    truncated = any(
+        len(str(p)) > DISPLAY_PATH_CHARS_LIMIT
+        for p in paths[:cap])
+    if len(paths) > cap:
+        shown += (f", and {len(paths) - cap} more "
+                  f"({len(paths)} total)")
+    elif truncated:
+        shown += f" ({len(paths)} total)"
+    return shown
+
+
+def _take_build_snapshot(compiler, source, source_path):
+    """This build's snapshot, taken once, before output work.
+
+    The protected entries come from the verification
+    gate's early snapshot (compiler._early_snapshot,
+    taken before compile); the source/module entries
+    merge in here.  Callers take it before generating
+    test Rust, before the test runner's rustc, and
+    before generating UI HTML -- never after those
+    windows, which is how a lock corrupted during the
+    first rustc or during HTML generation used to be
+    snapshotted as truth beside an installed output.
+    Retained on the compiler for the final
+    re-verification immediately before output install.
+    """
+    snapshot = getattr(compiler, "_build_snapshot", None)
+    if snapshot is not None:
+        return snapshot, list(getattr(
+            compiler, "_build_snapshot_stale", []) or [])
+    snapshot, stale = _snapshot_sources(
+        compiler, source, source_path)
+    compiler._build_snapshot = snapshot
+    compiler._build_snapshot_stale = stale
+    return snapshot, stale
+
+
+def _snapshot_refused_detail(snapshot):
+    refused = sum(
+        entry.get("refused_count", 1)
+        for entry in snapshot
+        if entry.get("snapshot_refused"))
+    if not refused:
+        return ""
+    return (f"; {refused} snapshotted file(s) refused "
+            "(coalesced count): past a declared "
+            "size cap, the declared "
+            f"{SNAPSHOT_TOTAL_LIMIT_BYTES}-byte snapshot "
+            "total, the declared "
+            f"{SNAPSHOT_COMPONENT_CHARS_LIMIT}-character "
+            "snapshot component total, or the declared "
+            f"{SNAPSHOT_PATH_CHARS_LIMIT}-character "
+            "snapshot whole-path total, so they were "
+            "refused before being retained")
+
+
+def _snapshot_changed_paths(snapshot):
+    """Display paths no longer intact, touching nothing.
+
+    Check and run judge without restoring: check never
+    writes, and a run program's own write may be
+    intended.  Both still name exactly what moved.
+    """
+    if not snapshot:
+        return []
+    return [entry["display"] for entry in snapshot
+            if not entry.get("snapshot_refused")
+            and not _snapshot_entry_intact(entry)]
+
+
+def _report_snapshot_stale(snapshot, stale, source_path,
+                           prefix):
+    _report_error(
+        prefix
+        + "the source changed after it was compiled, or "
+        "a protected manifest/lock/package file is "
+        "missing, unreadable, or differs from the bytes "
+        "the verification gate proved ("
+        + _display_path_list(stale)
+        + ")"
+        + _snapshot_refused_detail(snapshot)
+        + "; build aborted, no output produced. Build "
+        "again from the source now on disk",
+        code="ONX-E7201", file=source_path,
+        data={"file": source_path} if source_path else None,
+        scrub_paths=list(stale))
+
+
+def _check_snapshot_unchanged(compiler, source_path,
+                              phase_en):
+    """Restore-or-refuse anything changed since the gate.
+
+    Runs before generation/test execution: a protected
+    file corrupted during compile (or a source/module
+    changed since its snapshot entry was recorded) is
+    restored where restore safely can, named either
+    way, and the build fails with no output -- instead
+    of proceeding to generate/run/install beside it and
+    discovering it only at the final check, or never.
+    True when nothing changed.
+    """
+    snapshot = getattr(compiler, "_build_snapshot", None)
+    if not snapshot:
+        return True
+    changed, restored, restore_failed = \
+        _restore_snapshot(snapshot)
+    if not changed:
+        return True
+    detail = ("; restored to its pre-build state: "
+              + _display_path_list(restored)
+              if restored else "")
+    if restore_failed:
+        detail += ("; could not be fully restored: "
+                   + _display_path_list(restore_failed))
+    _report_error(
+        "error: the source or a protected manifest/lock/"
+        "package file changed " + phase_en
+        + " (source/module/protected file: "
+        + _display_path_list(changed)
+        + ")" + detail
+        + "; build aborted, no output produced / "
+        "المصدر أو ملف محمي اتغيّر؛ البناء اتوقف ومفيش "
+        "مخرجات اتعملت",
+        code="ONX-E7201", file=source_path,
+        data={"file": source_path} if source_path else None,
+        scrub_paths=(list(changed) + list(restored)
+                     + list(restore_failed)))
+    return False
+
+
 def run_embedded_tests(compiler, source, quiet=False, source_path=None,
                        timeout=None):
     """Mandatory: returns True on pass. Prints test output either way.
@@ -12942,20 +19070,28 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     (TEST_RUNNER_OUTPUT_LIMIT_BYTES): a test printing without
     bound is killed at the cap and fails explicitly with the
     completed count, instead of inflating the compiler parent's
-    memory until the timeout.  The source file plus every
-    imported module are snapshotted before the run (bytes at
-    the realpath plus the link state of every named path they
-    were reached through) and restored afterwards if anything
-    rewrote them (an absolute-path write_file from a test
-    included) -- an original symlink stays a symlink, only a
-    link planted or retargeted during the run is undone, and
+    memory until the timeout.  The source file, every
+    imported module and the package context's protected
+    paths (project manifest/lock, locked package files
+    source and installed) are snapshotted at the
+    verification gate, before compile (protected paths)
+    and before any generation or rustc here (source and
+    modules merged in), and re-verified before the run
+    (bytes at the realpath plus the link state of every
+    named path they were reached through) and restored
+    afterwards if anything rewrote them (an absolute-path
+    write_file from a test included) -- an original symlink
+    stays a symlink, only a link planted or retargeted
+    during the run is undone, a legitimately missing
+    package lock planted during the run is removed, and
     "restored" is claimed only after re-verification.  A
-    FIFO/socket/device swapped in for a source/module (or
-    its link/parent) is unlinked and restored as a regular
-    file, never opened blocking; one already there at
-    snapshot time is stale and left untouched.  The
+    FIFO/socket/device swapped in for a snapshotted file
+    (or its link/parent) is unlinked and restored as a
+    regular file, never opened blocking; one already there
+    at snapshot time is stale and left untouched.  The
     build fails explicitly either way: no artifact that no
-    longer matches the disk, and no destroyed module.  This
+    longer matches the disk, and no destroyed module,
+    manifest, lock or package source.  This
     is build safety, not a sandbox -- the test is the user's
     code with the user's permissions (see SPEC.md): building
     a file executes its embedded tests, so an untrusted .onx
@@ -12966,6 +19102,32 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     platform cannot apply is declared in a warning), but a
     cap is not isolation.
     """
+    # Snapshot first, before generating test Rust or
+    # invoking rustc for the runner, and even with no
+    # tests to run: compile, generation and every rustc
+    # are windows in which a protected manifest/lock/
+    # package file can be rewritten beside the artifact
+    # being installed.  The protected entries are the
+    # gate's own snapshot (before compile); anything
+    # changed since the gate is restored or refused
+    # here, before anything runs, and cmd_build
+    # re-verifies the same snapshot immediately before
+    # installing the output.  A file already differing
+    # from what was compiled/verified is stale and
+    # fails here, untouched.
+    snapshot, stale = _take_build_snapshot(
+        compiler, source, source_path)
+    if stale:
+        _report_snapshot_stale(
+            snapshot, stale, source_path,
+            "error: embedded tests FAILED — "
+            if compiler.test_names else "error: ")
+        return False
+    if not _check_snapshot_unchanged(
+            compiler, source_path,
+            "after package verification and compilation, "
+            "before the embedded tests"):
+        return False
     if not compiler.test_names:
         print("warning: no embedded tests in this file "
               '(add  test "name":  blocks; see SPEC.md)', file=sys.stderr)
@@ -12990,49 +19152,36 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     _assert_no_unsafe(rust)
     limit = TEST_RUNNER_TIMEOUT_SECONDS if timeout is None else timeout
     result = None
-    snapshot = []
-    stale = []
     with tempfile.TemporaryDirectory(prefix="onyx-tests-") as tmp, \
             tempfile.TemporaryDirectory(prefix="onyx-test-work-") as work:
         exe = os.path.join(tmp, "onyx-tests.exe" if sys.platform == "win32" else "onyx-tests")
+        # The snapshot was taken above, before this
+        # rustc: corrupting a protected file during the
+        # test runner's own build is detected and
+        # restored after the run, never snapshotted as
+        # truth.  It is retained for cmd_build's final
+        # re-verification immediately before the output
+        # is installed, closing the final rustc window.
         rustc_build(rust, exe, overflow_checks=True)  # tests always run safe
-        # Snapshot the exact bytes of the source and every
-        # imported module immediately before the tests run.
-        # If a file already differs from what was compiled
-        # (edited since), fail before running anything and do
-        # not touch it -- that newer content is the user's.
-        snapshot, stale = _snapshot_sources(compiler, source,
-                                            source_path)
-        if not stale:
-            result = _run_capped(
-                [exe], cwd=work, stdin=subprocess.DEVNULL,
-                timeout=limit,
-                output_limit=TEST_RUNNER_OUTPUT_LIMIT_BYTES,
-                marker_prefix=marker_prefix,
-                resource_limits={
-                    "memory_bytes":
-                        TEST_RUNNER_MEMORY_LIMIT_BYTES,
-                    "file_size_bytes":
-                        TEST_RUNNER_FILE_SIZE_LIMIT_BYTES,
-                    "cpu_seconds":
-                        max(1, int(limit) + (1 if limit % 1
-                                             else 0)),
-                    "work_dir_bytes":
-                        TEST_RUNNER_WORK_DIR_LIMIT_BYTES})
-    if stale:
-        _report_error(
-            "error: embedded tests FAILED — the source changed "
-            "after it was compiled ("
-            + ", ".join(_path_slot(p) for p in stale)
-            + "); build aborted, no binary produced. Build "
-            "again from the source now on disk",
-            code="ONX-E7201", file=source_path,
-            data={"file": source_path} if source_path else None,
-            scrub_paths=list(stale))
-        return False
+        result = _run_capped(
+            [exe], cwd=work, stdin=subprocess.DEVNULL,
+            timeout=limit,
+            output_limit=TEST_RUNNER_OUTPUT_LIMIT_BYTES,
+            marker_prefix=marker_prefix,
+            resource_limits={
+                "memory_bytes":
+                    TEST_RUNNER_MEMORY_LIMIT_BYTES,
+                "file_size_bytes":
+                    TEST_RUNNER_FILE_SIZE_LIMIT_BYTES,
+                "cpu_seconds":
+                    max(1, int(limit) + (1 if limit % 1
+                                         else 0)),
+                "work_dir_bytes":
+                    TEST_RUNNER_WORK_DIR_LIMIT_BYTES})
     # Restore before reporting anything: a test that rewrote
-    # the source or a module by absolute path must not leave
-    # it destroyed, whatever the test outcome was.
+    # the source, a module or a protected manifest/lock/
+    # package file by absolute path must not leave it
+    # destroyed, whatever the test outcome was.
     changed, restored, restore_failed = \
         _restore_snapshot(snapshot)
     timed_out = result.timed_out
@@ -13127,7 +19276,12 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
             reason = ("the test runner exited 0 before every test "
                       "completed (an exit() through shared program "
                       "code ends the runner early)")
-        detail = (f"only {done} of {declared} declared test(s) "
+        # "only 3 of 3" when every test completed and the
+        # failure is the source rewrite alone reads as a
+        # shortfall that never happened.
+        detail = (f"all {declared} declared test(s) completed"
+                  if done == declared else
+                  f"only {done} of {declared} declared test(s) "
                   f"completed")
         if missing:
             detail += ('; first test that did not complete: '
@@ -13137,14 +19291,15 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
             # the tests from the already-generated code, so a
             # test overwriting the output path cannot corrupt
             # it -- but a test (or an editor) rewriting the
-            # source or an imported module during the run would
+            # source, an imported module or a protected
+            # manifest/lock/package file during the run would
             # leave an artifact that no longer matches the
-            # source on disk, and a destroyed module.  The
+            # source on disk, and a destroyed lock.  The
             # snapshot was restored above; fail explicitly.
             detail += ("; the source changed while the tests "
-                       "were running ("
-                       + ", ".join(_path_slot(p)
-                                   for p in changed) + ")")
+                       "were running (source/module/protected "
+                       "manifest/lock/package file: "
+                       + _display_path_list(changed) + ")")
             # "Restored" is claimed only for entries the
             # restore re-verified against the snapshot
             # (bytes + link states + identity); anything
@@ -13155,17 +19310,16 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
                            "content")
             elif restore_failed and not restored:
                 detail += (" and could not be restored ("
-                           + ", ".join(_path_slot(p) for p
-                                       in restore_failed) + ")")
+                           + _display_path_list(restore_failed)
+                           + ")")
             else:
                 detail += ("; restored to pre-test content: "
-                           + ", ".join(_path_slot(p)
-                                       for p in restored)
+                           + _display_path_list(restored)
                            + "; could not be fully restored: "
-                           + ", ".join(_path_slot(p) for p
-                                       in restore_failed))
+                           + _display_path_list(restore_failed))
             detail += ("; tests must not rewrite their own "
-                       "source")
+                       "source or the project's manifest, "
+                       "lock or package files")
             if completed == list(range(declared)) \
                     and returncode == 0 and not timed_out \
                     and not result.overflow:
@@ -13223,29 +19377,469 @@ def _link_states_equal(a, b):
     return _path_key(a[1]) == _path_key(b[1])
 
 
-def _path_components(path):
-    """[(prefix, link_state, is_dir)] for each component.
+# Declared bound on the distinct path-component characters
+# one embedded-test snapshot retains (each distinct
+# component's name plus its separator, charged before the
+# component node is retained): a comb of protected paths --
+# 120 files under one 500-deep trunk -- used to retain a
+# fresh cumulative prefix string per component per path
+# (92M characters, 16s), although the trunk is one chain.
+# Component nodes are now shared by prefix (see
+# _path_components), so retained characters are the
+# distinct names only; legit protected sets derive from a
+# lock of at most 32 MiB, spelled once for the package
+# source and once for the installed copy, which this bound
+# admits with the project root's own components beside it.
+# Past it the snapshot refuses that file explicitly (stale,
+# snapshot_refused) before retaining more, never a silent
+# memory blow-up in the compiler parent.
+SNAPSHOT_COMPONENT_CHARS_LIMIT = 64 * 1024 * 1024
 
-    The root/drive is skipped (it cannot be a planted link in
-    any way a restore could undo).  is_dir follows links: it
-    says what the component pointed at when recorded, which is
-    what recreating a link needs on Windows
-    (target_is_directory).
+# Declared bound on the whole-path strings one snapshot
+# retains (each entry's display, real and named spellings,
+# charged before the entry retaining them is built; a
+# spelling equal to one already retained for the entry is
+# the same string object, charged once).  The component
+# budget above counts a shared trunk once, but 2000
+# protected files under one deep trunk each retained
+# three full path strings -- 21M characters no budget
+# saw, and a maximal legitimate lock's paths spelled for
+# source and installed copies estimate ~190M characters
+# unshared.  Sharing equal spellings cuts a legitimate
+# set to roughly its real paths alone (the lock bounds
+# those), and this declared total bounds the rest:
+# past it the snapshot refuses explicitly, naming the
+# limit, before retaining more -- one coalesced refused
+# entry, never a retained string per refused file.
+SNAPSHOT_PATH_CHARS_LIMIT = 128 * 1024 * 1024
+
+# Declared snapshot xattr capture bound, per component:
+# wider than packages._xattrs_of (64 names / 64 KiB),
+# because a restore that claims "restored" must be able
+# to put back what it captured -- 70 planted/removed
+# xattrs used to sit past the capture bound, be detected
+# by ctime, and still be claimed restored with the
+# tamper left behind.  Captured names/values charge the
+# component budget.  Past this bound (or where the
+# platform cannot list xattrs at all) the component is
+# marked xattrs-unobservable: detection still binds via
+# ctime, but a changed entry touching it is named
+# restore_failed, never claimed restored -- the declared
+# limit covers detection, not a restore claim.
+SNAPSHOT_XATTR_MAX_NAMES = 1024
+SNAPSHOT_XATTR_MAX_BYTES = 1024 * 1024
+
+
+class _SnapshotComponentBudgetExceeded(Exception):
+    """Distinct snapshot component chars past the declared
+    SNAPSHOT_COMPONENT_CHARS_LIMIT."""
+
+
+class _ComponentNode:
+    """One distinct path prefix in a snapshot, shared.
+
+    ``parent`` is the node for the prefix above this one
+    (the root/drive node, whose ``part`` is the root
+    spelling and which no component list includes: it
+    cannot be a planted link in any way a restore could
+    undo), ``part`` this component's own name, ``state``
+    its link state, ``is_dir`` what it pointed at when
+    recorded (following links; recreating a link on
+    Windows needs it as target_is_directory) and
+    ``identity`` its own (st_dev, st_ino, permission
+    bits, ctime, mtime, atime, st_uid, st_gid) from
+    lstat, or None when it did not exist, and ``xattrs``
+    its captured extended attributes (None when
+    unobservable here, with ``xattrs_unobservable`` set
+    -- see SNAPSHOT_XATTR_MAX_NAMES for the declared
+    limit and the no-restore-claim rule):
+    link state alone cannot see a parent directory
+    chmodded 755 -> 777, or replaced by a fresh
+    directory with the same file moved back into it,
+    and (dev, ino, mode) alone cannot see a chmod
+    round-trip, a utime or a setxattr on the file or
+    its immediate parent -- all used to pass the
+    snapshot intact and stay.  Ownership rides in the
+    identity too: a chown used to be detected by ctime
+    and then claimed restored with the new owner left
+    behind.  Times/xattrs/ownership compare for the
+    file itself, its immediate parent, and every
+    ``protected_metadata`` ancestor -- the project root,
+    ``.onx``, ``.onx/packages`` and package roots/subdirs
+    a protected path runs through, marked at snapshot
+    time from the gate's protected roots: a utime,
+    setxattr or chmod round-trip on ``.onx`` itself used
+    to pass intact and stay.  A general ancestor further
+    up (``/tmp``) still compares identity only: it moves
+    its times for unrelated activity and must not fail
+    every build.  atime is recorded only so a restore can
+    put mtime back without inventing an atime; it is
+    never compared (reading the file moves it).
+    Identity is the sharing key, so the class
+    deliberately keeps the default identity
+    hash/equality: two nodes are the same prefix only
+    when they are the same node.  The cumulative prefix
+    string is never retained -- it is rebuilt
+    transiently, incrementally, by the walkers below --
+    so a shared trunk costs one node per level however
+    many snapshotted paths run under it.
     """
+
+    __slots__ = ("parent", "part", "state", "is_dir",
+                 "identity", "xattrs",
+                 "xattrs_unobservable",
+                 "protected_metadata")
+
+    def __init__(self, parent, part, state, is_dir,
+                 identity=None, xattrs=None,
+                 xattrs_unobservable=False):
+        self.parent = parent
+        self.part = part
+        self.state = state
+        self.is_dir = is_dir
+        self.identity = identity
+        self.xattrs = xattrs
+        self.xattrs_unobservable = xattrs_unobservable
+        self.protected_metadata = False
+
+
+def _component_cache():
+    """Fresh sharing/budget state for one snapshot."""
+    return {"roots": {}, "nodes": {}, "chars": 0,
+            "real_links": {}, "path_chars": 0,
+            "path_string_ids": set()}
+
+
+def _charge_path_string(cache, text):
+    """Charge one retained whole-path string, once.
+
+    The same string object retained under several keys
+    (display is real is named, when the spellings agree)
+    charges once; a distinct spelling charges its full
+    length before the entry retaining it is built.
+    Raises _SnapshotComponentBudgetExceeded past the
+    declared SNAPSHOT_PATH_CHARS_LIMIT.
+    """
+    if id(text) in cache["path_string_ids"]:
+        return
+    if cache["path_chars"] + len(text) > \
+            SNAPSHOT_PATH_CHARS_LIMIT:
+        raise _SnapshotComponentBudgetExceeded
+    cache["path_chars"] += len(text)
+    cache["path_string_ids"].add(id(text))
+
+
+def _snapshot_xattrs(path):
+    """(xattrs dict or None, unobservable) for a snapshot.
+
+    The snapshot's own capture, wider than
+    packages._xattrs_of (see SNAPSHOT_XATTR_MAX_NAMES):
+    what is captured here is what a restore can put
+    back and claim; anything past the bound, unreadable,
+    or unlistable on this platform is unobservable and
+    blocks a restored claim for a changed entry, never
+    silently passes as verified.
+    """
+    listxattr = getattr(os, "listxattr", None)
+    getxattr = getattr(os, "getxattr", None)
+    if listxattr is None or getxattr is None:
+        return None, True
+    try:
+        names = listxattr(path, follow_symlinks=False)
+        if len(names) > SNAPSHOT_XATTR_MAX_NAMES:
+            return None, True
+        attrs = {}
+        total = 0
+        for name in names:
+            value = getxattr(path, name,
+                             follow_symlinks=False)
+            total += len(name) + len(value)
+            if total > SNAPSHOT_XATTR_MAX_BYTES:
+                return None, True
+            attrs[name] = value
+        return attrs, False
+    except (OSError, ValueError, TypeError):
+        return None, True
+
+
+def _charge_component(cache, chars):
+    if cache["chars"] + chars > \
+            SNAPSHOT_COMPONENT_CHARS_LIMIT:
+        raise _SnapshotComponentBudgetExceeded
+    cache["chars"] += chars
+
+
+def _path_components(path, cache=None):
+    """[_ComponentNode] for each component of ``path``.
+
+    Nodes are shared through ``cache`` (one per snapshot;
+    a fresh one when not given): a prefix already recorded
+    is neither re-stat'ed nor re-retained, however many
+    paths run under it -- the comb trap above.  Each new
+    distinct component charges its name plus separator
+    against SNAPSHOT_COMPONENT_CHARS_LIMIT before its
+    node is built or retained, so refusal lands while
+    building, not after the whole set is held.
+    """
+    if cache is None:
+        cache = _component_cache()
     absolute = os.path.abspath(path)
     drive, rest = os.path.splitdrive(absolute)
     parts = [p for p in rest.split(os.sep) if p not in ("", ".")]
+    root = drive + os.sep
+    parent = cache["roots"].get(root)
+    if parent is None:
+        _charge_component(cache, len(root))
+        parent = _ComponentNode(None, root, None, True)
+        cache["roots"][root] = parent
     components = []
-    prefix = drive + os.sep
-    for part in parts:
-        prefix = os.path.join(prefix, part)
-        components.append((prefix, _link_state(prefix),
-                           os.path.isdir(prefix)))
+    prefix = None       # built lazily at the first new node
+    for index, part in enumerate(parts):
+        node = cache["nodes"].get((parent, part))
+        if node is None:
+            _charge_component(cache, len(part) + 1)
+            if prefix is None:
+                prefix = root + os.sep.join(parts[:index])
+            prefix = os.path.join(prefix, part) \
+                if index else root + part
+            try:
+                component_st = os.lstat(prefix)
+                identity = (component_st.st_dev,
+                            component_st.st_ino,
+                            stat.S_IMODE(
+                                component_st.st_mode),
+                            component_st.st_ctime_ns,
+                            component_st.st_mtime_ns,
+                            component_st.st_atime_ns,
+                            component_st.st_uid,
+                            component_st.st_gid)
+            except OSError:
+                identity = None
+            if identity is not None:
+                xattrs, xattrs_unobservable = \
+                    _snapshot_xattrs(prefix)
+            else:
+                xattrs, xattrs_unobservable = None, False
+            if xattrs:
+                # Retained xattr names/values charge the
+                # same declared component budget; past
+                # it they are unobservable for this
+                # component (declared limit, and no
+                # restored claim -- see
+                # SNAPSHOT_XATTR_MAX_NAMES), never an
+                # unbounded retention.
+                try:
+                    _charge_component(
+                        cache,
+                        sum(len(name) + len(value)
+                            for name, value
+                            in xattrs.items()))
+                except _SnapshotComponentBudgetExceeded:
+                    xattrs = None
+                    xattrs_unobservable = True
+            state = _link_state(prefix)
+            if state[0] == "link" and state[1]:
+                # The retained link target charges the
+                # component budget like a component name;
+                # past it this component is refused
+                # before its node is retained.
+                _charge_component(cache, len(state[1]))
+            node = _ComponentNode(
+                parent, part, state,
+                os.path.isdir(prefix), identity, xattrs,
+                xattrs_unobservable)
+            cache["nodes"][(parent, part)] = node
+        elif prefix is not None:
+            prefix = os.path.join(prefix, part)
+        components.append(node)
+        parent = node
     return components
 
 
+def _component_prefixes(components):
+    """Yield (node, prefix) shallow to deep, building each
+    prefix incrementally from the previous one (transient
+    strings only; nothing cumulative is retained)."""
+    if not components:
+        return
+    prefix = components[0].parent.part
+    for node in components:
+        prefix = prefix + node.part \
+            if prefix.endswith(os.sep) \
+            else prefix + os.sep + node.part
+        yield node, prefix
+
+
+def _components_prefix(components):
+    """The full path spelling a component list names."""
+    prefix = ""
+    for _node, prefix in _component_prefixes(components):
+        pass
+    return prefix
+
+
+def _real_from_components(absolute, components, cache):
+    """Real path of ``absolute`` from its component nodes.
+
+    os.path.realpath re-walks every component in Python,
+    lstat'ing each cumulative prefix: 120 protected paths
+    under one 500-deep trunk paid that walk 120 times
+    (the bulk of the comb's 16s), although the trunk's
+    link states were already recorded once in the shared
+    nodes.  With no link component the real path is the
+    spelling itself; with links, only the prefix up to
+    the last link needs realpath, memoized per distinct
+    link node (its retained spelling charged against the
+    component budget; past it, computed transiently and
+    not retained), and the plain tail joins onto it.
+    A ``..`` component can cancel a resolved link in
+    ways this derivation must not guess at, so it keeps
+    the plain realpath.
+    """
+    if not components:
+        return absolute
+    parts = [node.part for node in components]
+    if ".." in parts:
+        return os.path.realpath(absolute)
+    root = components[0].parent.part
+    link_index = None
+    for index, node in enumerate(components):
+        if node.state[0] == "link":
+            link_index = index
+    if link_index is None:
+        return root + os.sep.join(parts)
+    node = components[link_index]
+    real_prefix = cache["real_links"].get(id(node))
+    if real_prefix is None:
+        real_prefix = os.path.realpath(
+            root + os.sep.join(parts[:link_index + 1]))
+        try:
+            _charge_component(cache, len(real_prefix))
+        except _SnapshotComponentBudgetExceeded:
+            pass    # use it transiently, retain nothing
+        else:
+            cache["real_links"][id(node)] = real_prefix
+    tail = parts[link_index + 1:]
+    return os.path.join(real_prefix, *tail) \
+        if tail else real_prefix
+
+
+# Declared bound on the unique bytes one embedded-test
+# snapshot retains (source + modules + protected
+# manifest/lock/package files, identical contents shared
+# by hash): the package limits already bound legit content
+# (64 MiB of packages + a 32 MiB lock), and a protected
+# file past its kind's declared cap -- an ignored package
+# onx.lock is the unvalidated one -- or a total past this
+# bound refuses the build explicitly before any test runs
+# instead of inflating the compiler parent's memory.
+SNAPSHOT_TOTAL_LIMIT_BYTES = 192 * 1024 * 1024
+
+
+def _directory_listing(path):
+    """Bounded sorted listing, or None past the cap.
+
+    A protected directory's listing is snapshot truth:
+    planting .onx/packages/evil.onx (zero packages
+    included) or an extra file in a package root/subdir
+    changes the listing even when every locked file's
+    bytes and the directory's times are put back.  Past
+    the cap the entry is refused explicitly, never
+    retained whole.
+    """
+    names = []
+    chars = 0
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                names.append(entry.name)
+                chars += len(entry.name)
+                if len(names) > 4096 or chars > 262144:
+                    return None
+    except (OSError, ValueError):
+        return None
+    return tuple(sorted(names))
+
+
+def _fingerprint_matches(entry, named_text, fingerprint):
+    """Snapshot entry still equals its gate fingerprint.
+
+    The fingerprint was captured inside the gate (or at
+    module load / before verification for the entry
+    source), the snapshot entry just now: any existence,
+    identity, mode, ownership, link-count, ctime/mtime,
+    size, link-target, xattr or listing difference means
+    the path moved between the gate and the snapshot,
+    so it is stale -- the snapshot must not record the
+    moved state as truth.  atime never compares (reads
+    move it).  Xattrs compare only when both captures
+    observed them; ctime binds the rest.
+    """
+    if fingerprint is None:
+        return True
+    if not fingerprint.get("exists"):
+        return bool(entry.get("snapshot_missing"))
+    if entry.get("snapshot_missing"):
+        return False
+    named = next(
+        (n for n in entry["named"]
+         if _path_key(n["path"]) == _path_key(named_text)),
+        None)
+    components = named["components"] if named else \
+        entry.get("real_components") or []
+    if not components:
+        return False
+    node = components[-1]
+    if node.identity is None:
+        return False
+    if (node.identity[0], node.identity[1]) != \
+            (fingerprint["dev"], fingerprint["ino"]):
+        return False
+    if node.identity[2] != stat.S_IMODE(
+            fingerprint["mode"]):
+        return False
+    if node.identity[3] != fingerprint["ctime_ns"] or \
+            node.identity[4] != fingerprint["mtime_ns"]:
+        return False
+    if len(node.identity) > 7 and \
+            node.identity[6:8] != (fingerprint["uid"],
+                                   fingerprint["gid"]):
+        return False
+    if fingerprint.get("link") is not None:
+        if node.state[0] != "link" or \
+                not _link_states_equal(
+                    node.state,
+                    ("link", fingerprint["link"])):
+            return False
+    elif entry.get("nlink") is not None and \
+            entry["nlink"] != fingerprint["nlink"]:
+        return False
+    if fingerprint.get("xattrs") is not None and \
+            node.xattrs is not None and \
+            node.xattrs != fingerprint["xattrs"]:
+        return False
+    if fingerprint.get("listing") is not None and \
+            entry.get("listing") != fingerprint["listing"]:
+        return False
+    if entry.get("data") is not None and \
+            not entry.get("is_directory") and \
+            stat.S_ISREG(fingerprint["mode"]) and \
+            len(entry["data"]) != fingerprint["size"] and \
+            fingerprint.get("raw") is None:
+        # Expected gate bytes may legitimately differ
+        # in length from a corrupted file (that is the
+        # expected-mismatch stale path); size binds
+        # only where no expected bytes were proved.
+        if not any(check[0] == "protected"
+                   and len(check) > 3
+                   and check[3] is not None
+                   for check in entry["checks"]):
+            return False
+    return True
+
+
 def _snapshot_sources(compiler, source, source_path):
-    """Snapshot the source + every imported module before tests.
+    """Snapshot source, modules and protected files.
 
     Returns (snapshot, stale).  Each entry is keyed by the
     file's realpath -- the source exactly like imported modules
@@ -13261,140 +19855,1475 @@ def _snapshot_sources(compiler, source, source_path):
     source destroyed as junk behind a "restored" message.
     Now the real target is restored byte-for-byte, an original
     link stays a link, and only a link planted or retargeted
-    during the run is unlinked/recreated.  A hardlinked file
-    (nlink > 1) also records its inode: writing the bytes back
-    into the same inode restores every alias, while a replaced
-    inode cannot be relinked and is reported as not restored
-    instead of silently diverging from its aliases.
+    during the run is unlinked/recreated.  Every file also
+    records its inode, permission bits, ownership, link
+    count, ctime, mtime and captured xattrs, and every
+    parent component its (dev, ino, mode, ctime, mtime,
+    uid, gid) identity, so a chmod (or a chmod round-trip),
+    a utime, a setxattr, a chown, a same-bytes replacement
+    under a new inode, a hard link added during the run, or
+    a parent directory chmodded/replaced around the same
+    file is detected as changed, never intact.  For a
+    hardlinked file (nlink > 1) writing the bytes back into
+    the same inode restores every alias, while a replaced
+    inode cannot be relinked and is reported as not
+    restored instead of silently diverging from its
+    aliases.  Component nodes are shared by prefix across
+    the whole snapshot under the declared
+    SNAPSHOT_COMPONENT_CHARS_LIMIT (see _path_components),
+    whole-path strings are shared when spellings agree and
+    charged against SNAPSHOT_PATH_CHARS_LIMIT before
+    retention, and a named path already spelling the real
+    path carries the real component list instead of a
+    second copy.
 
     stale lists files whose current content no longer matches
     what was compiled (edited between compile and test run).
     A stale file is never restored over -- its newer content
     is the user's -- the build fails before the tests run.
+
+    The package context's protected paths (project
+    manifest/lock and every locked package file, source
+    and installed) are snapshotted AT THE VERIFICATION
+    GATE, before any compile, generation or rustc (see
+    _verified_package_context, which hands the entries
+    over as compiler._early_snapshot): each carries the
+    gate's expected bytes where the gate proved them
+    (project manifest/lock from inside the lock
+    comparison, package files from the held verified
+    bytes), so a protected file corrupted during compile,
+    UI/Rust generation, the test runner's rustc, the
+    tests, or the final rustc is detected against gate
+    truth and restored or refused with no output, in
+    every window -- never re-snapshotted after the fact
+    as the new truth beside an installed artifact.  This
+    function merges the source/module entries into that
+    early snapshot; a protected path with no early entry
+    (a direct caller) snapshots here, bound to its
+    expected bytes the same way.  A protected path the
+    gate recorded as optional (a package's own onx.lock
+    that did not exist) snapshots as missing: creating it
+    during the run is tamper, undone and refused the same
+    way.  A required protected file already missing,
+    non-regular, unreadable, past its kind's declared
+    size cap, or differing from its expected gate bytes
+    at snapshot time is stale, like a missing source.
+    Ancestors at or below a protected root (project root,
+    .onx, .onx/packages, package roots and their
+    subdirectories) are marked protected_metadata: their
+    full metadata compares and is repaired, while general
+    ancestors above the root compare identity only, so
+    unrelated /tmp activity cannot fail a build.
     """
-    # (display path, named path, expected check) per logical
-    # file; entries merge when two named paths are one real
-    # file (source also imported, module reached two ways).
+    # (display path, named path, expected check,
+    # protected root or None, gate fingerprint or None)
+    # per logical file; entries merge when two named
+    # paths are one real file (source also imported,
+    # module reached two ways).  The fingerprint was
+    # captured inside the gate / at load / before
+    # verification -- never here -- so a path that moved
+    # between then and this snapshot is stale, not truth.
     logical = []
     if source_path is not None:
         logical.append((source_path, source_path,
-                        ("source", source)))
+                        ("source", source), None,
+                        getattr(compiler,
+                                "_entry_fingerprint",
+                                None)))
     for real, digest in compiler._module_files.items():
         named_paths = compiler._module_named_paths.get(real) \
             or [real]
         for named in named_paths:
-            logical.append((real, named, ("module", digest)))
+            fingerprint = getattr(
+                compiler, "_module_named_fingerprints",
+                {}).get(real, {}).get(named)
+            if fingerprint is None and \
+                    _path_key(named) == _path_key(real):
+                fingerprint = getattr(
+                    compiler, "_module_fingerprints",
+                    {}).get(real)
+            logical.append((real, named,
+                            ("module", digest), None,
+                            fingerprint))
+    for protected in getattr(
+            compiler, "package_protected_paths", []) or []:
+        kind, path = protected[0], protected[1]
+        optional = bool(len(protected) > 2
+                        and protected[2])
+        expected = protected[3] if len(protected) > 3 \
+            else None
+        root = protected[4] if len(protected) > 4 \
+            else None
+        fingerprint = protected[5] \
+            if len(protected) > 5 else None
+        logical.append((path, path,
+                        ("protected", kind, optional,
+                         expected), root, fingerprint))
     entries = {}
     order = []
-    for display, named, check in logical:
-        real = os.path.realpath(named)
+    # The gate's early protected snapshot, merged in
+    # place: those entries already carry gate-time bytes,
+    # metadata and component nodes, and are never
+    # re-read here -- re-reading them after compile is
+    # exactly the window that used to bless a corrupted
+    # lock.  Their component cache is shared with this
+    # pass (see below), so one directory is one node
+    # across protected, source and module entries.
+    for entry in getattr(compiler, "_early_snapshot",
+                         []) or []:
+        key = _path_key(entry["real"])
+        if key not in entries:
+            entries[key] = entry
+            order.append(entry)
+    # One component cache for the whole snapshot,
+    # shared with the gate pass when merging into its
+    # early snapshot: shared prefixes (a protected
+    # comb's trunk, the project root above every file)
+    # are one node chain, stat'ed and retained once,
+    # under the declared component-char and
+    # whole-path-char budgets charged before retention
+    # across both passes.  Separate caches made the
+    # same directory two nodes, so restoring a lock
+    # (repairing the project root's metadata) read as
+    # the source's parent having changed too.
+    component_cache = getattr(
+        compiler, "_early_snapshot_cache", None) or \
+        getattr(compiler, "_snapshot_component_cache",
+                None) or _component_cache()
+    try:
+        compiler._snapshot_component_cache = \
+            component_cache
+    except AttributeError:
+        pass
+    refused_entry = None
+
+    def refuse(display):
+        # One coalesced refused entry for every file past
+        # a snapshot budget: retaining a display/real/
+        # named string per refused file would spend the
+        # very memory the budget just refused.  The count
+        # is kept; the first display is truncated.
+        nonlocal refused_entry
+        if refused_entry is None:
+            shown = _canonical_path(display)
+            if len(shown) > 200:
+                shown = shown[:200] + "..."
+            refused_entry = {
+                "display": shown, "real": shown,
+                "named": [], "checks": [],
+                "component_refused": True,
+                "snapshot_refused": True,
+                "snapshot_missing": False,
+                "real_components": [], "data": None,
+                "refused_count": 0}
+            order.append(refused_entry)
+        refused_entry["refused_count"] += 1
+        return refused_entry
+
+    def mark_protected_ancestors(components, root):
+        # Ancestors at or below the protected root carry
+        # full metadata (see the docstring); the final
+        # component is the file itself, already bound.
+        if root is None or len(components) < 2:
+            return
+        root_key = _path_key(os.path.abspath(root))
+        for node, prefix in _component_prefixes(
+                components[:-1]):
+            if _path_key(prefix) == root_key or \
+                    _path_within(prefix, root):
+                node.protected_metadata = True
+
+    for display, named, check, root, fingerprint in logical:
+        absolute = os.path.abspath(named)
+        try:
+            components = _path_components(
+                absolute, component_cache)
+        except _SnapshotComponentBudgetExceeded:
+            # Past the declared component-char budget:
+            # refused (stale below, never read into the
+            # snapshot), the paths that fit still
+            # snapshot exactly.
+            refuse(display)
+            continue
+        if ".." in re.split(r"[/\\]", named):
+            # abspath already cancelled the ..
+            # lexically, which names a different file
+            # when the cancelled component is a link
+            # (link/.. is the target's parent): only
+            # a realpath of the spelling as given
+            # resolves that.
+            real = os.path.realpath(named)
+        else:
+            # Derived from the shared nodes, never a
+            # fresh realpath walk per file (see
+            # _real_from_components).
+            real = _real_from_components(
+                absolute, components, component_cache)
         key = _path_key(real)
         entry = entries.get(key)
+        if entry is not None and real == entry["real"]:
+            # Merging into a gate entry: the derived
+            # real spelling is a fresh string object
+            # equal to the retained one.  Share the
+            # retained object BEFORE charging, or the
+            # merge re-charges every protected path
+            # string a second time (372 -> 744) and
+            # refuses a project near the declared
+            # whole-path limit that fits once.
+            real = entry["real"]
+        # Share equal spellings as one string object and
+        # charge each distinct retained spelling against
+        # the declared whole-path budget BEFORE the entry
+        # retaining it is built or extended.
+        display_text = _canonical_path(display)
+        if entry is not None and \
+                display_text == entry["display"]:
+            display_text = entry["display"]
+        elif display_text == real:
+            display_text = real
+        named_text = absolute
+        if named_text == real:
+            named_text = real
+        elif named_text == display_text:
+            named_text = display_text
+        elif entry is not None:
+            for existing in entry["named"]:
+                if named_text == existing["path"]:
+                    named_text = existing["path"]
+                    break
+        try:
+            _charge_path_string(component_cache, real)
+            _charge_path_string(component_cache,
+                                display_text)
+            _charge_path_string(component_cache,
+                                named_text)
+        except _SnapshotComponentBudgetExceeded:
+            if entry is None:
+                refuse(display)
+                continue
+            entry["component_refused"] = True
+            entry["snapshot_refused"] = True
         if entry is None:
-            entry = {"display": _canonical_path(display),
+            entry = {"display": display_text,
                      "real": real,
-                     "named": [], "checks": []}
+                     "named": [], "checks": [],
+                     "component_refused": False}
             entries[key] = entry
             order.append(entry)
         if check[0] == "source":
-            entry["display"] = _canonical_path(display)
-        if check not in entry["checks"]:
+            entry["display"] = display_text
+        # Dedup without comparing expected bytes: a
+        # protected check is the same check by kind and
+        # optionality (the early entry already carries
+        # the gate's expected bytes for this file).
+        def same_check(existing):
+            if existing[0] != check[0]:
+                return False
+            if check[0] == "protected":
+                return existing[1] == check[1] and \
+                    existing[2] == check[2]
+            return existing == check
+        if not any(same_check(existing)
+                   for existing in entry["checks"]):
             entry["checks"].append(check)
-        absolute = os.path.abspath(named)
-        if all(_path_key(n["path"]) != _path_key(absolute)
-               for n in entry["named"]):
+        existing_named = next(
+            (n for n in entry["named"]
+             if _path_key(n["path"])
+             == _path_key(named_text)), None)
+        if existing_named is None:
             entry["named"].append(
-                {"path": absolute,
-                 "components": _path_components(absolute)})
-    stale = []
+                {"path": named_text,
+                 "components": components})
+            mark_protected_ancestors(components, root)
+        else:
+            # Same spelling reached again (source also
+            # protected): the retained component list is
+            # the one that must carry the marking.
+            mark_protected_ancestors(
+                existing_named["components"], root)
+        if root is not None:
+            roots = entry.setdefault("protected_roots", [])
+            if root not in roots:
+                roots.append(root)
+        if fingerprint is not None:
+            gate_fingerprints = entry.setdefault(
+                "gate_fingerprints", [])
+            if not any(
+                    _path_key(existing_named)
+                    == _path_key(named_text)
+                    for existing_named, _fp
+                    in gate_fingerprints):
+                gate_fingerprints.append(
+                    (named_text, fingerprint))
+    # Gate-time staleness rides along: a protected file
+    # already differing from gate truth when the gate
+    # snapshot was taken stays stale for the build even
+    # though its entry is merged, never re-read.
+    stale = list(getattr(compiler,
+                         "_early_snapshot_stale", [])
+                 or [])
+    interned = {}       # sha256 -> bytes, shared contents
+    interned_bytes = 0
     for entry in order:
+        if entry is refused_entry:
+            if entry["display"] not in stale:
+                stale.append(entry["display"])
+            continue
         real = entry["real"]
-        entry["real_components"] = _path_components(real)
-        # Non-blocking regular-file read: a source/module
-        # swapped for a FIFO between compile and snapshot is
-        # stale (explicit failure, untouched), never a hang
-        # on opening the pipe.
-        raw = _read_regular_bytes(real)
-        entry["data"] = raw
+        if entry.get("snapshot_taken"):
+            # Gate-time entry: bytes/metadata already
+            # recorded.  Only checks merged in since
+            # (source/module naming this same file) still
+            # validate against the recorded bytes.
+            raw = entry["data"]
+            try:
+                normalized = raw.decode("utf-8") \
+                    .replace("\r\n", "\n") \
+                    .replace("\r", "\n")
+            except (AttributeError, UnicodeDecodeError):
+                normalized = None
+            for check in entry["checks"]:
+                if check[0] == "source":
+                    matches = normalized == check[1]
+                elif check[0] == "module":
+                    matches = normalized is not None and \
+                        hashlib.sha256(
+                            normalized.encode(
+                                "utf-8")).hexdigest() \
+                        == check[1]
+                else:
+                    continue
+                if not matches:
+                    if entry["display"] not in stale:
+                        stale.append(entry["display"])
+                    break
+            # A load/gate fingerprint that no longer
+            # matches the recorded gate entry means the
+            # path moved during loading: stale here,
+            # before collect/generate, not merely
+            # changed at the pre-output check.
+            if entry["display"] not in stale and any(
+                    not _fingerprint_matches(
+                        entry, named_text, fingerprint)
+                    for named_text, fingerprint in
+                    entry.get("gate_fingerprints", [])):
+                stale.append(entry["display"])
+            continue
+        # A named path that already spells the real path
+        # carries the real component list: never build (or
+        # retain) the same list twice for one file.
+        shared_real = next(
+            (named["components"] for named in entry["named"]
+             if _path_key(named["path"]) == _path_key(real)),
+            None)
+        if shared_real is not None:
+            entry["real_components"] = shared_real
+        else:
+            try:
+                entry["real_components"] = _path_components(
+                    real, component_cache)
+            except _SnapshotComponentBudgetExceeded:
+                entry["component_refused"] = True
+                entry["real_components"] = []
+            else:
+                # The real spelling's ancestors are the
+                # same directories the named spelling
+                # marked; mark this list by the same
+                # protected roots.
+                for root in entry.get(
+                        "protected_roots", []):
+                    mark_protected_ancestors(
+                        entry["real_components"], root)
+        # Per-kind declared size cap, from stat before any
+        # byte is read: a lock may legitimately reach
+        # MAX_LOCK_BYTES (past the source cap), and an
+        # ignored package onx.lock is unvalidated, so an
+        # oversize protected file refuses explicitly
+        # instead of being read whole into the snapshot.
+        caps = []
+        expected_raw = None
+        for check in entry["checks"]:
+            if check[0] in ("source", "module"):
+                caps.append(SOURCE_FILE_LIMIT_BYTES)
+            elif check[1] == "manifest":
+                caps.append(_packages.MAX_MANIFEST_BYTES)
+            elif check[1] == "lock":
+                caps.append(_packages.MAX_LOCK_BYTES)
+            elif check[1] == "directory":
+                caps.append(0)
+            else:
+                caps.append(_packages.MAX_FILE_BYTES)
+            if check[0] == "protected" and \
+                    len(check) > 3 and check[3] is not None:
+                expected_raw = check[3]
+        entry["max_bytes"] = max(caps)
+        entry["snapshot_missing"] = \
+            not os.path.lexists(real) and all(
+                not os.path.lexists(named["path"])
+                for named in entry["named"])
+        entry["snapshot_refused"] = \
+            entry["component_refused"]
         try:
             st = os.stat(real)
             entry["inode"] = (st.st_dev, st.st_ino)
             entry["nlink"] = st.st_nlink
             entry["mode"] = st.st_mode
+            entry["uid"] = st.st_uid
+            entry["gid"] = st.st_gid
+            # ctime/mtime bind metadata tamper a byte
+            # comparison cannot see (utime, setxattr, a
+            # chmod round-trip); atime only lets a
+            # restore put mtime back exactly.
+            entry["ctime_ns"] = st.st_ctime_ns
+            entry["mtime_ns"] = st.st_mtime_ns
+            entry["atime_ns"] = st.st_atime_ns
+            oversize = stat.S_ISREG(st.st_mode) and \
+                st.st_size > entry["max_bytes"]
         except OSError:
             entry["inode"] = (0, 0)
             entry["nlink"] = 1
             entry["mode"] = None
+            entry["uid"] = None
+            entry["gid"] = None
+            entry["ctime_ns"] = None
+            entry["mtime_ns"] = None
+            entry["atime_ns"] = None
+            oversize = False
+        entry["is_directory"] = any(
+            check[0] == "protected"
+            and check[1] == "directory"
+            for check in entry["checks"])
+        entry["listing"] = None
+        if entry["is_directory"] and \
+                not entry["snapshot_missing"]:
+            # Protected directory (.onx, .onx/packages,
+            # package root/subdir -- zero packages
+            # included): its listing is snapshot truth,
+            # so planting an extra file inside it is
+            # changed even if every locked file and the
+            # directory times are put back.  A listing
+            # past the declared cap refuses explicitly.
+            # The project root's own listing is not
+            # recorded (fingerprint listing is None
+            # there): build outputs legitimately land
+            # beside main.onx.
+            gate_listing = next(
+                (fp.get("listing") for _named, fp
+                 in entry.get("gate_fingerprints", [])
+                 if fp.get("listing") is not None),
+                None)
+            if gate_listing is not None or any(
+                    fp.get("listing_recorded")
+                    for _named, fp in entry.get(
+                        "gate_fingerprints", [])):
+                entry["listing"] = _directory_listing(real)
+                if entry["listing"] is None and \
+                        gate_listing is not None:
+                    entry["snapshot_refused"] = True
+        if entry["is_directory"]:
+            raw = b"" if not entry["snapshot_missing"] \
+                and entry["mode"] is not None and \
+                stat.S_ISDIR(entry["mode"]) else None
+            if entry["component_refused"]:
+                raw = None
+                entry["snapshot_refused"] = True
+        elif oversize or entry["component_refused"]:
+            raw = None
+            entry["snapshot_refused"] = True
+        else:
+            # Non-blocking regular-file read: a file
+            # swapped for a FIFO between compile/gate and
+            # snapshot is stale (explicit failure,
+            # untouched), never a hang on opening the pipe.
+            raw = _read_regular_bytes(
+                real, max_bytes=entry["max_bytes"])
+        # Gate-expected bytes are the truth to restore:
+        # a file already differing from them at snapshot
+        # time is stale (the gate window itself was
+        # tampered with), and the recorded data is the
+        # expected bytes, never the junk just read.
+        expected_mismatch = expected_raw is not None and \
+            raw != expected_raw
+        if expected_raw is not None and \
+                not entry["snapshot_missing"]:
+            raw = expected_raw
+        if raw is not None:
+            digest = hashlib.sha256(raw).hexdigest()
+            shared = interned.get(digest)
+            if shared is None:
+                if interned_bytes + len(raw) > \
+                        SNAPSHOT_TOTAL_LIMIT_BYTES:
+                    raw = None
+                    entry["snapshot_refused"] = True
+                else:
+                    interned[digest] = raw
+                    interned_bytes += len(raw)
+            else:
+                raw = shared
+        entry["data"] = raw
+        entry["snapshot_taken"] = True
         try:
             normalized = raw.decode("utf-8") \
                 .replace("\r\n", "\n").replace("\r", "\n")
         except (AttributeError, UnicodeDecodeError):
             normalized = None
-        for kind, expected in entry["checks"]:
-            if kind == "source":
-                matches = normalized == expected
-            else:
+        for check in entry["checks"]:
+            if check[0] == "source":
+                matches = normalized == check[1]
+            elif check[0] == "module":
                 matches = normalized is not None and \
                     hashlib.sha256(
                         normalized.encode("utf-8")).hexdigest() \
-                    == expected
+                    == check[1]
+            else:
+                # Protected: the gate's expected bytes
+                # (or, with none, the snapshot bytes) are
+                # the truth to restore; only a
+                # legitimately missing optional path may
+                # have no bytes.  Optional means the
+                # gate fingerprint proved it missing:
+                # a path planted between the gate and
+                # this snapshot exists now and is stale,
+                # never recorded as truth (its bytes
+                # being readable does not bless it).
+                matches = not expected_mismatch and (
+                    (entry["snapshot_missing"]
+                     and check[2])
+                    or (not entry["snapshot_missing"]
+                        and not check[2]
+                        and raw is not None))
             if not matches:
                 if entry["display"] not in stale:
                     stale.append(entry["display"])
                 break
+        # Gate fingerprint vs snapshot entry: metadata
+        # or existence moved between the gate/load and
+        # this snapshot is stale, even when bytes match
+        # (chmod 777 + utime on the project lock in
+        # that window used to be recorded as truth).
+        if entry["display"] not in stale and any(
+                not _fingerprint_matches(
+                    entry, named_text, fingerprint)
+                for named_text, fingerprint in entry.get(
+                    "gate_fingerprints", [])):
+            stale.append(entry["display"])
     return order, stale
 
 
-def _components_match(components):
-    return all(_link_states_equal(_link_state(prefix), state)
-               for prefix, state, _is_dir in components)
+def _metadata_indexes(components, include_final=False):
+    """Component indexes whose full metadata compares.
 
-
-def _snapshot_entry_intact(entry):
-    """True when nothing about the entry changed since snapshot.
-
-    Bytes at the real path, every recorded component link
-    state (original links still links to the same target, no
-    planted link where a plain file/dir was), every named path
-    still resolving to the real file, and -- for a hardlinked
-    file -- the same inode, so its aliases still share it.
-    An identical rewrite (same bytes, same inode) is intact.
+    The immediate parent, every protected_metadata
+    ancestor (project root, .onx, .onx/packages, package
+    roots/subdirs -- marked from the gate's protected
+    roots at snapshot time), and optionally the final
+    component itself.  General ancestors above a
+    protected root are identity-only, so unrelated /tmp
+    activity cannot fail a build, while a utime,
+    setxattr, chown or chmod round-trip on .onx itself
+    is named changed and repaired, never left beside a
+    successful build.
     """
-    real = entry["real"]
-    if _link_state(real)[0] != "plain" \
-            or not _is_regular_file(real):
-        return False
-    if _read_regular_bytes(real) != entry["data"]:
-        return False
-    if entry["nlink"] > 1 and entry["inode"][1]:
-        try:
-            st = os.stat(real)
-        except OSError:
-            return False
-        if (st.st_dev, st.st_ino) != entry["inode"]:
-            return False
-    if not _components_match(entry["real_components"]):
-        return False
-    for named in entry["named"]:
-        if not _components_match(named["components"]):
-            return False
-        if _path_key(os.path.realpath(named["path"])) \
-                != _path_key(real):
+    indexes = {index for index, node
+               in enumerate(components[:-1])
+               if node.protected_metadata}
+    if len(components) >= 2:
+        indexes.add(len(components) - 2)
+    if include_final and components:
+        indexes.add(len(components) - 1)
+    return indexes
+
+
+def _components_match(components, match_cache=None,
+                      identity_count=None, recreated=None,
+                      metadata_restored=None,
+                      check_metadata_at=(),
+                      parent_times=True,
+                      time_exempt=None):
+    """Every recorded component still in its recorded state.
+
+    Link state for every component, plus the recorded
+    (dev, ino, mode) identity for the first
+    ``identity_count`` of them.  Callers pass every
+    component when strict (the final component's own
+    identity included: a named path swapped for a
+    hard link to an outside file, or a link deleted
+    and recreated at the same target, keeps its link
+    state and used to pass), and all but the final
+    component at restore re-verification of a
+    single-link file, whose recreated inode may count
+    as restored.  A parent chmodded 755 -> 777, or
+    replaced by a fresh directory with the same file
+    moved back in, keeps its link state and used to
+    pass intact; identity is what names it changed.
+    ``recreated`` holds id(node) for parents the
+    restore itself had to recreate (a planted link
+    unlinked, a deleted directory remade): their new
+    inode is the restore's own work, like the file's
+    recreated inode, so only their mode must still
+    match; a parent somebody else replaced before the
+    restore is in no such set and its identity
+    mismatch stands, so the entry is named not
+    restored rather than claimed.
+
+    ``check_metadata_at`` indexes the components whose
+    ctime/mtime/xattrs/ownership also compare -- the
+    file's immediate parent, every protected_metadata
+    ancestor, and a named path's final component (see
+    _metadata_indexes): a utime, setxattr, chown or
+    chmod round-trip there moves ctime and used to pass
+    intact with the planted metadata left behind.
+    General ancestors further up compare identity only,
+    so unrelated activity in ``/tmp`` cannot fail a
+    build.  ``metadata_restored``
+    holds id(node) for components the restore itself
+    put back (mode/mtime/xattrs restored): their
+    ctime necessarily moved again under the restore's
+    own hands and is the one field nobody can put
+    back, so it is allowed there and only there;
+    mtime, xattrs and ownership must still match
+    exactly.  ``time_exempt`` holds id(node) for the one
+    directory the build itself writes temp files into
+    (the output directory at the final install check):
+    only its mtime is exempt -- ctime, identity, mode,
+    xattrs and ownership still compare, so a utime or
+    chmod round-trip on the output directory, or an
+    xattr deletion past the capture cap, is named
+    changed instead of being swallowed by the exemption
+    (the build's own temp output no longer lands in a
+    protected directory before the final check; see
+    cmd_build).  ``parent_times=False`` remains the
+    coarse form.
+
+    ``match_cache`` may be shared across the entries of one
+    restore pass: a shared trunk node is one prefix,
+    stat'ed once, not once per file under it.  The caller
+    clears it whenever a restore may have changed the
+    filesystem, so a cached verdict never outlives the
+    state it was read from.
+    """
+    if identity_count is None:
+        identity_count = max(len(components) - 1, 0)
+    prefix = None
+    for index, node in enumerate(components):
+        check_identity = index < identity_count \
+            and node.identity is not None
+        was_recreated = recreated is not None \
+            and id(node) in recreated
+        check_metadata = index in check_metadata_at
+        was_metadata_restored = \
+            metadata_restored is not None \
+            and id(node) in metadata_restored
+        mtime_bind = parent_times and not (
+            time_exempt is not None
+            and id(node) in time_exempt)
+        times_bind = parent_times
+        cache_key = (id(node), check_identity,
+                     was_recreated, check_metadata,
+                     was_metadata_restored, times_bind,
+                     mtime_bind)
+        matched = match_cache.get(cache_key) \
+            if match_cache is not None else None
+        if matched is None:
+            # Build the prefix only for a node actually
+            # stat'ed: a fully cached shared trunk costs
+            # no string building at all per file under it.
+            if prefix is None:
+                prefix = components[0].parent.part \
+                    + os.sep.join(
+                        n.part
+                        for n in components[:index + 1])
+            else:
+                prefix = os.path.join(prefix, node.part)
+            matched = _link_states_equal(
+                _link_state(prefix), node.state)
+            if matched and (check_identity
+                            or check_metadata):
+                try:
+                    current_st = os.lstat(prefix)
+                except OSError:
+                    matched = False
+                else:
+                    if check_identity:
+                        dev, ino, mode = node.identity[:3]
+                        matched = stat.S_IMODE(
+                            current_st.st_mode) == mode and (
+                            was_recreated or not ino
+                            or not current_st.st_ino or (
+                                current_st.st_dev,
+                                current_st.st_ino)
+                            == (dev, ino))
+                    if matched and check_metadata \
+                            and node.identity is not None:
+                        if len(node.identity) > 7 and \
+                                (current_st.st_uid,
+                                 current_st.st_gid) != \
+                                node.identity[6:8]:
+                            matched = False
+                        if matched and times_bind:
+                            if mtime_bind and \
+                                    current_st.st_mtime_ns != \
+                                    node.identity[4]:
+                                matched = False
+                            elif not was_metadata_restored \
+                                    and not was_recreated \
+                                    and current_st.st_ctime_ns \
+                                    != node.identity[3]:
+                                matched = False
+                        if matched and node.xattrs is not None \
+                                and _snapshot_xattrs(
+                                    prefix)[0] != node.xattrs:
+                            matched = False
+            if match_cache is not None:
+                match_cache[cache_key] = matched
+        else:
+            prefix = None
+        if not matched:
             return False
     return True
 
 
+def _snapshot_entry_intact(entry, match_cache=None,
+                           allow_new_inode=False,
+                           recreated_parents=None,
+                           metadata_restored=None,
+                           file_metadata_restored=False,
+                           parent_times=True,
+                           time_exempt=None):
+    """True when nothing about the entry changed since snapshot.
+
+    Bytes at the real path, every recorded component link
+    state (original links still links to the same target, no
+    planted link where a plain file/dir was), every parent
+    component's recorded (dev, ino, mode) identity, the
+    final component's own identity, every named path
+    still resolving to the real file, the same inode,
+    the same link count, the same permission bits and
+    ownership, and the file's, its immediate parent's
+    and every protected ancestor's ctime, mtime,
+    ownership and captured xattrs: a chmod 644 -> 777,
+    a chmod round-trip back to 644, a utime, a
+    setxattr, a chown, a
+    same-bytes replacement under a new inode, a hard
+    link added (or an alias removed) during the run, a
+    parent directory chmodded or replaced around the
+    same file -- all tamper the restore must name, not
+    an intact file.  An identical-bytes rewrite moves
+    mtime/ctime and is changed for the same reason:
+    metadata nobody can distinguish from tamper is
+    named, never silently blessed (declared limit: on
+    Windows ctime is creation time, compared exactly
+    as recorded, so a mode round-trip there may move
+    neither time; xattrs unobservable there are not
+    compared and block a restored claim for a changed
+    entry -- see SNAPSHOT_XATTR_MAX_NAMES).
+    ``allow_new_inode`` is only the restore
+    re-verification of a file that had a single link:
+    its content, mode, links and xattrs restored under
+    a recreated inode count as restored (the changed
+    verdict already stands; its times are the new
+    file's own), while a hardlinked file's new inode
+    can never be restored -- its aliases no longer
+    share it; ``recreated_parents`` is the same
+    allowance for parent components the restore itself
+    recreated, and ``metadata_restored`` /
+    ``file_metadata_restored`` allow exactly the ctime
+    the restore's own mode/mtime/xattr repair moved
+    (see _components_match).  A legitimately missing
+    optional protected path is intact only while it
+    and every named path for it are still missing and
+    its parent components are unchanged.
+    """
+    real = entry["real"]
+    if entry.get("snapshot_missing"):
+        if os.path.lexists(real):
+            return False
+        parents = entry["real_components"][:-1]
+        if not _components_match(
+                parents, match_cache,
+                identity_count=len(parents),
+                recreated=recreated_parents,
+                metadata_restored=metadata_restored,
+                check_metadata_at=_metadata_indexes(
+                    entry["real_components"]),
+                parent_times=parent_times,
+                time_exempt=time_exempt):
+            return False
+        return all(
+            not os.path.lexists(named["path"])
+            and _components_match(
+                named["components"][:-1], match_cache,
+                identity_count=len(named["components"]) - 1,
+                recreated=recreated_parents,
+                metadata_restored=metadata_restored,
+                check_metadata_at=_metadata_indexes(
+                    named["components"]),
+                parent_times=parent_times,
+                time_exempt=time_exempt)
+            for named in entry["named"])
+    if entry.get("is_directory"):
+        # Protected directory: plain directory, recorded
+        # identity/mode/ownership/times/xattrs, and the
+        # recorded listing exactly (an extra planted
+        # file, or a locked file deleted, changes it).
+        # The project root records no listing, so build
+        # outputs beside main.onx stay legitimate; its
+        # metadata still binds.
+        if _link_state(real)[0] != "plain":
+            return False
+        try:
+            st = os.lstat(real)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if entry["inode"][1] and st.st_ino \
+                and (st.st_dev, st.st_ino) != entry["inode"]:
+            # A recreated directory counts only when
+            # this restore recreated it; a replacement
+            # directory somebody else put there, however
+            # exact its listing/metadata, is not restored.
+            final_node = entry["real_components"][-1] \
+                if entry["real_components"] else None
+            if not allow_new_inode or final_node is None \
+                    or recreated_parents is None \
+                    or id(final_node) not in recreated_parents:
+                return False
+        if entry["mode"] is not None and (
+                stat.S_IMODE(st.st_mode)
+                != stat.S_IMODE(entry["mode"])
+                or st.st_nlink != entry["nlink"]):
+            return False
+        if entry.get("uid") is not None and \
+                (st.st_uid, st.st_gid) != \
+                (entry["uid"], entry["gid"]):
+            return False
+        if entry.get("mtime_ns") is not None \
+                and not allow_new_inode:
+            if st.st_mtime_ns != entry["mtime_ns"]:
+                return False
+            if not file_metadata_restored and \
+                    st.st_ctime_ns != entry["ctime_ns"]:
+                return False
+        if entry.get("listing") is not None and \
+                _directory_listing(real) != entry["listing"]:
+            return False
+        recorded_xattrs = entry["real_components"][-1].xattrs \
+            if entry["real_components"] else None
+        if recorded_xattrs is not None and \
+                _snapshot_xattrs(real)[0] != recorded_xattrs:
+            return False
+        real_components = entry["real_components"]
+        if not _components_match(
+                real_components, match_cache,
+                identity_count=len(real_components)
+                if not allow_new_inode
+                else max(len(real_components) - 1, 0),
+                recreated=recreated_parents,
+                metadata_restored=metadata_restored,
+                check_metadata_at=_metadata_indexes(
+                    real_components),
+                parent_times=parent_times,
+                time_exempt=time_exempt):
+            return False
+        return all(
+            _components_match(
+                named["components"], match_cache,
+                identity_count=len(named["components"])
+                if not allow_new_inode
+                else max(len(named["components"]) - 1, 0),
+                recreated=recreated_parents,
+                metadata_restored=metadata_restored,
+                check_metadata_at=_metadata_indexes(
+                    named["components"],
+                    include_final=not allow_new_inode),
+                parent_times=parent_times,
+                time_exempt=time_exempt)
+            for named in entry["named"])
+    if _link_state(real)[0] != "plain" \
+            or not _is_regular_file(real):
+        return False
+    try:
+        st = os.stat(real)
+    except OSError:
+        return False
+    if not allow_new_inode and entry["inode"][1] \
+            and st.st_ino \
+            and (st.st_dev, st.st_ino) != entry["inode"]:
+        return False
+    if entry["mode"] is not None and \
+            stat.S_IMODE(st.st_mode) != \
+            stat.S_IMODE(entry["mode"]):
+        return False
+    # Ownership: a chown moves ctime, so it was detected
+    # as changed -- and then claimed restored with the
+    # new owner left behind, because uid/gid were never
+    # recorded or compared.  They bind now; a restore
+    # that cannot put them back is restore_failed.
+    if entry.get("uid") is not None and \
+            (st.st_uid, st.st_gid) != \
+            (entry["uid"], entry["gid"]):
+        return False
+    # Link count: a hard link planted during the run gives
+    # the file another name outside the snapshot (and an
+    # alias removed takes one away) while bytes, inode and
+    # mode all stay -- that used to pass intact, rc=0, with
+    # the extra name left behind.  Recorded mode is None
+    # only when the snapshot stat itself failed and the
+    # recorded count is a placeholder, never evidence.
+    if entry["mode"] is not None and \
+            st.st_nlink != entry["nlink"]:
+        return False
+    if entry.get("mtime_ns") is not None \
+            and not allow_new_inode:
+        if st.st_mtime_ns != entry["mtime_ns"]:
+            return False
+        if not file_metadata_restored and \
+                st.st_ctime_ns != entry["ctime_ns"]:
+            return False
+    recorded_xattrs = entry["real_components"][-1].xattrs \
+        if entry["real_components"] else None
+    if recorded_xattrs is not None and \
+            _snapshot_xattrs(real)[0] != recorded_xattrs:
+        return False
+    real_components = entry["real_components"]
+    if not _components_match(
+            real_components, match_cache,
+            identity_count=len(real_components)
+            if not allow_new_inode
+            else max(len(real_components) - 1, 0),
+            recreated=recreated_parents,
+            metadata_restored=metadata_restored,
+            check_metadata_at=_metadata_indexes(
+                real_components),
+            parent_times=parent_times,
+            time_exempt=time_exempt):
+        return False
+    for named in entry["named"]:
+        # No fresh realpath per named path: every
+        # component's recorded link state still matching
+        # (plain stays plain, a link keeps its exact
+        # target) fixes the resolution to what it was at
+        # snapshot time, when it named this real file --
+        # and re-walking 500 components per protected
+        # file was the comb's restore cost.
+        components = named["components"]
+        if not _components_match(
+                components, match_cache,
+                identity_count=len(components)
+                if not allow_new_inode
+                else max(len(components) - 1, 0),
+                recreated=recreated_parents,
+                metadata_restored=metadata_restored,
+                check_metadata_at=_metadata_indexes(
+                    components,
+                    include_final=not allow_new_inode),
+                parent_times=parent_times,
+                time_exempt=time_exempt):
+            return False
+    return True
+
+
+def _restore_xattrs(target, recorded, follow_symlinks=True):
+    """Put captured xattrs back on a file/dir/link target.
+
+    ``target`` is a path or an open descriptor (descriptor
+    form only for regular files/directories, where it
+    binds the repair to the verified inode).  A recorded
+    None is unobservable metadata (declared limit) and
+    is left alone -- and blocks a restored claim for a
+    changed entry (see _restore_snapshot); anything else
+    must end exactly as recorded -- planted names
+    removed, changed values reset -- or raise, so
+    re-verification can name the entry not restored
+    instead of claiming it.  Current names are read with
+    the snapshot's own capture bound, so a file carrying
+    more xattrs than packages._xattrs_of observes is
+    still repaired exactly, never misread as empty.
+    """
+    if recorded is None:
+        return
+    if isinstance(target, int):
+        # _snapshot_xattrs takes a path; read current
+        # names through the descriptor directly.
+        listxattr = getattr(os, "listxattr", None)
+        getxattr = getattr(os, "getxattr", None)
+        if listxattr is None or getxattr is None:
+            raise OSError("xattrs are not observable here")
+        names = listxattr(target)
+        if len(names) > SNAPSHOT_XATTR_MAX_NAMES:
+            raise OSError(
+                "xattrs past the declared snapshot "
+                "capture bound cannot be restored exactly")
+        current = {name: getxattr(target, name)
+                   for name in names}
+        for name in current:
+            if name not in recorded:
+                os.removexattr(target, name)
+        for name, value in recorded.items():
+            if current.get(name) != value:
+                os.setxattr(target, name, value)
+        return
+    current, unobservable = _snapshot_xattrs(target)
+    if unobservable or current is None:
+        raise OSError(
+            f"xattrs of {target} are not observable here")
+    for name in current:
+        if name not in recorded:
+            os.removexattr(target, name,
+                           follow_symlinks=follow_symlinks)
+    for name, value in recorded.items():
+        if current.get(name) != value:
+            os.setxattr(target, name, value,
+                        follow_symlinks=follow_symlinks)
+
+
+def _restore_metadata(path, identity, xattrs,
+                      expected_inode=None):
+    """Mode/mtime/xattrs/ownership back on one inode.
+
+    ``identity`` supplies the recorded values; the inode
+    actually repaired must be ``expected_inode`` (the
+    recorded inode, or the inode the restore itself
+    created/wrote, captured from its descriptor) --
+    checked on the opened descriptor before any
+    fchown/fchmod/utime/setxattr, so a hard link to an
+    outside victim swapped in between the byte write
+    and this repair is refused by identity and left
+    exactly as found, never repaired onto.  (The
+    docstring used to claim this check while the code
+    compared mode only and the recorded dev/ino sat
+    unused.)  A symlink is repaired only through an
+    O_PATH descriptor's /proc/self/fd path, bound to
+    the verified link inode, so a victim link swapped
+    in at the repair instant is never touched and then
+    refused afterwards; where that is unavailable, or
+    symlink xattrs would have to change, this raises
+    without touching anything (declared platform
+    limit) and the entry is named restore_failed.
+    Ownership is put back first (chown clears setuid
+    bits); where it cannot be (not the owner, no
+    privilege) this raises and re-verification names
+    the entry restore_failed, never restored with the
+    new owner left behind.  Raises OSError on failure.
+    """
+    if identity is None:
+        return
+    mode = identity[2]
+    mtime, atime = identity[4], identity[5]
+    uid = identity[6] if len(identity) > 6 else None
+    gid = identity[7] if len(identity) > 7 else None
+    if expected_inode is None:
+        expected_inode = identity[:2]
+
+    def check_path_identity(expect_link):
+        current_st = os.lstat(path)
+        if expect_link and not stat.S_ISLNK(
+                current_st.st_mode):
+            raise OSError(
+                f"{path} is no longer the recorded "
+                f"symlink; refusing to repair its "
+                f"metadata")
+        if expected_inode[1] and current_st.st_ino and \
+                (current_st.st_dev,
+                 current_st.st_ino) != expected_inode:
+            raise OSError(
+                f"{path} is a different file than the "
+                f"snapshot recorded; refusing to repair "
+                f"its metadata")
+        return current_st
+
+    if os.path.islink(path):
+        current_st = check_path_identity(expect_link=True)
+        # Nothing to repair: touch nothing at all.
+        current_xattrs, unobservable = \
+            _snapshot_xattrs(path)
+        needs_owner = uid is not None and \
+            (current_st.st_uid,
+             current_st.st_gid) != (uid, gid)
+        needs_times = \
+            current_st.st_mtime_ns != mtime or \
+            current_st.st_atime_ns != atime
+        needs_xattrs = xattrs is not None and \
+            (unobservable or current_xattrs != xattrs)
+        if not (needs_owner or needs_times
+                or needs_xattrs):
+            return
+        if needs_xattrs:
+            # No descriptor-bound form exists for
+            # symlink xattrs (the /proc/self/fd path
+            # refuses them): repairing by path could
+            # touch a victim link swapped in at that
+            # instant.  Refuse without touching, named
+            # restore_failed -- never restored.
+            raise OSError(
+                f"symlink xattrs of {path} cannot be "
+                f"restored without a path-based repair "
+                f"that could touch a swapped victim; "
+                f"refusing")
+        # Descriptor-bound repair only: O_PATH|O_NOFOLLOW
+        # pins the link inode, and /proc/self/fd/<fd>
+        # lchown/utime act on that inode even if the
+        # path is swapped for a victim link meanwhile.
+        o_path = getattr(os, "O_PATH", None)
+        if o_path is None or not os.path.isdir(
+                "/proc/self/fd"):
+            raise OSError(
+                f"symlink metadata of {path} cannot be "
+                f"restored descriptor-bound on this "
+                f"platform; refusing a path-based repair "
+                f"that could touch a swapped victim")
+        fd = os.open(
+            path, o_path | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISLNK(info.st_mode) or (
+                    expected_inode[1] and info.st_ino
+                    and (info.st_dev, info.st_ino)
+                    != expected_inode):
+                raise OSError(
+                    f"{path} is a different symlink than "
+                    f"the snapshot recorded; refusing to "
+                    f"repair its metadata")
+            proc_path = f"/proc/self/fd/{fd}"
+            if needs_owner:
+                os.lchown(proc_path, uid, gid)
+            if needs_times:
+                # follow_symlinks=True on the proc fd
+                # path sets the link's own times (the
+                # fd names the link inode), never the
+                # target's -- verified on Linux.
+                os.utime(proc_path, ns=(atime, mtime),
+                         follow_symlinks=True)
+            info = os.fstat(fd)
+            if (info.st_uid, info.st_gid) != \
+                    (uid if uid is not None
+                     else info.st_uid,
+                     gid if gid is not None
+                     else info.st_gid) or \
+                    info.st_mtime_ns != mtime:
+                raise OSError(
+                    f"symlink metadata of {path} could "
+                    f"not be restored exactly")
+        finally:
+            os.close(fd)
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
+        | getattr(os, "O_BINARY", 0) \
+        | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if expected_inode[1] and info.st_ino and \
+                (info.st_dev, info.st_ino) != \
+                expected_inode:
+            raise OSError(
+                f"{path} is a different file than the "
+                f"snapshot recorded; refusing to repair "
+                f"its metadata")
+        if uid is not None and \
+                (info.st_uid, info.st_gid) != (uid, gid):
+            if not hasattr(os, "fchown"):
+                raise OSError(
+                    "ownership cannot be restored on "
+                    "this platform")
+            os.fchown(fd, uid, gid)
+            info = os.fstat(fd)
+        if stat.S_IMODE(info.st_mode) != mode:
+            os.fchmod(fd, mode)
+        _restore_xattrs(fd, xattrs)
+        os.utime(fd, ns=(atime, mtime))
+    finally:
+        os.close(fd)
+
+
+def _refuse_unrecorded_victim(prefix,
+                              recorded_identity=None,
+                              current_st=None):
+    """Refuse to delete/touch a sole unrecorded entry.
+
+    Every type, not only regular files: a victim
+    symlink, FIFO, socket, device or empty directory
+    renamed (its only name) onto a legitimately
+    missing optional protected path, onto a parent
+    directory's place, or onto a real file's place was
+    deleted by the component restore and the entry
+    claimed restored, the victim destroyed.  Anything
+    standing here that is not the recorded inode is
+    somebody else's entry the snapshot never recorded
+    -- refuse, named restore_failed by
+    re-verification, and leave it exactly as found
+    (identity, contents, metadata).  The one exception
+    is a multi-link regular file, which may lose only
+    this planted name; detaching it necessarily moves
+    the victim's nlink/ctime, so the caller must name
+    that entry not fully restored, never restored.
+    Returns True when a multi-link detach is allowed.
+    """
+    if current_st is None:
+        try:
+            current_st = os.lstat(prefix)
+        except OSError:
+            return False
+    if recorded_identity is not None and \
+            recorded_identity[1] and current_st.st_ino and \
+            (current_st.st_dev, current_st.st_ino) == \
+            recorded_identity[:2]:
+        return False
+    if stat.S_ISREG(current_st.st_mode) and \
+            current_st.st_nlink > 1:
+        return True
+    raise OSError(
+        prefix + " is a different entry than the "
+        "snapshot recorded and carries no other "
+        "name; refusing to delete, overwrite or "
+        "touch it")
+
+
+def _refuse_sole_unrecorded_file(prefix,
+                                 recorded_identity=None):
+    """Back-compatible name for _refuse_unrecorded_victim."""
+    return _refuse_unrecorded_victim(
+        prefix, recorded_identity)
+
+
+def _unlink_bound(path, parent_identity=None,
+                  recorded_identity=None,
+                  expected_current_inode=None):
+    """Unlink a planted name relative to its parent fd.
+
+    The no-touch rule is judged on the entry inside
+    the verified parent directory, and the unlink is
+    relative to that descriptor: unlinking by full
+    path deleted a victim's same-named hard link
+    inside her own directory when the parent was
+    swapped at the unlink (nlink 3 -> 2, the victim
+    name gone).  Returns True when a multi-link file
+    was detached (not fully restored).
+    """
+    parent_fd, name = _open_verified_parent(
+        path, parent_identity)
+    try:
+        if parent_fd is not None:
+            try:
+                current_st = os.lstat(
+                    name, dir_fd=parent_fd)
+            except OSError:
+                return False
+            if expected_current_inode is not None and \
+                    (current_st.st_dev,
+                     current_st.st_ino) != \
+                    expected_current_inode:
+                raise OSError(
+                    path + " was swapped for a "
+                    "different entry during restore; "
+                    "refusing to unlink it")
+            detached = _refuse_unrecorded_victim(
+                path, recorded_identity,
+                current_st=current_st)
+            os.unlink(name, dir_fd=parent_fd)
+            return detached
+        if expected_current_inode is not None:
+            current_st = os.lstat(path)
+            if (current_st.st_dev, current_st.st_ino) \
+                    != expected_current_inode:
+                raise OSError(
+                    path + " was swapped for a "
+                    "different entry during restore; "
+                    "refusing to unlink it")
+        detached = _refuse_unrecorded_victim(
+            path, recorded_identity)
+        os.unlink(path)
+        return detached
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
 def _restore_component(prefix, recorded_state, recorded_is_dir,
-                       is_final):
+                       is_final, recorded_identity=None,
+                       recorded_xattrs=None,
+                       repair_metadata=False,
+                       parent_identity=None):
     """Undo one component's tamper; raise OSError if impossible.
 
-    Only called when the current state differs from the
-    recorded one, so an original link is never unlinked --
-    only what was planted, retargeted, or replaced during the
-    run.  A directory standing where a link/file was is
-    removed only when empty (rmdir): restore never deletes
-    contents it did not snapshot.
+    Returns ("recreated", inode, victim_detached) when
+    the restore itself recreated the component (a
+    deleted parent/link remade -- inode is the created
+    component's own, captured and freshness-verified
+    at creation so later metadata repair binds to it),
+    "metadata" when it repaired the recorded inode's
+    mode/mtime/xattrs/ownership in place,
+    "victim_detached" when a multi-link regular file
+    lost only this planted name (its nlink/ctime
+    moved, so the entry is not fully restored), and
+    None otherwise: a recreated inode and a repaired
+    ctime are then the restore's own work and
+    re-verification allows exactly those (see
+    _components_match).  A sole unrecorded entry of
+    any type -- symlink, FIFO, socket, device, empty
+    directory, regular file -- is never deleted or
+    touched at any component (optional-missing,
+    parent-directory, named-symlink and real-file
+    places included; see _refuse_unrecorded_victim):
+    it is a victim renamed there as far as restore
+    can prove, refused and named restore_failed.
+    A parent directory that is still the recorded inode
+    gets its recorded metadata back (a chmod 755 -> 777,
+    a chmod round-trip, a utime, a setxattr or a chown
+    is undone, not just named), repaired through a
+    descriptor bound to that inode; a parent somebody
+    else replaced -- same shape, new inode -- is left
+    exactly as found (no chmod, no utime, no setxattr,
+    and the caller writes nothing inside it) and
+    re-verification names the entry not restored,
+    because swapping directories back would move
+    contents the snapshot never recorded.
+    ``parent_identity`` is the recorded immediate
+    parent directory's (dev, ino) (or the inode this
+    restore recreated for it): every creation/unlink
+    below is relative to a descriptor verified
+    against it (see _open_verified_parent), never a
+    path operation after a check.
     """
+    def same_inode():
+        if recorded_identity is None:
+            return False
+        try:
+            current_st = os.lstat(prefix)
+        except OSError:
+            return False
+        return not recorded_identity[1] or \
+            not current_st.st_ino or (
+                current_st.st_dev,
+                current_st.st_ino) == recorded_identity[:2]
+
+    def mkdir_recorded():
+        # Create through the parent descriptor and bind
+        # to the created directory by descriptor before
+        # any metadata repair.  A victim directory
+        # swapped in between mkdir and open (mode 700
+        # with an xattr, say) used to be captured as
+        # "the created inode", chmodded to the recorded
+        # mode, stripped of xattrs, and claimed
+        # restored.  Now the opened directory must look
+        # freshly created -- empty, no xattrs, this
+        # process's ownership, times not predating the
+        # mkdir -- before anything touches it; a
+        # mismatch raises untouched and the entry is
+        # named restore_failed.  (Declared limit: a
+        # victim made indistinguishable from a fresh
+        # empty directory in that instant cannot be
+        # told apart on a general filesystem.)
+        parent_fd = None
+        creation_start_ns = time.time_ns()
+        try:
+            # Verified parent descriptor: opening the
+            # parent by path with no identity check let
+            # a parent swapped at the open receive the
+            # recreated directory inside a sole victim
+            # directory (its mtime moved).
+            parent_fd, name = _open_verified_parent(
+                prefix, parent_identity)
+            if parent_fd is not None:
+                os.mkdir(name, dir_fd=parent_fd)
+                fd = os.open(
+                    name,
+                    os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=parent_fd)
+            else:
+                os.mkdir(prefix)
+                fd = os.open(
+                    prefix,
+                    os.O_RDONLY
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_BINARY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                info = os.fstat(fd)
+                created_inode = (info.st_dev, info.st_ino)
+                fresh = stat.S_ISDIR(info.st_mode)
+                if fresh:
+                    try:
+                        fresh = not os.listdir(fd)
+                    except OSError:
+                        fresh = False
+                if fresh and hasattr(os, "listxattr"):
+                    try:
+                        fresh = not os.listxattr(fd)
+                    except OSError:
+                        pass
+                if fresh and hasattr(os, "getuid"):
+                    fresh = info.st_uid == os.getuid()
+                if fresh:
+                    # Rename updates ctime but not mtime:
+                    # a victim directory's mtime predates
+                    # this mkdir.  One second of tolerance
+                    # for clock granularity.
+                    fresh = info.st_mtime_ns >= \
+                        creation_start_ns - 1_000_000_000
+                if not fresh:
+                    raise OSError(
+                        prefix + " was swapped for a "
+                        "different directory during "
+                        "recreation; refusing to touch it")
+                if recorded_identity is not None:
+                    try:
+                        if repair_metadata:
+                            uid = recorded_identity[6] \
+                                if len(recorded_identity) > 6 \
+                                else None
+                            gid = recorded_identity[7] \
+                                if len(recorded_identity) > 7 \
+                                else None
+                            if uid is not None and \
+                                    (info.st_uid,
+                                     info.st_gid) != (uid, gid) \
+                                    and hasattr(os, "fchown"):
+                                os.fchown(fd, uid, gid)
+                            if stat.S_IMODE(info.st_mode) != \
+                                    recorded_identity[2]:
+                                os.fchmod(
+                                    fd, recorded_identity[2])
+                            _restore_xattrs(
+                                fd, recorded_xattrs)
+                            os.utime(
+                                fd,
+                                ns=(recorded_identity[5],
+                                    recorded_identity[4]))
+                        elif stat.S_IMODE(info.st_mode) != \
+                                recorded_identity[2]:
+                            os.fchmod(
+                                fd, recorded_identity[2])
+                    except OSError:
+                        pass  # re-verification names it
+                return created_inode
+            finally:
+                os.close(fd)
+        finally:
+            if parent_fd is not None:
+                os.close(parent_fd)
+
+    try:
+        _standing_st = os.lstat(prefix)
+        standing_inode = (_standing_st.st_dev,
+                          _standing_st.st_ino)
+    except OSError:
+        standing_inode = None
+
+    def unlink_planted():
+        # Every unlink passes the no-touch rule first,
+        # judged inside the verified parent, and the
+        # unlink itself is relative to that descriptor
+        # (see _unlink_bound).  Returns True when a
+        # multi-link regular file was detached (its
+        # victim nlink/ctime moved: not fully restored).
+        return _unlink_bound(
+            prefix, parent_identity, recorded_identity,
+            expected_current_inode=standing_inode)
+
     current = _link_state(prefix)
     if recorded_state[0] == "plain" and current[0] == "plain":
         # "Plain" alone does not say file vs directory vs
@@ -13402,88 +21331,433 @@ def _restore_component(prefix, recorded_state, recorded_is_dir,
         # directory) was is tamper to undo by unlinking it --
         # never by opening it, which would block forever.
         if is_final:
-            if os.path.isdir(prefix):
-                os.rmdir(prefix)  # empty only; else OSError
-            elif not _is_regular_file(prefix):
-                os.unlink(prefix)
+            if os.path.isdir(prefix) or \
+                    not _is_regular_file(prefix):
+                if recorded_is_dir and \
+                        os.path.isdir(prefix) and \
+                        same_inode() and repair_metadata:
+                    try:
+                        _restore_metadata(
+                            prefix, recorded_identity,
+                            recorded_xattrs)
+                    except OSError:
+                        pass
+                    return "metadata"
+                # A sole directory/FIFO/socket/device
+                # where the file was is an unrecorded
+                # victim: never deleted behind a
+                # restored claim.
+                _refuse_unrecorded_victim(
+                    prefix, recorded_identity)
+                return None
+            elif repair_metadata and same_inode():
+                # The snapshotted file itself: metadata
+                # repair here, bytes at the real path.
+                # A different inode standing here is
+                # somebody else's file and is not touched
+                # at all -- no chmod, utime or setxattr.
+                try:
+                    _restore_metadata(
+                        prefix, recorded_identity,
+                        recorded_xattrs)
+                except OSError:
+                    pass
+                return "metadata"
             # A regular file is left for the byte restore,
             # which preserves hardlink identity.
-        elif not os.path.isdir(prefix):
-            os.unlink(prefix)
-            os.mkdir(prefix)
-        return
+            return None
+        if not os.path.isdir(prefix):
+            detached = unlink_planted()
+            return ("recreated", mkdir_recorded(), detached)
+        if recorded_identity is not None and same_inode():
+            if repair_metadata:
+                try:
+                    _restore_metadata(
+                        prefix, recorded_identity,
+                        recorded_xattrs)
+                except OSError:
+                    pass    # re-verification names it
+                return "metadata"
+            try:
+                current_st = os.lstat(prefix)
+            except OSError:
+                current_st = None
+            if current_st is not None and \
+                    stat.S_IMODE(current_st.st_mode) != \
+                    recorded_identity[2]:
+                try:
+                    _chmod_recorded_inode(
+                        prefix, recorded_identity[:2],
+                        recorded_identity[2])
+                except OSError:
+                    pass    # re-verification names it
+                return "metadata"
+        return None
     if _link_states_equal(current, recorded_state):
-        return
+        if repair_metadata and same_inode():
+            try:
+                _restore_metadata(
+                    prefix, recorded_identity,
+                    recorded_xattrs)
+            except OSError:
+                pass
+            return "metadata"
+        return None
+    if recorded_state[0] == "missing":
+        # Something stands where an optional protected
+        # path legitimately did not exist.  A sole
+        # unrecorded entry of any type (symlink, FIFO,
+        # empty directory, regular file) is a victim
+        # renamed here as far as restore can prove:
+        # refused untouched, named restore_failed.
+        # Only a multi-link regular file may lose this
+        # name, and that detach is named not fully
+        # restored by the caller.
+        if current[0] in ("link", "plain"):
+            detached = unlink_planted()
+            return "victim_detached" if detached else None
+        return None
     if recorded_state[0] == "link":
-        if current[0] == "link":
-            os.unlink(prefix)
-        elif current[0] == "plain":
-            if os.path.isdir(prefix):
-                os.rmdir(prefix)
+        if current[0] in ("link", "plain"):
+            # Retargeted/replaced link: the standing
+            # entry is not the recorded inode, so it is
+            # a sole unrecorded victim -- never deleted
+            # or utime'd behind a restored claim.
+            detached = unlink_planted()
+            if detached:
+                return "victim_detached"
+            return None
+        # Missing: recreate through the parent
+        # descriptor and verify the created link
+        # (target, no xattrs, fresh times, own
+        # ownership) before any metadata repair, so a
+        # victim link swapped in after creation is
+        # refused untouched, never utime'd.
+        parent_fd = None
+        creation_start_ns = time.time_ns()
+        try:
+            parent_fd, name = _open_verified_parent(
+                prefix, parent_identity)
+            if parent_fd is not None:
+                os.symlink(recorded_state[1], name,
+                           dir_fd=parent_fd,
+                           target_is_directory=
+                           recorded_is_dir)
+                created_st = os.lstat(
+                    name, dir_fd=parent_fd)
+                created_target = os.readlink(
+                    name, dir_fd=parent_fd)
             else:
-                os.unlink(prefix)
-        os.symlink(recorded_state[1], prefix,
-                   target_is_directory=recorded_is_dir)
-    elif recorded_state[0] == "plain":
+                os.symlink(recorded_state[1], prefix,
+                           target_is_directory=
+                           recorded_is_dir)
+                created_st = os.lstat(prefix)
+                created_target = os.readlink(prefix)
+        finally:
+            if parent_fd is not None:
+                os.close(parent_fd)
+        created_inode = (created_st.st_dev,
+                         created_st.st_ino)
+        fresh = created_target == recorded_state[1] and \
+            created_st.st_mtime_ns >= \
+            creation_start_ns - 1_000_000_000
+        if fresh and hasattr(os, "getuid"):
+            fresh = created_st.st_uid == os.getuid()
+        if fresh:
+            current_xattrs, _unobservable = \
+                _snapshot_xattrs(prefix)
+            fresh = not current_xattrs
+        if not fresh:
+            raise OSError(
+                prefix + " was swapped for a different "
+                "symlink during recreation; refusing to "
+                "touch it")
+        if repair_metadata:
+            try:
+                _restore_metadata(
+                    prefix, recorded_identity,
+                    recorded_xattrs,
+                    expected_inode=created_inode)
+            except OSError:
+                pass
+        return ("recreated", created_inode, False)
+    if recorded_state[0] == "plain":
         if current[0] == "link":
-            os.unlink(prefix)
-            if not is_final:
-                os.mkdir(prefix)
-            # A final plain file is recreated by the byte
-            # restore at the real path (same directory entry).
+            # A sole symlink where a plain file/dir was:
+            # unrecorded victim, refused untouched.
+            detached = unlink_planted()
+            return "victim_detached" if detached else None
         elif current[0] == "missing":
             if not is_final:
-                os.mkdir(prefix)
+                return ("recreated", mkdir_recorded(),
+                        False)
         elif not is_final and not os.path.isdir(prefix):
-            # A regular file planted where a directory was.
-            os.unlink(prefix)
-            os.mkdir(prefix)
+            detached = unlink_planted()
+            return ("recreated", mkdir_recorded(),
+                    detached)
         elif is_final and os.path.isdir(prefix):
-            # An (empty) directory planted where the file was;
-            # a non-empty one raises and is left alone.
-            os.rmdir(prefix)
+            _refuse_unrecorded_victim(
+                prefix, recorded_identity)
+    return None
 
 
-def _restore_snapshot(snapshot):
+def _restore_snapshot(snapshot, parent_times=True,
+                      time_exempt=None):
     """Restore any snapshotted file that changed during tests.
 
     Returns (changed, restored, restore_failed) as display
     paths.  A file counts as restored only after re-verifying
-    bytes, link states, resolution, and hardlink identity
-    against the snapshot; anything else is restore_failed, so
-    the caller never claims a restore that did not happen.
-    Restore writes bytes only at the real path, only after
-    its parent components match the snapshot (never through a
-    planted directory link into someone else's directory),
-    and unlinks a planted final link instead of writing
-    through it into its target.
+    bytes, mode, ownership, link count, link states,
+    parent-component identities, ctime/mtime/xattrs,
+    resolution, and hardlink identity against the
+    snapshot (a single-link
+    file recreated under a new inode, and a parent the
+    restore itself recreated or metadata-repaired, count
+    as restored content; the changed verdict stands, and a
+    parent replaced by somebody else -- or a hard link
+    added -- is named restore_failed, never claimed);
+    anything else is restore_failed, so the caller never
+    claims a restore that did not happen.  Restore writes
+    bytes only at the real path, only after its parent
+    components are still the recorded directories (never
+    through a planted directory link, and never inside a
+    replacement parent somebody else put there), and
+    never writes through a planted final link.  A
+    different regular
+    file standing at the real path is never written,
+    chmodded, utime'd or setxattr'd: when it carries
+    another name (a planted hard link to an outside
+    victim) only the planted name is detached and a
+    fresh file created; detaching moves the victim's
+    nlink/ctime, so the entry is named not fully
+    restored, never restored; when it is the only
+    name, restore refuses to touch it at all and names
+    the entry not restored, because unlinking or
+    overwriting it would destroy contents the snapshot
+    never recorded -- the same sole-name refusal binds
+    at every component (optional-missing, parent and
+    named-symlink places included).  What cannot be put
+    back is never claimed restored: ownership that
+    cannot be restored fails re-verification, and a
+    changed entry whose file/parent/protected-ancestor
+    xattrs were unobservable at snapshot time (past the
+    declared capture bound, or unlistable here) is
+    named restore_failed even when its bytes came back,
+    because the xattr state cannot be proven restored.
+    ``time_exempt``/``parent_times`` are the final
+    install check's time rules (see _components_match).
     """
     changed = []
     restored = []
     restore_failed = []
+    # Shared-prefix verdicts for this pass (see
+    # _components_match); cleared whenever an entry is
+    # changed, since restoring it may move the filesystem
+    # under verdicts already cached.
+    match_cache = {}
+    # Parent components this restore recreates itself:
+    # their new inode is allowed at re-verification -- for
+    # every entry sharing the component, since one entry's
+    # restore recreating a planted-over project directory
+    # is what puts the next entry's parent back.  A parent
+    # replaced by somebody else is in no such set.
+    recreated_parents = set()
+    recreated_inodes = {}   # id(node) -> created (dev, ino)
+    # Components whose metadata this restore itself put
+    # back: their ctime moved under the restore's hands
+    # and is allowed at re-verification; mtime, mode and
+    # xattrs must still match exactly.
+    metadata_restored = set()
+
+    def parent_identity_for(components, index):
+        # The recorded immediate-parent directory
+        # identity a creation/unlink/write below it
+        # must bind to: the inode this restore itself
+        # recreated for that parent, else the recorded
+        # component identity.  A parent reached through
+        # a link contributes its target directory's
+        # identity, captured now -- after restore_parents
+        # verified the link itself -- so a parent
+        # swapped at the descriptor open mismatches.
+        if index <= 0 or not components:
+            return None
+        parent_node = components[index - 1]
+        recreated = recreated_inodes.get(id(parent_node))
+        if recreated is not None:
+            return recreated
+        if parent_node.state and \
+                parent_node.state[0] == "link":
+            parent_prefix = None
+            for _node, parent_prefix in \
+                    _component_prefixes(
+                        components[:index]):
+                pass
+            try:
+                info = os.stat(parent_prefix)
+            except OSError:
+                return None
+            return (info.st_dev, info.st_ino)
+        if parent_node.identity is not None:
+            return parent_node.identity[:2]
+        return None
+
+    # Changed is judged for every entry BEFORE any
+    # restore touches the tree, and verdicts are given
+    # only after every changed entry's restore was
+    # attempted: a protected directory whose listing
+    # changed because a locked file inside it was
+    # deleted is restored when that file's own entry
+    # recreates it, so an immediate per-entry verdict
+    # would name the directory failed beside a tree
+    # that ended exactly as recorded.
+    changed_entries = []
     for entry in snapshot:
-        if entry["data"] is None:
+        if entry.get("component_refused") or (
+                entry["data"] is None and
+                not entry.get("snapshot_missing")):
             continue
-        if _snapshot_entry_intact(entry):
-            continue
-        changed.append(entry["display"])
+        if not _snapshot_entry_intact(
+                entry, match_cache,
+                recreated_parents=recreated_parents,
+                metadata_restored=metadata_restored,
+                parent_times=parent_times,
+                time_exempt=time_exempt):
+            changed_entries.append(entry)
+            changed.append(entry["display"])
+    match_cache.clear()
+    entry_state = {}  # id(entry) -> (file_meta, victim, xattr)
+    for entry in changed_entries:
+        match_cache.clear()
+        file_metadata_restored = False
+        victim_detached = False
 
         def restore_parents(components):
-            # Shallow to deep, stopping at the first component
-            # that cannot be put back: descending further
-            # would touch files under a directory that is not
-            # the snapshot's.  A failure here does not stop
-            # the independent byte restore below.
-            for prefix, state, is_dir in components[:-1]:
+            # Shallow to deep, stopping at the first
+            # component that cannot be put back:
+            # descending further would touch files under
+            # a directory that is not the snapshot's.
+            # The immediate parent and every protected
+            # ancestor (.onx, .onx/packages, project/
+            # package roots) also get their metadata
+            # repaired; every parent must still be the
+            # recorded inode (or the inode this restore
+            # recreated, captured at creation) before
+            # anything below it is touched -- a
+            # replacement parent with the same shape is
+            # somebody else's directory and nothing is
+            # written or chmodded inside it.
+            nonlocal victim_detached
+            parents = components[:-1]
+            metadata_at = _metadata_indexes(components)
+            for index, (node, prefix) in enumerate(
+                    _component_prefixes(parents)):
                 try:
-                    _restore_component(prefix, state, is_dir,
-                                       is_final=False)
+                    outcome = _restore_component(
+                        prefix, node.state, node.is_dir,
+                        is_final=False,
+                        recorded_identity=node.identity,
+                        recorded_xattrs=node.xattrs,
+                        repair_metadata=index in metadata_at,
+                        parent_identity=
+                        parent_identity_for(
+                            components, index))
                 except OSError:
                     return False
+                if isinstance(outcome, tuple) and \
+                        outcome and \
+                        outcome[0] == "recreated":
+                    recreated_parents.add(id(node))
+                    metadata_restored.add(id(node))
+                    if len(outcome) > 1 and outcome[1]:
+                        recreated_inodes[id(node)] = \
+                            outcome[1]
+                    if len(outcome) > 2 and outcome[2]:
+                        victim_detached = True
+                elif outcome == "metadata":
+                    metadata_restored.add(id(node))
+                elif outcome == "victim_detached":
+                    victim_detached = True
                 if not _link_states_equal(
-                        _link_state(prefix), state):
+                        _link_state(prefix), node.state):
                     return False
+                expected = recreated_inodes.get(
+                    id(node),
+                    node.identity[:2]
+                    if node.identity is not None else None)
+                if expected is not None:
+                    try:
+                        current_st = os.lstat(prefix)
+                    except OSError:
+                        return False
+                    if expected[1] and \
+                            current_st.st_ino and (
+                                current_st.st_dev,
+                                current_st.st_ino) != \
+                            expected:
+                        return False
             return True
+
+        def repair_immediate_parent(components):
+            # Ancestor metadata repair runs again after
+            # the file itself is handled: unlinking/
+            # creating the file inside its immediate
+            # parent (or recreating a parent inside a
+            # protected ancestor) moves that directory's
+            # mtime/ctime after any earlier repair, so
+            # only a repair after the last directory-entry
+            # change can put mtime/xattrs back exactly.
+            # Every metadata ancestor (immediate parent
+            # and protected roots/.onx/.onx/packages) is
+            # repaired, each bound by descriptor to the
+            # recorded inode or the inode this restore
+            # recreated -- a replacement ancestor, or a
+            # victim swapped in at the last moment, is
+            # refused by identity and never touched.
+            metadata_at = _metadata_indexes(components)
+            prefixes = dict(
+                (id(node), prefix)
+                for node, prefix in _component_prefixes(
+                    components[:-1]))
+            for index in sorted(metadata_at, reverse=True):
+                node = components[index]
+                if node.identity is None:
+                    continue
+                prefix = prefixes.get(id(node))
+                if prefix is None:
+                    continue
+                expected = recreated_inodes.get(
+                    id(node), node.identity[:2])
+                try:
+                    _restore_metadata(
+                        prefix, node.identity, node.xattrs,
+                        expected_inode=expected)
+                except OSError:
+                    pass
+                else:
+                    metadata_restored.add(id(node))
+
+        def xattrs_unobservable():
+            # A changed entry touching unobservable
+            # xattrs cannot be proven restored (see the
+            # docstring): file, named finals, immediate
+            # parents and protected ancestors all count.
+            nodes = []
+            if entry["real_components"]:
+                nodes.append(entry["real_components"][-1])
+                nodes.extend(
+                    entry["real_components"][index]
+                    for index in _metadata_indexes(
+                        entry["real_components"]))
+            for named in entry["named"]:
+                components = named["components"]
+                if components:
+                    nodes.append(components[-1])
+                    nodes.extend(
+                        components[index]
+                        for index in _metadata_indexes(
+                            components))
+            return any(node.xattrs_unobservable
+                       for node in nodes)
 
         try:
             # Named paths first: intermediate components, then
@@ -13493,58 +21767,513 @@ def _restore_snapshot(snapshot):
             # file in the wrong directory.
             for named in entry["named"]:
                 components = named["components"]
-                if restore_parents(components):
-                    prefix, state, is_dir = components[-1]
+                if components and restore_parents(components):
+                    node = components[-1]
                     try:
-                        _restore_component(prefix, state, is_dir,
-                                           is_final=True)
+                        outcome = _restore_component(
+                            _components_prefix(components),
+                            node.state, node.is_dir,
+                            is_final=True,
+                            recorded_identity=node.identity,
+                            recorded_xattrs=node.xattrs,
+                            repair_metadata=True,
+                            parent_identity=
+                            parent_identity_for(
+                                components,
+                                len(components) - 1))
                     except OSError:
-                        pass
+                        outcome = None
+                    if outcome == "metadata":
+                        metadata_restored.add(id(node))
+                    elif outcome == "victim_detached":
+                        victim_detached = True
+                    elif isinstance(outcome, tuple) and \
+                            outcome and \
+                            outcome[0] == "recreated":
+                        recreated_parents.add(id(node))
+                        metadata_restored.add(id(node))
+                        if len(outcome) > 1 and outcome[1]:
+                            recreated_inodes[id(node)] = \
+                                outcome[1]
+                        if len(outcome) > 2 and outcome[2]:
+                            victim_detached = True
             # The real path's own parents: undo a planted
             # directory link before writing anything there.
-            # If they cannot be put back, write nothing --
-            # writing through a planted directory link would
-            # land in someone else's directory.
+            # If they cannot be put back -- including a
+            # replacement parent carrying a different
+            # inode -- write nothing: writing inside it
+            # would land in someone else's directory.
             if not restore_parents(entry["real_components"]):
                 raise OSError(
                     "parent directory of " + entry["real"]
-                    + " no longer matches the snapshot")
+                    + " no longer matches the snapshot; "
+                    + "refusing to write inside it")
             real = entry["real"]
-            if _link_state(real)[0] == "link":
-                os.unlink(real)  # planted; never write through
-            if os.path.isdir(real):
-                os.rmdir(real)  # empty only; else OSError
-            elif os.path.lexists(real) \
-                    and not _is_regular_file(real):
-                # FIFO/socket/device planted where the file
-                # was: unlink it and recreate a regular file
-                # below.  Opening it for writing would block
-                # forever (or write into a pipe).
-                os.unlink(real)
-            current = _read_regular_bytes(real)
-            if current != entry["data"]:
-                try:
-                    _write_restored_bytes(real, entry["data"])
-                except OSError:
-                    # A test may have made it read-only before
-                    # junking it; put the recorded mode back
-                    # and retry once.
-                    if entry["mode"] is None:
-                        raise
-                    os.chmod(real, entry["mode"])
-                    _write_restored_bytes(real, entry["data"])
+            if entry.get("is_directory") and \
+                    not entry.get("snapshot_missing"):
+                # Protected directory: metadata back on
+                # the recorded inode, or recreate a
+                # deleted directory freshness-verified.
+                # A different directory, or a sole
+                # symlink/FIFO/file standing here, is an
+                # unrecorded victim: left exactly as
+                # found, verdict failed.  Listing extras
+                # are never deleted; missing locked
+                # entries are recreated by their own
+                # entries before the final verdict.
+                if not os.path.lexists(real):
+                    node = entry["real_components"][-1] \
+                        if entry["real_components"] else None
+                    outcome = _restore_component(
+                        real, ("plain",), True,
+                        is_final=False,
+                        recorded_identity=node.identity
+                        if node else None,
+                        recorded_xattrs=node.xattrs
+                        if node else None,
+                        repair_metadata=True,
+                        parent_identity=
+                        parent_identity_for(
+                            entry["real_components"],
+                            len(entry["real_components"])
+                            - 1))
+                    if isinstance(outcome, tuple) and \
+                            outcome and \
+                            outcome[0] == "recreated":
+                        if node is not None:
+                            recreated_parents.add(id(node))
+                            metadata_restored.add(id(node))
+                            if len(outcome) > 1 and \
+                                    outcome[1]:
+                                recreated_inodes[
+                                    id(node)] = outcome[1]
+                        file_metadata_restored = True
+                elif os.path.isdir(real) and \
+                        not os.path.islink(real):
+                    try:
+                        current_st = os.lstat(real)
+                    except OSError:
+                        current_st = None
+                    if current_st is not None and (
+                            not entry["inode"][1]
+                            or (current_st.st_dev,
+                                current_st.st_ino)
+                            == entry["inode"]):
+                        node = entry["real_components"][-1] \
+                            if entry["real_components"] \
+                            else None
+                        if node is not None and \
+                                node.identity is not None:
+                            try:
+                                _restore_metadata(
+                                    real, node.identity,
+                                    node.xattrs,
+                                    expected_inode=
+                                    entry["inode"])
+                            except OSError:
+                                pass
+                            else:
+                                metadata_restored.add(
+                                    id(node))
+                                file_metadata_restored = True
+                repair_immediate_parent(
+                    entry["real_components"])
+                for named in entry["named"]:
+                    repair_immediate_parent(
+                        named["components"])
+                entry_state[id(entry)] = (
+                    file_metadata_restored,
+                    victim_detached,
+                    xattrs_unobservable())
+                continue
+            if _link_state(real)[0] == "link" or \
+                    os.path.isdir(real) or (
+                        os.path.lexists(real)
+                        and not _is_regular_file(real)):
+                # A sole symlink/directory/FIFO/socket/
+                # device where the file was is an
+                # unrecorded victim: never unlinked or
+                # rmdir'd behind a restored claim.
+                _refuse_unrecorded_victim(
+                    real,
+                    entry["real_components"][-1].identity
+                    if entry["real_components"] else None)
+            elif os.path.lexists(real) and \
+                    entry.get("snapshot_missing"):
+                # A regular file where an optional
+                # protected path was missing: only a
+                # multi-link one may lose this name, and
+                # that detach moves the victim's
+                # nlink/ctime -- named not fully
+                # restored, never restored.
+                standing = os.lstat(real)
+                if _unlink_bound(
+                        real,
+                        parent_identity_for(
+                            entry["real_components"],
+                            len(entry["real_components"])
+                            - 1),
+                        expected_current_inode=(
+                            standing.st_dev,
+                            standing.st_ino)):
+                    victim_detached = True
+            if entry.get("snapshot_missing"):
+                # Nothing to write: absence, re-verified
+                # at the final verdict, is the restored
+                # state (unless a victim was detached).
+                repair_immediate_parent(
+                    entry["real_components"])
+                for named in entry["named"]:
+                    repair_immediate_parent(
+                        named["components"])
+                entry_state[id(entry)] = (
+                    file_metadata_restored,
+                    victim_detached,
+                    xattrs_unobservable())
+                continue
+            recorded_xattrs = \
+                entry["real_components"][-1].xattrs \
+                if entry["real_components"] else None
+            identity = None
             if entry["mode"] is not None:
+                identity = (entry["inode"][0],
+                            entry["inode"][1],
+                            stat.S_IMODE(entry["mode"]),
+                            entry["ctime_ns"],
+                            entry["mtime_ns"],
+                            entry["atime_ns"],
+                            entry.get("uid"),
+                            entry.get("gid"))
+            current = _read_regular_bytes(
+                real, max_bytes=entry.get(
+                    "max_bytes", SOURCE_FILE_LIMIT_BYTES))
+            present = os.path.lexists(real) and \
+                _is_regular_file(real)
+            different_file = False
+            if present and entry["inode"][1]:
                 try:
-                    os.chmod(real, entry["mode"])
+                    present_st = os.lstat(real)
                 except OSError:
-                    pass  # mode is not part of the verdict
+                    present_st = None
+                if present_st is not None and \
+                        present_st.st_ino and (
+                            present_st.st_dev,
+                            present_st.st_ino) != \
+                        entry["inode"]:
+                    different_file = present_st
+            if different_file:
+                if different_file.st_nlink > 1:
+                    # A planted hard link to a file outside
+                    # the snapshot: detach only the planted
+                    # name.  The victim keeps its other
+                    # name and contents, but detaching
+                    # necessarily moves its nlink/ctime,
+                    # so this entry is named not fully
+                    # restored at the verdict, never
+                    # restored.  Writing or chmodding
+                    # through the planted name would
+                    # destroy the victim.
+                    _unlink_bound(
+                        real,
+                        parent_identity_for(
+                            entry["real_components"],
+                            len(entry["real_components"])
+                            - 1),
+                        recorded_identity=entry["inode"],
+                        expected_current_inode=(
+                            different_file.st_dev,
+                            different_file.st_ino))
+                    victim_detached = True
+                    present = False
+                    current = None
+                elif current == entry["data"] and \
+                        entry["mode"] is not None and \
+                        stat.S_IMODE(
+                            different_file.st_mode) == \
+                        stat.S_IMODE(entry["mode"]) and \
+                        (recorded_xattrs is None or
+                         _snapshot_xattrs(real)[0]
+                         == recorded_xattrs):
+                    # A same-content replacement under a
+                    # new inode: nothing to write, and
+                    # the replacement is not touched at
+                    # all.  Re-verification below judges
+                    # the content restored (single-link
+                    # allowance) or names it failed.
+                    pass
+                else:
+                    # The only name of a file the snapshot
+                    # never recorded: overwriting,
+                    # chmodding or unlinking it would
+                    # destroy somebody else's contents.
+                    # Refuse explicitly; re-verification
+                    # names the entry not restored.
+                    raise OSError(
+                        real + " is a different file than "
+                        "the snapshot recorded; refusing "
+                        "to overwrite or delete it")
+            if not different_file or not present:
+                written_inode = entry["inode"] \
+                    if present else None
+                if current != entry["data"]:
+                    try:
+                        written_inode = \
+                            _write_restored_bytes(
+                                real, entry["data"],
+                                expected_inode=entry["inode"]
+                                if present else None,
+                                exclusive=not present,
+                                parent_identity=
+                                parent_identity_for(
+                                    entry[
+                                        "real_components"],
+                                    len(entry[
+                                        "real_components"])
+                                    - 1))
+                    except OSError:
+                        # A test may have made it read-only
+                        # before junking it; put the
+                        # recorded mode back and retry
+                        # once -- through a descriptor
+                        # bound to the recorded inode, so
+                        # a victim hard link swapped in
+                        # between the check and the chmod
+                        # is refused, never chmodded.
+                        if entry["mode"] is None or \
+                                not present:
+                            raise
+                        _chmod_recorded_inode(
+                            real, entry["inode"],
+                            stat.S_IMODE(entry["mode"]))
+                        written_inode = \
+                            _write_restored_bytes(
+                                real, entry["data"],
+                                expected_inode=entry["inode"],
+                                parent_identity=
+                                parent_identity_for(
+                                    entry[
+                                        "real_components"],
+                                    len(entry[
+                                        "real_components"])
+                                    - 1))
+                    file_metadata_restored = True
+                if identity is not None:
+                    # Mode/mtime/xattrs/ownership back on
+                    # the recorded (or freshly recreated)
+                    # inode, through a descriptor bound
+                    # to the inode actually written: a
+                    # victim swapped in between the byte
+                    # write and this repair is refused by
+                    # identity.  A same-content
+                    # replacement handled above never
+                    # reaches here.
+                    _restore_metadata(
+                        real, identity, recorded_xattrs,
+                        expected_inode=written_inode)
+                    file_metadata_restored = True
+                    if entry["real_components"]:
+                        metadata_restored.add(
+                            id(entry["real_components"][-1]))
+            repair_immediate_parent(
+                entry["real_components"])
+            for named in entry["named"]:
+                repair_immediate_parent(
+                    named["components"])
         except OSError:
             pass  # verdict below is by re-verification
-        if _snapshot_entry_intact(entry):
+        entry_state[id(entry)] = (
+            file_metadata_restored, victim_detached,
+            xattrs_unobservable())
+    # Final verdicts, after every changed entry's
+    # restore was attempted (see changed_entries): a
+    # directory listing put back by a locked file's
+    # recreation counts, and an entry whose restore
+    # detached a hard-link victim -- moving its
+    # nlink/ctime -- is named not fully restored even
+    # when the protected path itself is exact again.
+    for entry in changed_entries:
+        file_metadata_restored, victim_detached, \
+            xattr_unobservable = entry_state.get(
+                id(entry), (False, False, False))
+        match_cache.clear()
+        if _snapshot_entry_intact(
+                entry, match_cache,
+                allow_new_inode=bool(
+                    entry.get("is_directory"))
+                or (entry["nlink"] <= 1 and not any(
+                    named["components"]
+                    and named["components"][-1].state[0]
+                    == "link"
+                    and id(named["components"][-1])
+                    not in recreated_parents
+                    for named in entry["named"])),
+                recreated_parents=recreated_parents,
+                metadata_restored=metadata_restored,
+                file_metadata_restored=file_metadata_restored,
+                parent_times=parent_times,
+                time_exempt=time_exempt) and \
+                not xattr_unobservable and \
+                not victim_detached:
             restored.append(entry["display"])
         else:
             restore_failed.append(entry["display"])
     return changed, restored, restore_failed
+
+
+def _final_snapshot_check(compiler, source_path,
+                          output=None, phase="final build",
+                          consequence=None):
+    """Re-verify the snapshot at a final window.
+
+    True when the source, every module and every
+    protected manifest/lock/package file still match
+    the snapshot bound at the verification gate and
+    before generation/tests.  Runs immediately before
+    the output replace, AND after printing/reporting:
+    corrupting onx.lock during the stdout write of
+    emit-rust/emit-ui, or during the contract report
+    of test/build, used to return rc=0 with full
+    output beside junk.  Anything changed is restored
+    where restore safely can, named either way, and
+    the command fails; ``consequence`` states honestly
+    what already happened (output installed/printed)
+    instead of claiming none was.  Declared limit: a
+    change in the final instant after the last check
+    cannot be detected on a general filesystem
+    without locking the tree; the window is that
+    instant, not the build.  No output-directory time
+    exemption: the build's temp output lives in a
+    private directory until after this check, so a
+    utime/chmod round-trip or xattr deletion on the
+    project root (output at the root included) binds
+    ctime/xattrs exactly like anywhere else.
+    """
+    snapshot = getattr(compiler, "_build_snapshot", None)
+    if not snapshot:
+        return True
+    changed, restored, restore_failed = _restore_snapshot(
+        snapshot)
+    if not changed:
+        return True
+    detail = ("; restored to its pre-build state: "
+              + _display_path_list(restored)
+              if restored else "")
+    if restore_failed:
+        detail += ("; could not be fully restored: "
+                   + _display_path_list(restore_failed))
+    if consequence is None:
+        consequence = ("build aborted, no output "
+                       "installed")
+    _report_error(
+        "error: the source or a protected manifest/lock/"
+        "package file changed during the " + phase
+        + " (source/module/protected file: "
+        + _display_path_list(changed)
+        + ")" + detail
+        + "; " + consequence
+        + ". A change in the final instant after this "
+        "check cannot be detected on a general "
+        "filesystem / المصدر أو ملف محمي اتغيّر؛ "
+        "النتيجة دي مش سليمة ومينفعش الاعتماد عليها",
+        code="ONX-E7201", file=source_path,
+        data={"file": source_path} if source_path else None,
+        scrub_paths=(list(changed) + list(restored)
+                     + list(restore_failed)))
+    return False
+
+
+def _register_snapshot_guard(compiler, label, restore=True):
+    """Post-print guard bound to this compile's snapshot.
+
+    Registered just before a command returns success,
+    after its own final check: main re-runs it around
+    the JSON envelope, so a lock corrupted while the
+    envelope itself was written is restored (build/
+    test/emit) or named (check, restore=False -- check
+    never writes) and the command ends rc!=0 with an
+    explicit correction, instead of rc=0 beside junk.
+    """
+    snapshot = getattr(compiler, "_build_snapshot", None)
+
+    def check():
+        if not snapshot:
+            return None
+        if restore:
+            changed, restored, restore_failed = \
+                _restore_snapshot(snapshot)
+        else:
+            changed = _snapshot_changed_paths(snapshot)
+            restored, restore_failed = [], []
+        if not changed:
+            return None
+        detail = _display_path_list(changed)
+        if restored:
+            detail += ("; restored: "
+                       + _display_path_list(restored))
+        if restore_failed:
+            detail += ("; could not be fully restored: "
+                       + _display_path_list(restore_failed))
+        return detail, (list(changed) + list(restored)
+                        + list(restore_failed))
+
+    return _register_success_guard(label, check)
+
+
+def _rebaseline_output_dir(compiler, output,
+                           expected_dir_identity=None):
+    """Re-baseline output-directory times after install.
+
+    Staging/replacing the output legitimately moves
+    its directory's mtime/ctime (project root
+    included).  The post-report check must bind
+    tamper during the report, not the install itself,
+    so exactly that directory's recorded times are
+    refreshed from the installed state before the
+    report; every other field (identity, mode,
+    ownership, xattrs, listing) still binds, and a
+    utime/chmod round-trip or xattr deletion during
+    the report is still named.  Tamper in the staging
+    instant itself is the declared final-instant
+    limit.
+    """
+    snapshot = getattr(compiler, "_build_snapshot", None)
+    if not snapshot or output is None:
+        return
+    if expected_dir_identity is not None and \
+            _output_dir_identity(output) != \
+            expected_dir_identity:
+        # The output directory spelling now names a
+        # different directory: refreshing recorded
+        # times from it would bless the swap.
+        return
+    output_dir = os.path.dirname(os.path.abspath(output))
+    try:
+        current = os.lstat(output_dir)
+    except OSError:
+        return
+    for entry in snapshot:
+        if entry.get("is_directory") and \
+                _path_key(entry["real"]) == \
+                _path_key(output_dir):
+            entry["ctime_ns"] = current.st_ctime_ns
+            entry["mtime_ns"] = current.st_mtime_ns
+            entry["atime_ns"] = current.st_atime_ns
+        component_lists = [entry.get(
+            "real_components") or []]
+        component_lists.extend(
+            named["components"]
+            for named in entry.get("named", []))
+        for components in component_lists:
+            for node, prefix in _component_prefixes(
+                    components):
+                if _path_key(prefix) == \
+                        _path_key(output_dir) and \
+                        node.identity is not None:
+                    identity = list(node.identity)
+                    identity[3] = current.st_ctime_ns
+                    identity[4] = current.st_mtime_ns
+                    identity[5] = current.st_atime_ns
+                    node.identity = tuple(identity)
 
 
 def _same_path(a, b):
@@ -13569,17 +22298,22 @@ def _same_path(a, b):
 
 
 def _source_identities(source_path, compiler):
-    """{(st_dev, st_ino): (kind, display)} for source+modules.
+    """{(st_dev, st_ino): (kind, display)} for protected files.
 
-    Captured before the tests and refreshed at write time:
-    if a source/module file itself is moved onto the output
-    path during the run, its path no longer resolves to it
-    (the original path is missing), but its inode is still
-    the file the build must not destroy."""
+    Source, imported modules, and the package context's
+    protected paths (project manifest/lock, locked package
+    files source and installed).  Captured before the tests
+    and refreshed at write time: if a protected file itself
+    is moved onto the output path during the run, its path
+    no longer resolves to it (the original path is
+    missing), but its inode is still the file the build
+    must not destroy."""
     identities = {}
     candidates = [("source", source_path)] + [
-        ("module", path) for path in compiler._module_files]
-    for kind, path in candidates:
+        ("module", path) for path in compiler._module_files] \
+        + list(getattr(compiler, "package_protected_paths",
+                       []) or [])
+    for kind, path, *_optional in candidates:
         try:
             st = os.stat(path)
         except OSError:
@@ -13607,12 +22341,51 @@ def _output_clash(output, source_path, compiler,
     Recorded source/module inodes are checked too, so a
     source/module moved onto the output path is caught even
     though its original path is then missing.
+
+    The project manifest/lock and every locked package
+    file (source and installed) are protected the same
+    way: build -o proj/onx.lock used to succeed and
+    destroy the lock, and a source named onx.lock.onx
+    built by default over onx.lock.  An output whose real
+    basename is onx.toml/onx.lock is refused outright,
+    wherever it points -- that name is a manifest/lock
+    name, never a build artifact (the default output of
+    onx.lock.onx included; choose -o).
     """
     if _same_path(output, source_path):
         return ("source", _canonical_path(source_path))
     for module_path in compiler._module_files:
         if _same_path(output, module_path):
             return ("module", _canonical_path(module_path))
+    for kind, protected_path, *_optional in getattr(
+            compiler, "package_protected_paths", []) or []:
+        if _same_path(output, protected_path):
+            return (kind, _canonical_path(protected_path))
+    # Inside a protected tree is refused too, not only
+    # equal to a protected file: -o inside .onx, the
+    # installed package tree, or a package source root
+    # used to build rc=0 and leave verify failing on
+    # the extra file.  Judged on the real parent
+    # directory, so a symlinked spelling into the tree
+    # counts, zero packages included (.onx is always
+    # a protected dir).
+    output_abs = os.path.abspath(output)
+    candidate = os.path.join(
+        os.path.realpath(os.path.dirname(output_abs)),
+        os.path.basename(output_abs))
+    for protected_dir in getattr(
+            compiler, "package_protected_dirs", []) or []:
+        real_dir = os.path.realpath(protected_dir)
+        if _path_key(candidate) == _path_key(real_dir) or \
+                _path_key(candidate).startswith(
+                    _path_key(real_dir) + os.sep):
+            return ("protected_dir",
+                    _canonical_path(protected_dir))
+    real_output = os.path.realpath(output)
+    basename = os.path.basename(real_output).lower()
+    if basename in ("onx.toml", "onx.lock"):
+        return ("manifest" if basename == "onx.toml"
+                else "lock", _canonical_path(real_output))
     if identities:
         try:
             st = os.stat(output)
@@ -13647,13 +22420,34 @@ def _output_write_error(output, source_path, compiler,
                           identities)
     if clash is not None:
         kind, clash_path = clash
-        what = "the source file" if kind == "source" \
-            else "an imported module"
+        what_en, what_ar = {
+            "source": ("the source file", "ملف المصدر"),
+            "module": ("an imported module", "وحدة مستوردة"),
+            "manifest": ("a project/package manifest "
+                         "(onx.toml)", "بيان مشروع/حزمة "
+                         "(onx.toml)"),
+            "lock": ("a package lock (onx.lock)",
+                     "قفل حزم (onx.lock)"),
+            "package": ("a locked package file",
+                        "ملف حزمة مقفولة"),
+            "protected_dir": (
+                "inside a protected package/install tree",
+                "داخل شجرة حزم/تثبيت محمية"),
+        }.get(kind, ("a protected file", "ملف محمي"))
+        if kind == "protected_dir":
+            return (
+                f"error: output path {_path_slot(output)} "
+                f"is {what_en} ({_path_slot(clash_path)}); "
+                f"building there would corrupt the locked "
+                f"tree -- choose a different -o path / "
+                f"مسار المخرجات {what_ar} والبناء هناك "
+                f"هيفسد الشجرة المقفولة؛ اختر مسار -o تاني",
+                [output, clash_path])
         return (f"error: output path {_path_slot(output)} is "
-                f"{what} itself ({_path_slot(clash_path)}); "
+                f"{what_en} itself ({_path_slot(clash_path)}); "
                 f"building would overwrite it — choose a "
                 f"different -o path / مسار المخرجات هو "
-                f"{'ملف المصدر' if kind == 'source' else 'وحدة مستوردة'} "
+                f"{what_ar} "
                 f"نفسه والبناء هيمحوه؛ اختر مسار -o تاني",
                 [output, clash_path])
     out_dir = os.path.dirname(os.path.abspath(output))
@@ -13690,6 +22484,152 @@ def _unlink_if_identity(path, identity):
         except OSError:
             pass
 
+
+def _output_dir_identity(output):
+    """(dev, ino) of the output directory, or None.
+
+    Captured when the output path is first judged
+    safe, before tests/rustc: the install at the end
+    must land in that same directory, not in whatever
+    a swapped output-directory spelling names by then.
+    """
+    out_dir = os.path.dirname(os.path.abspath(output))
+    try:
+        info = os.stat(out_dir)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    return (info.st_dev, info.st_ino)
+
+
+def _stage_install(private_tmp, output,
+                   expected_dir_identity=None):
+    """Install a privately built temp file as output.
+
+    The artifact is built in a private directory and
+    snapshot-checked there, so no build temp ever
+    lands in the output directory before the final
+    check (which is what used to force a time
+    exemption for that directory, swallowing metadata
+    tamper on the project root).  Only after the check
+    does this stage a copy beside the output and
+    replace it -- relative to a descriptor verified
+    against ``expected_dir_identity``, the output
+    directory identity captured when the output was
+    first judged safe.  Staging by path let an output
+    directory swapped for a symlink to a package
+    source root between the final check and here
+    receive the artifact over a package file (lib.onx
+    replaced by the ELF, destroyed and unrestored,
+    then misnamed a contract-report change); now the
+    swapped directory mismatches the recorded
+    identity and refuses before anything is created
+    or replaced inside it.  Raises OSError on refusal;
+    the caller names it an output-directory change.
+    """
+    out_dir = os.path.dirname(os.path.abspath(output))
+    out_name = os.path.basename(os.path.abspath(output))
+    dir_fd, _name = _open_verified_parent(
+        os.path.join(out_dir, out_name),
+        expected_dir_identity)
+    staging_name = None
+    staging_identity = None
+    try:
+        if dir_fd is not None:
+            # Exclusive staging file inside the verified
+            # directory (mkstemp has no dir_fd form).
+            fd = None
+            for _attempt in range(100):
+                staging_name = ".onx-stage-" + \
+                    os.urandom(8).hex()
+                try:
+                    fd = os.open(
+                        staging_name,
+                        os.O_WRONLY | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_BINARY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        0o600, dir_fd=dir_fd)
+                    break
+                except FileExistsError:
+                    continue
+            if fd is None:
+                raise OSError(
+                    "cannot create a staging file in "
+                    "the output directory")
+            staging_stat = os.fstat(fd)
+            staging_identity = (staging_stat.st_dev,
+                                staging_stat.st_ino)
+            try:
+                with os.fdopen(fd, "wb") as dst, \
+                        open(private_tmp, "rb") as src:
+                    shutil.copyfileobj(src, dst)
+                mode = stat.S_IMODE(
+                    os.stat(private_tmp).st_mode)
+                if hasattr(os, "fchmod"):
+                    sfd = os.open(
+                        staging_name, os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=dir_fd)
+                    try:
+                        info = os.fstat(sfd)
+                        if (info.st_dev, info.st_ino) != \
+                                staging_identity:
+                            raise OSError(
+                                "staging file was swapped "
+                                "during install; refusing")
+                        os.fchmod(sfd, mode)
+                    finally:
+                        os.close(sfd)
+                os.replace(staging_name, out_name,
+                           src_dir_fd=dir_fd,
+                           dst_dir_fd=dir_fd)
+                staging_name = None
+            except BaseException:
+                if staging_name is not None:
+                    try:
+                        info = os.lstat(
+                            staging_name, dir_fd=dir_fd)
+                        if (info.st_dev, info.st_ino) == \
+                                staging_identity:
+                            os.unlink(staging_name,
+                                      dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                raise
+        else:
+            # No dir_fd on this platform (Windows):
+            # identity was checked by stat in
+            # _open_verified_parent; re-check it
+            # immediately before the replace as the
+            # declared platform limit.
+            fd, staging = tempfile.mkstemp(
+                prefix=".onx-stage-", dir=out_dir)
+            staging_stat = os.fstat(fd)
+            staging_identity = (staging_stat.st_dev,
+                                staging_stat.st_ino)
+            try:
+                with os.fdopen(fd, "wb") as dst, \
+                        open(private_tmp, "rb") as src:
+                    shutil.copyfileobj(src, dst)
+                shutil.copymode(private_tmp, staging)
+                if expected_dir_identity is not None and \
+                        _output_dir_identity(output) != \
+                        expected_dir_identity:
+                    raise OSError(
+                        f"{out_dir} is a different "
+                        f"directory than the one judged "
+                        f"safe; refusing to install "
+                        f"inside it")
+                os.replace(staging, output)
+            except BaseException:
+                _unlink_if_identity(staging,
+                                    staging_identity)
+                raise
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 def read_source(path):
     """Read a .onx source file as UTF-8, or reject it explicitly.
@@ -13825,6 +22765,22 @@ def read_source(path):
     return source.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _read_source_fingerprinted(path):
+    """(source, entry_fingerprint) with the fingerprint
+    captured BEFORE the source is read.
+
+    Every command path (build/run/test/emit/check)
+    reads through here and hands the fingerprint to
+    _package_context: capturing it after the read --
+    as every command used to, inside _package_context
+    -- recorded a chmod+utime during or right after
+    read_source as snapshot truth, and the tamper
+    stayed beside a successful result.
+    """
+    fingerprint = _packages._path_fingerprint(path)
+    return read_source(path), fingerprint
+
+
 def _print_contract_report(compiler, quiet=False, ui_product=False):
     if not quiet:
         _out = sys.stderr if _diag_sink is not None else sys.stdout
@@ -13882,41 +22838,293 @@ def _installed_tree_project(entry_dir):
     return None
 
 
-def _package_context(path):
+def _package_context(path, strict_snapshot=False,
+                     entry_fingerprint=None):
     """Verified package context for the project beside path.
 
     No onx.toml beside the entry file means no packages and
     import resolution exactly as before.  With one, the lock
     and the installed tree are hash-verified here, before any
     compilation, so tampering fails with a package diagnostic
-    instead of building against changed code.  A file inside
-    an actual installed tree is judged by verifying that
-    tree's project (and importing by its package's declared
-    dependencies) -- never by skipping the gate; a file that
-    merely sits under some ``.onx`` directory component gets
-    the full gate for the project beside it.
+    instead of building against changed code.  The context
+    carries the verified packages' held bytes as
+    source_overrides, and the Compiler adopts them, so the
+    build/check that follows compiles exactly the bytes
+    this gate verified -- a package file swapped on disk
+    after verification cannot change what is built.  A file
+    inside an actual installed tree is judged by verifying
+    that tree's project (and importing by its package's
+    declared dependencies) -- never by skipping the gate; a
+    file that merely sits under some ``.onx`` directory
+    component gets the full gate for the project beside it.
+
+    The project is the one beside the REAL entry file
+    (realpath of the file itself), never beside the
+    spelling it was reached through: proj/link/../main.onx
+    and proj/link2.onx naming a file outside proj do not
+    borrow proj's packages, and elsewhere/link.onx naming
+    proj/main.onx uses them -- consistently with
+    _check_dir_path, which likewise refuses to cancel a
+    ``..`` across a link lexically.  The context also
+    carries ``entry_file`` (that real path, for the
+    ghost-import judgement), ``protected_paths`` (the
+    project manifest/lock and every locked package file,
+    source and installed, which a build output must never
+    destroy; see _output_clash) and the protected
+    snapshot taken at this gate (see
+    _verified_package_context).  ``strict_snapshot`` is
+    the build/run/test/emit/check path: a protected
+    file already differing from gate truth at snapshot
+    time refuses here, before any compile, generation
+    or rustc -- check included, since a check that
+    blesses a tree corrupted at its own gate with
+    "check ok" is a misleading verdict, not a harmless
+    one.  The entry source's fingerprint is taken by
+    the caller BEFORE it reads the source and handed
+    in here (captured here, before verification, only
+    for a caller that did not): it used to be captured
+    after read_source in every command path, so a
+    chmod+utime during or right after the read was
+    recorded as truth and stayed beside a successful
+    build.  With no manifest, a caller that handed in
+    that pre-read fingerprint still gets a minimal
+    snapshot context (no packages, import resolution
+    exactly as before) so the source/module snapshot
+    merge binds the plain project the same way.
     """
-    entry_dir = os.path.dirname(os.path.abspath(path))
+    real_file = os.path.realpath(path)
+    entry_dir = os.path.dirname(real_file)
+    if entry_fingerprint is None:
+        entry_fingerprint = _packages._path_fingerprint(path)
+        caller_fingerprint = False
+    else:
+        caller_fingerprint = True
     project = _installed_tree_project(entry_dir)
     if project is not None:
-        try:
-            _manifest, context, _pkgs = \
-                _packages.verify_installed(project, project)
-        except _packages.PackageError as e:
-            raise _package_error_to_onyx(e)
-        return context
+        return _verified_package_context(
+            project, project, real_file,
+            strict_snapshot=strict_snapshot,
+            entry_spelling=path,
+            entry_fingerprint=entry_fingerprint)
     if not os.path.lexists(os.path.join(entry_dir, "onx.toml")):
-        return {}
-    display_root = os.path.dirname(path) or "."
+        if not caller_fingerprint:
+            return {}
+        return {"entries": {}, "importers": [],
+                "snapshot_source_path": path,
+                "entry_fingerprint": entry_fingerprint,
+                "protected_snapshot": [],
+                "protected_snapshot_stale": [],
+                "protected_paths": [],
+                "protected_dirs": []}
+    spelled_dir = os.path.dirname(path) or "."
+    display_root = spelled_dir if _path_key(
+        os.path.abspath(spelled_dir)) == _path_key(
+            entry_dir) else entry_dir
+    return _verified_package_context(
+        entry_dir, display_root, real_file,
+        strict_snapshot=strict_snapshot,
+        entry_spelling=path,
+        entry_fingerprint=entry_fingerprint)
+
+
+def _verified_package_context(project, display_root,
+                              entry_file,
+                              strict_snapshot=False,
+                              entry_spelling=None,
+                              entry_fingerprint=None):
+    if entry_fingerprint is None:
+        entry_fingerprint = _packages._path_fingerprint(
+            entry_spelling or entry_file)
     try:
-        _manifest, context, _pkgs = \
-            _packages.verify_installed(entry_dir, display_root)
+        _manifest, context, pkgs = \
+            _packages.verify_installed(project, display_root)
     except _packages.PackageError as e:
         raise _package_error_to_onyx(e)
+    except (ValueError, UnicodeError):
+        raise _package_error_to_onyx(_packages.PackageError(
+            "ONX-E7402", "package lock/tree is malformed"))
+    context = dict(context)
+    context["entry_file"] = entry_file
+    context["snapshot_source_path"] = \
+        entry_spelling or entry_file
+    context["entry_fingerprint"] = entry_fingerprint
+    # (kind, path, optional, expected_raw, protected_root,
+    # gate_fingerprint): optional marks a protected path
+    # the GATE fingerprint proved did not exist (a
+    # package's own onx.lock, ignored as content; .onx
+    # with zero packages) -- decided inside the gate,
+    # never by a lexists after it returns, so a lock
+    # planted between the gate and the snapshot is stale
+    # instead of being recorded as truth.  expected_raw
+    # is the gate's own proven bytes (project
+    # manifest/lock from inside the lock comparison,
+    # package files from the held verified bytes, a
+    # package's own lock from its gate fingerprint), so
+    # the snapshot binds to gate truth, never to a later
+    # re-read.  protected_root is the ancestor from
+    # which full metadata binds (project root for the
+    # manifest/lock and the installed tree, so .onx and
+    # .onx/packages are protected ancestors; the package
+    # source root for source files).  Directory entries
+    # (.onx, .onx/packages, package roots/subdirs, the
+    # project root's metadata) carry their listing as
+    # snapshot truth, zero packages included: planting
+    # .onx/packages/evil.onx during generation is
+    # changed, never a successful build beside it.
+    expected = context.get("protected_expected") or {}
+    fingerprints = context.get(
+        "protected_fingerprints") or {}
+
+    def fingerprint(key):
+        return fingerprints.get(key)
+
+    def optional_of(key):
+        fp = fingerprints.get(key)
+        return bool(fp is not None
+                    and not fp.get("exists"))
+
+    protected = [
+        ("directory", project, False, None, project,
+         fingerprint(("project_root",))),
+        ("manifest", os.path.join(project, "onx.toml"),
+         False, expected.get("root_manifest_raw"), project,
+         fingerprint(("root_manifest",))),
+        ("lock", os.path.join(project, "onx.lock"), False,
+         expected.get("lock_raw"), project,
+         fingerprint(("root_lock",))),
+        ("directory", os.path.join(project, ".onx"),
+         optional_of(("onx_dir",)), None, project,
+         fingerprint(("onx_dir",))),
+        ("directory",
+         os.path.join(project, ".onx", "packages"),
+         optional_of(("packages_dir",)), None, project,
+         fingerprint(("packages_dir",)))]
+    protected_dirs = [os.path.join(project, ".onx")]
+    for pkg in pkgs:
+        installed_root = os.path.join(
+            project, ".onx", "packages", pkg["name"])
+        protected_dirs.append(pkg["root"])
+        protected_dirs.append(installed_root)
+        for tree, root, protected_root in (
+                ("source", pkg["root"], pkg["root"]),
+                ("installed", installed_root, project)):
+            protected.append(
+                ("directory", root, False, None,
+                 protected_root,
+                 fingerprint((pkg["name"], tree, ""))))
+            subdirs = set()
+            for rel in pkg["files"]:
+                parts = rel.split("/")
+                for depth in range(1, len(parts)):
+                    subdirs.add("/".join(parts[:depth]))
+            for rel in sorted(subdirs):
+                protected.append(
+                    ("directory",
+                     os.path.join(root, *rel.split("/")),
+                     False, None, protected_root,
+                     fingerprint(
+                         (pkg["name"], tree, rel + "/"))))
+            # The package's own lock is protected too: it
+            # is ignored as package content, not
+            # expendable.  Optional-ness and expected
+            # bytes come from the gate fingerprint.
+            lock_key = (pkg["name"], tree, "onx.lock")
+            lock_fp = fingerprint(lock_key) or {}
+            protected.append(
+                ("lock", os.path.join(root, "onx.lock"),
+                 optional_of(lock_key),
+                 lock_fp.get("raw"), protected_root,
+                 fingerprint(lock_key)))
+            for rel in pkg["files"]:
+                kind = "manifest" if rel == "onx.toml" \
+                    else "package"
+                protected.append(
+                    (kind, os.path.join(
+                        root, *rel.split("/")), False,
+                     pkg["files"][rel], protected_root,
+                     fingerprint(
+                         (pkg["name"], tree, rel))))
+    context["protected_paths"] = protected
+    context["protected_dirs"] = protected_dirs
+    # The protected snapshot is taken HERE, at the gate,
+    # before any compile, generation or rustc: bytes,
+    # inode, mode, ownership, times, xattrs and every
+    # component's identity/link state, bound to the
+    # gate's expected bytes above.  It used to be taken
+    # after compile and after the test runner's rustc,
+    # so corrupting onx.lock alone during that first
+    # rustc (or during compile, or during UI generation)
+    # was snapshotted as the new truth and the build
+    # installed its output beside the junk with rc=0.
+    # Now any later change is detected against this
+    # snapshot and restored or refused with no output,
+    # in every window.  A protected file already
+    # differing from gate truth at this instant (the
+    # gate window itself tampered with) is stale: on
+    # the strict build path that refuses here, before
+    # anything compiles or runs.
+    gate_compiler = types.SimpleNamespace(
+        _module_files={}, _module_named_paths={},
+        package_protected_paths=protected,
+        _early_snapshot=[])
+    snapshot, stale = _snapshot_sources(
+        gate_compiler, "", None)
+    context["protected_snapshot"] = snapshot
+    context["protected_snapshot_stale"] = stale
+    context["protected_snapshot_cache"] = getattr(
+        gate_compiler, "_snapshot_component_cache", None)
+    if strict_snapshot and stale:
+        raise OnyxError(
+            "a protected manifest/lock/package file "
+            "changed during package verification, or is "
+            "missing, unreadable, or past a declared "
+            "snapshot limit ("
+            + _display_path_list(stale)
+            + ")"
+            + _snapshot_refused_detail(snapshot)
+            + "; refusing to build or check against a "
+            "tree that moved at the gate (stale) -- run "
+            "onx pkg verify, then retry / ملف محمي "
+            "اتغيّر أثناء التحقق من الحزم؛ رفض البناء أو "
+            "الفحص ضد شجرة اتحرّكت عند البوابة",
+            code="ONX-E7402", file=entry_file,
+            data={"file": entry_file},
+            scrub_paths=list(stale))
     return context
 
 
-def _pkg_check_fn(path, context, package_name):
+def _package_context_dir(path):
+    """Verified package context for a checked DIRECTORY.
+
+    The directory itself is the project (its real path),
+    not whatever its main.onx spelling resolves to: a
+    symlinked main.onx inside the project does not move
+    the project, and a directory reached through a link
+    is still that project.  ``entry_file`` is the
+    project's own main.onx path under the real directory,
+    so orphan files are judged as the project's files.
+    A directory inside an actual installed tree is judged
+    by that tree's project, exactly as a file there is.
+    """
+    real_dir = os.path.realpath(path)
+    entry_spelling = os.path.join(real_dir, "main.onx")
+    entry_fingerprint = _packages._path_fingerprint(
+        entry_spelling)
+    project = _installed_tree_project(real_dir)
+    if project is not None:
+        return _verified_package_context(
+            project, project, entry_spelling,
+            strict_snapshot=True,
+            entry_spelling=entry_spelling,
+            entry_fingerprint=entry_fingerprint)
+    return _verified_package_context(
+        real_dir, path, entry_spelling,
+        strict_snapshot=True,
+        entry_spelling=entry_spelling,
+        entry_fingerprint=entry_fingerprint)
+
+
+def _pkg_check_fn(path, context, package_name, held_bytes=None):
     """Check one package file as an imported module.
 
     A synthetic importer imports the file by its module name,
@@ -13926,7 +23134,14 @@ def _pkg_check_fn(path, context, package_name):
     own package's declared dependencies, its internal
     siblings, or the stdlib -- never a ghost package and
     never a stdlib shadow.  Checking the file as an entry
-    instead would bless all of those.  Embedded tests are
+    instead would bless all of those.  The synthetic import
+    names this exact file (entry_path), so a submodule named
+    after its own package or a dependency is checked as
+    itself instead of colliding with that package's entry,
+    and the check resolves only to the held bytes
+    (resolve_only_held from the context): a local candidate
+    outside the held overrides is refused, never read from
+    disk.  Embedded tests are
     type-checked, not run: nothing in a package executes at
     lock/install, and a failing test is caught mandatorily at
     the first build/run/test importing the package (declared
@@ -13936,6 +23151,12 @@ def _pkg_check_fn(path, context, package_name):
     checked = dict(context)
     checked["entry_allowed"] = {stem}
     checked["entry_name"] = package_name
+    checked["entry_path"] = os.path.realpath(path)
+    # Held overrides in the context mean held mode, even
+    # for a direct caller that did not spell the flag.
+    checked["resolve_only_held"] = bool(
+        context.get("resolve_only_held",
+                    "source_overrides" in context))
     source = (f"import {stem}\n\n"
               "def main() -> None:\n"
               "    print(1)\n")
@@ -13943,7 +23164,8 @@ def _pkg_check_fn(path, context, package_name):
         source, base_dir=os.path.dirname(os.path.abspath(path)),
         contract_budget=CHECK_CONTRACT_BUDGET_SECONDS,
         collect_errors=True, check_mode=True,
-        package_modules=checked)
+        package_modules=checked,
+        source_overrides=context.get("source_overrides"))
     try:
         compiler.validate()
     except OnyxError as e:
@@ -13965,28 +23187,23 @@ def cmd_pkg(subcommand, root):
     lock; no network code runs and no package script is ever
     executed (see packages.py and --help).
     """
+    # An empty root is the current directory, exactly as
+    # the omitted [dir] default spells it (packages.py
+    # normalizes the same way at every entry point).
+    root = root or "."
     replaced = []
     try:
         if subcommand == "lock":
             _manifest, pkgs, totals, replaced = \
                 _packages.cmd_lock(root, root,
                                    check_fn=_pkg_check_fn)
-            print(f"locked {len(pkgs)} package(s) in "
-                  f"{_packages.escape_controls(os.path.join(root, 'onx.lock'))}")
         elif subcommand == "install":
             _manifest, pkgs, totals, replaced = \
                 _packages.cmd_install(root, root,
                                       check_fn=_pkg_check_fn)
-            print(f"installed {len(pkgs)} package(s) into "
-                  f"{_packages.escape_controls(os.path.join(root, '.onx', 'packages'))}")
-            if replaced:
-                print("replaced previous installed package(s): "
-                      + ", ".join(replaced))
         else:
             _manifest, pkgs, totals, replaced = \
                 _packages.cmd_verify(root, root)
-            print(f"packages ok: {len(pkgs)} locked and "
-                  f"installed, hashes match onx.lock")
     except _packages.PackageError as e:
         error = _package_error_to_onyx(e)
         print(f"error: {error}", file=sys.stderr)
@@ -14021,21 +23238,108 @@ def cmd_pkg(subcommand, root):
             data={"file": e.filename or root},
             scrub_paths=[e.filename or root])
         return 1
+    # Post-print guard: the success lines below are a
+    # window -- a stdout writer corrupting onx.lock
+    # while they printed used to leave rc=0 and success
+    # printed beside junk, because verify/lock/install
+    # had all finished before the printing.  The guard
+    # re-verifies after printing (and main re-runs it
+    # around the JSON envelope): verify/install by a
+    # full cmd_verify, lock by the captured lock/
+    # manifest bytes plus the source fingerprints the
+    # resolve captured (lock alone does not install, so
+    # cmd_verify would refuse a legitimately
+    # not-yet-installed tree).
+    lock_path = os.path.join(root, "onx.lock")
+    manifest_path = os.path.join(root, "onx.toml")
+    captured_lock = _read_regular_bytes(
+        lock_path, max_bytes=_packages.MAX_LOCK_BYTES)
+    captured_manifest = _read_regular_bytes(
+        manifest_path, max_bytes=_packages.MAX_MANIFEST_BYTES)
+    locked_digests = [
+        (pkg["name"], pkg["version"], pkg["digest"])
+        for pkg in pkgs]
+
+    def pkg_guard():
+        try:
+            if subcommand == "lock":
+                if _read_regular_bytes(
+                        lock_path,
+                        max_bytes=_packages.MAX_LOCK_BYTES) \
+                        != captured_lock:
+                    return ("onx.lock changed after it "
+                            "was written", [lock_path])
+                if _read_regular_bytes(
+                        manifest_path,
+                        max_bytes=
+                        _packages.MAX_MANIFEST_BYTES) \
+                        != captured_manifest:
+                    return ("onx.toml changed after "
+                            "locking", [manifest_path])
+                if not _packages.\
+                        _source_fingerprints_unchanged(
+                            root, pkgs):
+                    return ("package sources changed "
+                            "after locking", [lock_path])
+            else:
+                _m2, pkgs2, _t2, _r2 = \
+                    _packages.cmd_verify(root, root)
+                if [(pkg["name"], pkg["version"],
+                     pkg["digest"]) for pkg in pkgs2] \
+                        != locked_digests:
+                    return ("locked packages changed "
+                            "after verification",
+                            [lock_path])
+        except _packages.PackageError as e:
+            return e.message_en, [lock_path]
+        return None
+
+    guard = _register_success_guard(
+        f"pkg {subcommand}", pkg_guard)
+    if subcommand == "lock":
+        print(f"locked {len(pkgs)} package(s) in "
+              f"{_packages.escape_controls(lock_path)}")
+    elif subcommand == "install":
+        print(f"installed {len(pkgs)} package(s) into "
+              f"{_packages.escape_controls(os.path.join(root, '.onx', 'packages'))}")
+        if replaced:
+            print("replaced previous installed package(s): "
+                  + ", ".join(replaced))
+    else:
+        print(f"packages ok: {len(pkgs)} locked and "
+              f"installed, hashes match onx.lock")
     for pkg in pkgs:
         print(f"  {pkg['name']} {pkg['version']} "
               f"sha256:{pkg['digest'][:12]}")
+    outcome = _run_success_guard(guard)
+    if outcome:
+        detail, scrub = outcome
+        message = _success_guard_message(
+            f"pkg {subcommand}", detail)
+        print(message, file=sys.stderr)
+        if _diag_sink is not None:
+            _record_diagnostic(diagnostics.make_diagnostic(
+                message[len("error: "):], code="ONX-E7402",
+                file=lock_path, data={"file": lock_path},
+                scrub_paths=scrub))
+        return 1
     if totals is not None and _diag_sink is not None:
         _diag_sink["contracts"] = totals
     return 0
 
 
 def cmd_build(path, output, overflow_checks=True, quiet=False,
-              _source=None, _compiler=None):
+              _source=None, _compiler=None,
+              _register_guard=True):
     # The contract report is printed only after the build has
     # actually succeeded (generation, embedded tests, and the
     # binary/HTML write): a "proven" report must never precede a
     # later generation rejection or a failed build.
-    source = _source if _source is not None else read_source(path)
+    if _source is not None:
+        source, entry_fingerprint = _source, None
+    else:
+        source, entry_fingerprint = \
+            _read_source_fingerprinted(path)
     base_dir = os.path.dirname(os.path.abspath(path))
     if _compiler is not None:
         compiler = _compiler
@@ -14045,7 +23349,9 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         rust, compiler = compile_source(
             source, include_tests=False,
             overflow_checks=overflow_checks, base_dir=base_dir,
-            package_modules=_package_context(path))
+            package_modules=_package_context(
+                path, strict_snapshot=True,
+                entry_fingerprint=entry_fingerprint))
     if compiler.ui is not None and not overflow_checks:
         # The generated JavaScript has no unchecked mode: its
         # integer arithmetic and contract checks always stay.
@@ -14069,8 +23375,11 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         _diag_sink["output"] = output
     # The output must never be the source or an imported module
     # (local, transitive, or stdlib -- symlink, hardlink, and
-    # Windows case variants included): building used to succeed
-    # and silently replace the module with the binary/HTML.
+    # Windows case variants included), nor the project
+    # manifest/lock or any locked package file (source or
+    # installed), nor named onx.toml/onx.lock at all:
+    # building used to succeed and silently replace the
+    # module -- or the lock -- with the binary/HTML.
     # Checked here, after compiling (so every imported module
     # is known) and before any writing or test run, on the
     # native and UI paths alike -- and checked AGAIN at the
@@ -14087,9 +23396,65 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         _report_error(write_error[0], code="ONX-E7001",
                       scrub_paths=write_error[1])
         return 1
+    # The output directory identity judged safe here
+    # binds the final install (see _stage_install):
+    # a directory swapped for a symlink to a package
+    # source root between the final snapshot check
+    # and the install refuses there, named as the
+    # output-directory change it is -- never installs
+    # over a package file and misnames the wreck a
+    # contract-report change afterwards.
+    output_dir_identity = _output_dir_identity(output)
+
+    def stage_or_report(tmp_out):
+        try:
+            _stage_install(tmp_out, output,
+                           output_dir_identity)
+        except OSError as e:
+            _report_error(
+                "error: output directory changed during "
+                "the build or the output could not be "
+                "installed there ("
+                + _packages.escape_controls(
+                    e.strerror or str(e))
+                + f"): {_path_slot(output)}; no output "
+                "was installed into the changed "
+                "directory and no protected file was "
+                "replaced -- choose a different -o path "
+                "or build again / مجلد المخرجات اتغيّر "
+                "أثناء البناء؛ مفيش مخرجات اتثبتت في "
+                "المجلد المتغيّر ومفيش ملف محمي اتستبدل",
+                code="ONX-E7001", file=output,
+                data={"file": output},
+                scrub_paths=[output])
+            _final_snapshot_check(
+                compiler, path, phase="output install",
+                consequence="no output was installed "
+                "into the changed directory; run onx "
+                "pkg verify and build again")
+            return False
+        return True
+
     if compiler.ui is not None:
-        # Generate the UI before the report (and before writing):
-        # a JS-generation rejection is a failed build, no report.
+        # Snapshot and re-verify BEFORE generating the
+        # HTML: generation is itself a window, and a
+        # protected file corrupted during compile or
+        # generation used to be snapshotted afterwards
+        # as truth beside the installed HTML.  Then
+        # generate before the report (and before
+        # writing): a JS-generation rejection is a
+        # failed build, no report.
+        snapshot, stale = _take_build_snapshot(
+            compiler, source, path)
+        if stale:
+            _report_snapshot_stale(
+                snapshot, stale, path, "error: ")
+            return 1
+        if not _check_snapshot_unchanged(
+                compiler, path,
+                "after package verification and "
+                "compilation, before UI generation"):
+            return 1
         html = generate_ui_html(compiler)
         if not run_embedded_tests(compiler, source, quiet=quiet,
                                    source_path=path):
@@ -14104,29 +23469,45 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
             _report_error(write_error[0], code="ONX-E7001",
                       scrub_paths=write_error[1])
             return 1
-        out_dir = os.path.dirname(os.path.abspath(output))
-        fd, tmp_out = tempfile.mkstemp(prefix=".onx-ui-", dir=out_dir)
-        tmp_stat = os.fstat(fd)
-        tmp_identity = (tmp_stat.st_dev, tmp_stat.st_ino)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+        # Private temp until after the final check: no
+        # build temp in the output directory, so its
+        # metadata binds exactly (see _stage_install).
+        with tempfile.TemporaryDirectory(
+                prefix="onyx-ui-out-") as private:
+            tmp_out = os.path.join(private, "ui.html")
+            with open(tmp_out, "w", encoding="utf-8") as f:
                 f.write(html)
             write_error = _output_write_error(
                 output, path, compiler, identities)
             if write_error is not None:
-                _unlink_if_identity(tmp_out, tmp_identity)
                 _report_error(write_error[0], code="ONX-E7001",
                       scrub_paths=write_error[1])
                 return 1
-            os.replace(tmp_out, output)
-        except BaseException:
-            _unlink_if_identity(tmp_out, tmp_identity)
-            raise
+            if not _final_snapshot_check(
+                    compiler, path, output=output):
+                return 1
+            if not stage_or_report(tmp_out):
+                return 1
+        _rebaseline_output_dir(compiler, output,
+                               output_dir_identity)
         _print_contract_report(compiler, quiet, ui_product=True)
         if not quiet:
             print(f"built {output} ({os.path.getsize(output)} bytes, single-file UI; "
                 f"HTML/CSS/JS generated mechanically — transitional stage, "
                 f"native UI engine is the goal; see SPEC.md)")
+        # The report/built line is a window too: a lock
+        # corrupted while printing must not leave rc=0
+        # beside junk.
+        if not _final_snapshot_check(
+                compiler, path, phase="contract report",
+                consequence="the output was already "
+                "installed and the report already printed, "
+                "but the tree changed during the report; "
+                "do not trust this build, run onx pkg "
+                "verify and build again"):
+            return 1
+        if _register_guard:
+            _register_snapshot_guard(compiler, "build")
         return 0
     if not run_embedded_tests(compiler, source, quiet=quiet,
                                    source_path=path):
@@ -14141,60 +23522,83 @@ def cmd_build(path, output, overflow_checks=True, quiet=False,
         _report_error(write_error[0], code="ONX-E7001",
                       scrub_paths=write_error[1])
         return 1
-    out_dir = os.path.dirname(os.path.abspath(output))
-    fd, tmp_out = tempfile.mkstemp(prefix=".onx-out-", dir=out_dir)
-    os.close(fd)
-    # The temp output has a unique random stem in the output
-    # directory.  The linker itself never writes beside it
-    # (rustc_build links in a private directory and installs
-    # only the binary), but this snapshot is the sweep, owned
-    # by the temp's creator, for anything planted beside the
-    # temp while the build runs (.exe/.pdb/.exp/.lib/...):
-    # success, refusal, and failure all leave the output
-    # (and, after a redirection, the project) directory with
-    # no .onx-out-* leftover -- while a companion-named file
-    # that pre-existed untouched is still never deleted.
-    tmp_companions = _snapshot_paths(
-        [tmp_out + ".exe"]
-        + _linker_companion_paths(tmp_out)
-        + _linker_companion_paths(tmp_out + ".exe"))
+    # Private temp directory until after the final
+    # check: no build temp in the output directory, so
+    # its metadata (project root included) binds
+    # exactly with no time exemption (see
+    # _stage_install).  The companion sweep still owns
+    # anything planted beside the private temp while
+    # the build runs.
+    with tempfile.TemporaryDirectory(
+            prefix="onyx-build-out-") as private:
+        tmp_out = os.path.join(private, "program")
+        tmp_companions = _snapshot_paths(
+            [tmp_out + ".exe"]
+            + _linker_companion_paths(tmp_out)
+            + _linker_companion_paths(tmp_out + ".exe"))
 
-    def remove_tmp():
+        def remove_tmp():
+            _remove_created_or_changed(tmp_companions)
+
         try:
-            os.unlink(tmp_out)
-        except OSError:
-            pass
-        _remove_created_or_changed(tmp_companions)
-
-    try:
-        rustc_build(rust, tmp_out, overflow_checks=overflow_checks)
-        write_error = _output_write_error(
-            output, path, compiler, identities)
-        if write_error is not None:
+            rustc_build(rust, tmp_out,
+                        overflow_checks=overflow_checks)
+            write_error = _output_write_error(
+                output, path, compiler, identities)
+            if write_error is not None:
+                remove_tmp()
+                _report_error(write_error[0],
+                              code="ONX-E7001",
+                              scrub_paths=write_error[1])
+                return 1
+            # Last integrity check, immediately before
+            # the output is staged/installed: the final
+            # rustc window above is seconds long, and a
+            # source/lock rewritten inside it must not
+            # leave a built program beside junk (see
+            # _final_snapshot_check for the declared
+            # final-instant limit).
+            if not _final_snapshot_check(
+                    compiler, path, output=output):
+                remove_tmp()
+                return 1
+            if not stage_or_report(tmp_out):
+                remove_tmp()
+                return 1
+        except BaseException:
             remove_tmp()
-            _report_error(write_error[0], code="ONX-E7001",
-                      scrub_paths=write_error[1])
-            return 1
-        os.replace(tmp_out, output)
-    except BaseException:
-        remove_tmp()
-        raise
-    _remove_created_or_changed(tmp_companions)
+            raise
+        _remove_created_or_changed(tmp_companions)
+    _rebaseline_output_dir(compiler, output,
+                           output_dir_identity)
     size = os.path.getsize(output)
     mode = "safe (overflow-checks on)" if overflow_checks else \
         "unchecked-overflow (overflow-checks OFF)"
     _print_contract_report(compiler, quiet)
     if not quiet:
         print(f"built {output} ({size} bytes, {mode})")
+    if not _final_snapshot_check(
+            compiler, path, phase="contract report",
+            consequence="the output was already installed "
+            "and the report already printed, but the tree "
+            "changed during the report; do not trust this "
+            "build, run onx pkg verify and build again"):
+        return 1
+    if _register_guard:
+        _register_snapshot_guard(compiler, "build")
     return 0
 
 
 def cmd_run(path, overflow_checks=True, quiet=False, program_args=()):
-    source = read_source(path)
+    source, entry_fingerprint = \
+        _read_source_fingerprinted(path)
     # One compiler (one verifier run) for the ui check and the build.
     compiler = Compiler(source, overflow_checks=overflow_checks,
                         base_dir=os.path.dirname(os.path.abspath(path)),
-                        package_modules=_package_context(path))
+                        package_modules=_package_context(
+                            path, strict_snapshot=True,
+                            entry_fingerprint=
+                            entry_fingerprint))
     if compiler.ui is not None:
         _report_error(
             "error: this file has a ui block; build it and open the "
@@ -14204,11 +23608,40 @@ def cmd_run(path, overflow_checks=True, quiet=False, program_args=()):
     with tempfile.TemporaryDirectory(prefix="onyx-run-") as tmp:
         exe = os.path.join(tmp, "program.exe" if sys.platform == "win32" else "program")
         rc = cmd_build(path, exe, overflow_checks=overflow_checks,
-                       quiet=quiet, _source=source, _compiler=compiler)
+                       quiet=quiet, _source=source,
+                       _compiler=compiler,
+                       _register_guard=False)
         if rc != 0:
             return rc
         sys.stdout.flush()
         proc = subprocess.run([exe] + list(program_args))
+        # Declared limit: the program itself may
+        # legitimately write files (a protected lock
+        # included), and ONYX cannot distinguish its
+        # own write from a watcher's during execution.
+        # So run never restores program writes -- but
+        # it never stays silent either: a protected
+        # file changed during execution is named in an
+        # explicit warning, left as the program left
+        # it, with verify as the next step.
+        snapshot = getattr(compiler, "_build_snapshot",
+                           None)
+        changed = _snapshot_changed_paths(snapshot)
+        if changed:
+            print(
+                "warning: the source or a protected "
+                "manifest/lock/package file changed "
+                "during program execution ("
+                + _display_path_list(changed)
+                + "); ONYX cannot distinguish the "
+                "program's own write (which may be "
+                "intended) from a watcher's, so it did "
+                "not restore anything -- run onx pkg "
+                "verify to judge the tree / ملف محمي "
+                "اتغيّر أثناء تنفيذ البرنامج؛ مش هنرجّع "
+                "حاجة لأن الكتابة ممكن تكون مقصودة من "
+                "البرنامج نفسه، شغّل onx pkg verify",
+                file=sys.stderr)
         if proc.returncode != 0:
             _record_diagnostic(diagnostics.make_diagnostic(
                 f"program exited with code {proc.returncode}",
@@ -14218,11 +23651,25 @@ def cmd_run(path, overflow_checks=True, quiet=False, program_args=()):
 
 
 def cmd_test(path):
-    source = read_source(path)
+    source, entry_fingerprint = \
+        _read_source_fingerprinted(path)
     _rust, compiler = compile_source(
         source, include_tests=False,
         base_dir=os.path.dirname(os.path.abspath(path)),
-        package_modules=_package_context(path))
+        package_modules=_package_context(
+            path, strict_snapshot=True,
+            entry_fingerprint=entry_fingerprint))
+    snapshot, stale = _take_build_snapshot(
+        compiler, source, path)
+    if stale:
+        _report_snapshot_stale(
+            snapshot, stale, path, "error: ")
+        return 1
+    if not _check_snapshot_unchanged(
+            compiler, path,
+            "after package verification and compilation, "
+            "before the embedded tests"):
+        return 1
     if not compiler.test_names:
         _report_error("error: no embedded tests in this file",
                       code="ONX-E7201", file=path,
@@ -14232,33 +23679,99 @@ def cmd_test(path):
                               source_path=path):
         return 1
     _print_contract_report(compiler)
+    if not _final_snapshot_check(
+            compiler, path, phase="contract report",
+            consequence="the tests and report already "
+            "ran/printed, but the tree changed during "
+            "the report; do not trust this result, run "
+            "onx pkg verify and test again"):
+        return 1
+    _register_snapshot_guard(compiler, "test")
     return 0
 
 def cmd_emit_ui(path):
-    source = read_source(path)
+    source, entry_fingerprint = \
+        _read_source_fingerprinted(path)
     _rust, compiler = compile_source(
         source, include_tests=False,
         base_dir=os.path.dirname(os.path.abspath(path)),
-        package_modules=_package_context(path))
+        package_modules=_package_context(
+            path, strict_snapshot=True,
+            entry_fingerprint=entry_fingerprint))
     if compiler.ui is None:
         _report_error("error: no ui block in this file",
                       code="ONX-E6002", file=path)
         return 1
+    # Snapshot before generation and re-verify after
+    # it, tests or no tests: HTML printed beside a lock
+    # corrupted during generation is an output beside
+    # junk, exactly like an installed file.
+    snapshot, stale = _take_build_snapshot(
+        compiler, source, path)
+    if stale:
+        _report_snapshot_stale(
+            snapshot, stale, path, "error: ")
+        return 1
+    if not _check_snapshot_unchanged(
+            compiler, path,
+            "after package verification and compilation, "
+            "before UI generation"):
+        return 1
     if compiler.test_names and not run_embedded_tests(
             compiler, source, source_path=path):
         return 1
-    sys.stdout.write(generate_ui_html(compiler))
+    html = generate_ui_html(compiler)
+    if not _final_snapshot_check(compiler, path):
+        return 1
+    sys.stdout.write(html)
+    sys.stdout.flush()
+    if not _final_snapshot_check(
+            compiler, path, phase="stdout printing",
+            consequence="the output was already printed "
+            "and must not be used; the tree changed "
+            "during printing, run onx pkg verify and "
+            "emit again"):
+        return 1
+    _register_snapshot_guard(compiler, "emit")
     return 0
 
 
 def cmd_emit_rust(path, include_tests=False, overflow_checks=True):
-    source = read_source(path)
-    rust, _compiler = compile_source(
+    source, entry_fingerprint = \
+        _read_source_fingerprinted(path)
+    rust, compiler = compile_source(
         source, include_tests=include_tests,
         overflow_checks=overflow_checks,
         base_dir=os.path.dirname(os.path.abspath(path)),
-        package_modules=_package_context(path))
+        package_modules=_package_context(
+            path, strict_snapshot=True,
+            entry_fingerprint=entry_fingerprint))
+    # No execution here, but printed Rust beside a
+    # protected file corrupted during compile/generation
+    # is still an output beside junk: re-verify the
+    # gate snapshot before printing.
+    snapshot, stale = _take_build_snapshot(
+        compiler, source, path)
+    if stale:
+        _report_snapshot_stale(
+            snapshot, stale, path, "error: ")
+        return 1
+    if not _check_snapshot_unchanged(
+            compiler, path,
+            "after package verification and compilation"):
+        return 1
+    if not _final_snapshot_check(compiler, path):
+        return 1
     sys.stdout.write(rust)
+    sys.stdout.flush()
+    if not _final_snapshot_check(
+            compiler, path, phase="stdout printing",
+            consequence="the output was already printed "
+            "and must not be used; the tree changed "
+            "during printing, run onx pkg verify and "
+            "emit again"):
+        return 1
+    _register_snapshot_guard(compiler, "emit")
     return 0
 
 
@@ -14271,10 +23784,47 @@ def cmd_emit_rust(path, include_tests=False, overflow_checks=True):
 # to the same IR and ui spec as the original, positions aside:
 # a formatter bug that moved a statement out of an inline suite
 # or broke the syntax is an internal error here, never a write.
+# Position keys dropped by _fmt_ir_key, by the dict's path in
+# the _fmt_parse result -- never by key name alone.  Dropping
+# ``line``/``col`` from every dict made the guard blind to a
+# ui state or action *named* line/col (``states``/``actions``
+# are user-keyed dicts, so their keys are names, not
+# positions), and likewise to any other user-keyed dict.
+# Only the known ui-spec shapes carry positions: the spec
+# root, an element, and an action body record.  The
+# user-keyed ``states``/``actions``/``props`` dicts drop
+# nothing; ``state_lines``/``state_cols``/
+# ``state_surrogate_pos``/``prop_positions`` are dropped
+# whole at their known parent, so the user names inside
+# them never reach the key either.
 _FMT_POSITION_KEYS = {
-    "line", "col", "lineno", "col_offset", "line_offset",
-    "expr_col", "prop_positions", "state_lines", "state_cols",
-    "title_line", "title_col",
+    "ui": {"line", "col", "title_line", "title_col",
+           "state_lines", "state_cols", "state_surrogate_pos"},
+    "element": {"line", "col", "expr_col", "prop_positions"},
+    "action": {"line", "col", "line_offset"},
+}
+# Child context by (parent context, dict key) along the known
+# ui-spec paths; a dict key not listed here, and every dict
+# off these paths, is compared with all of its keys.
+_FMT_CHILD_CONTEXTS = {
+    ("ui", "states"): "states",
+    ("ui", "actions"): "actions",
+    ("ui", "elements"): "elements",
+    ("ui", "extra_actions"): "extra_actions",
+    ("ui", "extra_states"): "extra_states",
+    ("ui", "extra_titles"): "extra_titles",
+    ("element", "children"): "elements",
+}
+# The ui-spec root shape, for a spec handed to _fmt_ir_key
+# directly instead of inside the _fmt_parse tuple.
+_FMT_UI_KEYS = {
+    "name", "title", "states", "actions", "elements", "line",
+    "col", "errors", "extra_actions", "extra_states",
+    "extra_titles",
+}
+_FMT_UI_OPTIONAL_KEYS = {
+    "title_line", "title_col", "state_lines", "state_cols",
+    "state_surrogate_pos",
 }
 
 
@@ -14301,34 +23851,144 @@ def _fmt_normalized_contract(text):
 
 
 def _fmt_ir_key(value):
-    """Position-free structural key for IR nodes / ui specs."""
-    if isinstance(value, ir.Node):
-        if type(value).__name__ == "Call" \
-                and isinstance(value.args, list) \
-                and len(value.args) == 2 \
-                and type(value.func).__name__ == "Name" \
-                and value.func.id in ("__onyx_requires__",
-                                      "__onyx_ensures__") \
-                and type(value.args[1]).__name__ == "Constant" \
-                and isinstance(value.args[1].value, str):
-            return ("Call", value.func.id,
-                    _fmt_ir_key(value.args[0]),
-                    ("contract_text", _fmt_normalized_contract(
-                        value.args[1].value)),
-                    _fmt_ir_key(value.keywords))
-        return (type(value).__name__, tuple(
-            (field, _fmt_ir_key(getattr(value, field)))
-            for field in value._fields))
-    if isinstance(value, (list, tuple)):
-        return tuple(_fmt_ir_key(item) for item in value)
-    if isinstance(value, dict):
-        return tuple(sorted(
-            ((key, _fmt_ir_key(item)) for key, item in value.items()
-             if key not in _FMT_POSITION_KEYS),
-            key=lambda pair: repr(pair[0])))
-    if isinstance(value, float):
-        return ("float", repr(value))
-    return (type(value).__name__, value)
+    """Position-free structural key for IR nodes / ui specs.
+
+    A flat preorder tuple of shallow markers, built with an
+    explicit stack: a 10000-term left-associative chain nests
+    the IR 10000 deep, and the old recursive key (and even
+    comparing two such nested tuples) hit the recursion limit
+    and refused the valid file ONX-E9001.  The markers are a
+    prefix code -- node/seq/dict carry their child count,
+    contract its two sub-keys around the normalized text --
+    so equal keys still mean structurally equal values, with
+    the same distinctions as before (list vs tuple and dict
+    order aside, floats by repr).
+
+    Positions are dropped path-aware, in the known ui-spec
+    dict shapes only (see _FMT_POSITION_KEYS): the stack
+    carries each value's context along the _fmt_parse paths
+    (root tuple -> ui spec -> states/actions/elements -> an
+    action/element record), and a dict off those paths -- a
+    user-keyed ``states``/``actions``/``props`` dict included
+    -- keeps every key, so a state or action named ``line``
+    or ``col`` is compared like any other name.
+
+    Contract text is whitespace-normalized only for a
+    parser-generated contract: an ``Expr`` statement whose
+    ``__onyx_requires__``/``__onyx_ensures__`` call, func
+    name and text constant all carry the ``requires``/
+    ``ensures`` keyword's own position (the frontend builds
+    all three from that one token).  A user-written call of
+    the same name cannot share that position -- its constant
+    sits after the parenthesis -- so its string argument is
+    compared byte-for-byte like any other string."""
+    key = []
+    marker = object()
+
+    def is_ui_spec(candidate):
+        return isinstance(candidate, dict) \
+            and _FMT_UI_KEYS <= set(candidate) \
+            <= _FMT_UI_KEYS | _FMT_UI_OPTIONAL_KEYS \
+            and isinstance(candidate.get("states"), dict) \
+            and isinstance(candidate.get("actions"), dict) \
+            and isinstance(candidate.get("elements"), list)
+
+    if isinstance(value, tuple) and len(value) == 3:
+        root_context = "parse_root"
+    elif is_ui_spec(value):
+        root_context = "ui"
+    else:
+        root_context = None
+    stack = [(value, root_context)]
+    while stack:
+        item, context = stack.pop()
+        if isinstance(item, tuple) and item \
+                and item[0] is marker:
+            key.append(item[1])
+        elif isinstance(item, ir.Node):
+            if context == "expr_value" \
+                    and type(item).__name__ == "Call" \
+                    and isinstance(item.args, list) \
+                    and len(item.args) == 2 \
+                    and not item.keywords \
+                    and type(item.func).__name__ == "Name" \
+                    and item.func.id in ("__onyx_requires__",
+                                         "__onyx_ensures__") \
+                    and type(item.args[1]).__name__ == "Constant" \
+                    and isinstance(item.args[1].value, str) \
+                    and (item.func.lineno,
+                         item.func.col_offset) \
+                    == (item.lineno, item.col_offset) \
+                    == (item.args[1].lineno,
+                        item.args[1].col_offset):
+                key.append(("contract", item.func.id))
+                stack.append((item.keywords, None))
+                stack.append(((marker,
+                               ("contract_text",
+                                _fmt_normalized_contract(
+                                    item.args[1].value))),
+                              None))
+                stack.append((item.args[0], None))
+            else:
+                key.append(("node", type(item).__name__,
+                            len(item._fields)))
+                for field in reversed(item._fields):
+                    child_context = "expr_value" \
+                        if type(item).__name__ == "Expr" \
+                        and field == "value" else None
+                    stack.append((getattr(item, field),
+                                  child_context))
+                    stack.append(((marker,
+                                   ("field", field)), None))
+        elif isinstance(item, (list, tuple)):
+            # extra_states/extra_titles entries carry their
+            # position in the tuple tail (name/value/title
+            # first); only that meaningful prefix is compared.
+            if context == "extra_state":
+                item = item[:2]
+            elif context == "extra_title":
+                item = item[:1]
+            key.append(("seq", len(item)))
+            for index in range(len(item) - 1, -1, -1):
+                if context == "parse_root" and index == 2 \
+                        and is_ui_spec(item[index]):
+                    child_context = "ui"
+                elif context == "elements":
+                    child_context = "element"
+                elif context == "extra_actions":
+                    child_context = "extra_action"
+                elif context == "extra_action" and index == 1:
+                    child_context = "action"
+                elif context == "extra_states":
+                    child_context = "extra_state"
+                elif context == "extra_titles":
+                    child_context = "extra_title"
+                else:
+                    child_context = None
+                stack.append((item[index], child_context))
+        elif isinstance(item, dict):
+            drop = _FMT_POSITION_KEYS.get(context, ())
+            pairs = sorted(
+                ((k, v) for k, v in item.items()
+                 if k not in drop),
+                key=lambda pair: repr(pair[0]))
+            key.append(("dict", len(pairs)))
+            for dict_key, dict_value in reversed(pairs):
+                if context == "actions":
+                    # Keys are action names; each value is
+                    # the known action record shape.
+                    child_context = "action"
+                else:
+                    child_context = _FMT_CHILD_CONTEXTS.get(
+                        (context, dict_key))
+                stack.append((dict_value, child_context))
+                stack.append(((marker,
+                               ("dictkey", dict_key)), None))
+        elif isinstance(item, float):
+            key.append(("float", repr(item)))
+        else:
+            key.append(("leaf", type(item).__name__, item))
+    return tuple(key)
 
 
 def _fmt_parse(source, path):
@@ -14339,54 +23999,8 @@ def _fmt_parse(source, path):
 
 
 def _fmt_diff(original, formatted, path):
-    """Unified diff with a deterministic header (the file's
-    basename, however the path was spelled) and explicit
-    markers where a line's ending itself is the difference:
-    CRLF/CR endings and a missing final newline never merge
-    into the next diff line or vanish."""
-    import difflib
-    import re as _re
-
-    def records(text):
-        return [(m.group(1), m.group(2)) for m in _re.finditer(
-            r"([^\r\n]*)(\r\n|\r|\n|$)", text) if m.group(0)]
-
-    before, after = records(original), records(formatted)
-    if before == after:
-        return ""
-    name = os.path.basename(path.rstrip("/\\")) or path
-    out = [f"--- {name}\n", f"+++ {name} (formatted)\n"]
-    matcher = difflib.SequenceMatcher(
-        a=before, b=after, autojunk=False)
-    for group in matcher.get_grouped_opcodes(3):
-        first, last = group[0], group[-1]
-        def span(start, stop):
-            count = stop - start
-            if count == 1:
-                return str(start + 1)
-            return f"{start + 1 if count else start},{count}"
-
-        out.append(
-            f"@@ -{span(first[1], last[2])} "
-            f"+{span(first[3], last[4])} @@\n")
-        for tag, i1, i2, j1, j2 in group:
-            rows = []
-            if tag in ("replace", "delete"):
-                rows += [("-", record) for record in before[i1:i2]]
-            if tag in ("replace", "insert"):
-                rows += [("+", record) for record in after[j1:j2]]
-            if tag == "equal":
-                rows = [(" ", record) for record in before[i1:i2]]
-            for sign, (content, ending) in rows:
-                out.append(f"{sign}{content}\n")
-                if ending == "":
-                    out.append("\\ No newline at end of file\n")
-                elif ending == "\r\n":
-                    out.append("\\ line ends with CRLF\n")
-                elif ending == "\r":
-                    out.append("\\ line ends with CR\n")
-    return "".join(out)
-
+    """Unified diff, linear-time (formatter.diff_source)."""
+    return formatter.diff_source(original, formatted, path)
 
 def _fmt_first_difference(original, formatted):
     """1-based first line whose content or ending differs."""
@@ -14559,15 +24173,16 @@ def cmd_lsp():
     return _lsp.serve_stdio(sys.modules[__name__])
 
 
-# Milestone 5.1 check preparation (local only until 5.0 closes
-# VERIFIED_SUCCESS; see PLAN.md).  The declared prover budget
-# for check is deliberately far below the build budget (10s):
-# whatever it cannot decide degrades to declared unproven with
-# the budget reason, never to a guess and never silently.
+# Milestone 5.1 check.  The declared prover budget for check
+# is deliberately far below the build budget (10s): whatever
+# it cannot decide degrades to declared unproven with its
+# runtime check kept, never to a guess and never silently.
 # A contract broken only beyond this budget therefore passes
 # check as unproven-with-warning while build fails it; that
 # limit is printed in --help and in every check summary with
-# unproven contracts.
+# unproven contracts.  Owner decision 2026-12-31 (Abdullah:
+# «خليها ماشي الاتنين من عشرة»): 0.2s per entry, approved;
+# see PLAN.md and MILESTONE5-DESIGN.md section 4.
 CHECK_CONTRACT_BUDGET_SECONDS = 0.2
 CHECK_DIAGNOSTIC_LIMIT = 50
 # Elementary import cycles enumerated per check entry before
@@ -14576,6 +24191,28 @@ CHECK_DIAGNOSTIC_LIMIT = 50
 # ordinary projects get exact dropped counts, while a dense
 # cyclic graph cannot make check enumerate forever.
 CHECK_CYCLE_ENUMERATION_LIMIT = 200
+# Declared machine-fix verification budget for one JSON
+# envelope (printed in --help): verifying a candidate fix
+# recompiles the fixed program, so verifying every
+# candidate in a 50-diagnostic envelope of a large file
+# was O(diagnostics x file size) -- a 10000-line file with
+# 49 candidate errors ran past 120s, although every one
+# of those verifications was doomed by the other 48
+# errors and would have downgraded to manual anyway.
+# Now: a candidate whose entry still has other errors is
+# not verified at all (it downgrades to manual exactly
+# as the doomed recompile would have decided), identical
+# fixed programs are verified once (cache), and at most
+# MACHINE_FIX_VERIFY_LIMIT recompiles run within
+# MACHINE_FIX_VERIFY_SECONDS of verification time per
+# envelope (the budget is checked before each recompile;
+# one already running is not interrupted).  Any candidate
+# skipped by these rules downgrades to manual and the
+# envelope declares "machine_fix_verification" in
+# checks_skipped -- never a silent unverified
+# machine_applicable, never an unbounded recompile loop.
+MACHINE_FIX_VERIFY_LIMIT = 8
+MACHINE_FIX_VERIFY_SECONDS = 2.0
 
 
 def _check_contract_entries(compiler, entry_path):
@@ -14640,9 +24277,12 @@ def _check_one_entry(path, fast, package_modules=None):
     global _diag_sink
     result = {"path": path, "errors": [], "contracts": None,
               "reached": {_file_identity(path)},
-              "verifier_ran": False, "collect_truncated": False}
+              "verifier_ran": False, "collect_truncated": False,
+              "snapshot": None}
     saved_sink, _diag_sink = _diag_sink, None
+    compiler = None
     try:
+        entry_fingerprint = _packages._path_fingerprint(path)
         try:
             source = read_source(path)
         except FileNotFoundError:
@@ -14652,7 +24292,26 @@ def _check_one_entry(path, fast, package_modules=None):
                 data={"file": path}, scrub_paths=[path]))
             return result
         if package_modules is None:
-            package_modules = _package_context(path)
+            # Check refuses a stale/corrupt protected
+            # tree exactly like build: "check ok" beside
+            # a lock corrupted at the gate or during
+            # validate would be a misleading verdict.
+            package_modules = _package_context(
+                path, strict_snapshot=True,
+                entry_fingerprint=entry_fingerprint)
+        else:
+            package_modules = dict(package_modules)
+            # An empty context (no packages for this
+            # entry) still carries the snapshot fields:
+            # without "entries" the Compiler took the
+            # plain branch and dropped them, so a plain
+            # project's source/module tamper during
+            # check was never snapshot-bound at all.
+            package_modules.setdefault("entries", {})
+            package_modules.setdefault("importers", [])
+            package_modules["snapshot_source_path"] = path
+            package_modules["entry_fingerprint"] = \
+                entry_fingerprint
         compiler = Compiler(
             source,
             base_dir=os.path.dirname(os.path.abspath(path)),
@@ -14672,6 +24331,58 @@ def _check_one_entry(path, fast, package_modules=None):
             compiler.validate()
         except OnyxError as e:
             compiler._collect_error(e)
+        # Final re-verification, touching nothing: a
+        # protected file corrupted during compilation
+        # or validate is stale, named, rc!=0 -- never
+        # "check ok" beside junk.  Check does not
+        # restore; the junk is left for pkg verify.
+        snapshot = getattr(compiler, "_build_snapshot",
+                           None) or (
+            package_modules.get("protected_snapshot")
+            if isinstance(package_modules, dict)
+            else None)
+        result["snapshot"] = snapshot
+        changed = _snapshot_changed_paths(snapshot)
+        # The merge-time stale list binds too, not only
+        # post-merge changes: a source/module chmodded
+        # after _load_modules but before the Compiler
+        # merged its snapshot differed from its load
+        # fingerprint and was recorded stale there, yet
+        # the snapshot entry itself then matched the
+        # tampered disk, so judging changed-paths alone
+        # blessed it "check ok".  A snapshot entry
+        # refused by a declared budget at merge time
+        # (snapshot_refused) is likewise an explicit
+        # refusal here, named with its detail, never a
+        # silent pass beside an unbound tree.
+        stale = list(getattr(
+            compiler, "_build_snapshot_stale", []) or [])
+        refused_detail = _snapshot_refused_detail(
+            snapshot or [])
+        named = list(changed)
+        for display in stale:
+            if display not in named:
+                named.append(display)
+        if named or refused_detail:
+            compiler._collect_error(OnyxError(
+                "a protected manifest/lock/package file, "
+                "the source, or an imported module "
+                "changed during check, was already stale "
+                "when its snapshot merged, or was "
+                "refused by a declared snapshot budget "
+                "(stale: "
+                + _display_path_list(named)
+                + ")"
+                + refused_detail
+                + "; check does not bless a corrupt or "
+                "unbound tree -- run onx pkg verify, "
+                "then check again / ملف محمي أو المصدر "
+                "أو وحدة اتغيّرت أثناء الفحص أو كانت "
+                "stale عند دمج اللقطة أو اترفضت بحد "
+                "معلن؛ الفحص مش هيبارك شجرة فاسدة",
+                code="ONX-E7402", file=path,
+                data={"file": path},
+                scrub_paths=list(named)))
         result["errors"] = list(compiler.collected_errors)
         result["collect_truncated"] = \
             compiler._collect_bound_reached
@@ -14694,6 +24405,15 @@ def _check_one_entry(path, fast, package_modules=None):
         if all(item is not e for item in errors):
             errors.append(e)
         result["errors"] = errors
+        # Collection may have stopped at the bound before
+        # the structural error (ui items past
+        # COLLECT_ERROR_LIMIT): the flag rides on the
+        # escaping error (see _attach_collected), so the
+        # envelope's dropped count stays a declared lower
+        # bound on this path too, file and directory
+        # alike -- never an exact count it is not.
+        result["collect_truncated"] = bool(
+            getattr(e, "_onyx_collect_truncated", False))
         return result
     finally:
         _diag_sink = saved_sink
@@ -14705,11 +24425,29 @@ def _check_one_entry(path, fast, package_modules=None):
 # is walked once so link cycles and aliases cannot loop or
 # double-check; a directory that cannot be read and a broken
 # symlink are explicit ONX-E7001 errors, never silent success;
-# .git/, __pycache__/ and .venv/ below the given root are
-# excluded by name (they are not project source), every other
-# directory -- hidden ones included -- is walked.  Pointing
-# check directly at an excluded directory walks it: the
-# exclusion is for children, not for the named root.  Files
+# .git/, __pycache__/, .venv/ and .onx/ below the given root
+# are excluded by name at any depth (they are not project
+# source: .onx/ is the locked install tree, verified against
+# onx.lock, wherever it sits), and a nested project -- a
+# directory below the root carrying its own onx.toml, a
+# vendored locked package's source included -- is NOT walked
+# or judged by the root project's manifest: it is skipped
+# and named in the check output, to be checked separately
+# under its own manifest/lock (judging vendor/greeter's
+# files as orphans of the root invented ghost imports its
+# own manifest declares).  Only a real manifest earns the
+# skip: the onx.toml must be a regular readable file that
+# parses as a manifest (the package gate's own loader) --
+# a directory, FIFO, broken/symlink/hardlink or garbage
+# file merely named onx.toml is an explicit error and the
+# directory is walked as the root's own, so nothing named
+# onx.toml can hide a broken .onx behind it.  The root
+# itself reached again through a self-link is the root,
+# never announced as a nested project.  Every other
+# directory -- hidden
+# ones included -- is walked.  Pointing check directly at
+# an excluded or nested directory walks it: the exclusion
+# is for children, not for the named root.  Files
 # are deduplicated by device+inode, so the same file through
 # a symlink or a hardlink is checked once, under its first
 # name (main.onx/main.onyx preferred).  Extension policy,
@@ -14721,18 +24459,28 @@ def _check_one_entry(path, fast, package_modules=None):
 # (helper.onx/helper.onyx), so an imported helper.ONX is
 # checked as an orphan and the import itself reports the
 # missing exact name instead of silently picking a spelling.
-CHECK_EXCLUDED_DIRS = {".git", "__pycache__", ".venv"}
+CHECK_EXCLUDED_DIRS = {".git", "__pycache__", ".venv", ".onx"}
 # Declared directory-check size caps (SECURITY-AUDIT.md F4):
 # a symlinked directory pointing at a huge tree (a home
 # directory, say) must fail explicitly at a declared bound,
 # not read every .onx file under it.  At most 1000 unique
 # .onx files, 10000 directories and 100000 directory entries
 # per `onx check <dir>`; past any cap the check fails with
-# that limit named and checks nothing partially.  Declared
-# in --help, README.md and SPEC.md.
+# that limit named and checks nothing partially.  Skipped
+# nested projects count toward the directory cap (20000 of
+# them used to sail under it and flood the announcement
+# with a 660KB line), the nested manifests validated to
+# earn the skip charge a declared total byte budget, and
+# the announcement itself -- text and JSON alike -- shows
+# at most CHECK_NESTED_ANNOUNCE_LIMIT paths within
+# CHECK_NESTED_ANNOUNCE_CHARS characters, with the total
+# count always named.  Declared in --help.
 CHECK_DIR_FILE_LIMIT = 1000
 CHECK_DIR_DIRECTORY_LIMIT = 10000
 CHECK_DIR_ENTRY_LIMIT = 100000
+CHECK_NESTED_MANIFEST_BYTES = 16 * 1024 * 1024
+CHECK_NESTED_ANNOUNCE_LIMIT = 20
+CHECK_NESTED_ANNOUNCE_CHARS = 2048
 
 
 def _file_identity(path):
@@ -14762,7 +24510,9 @@ def _check_walk_error(path, detail_en, detail_ar, fix_en, fix_ar):
         file=path, data={"file": path}, scrub_paths=[path])
 
 
-def _check_dir_files(path, exclude_installed=False):
+def _check_dir_files(path, exclude_installed=False,
+                     skipped=None, invalid_nested=None,
+                     incomplete=None):
     """(files, errors) for a directory check, per the policy
     above.  Errors are OnyxError diagnostics; walking
     continues past them so one unreadable corner does not
@@ -14770,14 +24520,38 @@ def _check_dir_files(path, exclude_installed=False):
     declared size caps (CHECK_DIR_*_LIMIT) are the exception:
     past one, walking stops and no files are returned, so a
     huge tree fails explicitly at the bound instead of being
-    partially checked."""
+    partially checked.  ``skipped``, when given a list,
+    collects the nested-project directories (own valid
+    onx.toml manifest) the walk did not descend into, for
+    the caller to name in its output; they count toward
+    the directory cap like walked directories.
+    ``invalid_nested``, when given a list, collects the
+    directories whose onx.toml was not a real manifest:
+    their files are the root's own and must be judged
+    without that fake manifest's package gate, or the
+    gate error would hide the files' own errors behind
+    it.  ``incomplete``, when given a list, gains a True
+    whenever the walk could not enumerate the whole tree
+    (a declared cap stopped it, or a directory could not
+    be read): the skipped-nested count is then a lower
+    bound, never the exact total it would otherwise
+    claim.  ``exclude_installed`` is retained for callers that
+    spell it; .onx/ is excluded by name at any depth
+    regardless (see the policy above)."""
     found, errors = [], []
     visited = {_file_identity(path)}
+    skipped_ids = set()
     unique_files = set()
     entries_seen = 0
+    manifest_bytes = 0
     stack = [path]
 
     def limit_error(what_en, what_ar, limit):
+        # The walk stops here: nested projects past this
+        # point were never enumerated, so any count the
+        # caller reports is a lower bound.
+        if incomplete is not None and not incomplete:
+            incomplete.append(True)
         return _check_walk_error(
             path,
             f"directory check stopped: more than {limit} "
@@ -14806,6 +24580,10 @@ def _check_dir_files(path, exclude_installed=False):
                     entries.append(entry)
                 entries.sort(key=lambda e: e.name)
         except OSError as e:
+            # This subtree was never enumerated: nested
+            # projects inside it are uncounted.
+            if incomplete is not None and not incomplete:
+                incomplete.append(True)
             errors.append(_check_walk_error(
                 current,
                 f"cannot read directory ({e.strerror or e}):",
@@ -14825,22 +24603,94 @@ def _check_dir_files(path, exclude_installed=False):
                 is_dir = False
             if is_dir:
                 if name in CHECK_EXCLUDED_DIRS:
-                    continue
-                if exclude_installed and name == ".onx" and \
-                        os.path.normpath(current) == \
-                        os.path.normpath(path):
-                    # The locked install tree of this project:
-                    # verified against onx.lock, not walked as
-                    # project source (its files are checked at
-                    # lock/install and through imports).
+                    # .git/__pycache__/.venv/.onx at any
+                    # depth: tool state and the locked
+                    # install tree (verified against
+                    # onx.lock, checked at lock/install and
+                    # through imports), never project source
+                    # -- a nested project's .onx included.
                     continue
                 identity = _file_identity(entry.path)
                 if identity in visited:
                     # Link cycle or alias of a directory
-                    # already walked: its files are covered.
+                    # already walked -- the root itself
+                    # through a self-link included: its
+                    # files are covered, and it is never
+                    # announced as a nested project.
                     continue
+                if identity in skipped_ids:
+                    # Alias of a nested project already
+                    # skipped and named once.
+                    continue
+                manifest_path = os.path.join(
+                    entry.path, "onx.toml")
+                if os.path.lexists(manifest_path):
+                    # A nested project only if the onx.toml
+                    # is a real manifest: a regular
+                    # readable file the package gate's own
+                    # loader parses.  Anything else merely
+                    # named onx.toml (directory, FIFO,
+                    # broken/symlink/hardlink, garbage) is
+                    # an explicit error below and the
+                    # directory is walked as the root's
+                    # own, so it cannot hide a broken .onx.
+                    # Validated manifest bytes charge a
+                    # declared total, counted from stat
+                    # before the read, so thousands of
+                    # comment-heavy manifests cannot make
+                    # the walk read unbounded input.
+                    try:
+                        manifest_stat = os.lstat(
+                            manifest_path)
+                    except OSError:
+                        manifest_stat = None
+                    if manifest_stat is not None and \
+                            stat.S_ISREG(
+                                manifest_stat.st_mode) and \
+                            manifest_stat.st_size <= \
+                            _packages.MAX_MANIFEST_BYTES:
+                        manifest_bytes += \
+                            manifest_stat.st_size
+                        if manifest_bytes > \
+                                CHECK_NESTED_MANIFEST_BYTES:
+                            errors.append(limit_error(
+                                "bytes of nested-project "
+                                "manifests",
+                                "بايت من بيانات المشاريع "
+                                "المتداخلة",
+                                CHECK_NESTED_MANIFEST_BYTES))
+                            return [], errors
+                    try:
+                        _packages.load_manifest(
+                            entry.path, entry.path)
+                    except _packages.PackageError as e:
+                        errors.append(
+                            _package_error_to_onyx(e))
+                        if invalid_nested is not None:
+                            invalid_nested.append(entry.path)
+                    else:
+                        # A nested project (own valid
+                        # manifest): not walked and not
+                        # judged by the root project's
+                        # manifest; named by the caller,
+                        # checked separately.  This covers
+                        # a vendored locked package's
+                        # source, whose imports its own
+                        # manifest declares.  It counts
+                        # toward the directory cap.
+                        skipped_ids.add(identity)
+                        if len(visited) + len(skipped_ids) \
+                                > CHECK_DIR_DIRECTORY_LIMIT:
+                            errors.append(limit_error(
+                                "directories", "مجلد",
+                                CHECK_DIR_DIRECTORY_LIMIT))
+                            return [], errors
+                        if skipped is not None:
+                            skipped.append(entry.path)
+                        continue
                 visited.add(identity)
-                if len(visited) > CHECK_DIR_DIRECTORY_LIMIT:
+                if len(visited) + len(skipped_ids) \
+                        > CHECK_DIR_DIRECTORY_LIMIT:
                     errors.append(limit_error(
                         "directories", "مجلد",
                         CHECK_DIR_DIRECTORY_LIMIT))
@@ -14884,6 +24734,37 @@ def _check_dir_files(path, exclude_installed=False):
             unique.append(item)
     unique.sort()
     return unique, errors
+
+
+def _nested_announcement(skipped_nested):
+    """(shown, total) for the skipped-nested announcement.
+
+    Sorted paths, at most CHECK_NESTED_ANNOUNCE_LIMIT of
+    them within CHECK_NESTED_ANNOUNCE_CHARS characters in
+    total (a single path longer than the character cap is
+    shown truncated with an ellipsis): 20000 nested
+    projects used to print a 660KB announcement line.
+    The total is always carried beside the shown list, in
+    text and JSON alike, so truncation is declared, never
+    a silent short list.
+    """
+    ordered = sorted(skipped_nested)
+    shown = []
+    chars = 0
+    for item in ordered:
+        if len(shown) >= CHECK_NESTED_ANNOUNCE_LIMIT:
+            break
+        if shown and chars + 2 + len(item) > \
+                CHECK_NESTED_ANNOUNCE_CHARS:
+            break
+        if not shown and len(item) > \
+                CHECK_NESTED_ANNOUNCE_CHARS:
+            shown.append(
+                item[:CHECK_NESTED_ANNOUNCE_CHARS - 1] + "…")
+            break
+        shown.append(item)
+        chars += len(item) + (2 if len(shown) > 1 else 0)
+    return shown, len(ordered)
 
 
 def _check_dedup_key(error):
@@ -15015,6 +24896,7 @@ def cmd_check(path, fast=False, deny_warnings=False):
     directory is given explicitly.
     """
     errors = []          # [(OnyxError, entry_path)]
+    check_snapshots = []  # per-entry bound snapshots (guard)
     contract_state = {}  # key -> (status, warning diag, entry)
     verifier_ran = False
     verifier_missing = False
@@ -15022,6 +24904,8 @@ def cmd_check(path, fast=False, deny_warnings=False):
 
     def absorb(result):
         nonlocal verifier_ran, verifier_missing, collect_truncated
+        if result.get("snapshot"):
+            check_snapshots.append(result["snapshot"])
         if result.get("collect_truncated"):
             collect_truncated = True
         for error in result["errors"]:
@@ -15057,6 +24941,10 @@ def cmd_check(path, fast=False, deny_warnings=False):
                 contract_state[key] = (status, diag,
                                        result["path"])
 
+    skipped_nested = []
+    invalid_nested = []
+    nested_incomplete = []
+    directory_package_modules = None
     if os.path.isdir(path):
         # Same project, same spans, whatever the spelling
         # (proj/. and proj/sub/.. included; see
@@ -15069,8 +24957,10 @@ def cmd_check(path, fast=False, deny_warnings=False):
         package_failed = False
         if os.path.lexists(os.path.join(path, "onx.toml")):
             try:
-                package_modules = _package_context(
-                    os.path.join(path, "main.onx"))
+                # The directory is the project, whatever
+                # its main.onx spelling resolves to.
+                package_modules = _package_context_dir(path)
+                directory_package_modules = package_modules
             except OnyxError as e:
                 # Tampered/stale packages fail check here, with
                 # the package diagnostic alone: checking the
@@ -15082,10 +24972,18 @@ def cmd_check(path, fast=False, deny_warnings=False):
                 package_failed = True
         if package_failed:
             files, walk_errors = [], []
+            # The root gate stopped the check before the
+            # walk: nested projects below were never
+            # enumerated, so the envelope must not claim
+            # total 0 as an exact count (see below).
+            nested_incomplete.append(True)
         else:
             files, walk_errors = _check_dir_files(
                 path,
-                exclude_installed=package_modules is not None)
+                exclude_installed=package_modules is not None,
+                skipped=skipped_nested,
+                invalid_nested=invalid_nested,
+                incomplete=nested_incomplete)
         for walk_error in walk_errors:
             errors.append((walk_error, path))
         if walk_errors:
@@ -15126,24 +25024,77 @@ def cmd_check(path, fast=False, deny_warnings=False):
                 {"main.onx": 0, "main.onyx": 1}.get(
                     os.path.basename(item), 2), item))
             main_entry = root_mains[0] if root_mains else None
+
+            # Real directories of the fake nested
+            # manifests, for context_for below.
+            fake_real_dirs = [
+                _path_key(os.path.realpath(fake))
+                for fake in invalid_nested] \
+                if package_modules is None else []
+
+            def context_for(item):
+                # A file under a fake nested manifest is
+                # the root's own: with no root manifest it
+                # is judged with no packages, never by
+                # the fake manifest's gate (whose error
+                # is already reported and would otherwise
+                # hide this file's own errors behind it).
+                # Membership is by real path, not textual
+                # prefix: dedup keeps the first name of a
+                # file, and a symlink at the root (aaa.onx,
+                # or main.onx itself) pointing at a file
+                # under the fake manifest used to miss the
+                # textual match, collide with the fake
+                # gate on discovery, and never be compiled
+                # -- its own errors hidden behind the
+                # manifest error alone.
+                if package_modules is not None:
+                    return package_modules
+                if not fake_real_dirs:
+                    return None
+                real = _path_key(os.path.realpath(item))
+                for fake_real in fake_real_dirs:
+                    if _path_within(real, fake_real):
+                        return {}
+                return None
+
             if main_entry is not None:
                 result = _check_one_entry(
                     main_entry, fast,
-                    package_modules=package_modules)
+                    package_modules=context_for(main_entry))
                 absorb(result)
                 for item in files:
                     if _file_identity(item) not in \
                             result["reached"]:
                         absorb(_check_one_entry(
                             item, fast,
-                            package_modules=package_modules))
+                            package_modules=context_for(item)))
             else:
                 for item in files:
                     absorb(_check_one_entry(
                         item, fast,
-                        package_modules=package_modules))
+                        package_modules=context_for(item)))
     else:
         absorb(_check_one_entry(path, fast))
+
+    if directory_package_modules:
+        changed = _snapshot_changed_paths(
+            directory_package_modules.get(
+                "protected_snapshot"))
+        if changed and not any(
+                error.code == "ONX-E7402"
+                for error, _entry in errors):
+            errors.append((OnyxError(
+                "a protected manifest/lock/package file "
+                "changed during check (stale: "
+                + _display_path_list(changed)
+                + "); check does not bless a corrupt "
+                "tree -- run onx pkg verify / ملف محمي "
+                "اتغيّر أثناء الفحص؛ الفحص مش هيبارك "
+                "شجرة فاسدة",
+                code="ONX-E7402", file=path,
+                data={"file": path},
+                scrub_paths=list(changed)), path))
 
     # Deduplicate: the same diagnostic reached through two
     # entries (a shared imported module, a hardlink alias) is
@@ -15259,7 +25210,63 @@ def cmd_check(path, fast=False, deny_warnings=False):
             _diag_sink["checks_skipped"] = (
                 ["contracts", "embedded_tests"]
                 if verifier_missing else ["embedded_tests"])
+        # The nested skip is declared in the envelope
+        # exactly as in text: shown paths under the
+        # declared announcement caps, the total always
+        # named, and "nested_projects" in checks_skipped
+        # whenever any were skipped -- an ok envelope must
+        # not read as "everything below was checked"
+        # beside an unjudged tree.  When the walk never
+        # enumerated the whole tree (a declared cap, an
+        # unreadable directory, or the root package gate
+        # failing before the walk), the count is a lower
+        # bound: "incomplete" says so, "truncated" is set,
+        # and "nested_projects" is declared even at total
+        # 0 -- an exact-looking 0 beside uncounted nested
+        # projects is the silent claim this field exists
+        # to prevent.  A file check enumerated none and
+        # skipped none: total 0, incomplete false, so the
+        # field is always present in a check envelope.
+        shown_nested, total_nested = \
+            _nested_announcement(skipped_nested)
+        incomplete_nested = bool(nested_incomplete)
+        _diag_sink["skipped_nested"] = {
+            "total": total_nested,
+            "shown": shown_nested,
+            "truncated": incomplete_nested
+            or total_nested > len(shown_nested),
+            "incomplete": incomplete_nested,
+        }
+        if total_nested or incomplete_nested:
+            _diag_sink["checks_skipped"].append(
+                "nested_projects")
 
+    # Post-print guard over every entry's bound
+    # snapshot plus the directory gate's protected
+    # snapshot: printing the diagnostics and the
+    # "check ok" summary is a window, and a writer
+    # corrupting onx.lock during it used to leave
+    # rc=0 and success printed beside junk.  Check
+    # never restores; the junk is named, left for
+    # pkg verify, and the verdict becomes failure.
+    guard_snapshots = list(check_snapshots)
+    if directory_package_modules:
+        protected_snapshot = directory_package_modules.get(
+            "protected_snapshot")
+        if protected_snapshot:
+            guard_snapshots.append(protected_snapshot)
+
+    def check_guard():
+        changed = []
+        for snap in guard_snapshots:
+            for display in _snapshot_changed_paths(snap):
+                if display not in changed:
+                    changed.append(display)
+        if not changed:
+            return None
+        return _display_path_list(changed), changed
+
+    guard = _register_success_guard("check", check_guard)
     for diag, _entry, error in shown_items:
         if error is not None:
             print(f"error: {error}", file=sys.stderr)
@@ -15283,6 +25290,42 @@ def cmd_check(path, fast=False, deny_warnings=False):
     else:
         contracts_text = "contracts not checked (see errors)"
     summary = f"{contracts_text}; embedded tests not run"
+    if skipped_nested or nested_incomplete:
+        # Declared in the output, never silent: nested
+        # projects were not judged by this manifest.
+        # The list is cut at the declared announcement
+        # caps with the total named (see
+        # _nested_announcement), never a flood line.  An
+        # incomplete enumeration names its count as a
+        # lower bound ("at least"), exactly as the JSON
+        # envelope's incomplete flag does.
+        shown_nested, total_nested = \
+            _nested_announcement(skipped_nested)
+        if total_nested:
+            summary += (
+                "; skipped nested project(s) with their own "
+                "onx.toml (not checked here; check each "
+                "separately): " + ", ".join(
+                    _packages.escape_controls(item)
+                    for item in shown_nested))
+            if nested_incomplete:
+                summary += (
+                    f" (at least {total_nested} total; "
+                    "nested-project enumeration incomplete)")
+            elif total_nested > len(shown_nested):
+                summary += (
+                    f", and "
+                    f"{total_nested - len(shown_nested)} "
+                    f"more ({total_nested} total; "
+                    f"announcement truncated at "
+                    f"{CHECK_NESTED_ANNOUNCE_LIMIT} paths / "
+                    f"{CHECK_NESTED_ANNOUNCE_CHARS} "
+                    f"characters)")
+        else:
+            summary += (
+                "; nested projects not enumerated (the "
+                "check stopped before the nested-project "
+                "walk completed)")
     if rc == 0:
         print(f"check ok: {path} ({shown_errors} error(s), "
               f"{shown_warnings} warning(s); {summary})")
@@ -15295,6 +25338,17 @@ def cmd_check(path, fast=False, deny_warnings=False):
         print(f"check failed: {shown_errors} error(s), "
               f"{shown_warnings} warning(s){reason} ({summary})",
               file=sys.stderr)
+    outcome = _run_success_guard(guard)
+    if outcome:
+        detail, scrub = outcome
+        message = _success_guard_message("check", detail)
+        print(message, file=sys.stderr)
+        if _diag_sink is not None:
+            _record_diagnostic(diagnostics.make_diagnostic(
+                message[len("error: "):], code="ONX-E7402",
+                file=path, data={"file": path},
+                scrub_paths=scrub))
+        rc = 1
     return rc
 
 USAGE = """ONYX v0.1 — symbol: silver falcon with a ribbon and orange lightning.
@@ -15327,7 +25381,13 @@ usage:
       found on PATH is a trusted executable, like any tool
       on your PATH.
       The output path must not be the source file or any imported
-      module (symlink/hardlink/Windows-case included); such a build
+      module (symlink/hardlink/Windows-case included), nor the
+      project manifest/lock or any locked package file (source
+      or installed), nor inside .onx, an installed package
+      tree, or a package source root, nor named
+      onx.toml/onx.lock at all (the
+      default output of a source named onx.lock.onx included --
+      choose -o); such a build
       is rejected before anything is written, and the check is
       repeated at the actual write after the tests, so redirecting
       the output directory onto the project during the tests is
@@ -15336,7 +25396,25 @@ usage:
       directory, or broken link is rejected explicitly, never
       blocked on.  Embedded-test output
       is capped per stream (1 MiB); exceeding it stops the runner
-      and fails the build explicitly.
+      and fails the build explicitly.  The source, imported
+      modules and the protected project manifest/lock and
+      locked package files (source and installed) are
+      snapshotted before the tests run: a test rewriting,
+      deleting or planting one of them -- or only changing
+      its permission bits, or replacing it under a new
+      inode with the same bytes -- fails the build and
+      the pre-test state is restored and re-verified
+      where restore safely can (a sole unrecorded entry
+      of any type standing in a protected place is
+      never deleted -- it is named not restored and
+      left untouched; detaching a hard-link victim is
+      likewise named not fully restored); a required
+      protected file
+      already missing/unreadable, or past its declared size
+      cap, refuses the build before any test runs, as does
+      a snapshot whose distinct path components pass the
+      declared 67108864-character component total (shared
+      prefixes count once).
       Default mode is safe: integer overflow checks are ON.
       --unchecked-overflow turns overflow checks off (faster, wraps silently).
       Proven contracts lose their runtime check in safe mode (the
@@ -15352,6 +25430,11 @@ usage:
       Everything after -- is passed to the program (args(),
       a result[list[str]] the program must match).
       stdin is inherited, so input() reads from the terminal/pipe.
+      Declared limit: if a protected manifest/lock/package
+      file changes during program execution, run warns
+      explicitly and restores nothing -- the program's own
+      write may be intended and cannot be distinguished
+      from a watcher's; run onx pkg verify to judge.
   onx test <file.onx>
       Run only the embedded tests.
   onx check <file.onx|dir> [--fast] [--deny-warnings]
@@ -15370,20 +25453,49 @@ usage:
       never invokes rustc, and does
       not run embedded tests (that is onx test/build);
       success means no error in what it checks, not that the
-      program is logically correct beyond its contracts.  A
+      program is logically correct beyond its contracts.
+      A protected tree that is stale/corrupt at the
+      verification gate, or changes during check, is
+      refused (rc!=0, named stale), never "check ok".
+      A
       directory checks main.onx plus every .onx file not
       reached through its imports (every file when there is
       no main.onx).  Directory policy: symlinked directories
       are followed once per real directory (cycles/aliases
       cannot loop or double-check), an unreadable directory
       or broken symlink is an explicit error, and .git/,
-      __pycache__/ and .venv/ below the given root are
-      excluded by name (point check at one directly to walk
-      it); the same file through a symlink/hardlink is
+      __pycache__/, .venv/ and .onx/ below the given root are
+      excluded by name at any depth (point check at one
+      directly to walk it); a nested project below the root
+      (its own onx.toml, a vendored locked package's source
+      included) is not walked or judged by the root manifest
+      -- it is skipped and named in the output, to be checked
+      separately under its own manifest/lock, but only a
+      regular readable onx.toml that parses as a manifest
+      earns the skip: a directory, FIFO, broken/symlink/
+      hardlink or garbage file named onx.toml is an explicit
+      error and its directory is walked as the root's own,
+      so it cannot hide a broken .onx; the root reached
+      again through a self-link is the root, never announced
+      as nested; the announcement (text and the JSON
+      envelope's skipped_nested {total, shown, truncated,
+      incomplete}, with nested_projects in checks_skipped)
+      shows at most 20 paths within 2048 characters and
+      always names the total; incomplete (truncated set,
+      nested_projects declared even at total 0) means the
+      walk never enumerated the whole tree -- a declared
+      cap, an unreadable directory, or the root package
+      gate failing before the walk -- so total is a lower
+      bound ("at least" in text), never an exact count;
+      the same file
+      through a symlink/hardlink is
       checked once under the first name the deterministic
       walk reaches (that name, alias included, is what spans
-      show), a symlinked main.onx resolves its imports
-      beside the link, not beside its target, and one
+      show), a symlinked main.onx resolves its local imports
+      beside the link, not beside its target, while the
+      package gate follows the real entry file (a link into
+      a project uses its packages, a link out of one does
+      not), and one
       imported helper failure is one diagnostic however many
       entries reach it.  Every elementary import cycle is
       its own diagnostic, even cycles sharing a node (one
@@ -15395,7 +25507,9 @@ usage:
       explicit "no .onx files found" error.  Declared size
       caps: one source/module file at most 16 MiB, and one
       directory check at most 1000 unique .onx files, 10000
-      directories and 100000 directory entries; past a cap
+      directories (skipped nested projects included) and
+      100000 directory entries, and at most 16 MiB of
+      nested-project manifests validated in total; past a cap
       the check fails explicitly naming the limit and checks
       nothing partially (a symlinked directory into a huge
       tree stops at the bound).  Extension
@@ -15406,7 +25520,11 @@ usage:
       errors are collected per
       statement/body/ui item/element/action without cascade
       (a broken window/state line does not hide element or
-      action errors, and a duplicate window/state/action
+      action errors; inside a column/row each nested
+      element and each property is its own unit, so one bad
+      prop or unknown element does not hide its siblings'
+      prop or expression errors; and a duplicate
+      window/state/action
       is itself checked -- title, value, and body -- while
       the first definition wins; a failed definition with a
       known intended type keeps that type, so a wrong-type
@@ -15532,11 +25650,32 @@ usage:
       scripts and any other file, hidden or symlinked
       directories, symlinked files, empty directories,
       backslash or case-only-differing names are refused by
-      name.  Declared limits, enforced from file sizes before
+      name.  A hard-linked package/manifest/lock/installed
+      file (more than one name for the same file) is refused
+      too, even if another name might be inside the tree:
+      an inode's names cannot be enumerated, so identity
+      cannot prove none of them lives outside the project.
+      Declared limits, enforced from file sizes before
       the bytes are read: 256 packages, 1000 files and 16 MiB
       per package, 4 MiB per file, a 256 KiB manifest and a
-      32 MiB lock; .git/__pycache__/.venv/.onx at a package
-      root are not part of the package.  Dependency paths are
+      32 MiB lock, and 10000 files and 64 MiB total across
+      all packages; enumeration is bounded at 10000 entries
+      per directory and 32768 entries per tree.
+      .git/__pycache__/.venv/.onx at a package
+      root are not part of the package, and neither are the
+      package root's own onx.lock (locking a package as its
+      own project never breaks its consumers) or a .git file
+      (worktree pointer): ignored, not hashed, not copied.
+      Directory paths in a package/verify walk charge a
+      declared total path-component budget from their depth
+      and a declared 8 Mi-character budget from their
+      relative-path lengths, both before any relative path
+      is built or retained (locked expected prefixes
+      included), and an empty
+      directory is refused at the visit, so a deep comb tree
+      -- or a shallow one of 200-character names -- is
+      refused early, not after quadratic
+      path materialization.  Dependency paths are
       portable relative paths with forward slashes (no
       absolute, drive-relative C:foo, backslash or network
       sources).  build/run/test/check/emit-* beside an
@@ -15547,7 +25686,10 @@ usage:
       fails with a package diagnostic (ONX-E74xx) before any
       compilation, with no silent re-resolve, re-fetch or
       repair; verify also names extras even with zero locked
-      packages, empty directories included.  import <name>
+      packages, empty directories included; with zero locked
+      packages, no .onx, an empty .onx and an empty
+      .onx/packages (the shape install writes) are declared
+      equivalent and all verify.  import <name>
       then resolves to the verified
       .onx/packages/<name>/<name>.onx only when the importing
       tree's own onx.toml declares <name>: importing a
@@ -15571,7 +25713,16 @@ usage:
   diagnostic envelope (schema 1.0, stable ONX- codes, English/Arabic
   messages, spans, fixes) on stdout, human output on stderr, and
   the same exit code as the text form.  emit-rust/emit-ui put the
-  generated text in the envelope's "output" field.
+  generated text in the envelope's "output" field.  A fix is
+  machine_applicable only after the fixed program recompiles
+  clean; that verification is bounded per envelope -- a
+  candidate whose entry still has other errors is not
+  recompiled (it would downgrade to manual anyway),
+  identical fixed programs verify once, and at most 8
+  recompiles run within 2 seconds of verification time
+  (checked before each recompile).  A candidate skipped by
+  that budget downgrades to manual and the envelope names
+  machine_fix_verification in checks_skipped.
 """
 
 
@@ -15669,19 +25820,62 @@ def _path_display(candidate, roots):
     basename (last segment, spaces included), so the same
     project produces the same bytes from any directory, on
     any machine, whatever the caller's cwd or home is.
+    Candidate and root are canonicalized with the same
+    _canonical_path comparisons use, so an extended-length
+    spelling (``\\\\?\\C:\\proj\\...`` under a ``C:\\proj``
+    root, or the reverse) and a Windows case variant keep
+    their relative display instead of collapsing to the
+    basename; the remainder keeps its own case.
     """
-    normalized = _long_path(candidate).replace(
+    normalized = _canonical_path(
+        _long_path(candidate)).replace(
         "\\", "/").rstrip("/")
     for root, display in sorted(
             roots, key=lambda r: len(r[0] or ""), reverse=True):
-        if not root or root == os.sep:
+        if not root:
             continue
-        root_norm = _long_path(root).replace(
-            "\\", "/").rstrip("/")
-        if normalized == root_norm:
+        # A filesystem root keeps its separator (``/``,
+        # ``C:/`` after the slash swap): stripping it and
+        # re-appending one spells the same prefix only by
+        # accident for ``C:``, and skipping ``/`` outright
+        # collapsed every path of a project at the root to
+        # its basename.  The prefix never doubles the
+        # separator a root already ends with.
+        root_norm = _canonical_path(
+            _long_path(root)).replace("\\", "/")
+        if len(root_norm) > 1:
+            root_norm = root_norm.rstrip("/")
+        windows = _is_windows_path_spelling(
+            normalized.replace("/", "\\")) or \
+            _is_windows_path_spelling(
+                root_norm.replace("/", "\\"))
+        if windows:
+            # Component-wise folded comparison: slicing
+            # by a folded prefix length would misalign
+            # where casefolding changes a component's
+            # length, and the remainder is the
+            # candidate's own components.
+            cand_parts = [part for part in
+                          normalized.split("/") if part]
+            root_parts = [part for part in
+                          root_norm.split("/") if part]
+            if [part.casefold() for part in cand_parts] == \
+                    [part.casefold() for part in root_parts]:
+                return display.rstrip("/") or "."
+            if len(cand_parts) > len(root_parts) and \
+                    [part.casefold()
+                     for part in cand_parts[:len(root_parts)]] \
+                    == [part.casefold()
+                        for part in root_parts]:
+                return display + "/".join(
+                    cand_parts[len(root_parts):])
+            continue
+        if normalized == root_norm.rstrip("/"):
             return display.rstrip("/") or "."
-        if normalized.startswith(root_norm + "/"):
-            return display + normalized[len(root_norm) + 1:]
+        prefix = root_norm if root_norm.endswith("/") \
+            else root_norm + "/"
+        if normalized.startswith(prefix):
+            return display + normalized[len(prefix):]
     base = normalized.rsplit("/", 1)[-1]
     return base or "."
 
@@ -15854,7 +26048,8 @@ def _json_safe(value):
     return value
 
 
-def _verify_machine_fix(diag, real_file, source_text, sink):
+def _verify_machine_fix(diag, real_file, source_text, sink,
+                        state=None):
     """Recompile the fixed program; True only if it now compiles.
 
     This is the actual verification behind ``machine_applicable``:
@@ -15863,6 +26058,15 @@ def _verify_machine_fix(diag, real_file, source_text, sink):
     comment, deleting a shared import line), is downgraded to
     ``manual`` by the caller.  Compile-level only -- no embedded
     tests or program code run here.
+
+    ``state`` carries the declared per-envelope budget
+    (MACHINE_FIX_VERIFY_LIMIT recompiles within
+    MACHINE_FIX_VERIFY_SECONDS, checked before each
+    recompile) and the cache of identical fixed programs
+    already verified in this envelope; a cache hit spends
+    neither.  A candidate skipped by the budget returns
+    False (manual) and marks ``state["skipped"]`` so the
+    envelope can declare it in checks_skipped.
     """
     global _diag_sink
     # `onx check <dir>` records the entry each diagnostic came
@@ -15890,23 +26094,63 @@ def _verify_machine_fix(diag, real_file, source_text, sink):
     if os.path.realpath(real_file) == os.path.realpath(entry):
         entry_source, overrides = fixed, {}
     else:
-        raw = _read_regular_bytes(entry)
-        if raw is None:
+        # The entry source is re-read for every candidate
+        # in the same helper; cache it in the envelope
+        # state instead of re-reading the file each time.
+        entry_cache = state.setdefault("entry_sources", {}) \
+            if state is not None else {}
+        entry_key = os.path.realpath(entry)
+        if entry_key not in entry_cache:
+            raw = _read_regular_bytes(entry)
+            entry_cache[entry_key] = None if raw is None else \
+                raw.decode("utf-8", "surrogateescape") \
+                .replace("\r\n", "\n").replace("\r", "\n")
+        entry_source = entry_cache[entry_key]
+        if entry_source is None:
             return False
-        entry_source = raw.decode("utf-8", "surrogateescape") \
-            .replace("\r\n", "\n").replace("\r", "\n")
         overrides = {os.path.realpath(real_file): fixed}
+    # A check fix is verified under check semantics (same
+    # declared prover budget / --fast skip), not by silently
+    # spending the build budget inside a fast check.
+    check_kwargs = {}
+    if sink.get("command") == "check":
+        check_kwargs = {
+            "contract_budget": CHECK_CONTRACT_BUDGET_SECONDS,
+            "skip_contracts": bool(sink.get("check_fast")),
+            "check_mode": True}
+    cache_key = None
+    if state is not None:
+        # Identical fixed program (same entry source and
+        # directory, same overrides, same options -- the
+        # entry file's own name never reaches the
+        # compiler) verifies once per envelope, however
+        # many diagnostics or identical entries carry the
+        # same candidate edit.
+        cache_key = (
+            os.path.realpath(entry_dir),
+            hashlib.sha256(
+                entry_source.encode(
+                    "utf-8", "surrogateescape")).hexdigest(),
+            tuple(sorted(
+                (path, hashlib.sha256(
+                    text.encode(
+                        "utf-8", "surrogateescape")).hexdigest())
+                for path, text in overrides.items())),
+            bool(sink.get("overflow_checks", True)),
+            tuple(sorted(check_kwargs.items())))
+        cache = state.setdefault("cache", {})
+        if cache_key in cache:
+            return cache[cache_key]
+        if state.get("deadline") is None:
+            state["deadline"] = time.monotonic() \
+                + MACHINE_FIX_VERIFY_SECONDS
+        if state.get("count", 0) >= MACHINE_FIX_VERIFY_LIMIT \
+                or time.monotonic() >= state["deadline"]:
+            state["skipped"] = True
+            return False
+        state["count"] = state.get("count", 0) + 1
     saved_sink, _diag_sink = _diag_sink, None
     try:
-        # A check fix is verified under check semantics (same
-        # declared prover budget / --fast skip), not by silently
-        # spending the build budget inside a fast check.
-        check_kwargs = {}
-        if sink.get("command") == "check":
-            check_kwargs = {
-                "contract_budget": CHECK_CONTRACT_BUDGET_SECONDS,
-                "skip_contracts": bool(sink.get("check_fast")),
-                "check_mode": True}
         compiler = Compiler(
             entry_source,
             overflow_checks=sink.get("overflow_checks", True),
@@ -15918,10 +26162,14 @@ def _verify_machine_fix(diag, real_file, source_text, sink):
             _assert_no_unsafe(
                 compiler.generate(include_tests=False))
     except Exception:  # noqa: BLE001 - any failure downgrades
-        return False
+        result = False
+    else:
+        result = True
     finally:
         _diag_sink = saved_sink
-    return True
+    if state is not None:
+        state["cache"][cache_key] = result
+    return result
 
 
 def _emit_json_envelope(command, rc, output=None):
@@ -16025,6 +26273,7 @@ def _emit_json_envelope(command, rc, output=None):
                     raw.decode("utf-8", "surrogateescape"), raw)
         return sources.get(display)
 
+    machine_candidates = []
     for diag in sink["diagnostics"]:
         if diag.file is None and diag.line is not None:
             diag.file = entry
@@ -16060,6 +26309,18 @@ def _emit_json_envelope(command, rc, output=None):
         quoted_known = [
             (marked, display_of(marked))
             for marked in getattr(diag, "scrub_paths", [])]
+        # A capped path slot (see _display_path_list)
+        # scrubs by its capped inner text to the capped
+        # display form, so truncating a long path for
+        # the message never leaks its absolute head in
+        # the envelope.
+        quoted_known += [
+            (_capped_path_text(marked),
+             _capped_path_text(display_of(marked)))
+            for marked in getattr(diag, "scrub_paths", [])
+            if marked
+            and len(str(marked)) > DISPLAY_PATH_CHARS_LIMIT
+            and display_of(marked)]
         diag.message_en = _scrub_paths(
             diag.message_en, roots, diag_known, quoted_known)
         diag.message_ar = _scrub_paths(
@@ -16081,11 +26342,53 @@ def _emit_json_envelope(command, rc, output=None):
             if loaded is not None:
                 text, raw = loaded
                 diag.enrich(display, text, raw)
-                if diag.fix_kind == "machine_applicable" and not \
-                        _verify_machine_fix(diag, real_file, text,
-                                            sink):
-                    diag.fix_kind = "manual"
-                    diag.edits = []
+                if diag.fix_kind == "machine_applicable":
+                    machine_candidates.append(
+                        (diag, real_file, text))
+    # Machine-fix verification is bounded and declared
+    # (MACHINE_FIX_VERIFY_LIMIT / _SECONDS, in --help):
+    # a candidate whose entry still has other errors is
+    # not recompiled at all -- the other errors remain in
+    # the fixed program, so verification would fail and
+    # downgrade it to manual anyway, at O(file size) per
+    # candidate.  Errors in a different entry (a directory
+    # check's orphan beside a clean main) do not block:
+    # they are not part of the program being recompiled.
+    # An identical duplicate diagnostic (same edit) does
+    # not block either: the one edit fixes both.  Skipped
+    # candidates downgrade to manual and the envelope
+    # declares "machine_fix_verification" in
+    # checks_skipped below.
+    verify_state = {"cache": {}, "count": 0, "deadline": None,
+                    "skipped": False, "entry_sources": {}}
+    diag_entries = sink.get("diag_entries", {})
+
+    def entry_key(diag):
+        path = diag_entries.get(id(diag)) or entry
+        return os.path.realpath(path) if path else None
+
+    candidate_keys = {
+        id(diag): (diag.code, os.path.realpath(real_file),
+                   diag.line, diag.col, diag.message_en,
+                   tuple(diag.edits))
+        for diag, real_file, _text in machine_candidates}
+    error_diags = [d for d in sink["diagnostics"]
+                   if d.severity == "error"]
+    for diag, real_file, text in machine_candidates:
+        blocked = any(
+            other is not diag
+            and entry_key(other) == entry_key(diag)
+            and candidate_keys.get(id(other))
+            != candidate_keys[id(diag)]
+            for other in error_diags)
+        if blocked:
+            verify_state["skipped"] = True
+            diag.fix_kind = "manual"
+            diag.edits = []
+        elif not _verify_machine_fix(
+                diag, real_file, text, sink, state=verify_state):
+            diag.fix_kind = "manual"
+            diag.edits = []
     contracts = sink.get("contracts")
     # Invariant (design section 3.1): contracts absent always
     # names "contracts" in checks_skipped -- for
@@ -16099,10 +26402,32 @@ def _emit_json_envelope(command, rc, output=None):
     if checks_skipped is None:
         checks_skipped = [] if contracts is not None \
             else ["contracts"]
+    else:
+        checks_skipped = list(checks_skipped)
+    if verify_state["skipped"] \
+            and "machine_fix_verification" not in checks_skipped:
+        # Declared, never silent: some candidate fixes
+        # were downgraded to manual without verification
+        # (other errors remain in their entry, or the
+        # declared verification budget ran out).
+        checks_skipped.append("machine_fix_verification")
+    skipped_nested = sink.get("skipped_nested")
+    if skipped_nested is not None:
+        # Same deterministic display form as diagnostic
+        # spans: a nested path spelled absolute reduces
+        # exactly like a span file under the entry tree.
+        skipped_nested = {
+            "total": skipped_nested["total"],
+            "shown": [display_of(item)
+                      for item in skipped_nested["shown"]],
+            "truncated": skipped_nested["truncated"],
+            "incomplete": skipped_nested.get(
+                "incomplete", False),
+        }
     doc = diagnostics.envelope(
         command, VERSION, sink["diagnostics"], ok=(rc == 0),
         contracts=contracts, checks_skipped=checks_skipped,
-        output=output,
+        output=output, skipped_nested=skipped_nested,
         sources={name: text for name, (text, _raw)
                  in sources.items()})
     payload = json.dumps(_json_safe(doc), ensure_ascii=False,
@@ -16130,6 +26455,11 @@ def _cli_token_display(token):
 
 def main(argv):
     global _diag_sink
+    # Guards belong to this invocation only (see
+    # _success_guards): a guard registered by an
+    # earlier in-process command must not judge this
+    # one.
+    _success_guards.clear()
     # Human output is UTF-8 whatever the locale says: under
     # LC_ALL=C with UTF-8 mode off, printing an Arabic fix to
     # stderr (or generated Rust with Arabic literals to stdout)
@@ -16248,9 +26578,42 @@ def main(argv):
     if json_mode:
         _diag_sink = sink
         try:
+            # Re-verify before the envelope is built:
+            # corruption during the command's own
+            # success printing (or between it and here)
+            # belongs IN the envelope as a failure,
+            # never under an ok verdict.  The captured
+            # success output is dropped with it.
+            failures = _run_success_guards()
+            if failures:
+                for label, detail, scrub in failures:
+                    message = _success_guard_message(
+                        label, detail)
+                    print(message, file=sys.stderr)
+                    _record_diagnostic(
+                        diagnostics.make_diagnostic(
+                            message[len("error: "):],
+                            code="ONX-E7402",
+                            file=sink.get("path"),
+                            scrub_paths=scrub))
+                rc = 1
+                output = None
             _emit_json_envelope(sink.get("command", ""), rc, output)
+            # And after it is written: a writer
+            # corrupting onx.lock during the envelope
+            # write itself used to leave rc=0 and an ok
+            # envelope beside junk.  The envelope
+            # cannot be retracted, so the correction
+            # is explicit on stderr and rc != 0.
+            failures = _run_success_guards()
+            if failures:
+                for label, detail, scrub in failures:
+                    print(_success_guard_message(
+                        label, detail), file=sys.stderr)
+                rc = 1
         finally:
             _diag_sink = None
+    _success_guards.clear()
     return rc
 
 

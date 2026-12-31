@@ -9,6 +9,7 @@ and the corpus drift apart in either direction.  Expected JSON is
 literal except tool.version.
 """
 import ast
+import hashlib
 import json
 import os
 import shutil
@@ -349,7 +350,20 @@ class RegistryTest(unittest.TestCase):
             "the result assigned to \"r\" is never handled":
                 "ONX-E4001",
             "cannot find module \"nope\"": "ONX-E5001",
+            # Resolve-only-held refusal: an import refusal
+            # (E5004, like ambiguous/undeclared beside it),
+            # never an internal error.
+            'import "evil" resolves to a local file that is '
+            "not in the held package bytes being checked":
+                "ONX-E5004",
             "unknown ui element \"banana\"": "ONX-E6002",
+            # Corrupted identity map in source overrides: the
+            # same API type error (E1001) as a protocol
+            # failure, never an internal error.
+            'source overrides for module "helper" carry '
+            "identity texts that are not a dict (list); "
+            "refusing to fall back to the file on disk":
+                "ONX-E1001",
             "rustc rejected the generated code": "ONX-E9001",
             # String-operand type errors (once ONX-E9001): the
             # messages reach err() only via _gen_str_operands.
@@ -645,6 +659,59 @@ class EnvelopeTest(unittest.TestCase):
         parsed = json.loads(json.dumps(doc))
         self.assertTrue(parsed["ok"])
         self.assertEqual(parsed["summary"]["errors"], 0)
+
+
+class LoneSurrogateSourceTest(unittest.TestCase):
+    """A lone surrogate in source text must not traceback.
+
+    A \\ud800 pasted into an open document (LSP JSON) reached
+    diagnostics._byte_len through _source_index/_position and
+    Diagnostic.enrich's strict UTF-8 encode, raising
+    UnicodeEncodeError instead of publishing ONX-E0004.
+    Declared counting, matching lsp.py: surrogateescape chars
+    (U+DC80..U+DCFF, undecodable bytes from disk) count one
+    byte; any other lone surrogate (U+D800..U+DC7F) counts
+    its three-byte CESU-8/WTF-8 form.
+    """
+
+    def test_byte_len_and_encode(self):
+        cases = [
+            ("aمرحبا\U0001f600", "aمرحبا\U0001f600".encode()),
+            ("\ud800", b"\xed\xa0\x80"),
+            ("\udc00", b"\xed\xb0\x80"),
+            ("\udc7f", b"\xed\xb1\xbf"),
+            ("\udc80", b"\x80"),
+            ("\udcff", b"\xff"),
+            ("a\ud800\udc80\udc00z",
+             b"a\xed\xa0\x80\x80\xed\xb0\x80z"),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(
+                    diagnostics._encode_source(text), expected)
+                self.assertEqual(
+                    diagnostics._byte_len(text), len(expected))
+
+    def test_position_enrich_and_span_after_surrogate(self):
+        source = "a\ud800b\n\udc80c\n"
+        # b sits after a (1 byte) + the surrogate (3 bytes);
+        # line 2 starts after the LF, its first char is a
+        # one-byte surrogateescape char.
+        self.assertEqual(diagnostics._position(source, 1, 3),
+                         (4, 3))
+        self.assertEqual(diagnostics._position(source, 2, 2),
+                         (7, 2))
+        diag = diagnostics.Diagnostic(
+            "ONX-E0004", "bad character", "حرف غير صالح",
+            line=1, col=3, file="m.onx")
+        diag.enrich("m.onx", source)
+        self.assertEqual(
+            diag.source_sha256,
+            hashlib.sha256(
+                b"a\xed\xa0\x80b\n\x80c\n").hexdigest())
+        span = diag.to_dict(source)["span"]
+        self.assertEqual(span["start"]["byte_offset"], 4)
+        self.assertEqual(span["start"]["column"], 3)
 
 
 class _DiagnoseMixin:

@@ -363,6 +363,36 @@ CASES += [
      "print(len('straße'.upper()))\n"
      "pair = 'a,bb'\nparts = pair.split(',')\n"
      "print(len(parts[1]))\n"),
+    # len(upper/lower/split) fused counting: no materialized
+    # string or parts list, CPython counts exactly --
+    # expansions, exception chars, sigma context, overlapping
+    # and multi-byte separators, whitespace split, and a
+    # split result read only through len() (counted split).
+    ("string_len_case_fused_counts",
+     "print(len('straße'.upper()))\n"
+     "print(len('\\ufb00\\u0149\\u01f0\\u0390\\u0587'.upper()))\n"
+     "print(len('\\u019bx'.upper()))\n"
+     "print(len('\\u0130\\u03a3\\u03a3'.lower()))\n"
+     "print(len('\\u039f\\u03a3'.lower()))\n"
+     "print(len('Hello'.lower()))\n"),
+    ("string_len_split_fused_counts",
+     "print(len('a,bb,,c,'.split(',')))\n"
+     "print(len(''.split(',')))\n"
+     "print(len('aaa'.split('aa')))\n"
+     "print(len('aébé'.split('é')))\n"
+     "print(len('  a  b\\tc\\n'.split()))\n"
+     "print(len(''.split()))\n"
+     "text = 'x,y,z'\nparts = text.split(',')\n"
+     "print(len(parts))\nprint(len(parts) + 10)\n"),
+    ("list_index_shared_update",
+     "xs = [0, 1, 2]\n"
+     "j = -1\n"
+     "xs[j] = xs[j] + 2\n"
+     "j = 0\n"
+     "while j < 3:\n"
+     "    xs[j] += xs[j]\n"
+     "    j += 1\n"
+     "print(xs[0] + xs[1] + xs[2])\n"),
     ("string_strip_python_ws_all",
      "print(len('\\x1c\\x85\\x0b x \\x0c\\x1f'.strip()))\n"
      "print(len('\\u2003\\u2028x\\u3000'.strip()))\n"),

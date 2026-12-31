@@ -25,6 +25,13 @@ instruction.  Machine fixes carry the SHA-256 of the source they
 were computed against.  Verification is compile-level: it does not
 run embedded tests or the program, so a failing test in the fixed
 program is the program's own result, not a fix defect.
+Verification itself is bounded per envelope (declared in
+``--help``; see MACHINE_FIX_VERIFY_LIMIT/_SECONDS in onyx.py):
+a candidate whose entry still has other errors is not
+recompiled -- it would downgrade to manual anyway -- and
+identical fixed programs verify once; any candidate skipped
+by that budget downgrades to ``manual`` and the envelope
+declares ``machine_fix_verification`` in ``checks_skipped``.
 
 Warnings (ONX-W8001 no embedded tests, ONX-W8002 unproven
 contract) are decided as follows, in writing: a warning is never
@@ -39,6 +46,7 @@ exactly: that error diagnostic gone, no new error diagnostic;
 warnings may remain or appear, and ``ok``/exit code follow the
 command's own rules for warnings.
 """
+import bisect
 import functools
 import hashlib
 import json
@@ -121,12 +129,19 @@ _RULES = [
     ("ONX-E5002", r"import cycle|import chain is too deep"),
     ("ONX-E5003", r"is imported twice|imported name .* clashes|"
                   r"module .* has no \"|has no \".*\"; it defines"),
+    # The resolve-only-held refusal (a local candidate outside
+    # the held, hashed package bytes) is an import refusal like
+    # the ambiguous/undeclared ones beside it in _resolve_module,
+    # never an internal error; its concrete bilingual fix rides
+    # on the err(...) call itself.
     ("ONX-E5004", r"ambiguous import|dotted imports|only plain local imports|"
                   r"from module import \*|import goes at the top level|"
                   r"may only contain def/struct/enum|has a ui block; imported|"
                   r"cannot be a module name|is not a regular file.*import|"
                   r"cannot be used as a value; use .* for its definitions|"
                   r"undeclared package import|shadows the stdlib|"
+                  r'"" resolves to a local file that is not in the '
+                  r"held package bytes|"
                   r"cannot define main|is a main module inside package|"
                   r"is not an enum, so"),
     ("ONX-E3003", r"requires/ensures|a contract takes|contract-only|"
@@ -233,8 +248,15 @@ _RULES = [
                   r"insert index must be int|remove_at index must be int|"
                   r"needs an int operand|assert message must be|"
                   r"range takes range"),
+    # A source-overrides map breaking its protocol, or
+    # carrying identity texts that are not a dict, is the
+    # same API type error as the "type mismatch: ... source
+    # overrides failed ..." refusals, never an internal error.
     ("ONX-E1001", r"type mismatch|must be int|must be str|must be bool|"
-                  r"expected .*, got|is already .*, cannot"),
+                  r"expected .*, got|is already .*, cannot|"
+                  r'source overrides for module "" '
+                  r"(?:failed their protocol|carry identity "
+                  r"texts that are not a dict)"),
     ("ONX-E2007", r"assignment target|only assignment to one target|"
                   r"cannot be reassigned|loop/match variable|"
                   r"bare expression statement|cannot assign the result|"
@@ -328,6 +350,327 @@ def _ident_class(text, extra=""):
         if unicodedata.category(ch) in ("Mn", "Mc", "Pc")
         or ch in "\u2118\u212e"}))
     return r"[\w" + re.escape(marks) + extra + "]"
+
+
+# Declared long-name/text display bound: a name (any
+# identifier run), a quoted literal's content, or a plain
+# data value (data.name / data.contract / ...) up to
+# LONG_NAME_EXACT_LIMIT chars is shown whole in messages
+# and data, exactly as before; past it, only the first
+# LONG_NAME_SHOWN_CHARS chars are shown, with the full
+# length and a hash of the whole text, so two distinct
+# long texts sharing a prefix stay distinct in practice
+# and the span still points at the full text in the
+# source.  The hash is LONG_NAME_HASH_HEX hex digits
+# (64 bits of SHA-256): practical distinction, not a
+# mathematical guarantee -- a collision is possible in
+# principle, just not findable by the ~10^5-try birthday
+# search that produced a colliding pair at the old
+# 8-hex (32-bit) width.  A generated name list in a
+# message (missing cases/fields, a module's definitions,
+# an import cycle, ...) is likewise shown only up to
+# LONG_LIST_SHOWN_ITEMS items / LONG_LIST_SHOWN_CHARS
+# chars, with the total and the omitted count declared,
+# and a structured data list (data.missing) up to the
+# same item count / LONG_DATA_LIST_SHOWN_CHARS chars
+# plus a declared-total marker element.  As a backstop,
+# any one unprotected display segment (a message half, a
+# fix title, a contract expression with no quoted or
+# list part to cap) past DISPLAY_TEXT_LIMIT chars keeps
+# its head and tail with the full length and hash
+# declared between them.  Without these bounds, one
+# struct named with 50000 chars repeated ~3 copies per
+# diagnostic (en/ar/detail) and 49 such errors emitted a
+# 7.4MB JSON envelope; a duplicate test name spelled
+# "word word ..." (spaces defeat an identifier-run cap)
+# emitted 76328 bytes for one diagnostic at 24999 chars
+# and 751332 at 249999; an enum with 20000 variants
+# missing one case emitted 808314 bytes.  The caps are
+# applied in make_diagnostic after classification and
+# data extraction, so the code and the extracted fields
+# are decided on the full text, never on the capped form.
+LONG_NAME_EXACT_LIMIT = 256
+LONG_NAME_SHOWN_CHARS = 80
+LONG_NAME_HASH_HEX = 16
+LONG_LIST_SHOWN_ITEMS = 20
+LONG_LIST_SHOWN_CHARS = 256
+LONG_DATA_LIST_SHOWN_CHARS = 512
+DISPLAY_TEXT_LIMIT = 1024
+
+
+def _text_digest(text):
+    return hashlib.sha256(
+        text.encode("utf-8", "surrogatepass")
+    ).hexdigest()[:LONG_NAME_HASH_HEX]
+
+
+def _capped_name_run(run):
+    return (f"{run[:LONG_NAME_SHOWN_CHARS]}"
+            f"…({len(run)} chars #{_text_digest(run)})")
+
+
+def _cap_quoted_spans(text):
+    """Cap quoted-literal contents past the exact limit.
+
+    A quoted name/text with spaces or commas (a test name,
+    a match-case or dict-key string, a contract compared
+    against a long string) is not one identifier run, so
+    the run cap alone left it whole in the message and
+    in data.detail.  The declared length/hash are over
+    the unescaped content -- the same text data.name
+    carries -- so the message marker and the data marker
+    name the same value."""
+    spans = _quoted_spans(text)
+    if not spans:
+        return text
+    out, pos = [], 0
+    for start, end in spans:
+        span = text[start:end]
+        quote = span[0]
+        width = 3 if span[:3] == quote * 3 else 1
+        closed = len(span) >= 2 * width \
+            and span[-width:] == quote * width
+        inner = span[width:-width if closed else len(span)]
+        if len(inner) <= LONG_NAME_EXACT_LIMIT:
+            continue
+        content = _unquote_literal_content(inner)
+        shown = inner[:LONG_NAME_SHOWN_CHARS]
+        # Never leave a dangling escape backslash at the cut.
+        while shown.endswith("\\") and not shown.endswith("\\\\"):
+            shown = shown[:-1]
+        out.append(text[pos:start])
+        out.append(quote * width + shown
+                   + f"…({len(content)} chars "
+                     f"#{_text_digest(content)})"
+                   + (quote * width if closed else ""))
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+# Generated name lists embedded in a message, by their
+# template anchor: (anchor, item separator, terminators
+# that end the list).  The list segment -- never the
+# prose around it -- is capped past LONG_LIST_SHOWN_CHARS
+# with the item total declared, so an enum/struct/module
+# with tens of thousands of members cannot flood the
+# message, data.detail and stderr linearly per diagnostic.
+_LIST_ANCHORS = [
+    (re.compile(r"missing case\(s\): "), ", ", (" / ",)),
+    (re.compile(r"missing field\(s\): "), ", ",
+     (" (every field", " / ")),
+    (re.compile(r"it defines: "), ", ", (" / ",)),
+    (re.compile(r"its (?:fields|variants) are: "), ", ",
+     (" / ",)),
+    (re.compile(r"field value\(s\) \("), ", ", ("), got",)),
+    (re.compile(r"counterexample: "), ", ",
+     (" (verified", "; fix", " / ")),
+    (re.compile(r"import cycle detected: "), " -> ",
+     ("; break the cycle",)),
+    (re.compile(r"allowed: \["), ", ", ("]",)),
+]
+
+
+def _split_list_items(segment, sep):
+    """Items of a generated list segment, split on ``sep``
+    outside quoted literals and brackets (a counterexample
+    string or a dict[str, int] type carries its own
+    commas, which are not item boundaries)."""
+    spans = _quoted_spans(segment)
+    items, pos, depth, i = [], 0, 0, 0
+    span_index = 0
+    while i < len(segment):
+        while span_index < len(spans) \
+                and spans[span_index][1] <= i:
+            span_index += 1
+        if span_index < len(spans) \
+                and spans[span_index][0] <= i < spans[span_index][1]:
+            i = spans[span_index][1]
+            continue
+        ch = segment[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(depth - 1, 0)
+        elif depth == 0 and segment.startswith(sep, i):
+            items.append(segment[pos:i])
+            i += len(sep)
+            pos = i
+            continue
+        i += 1
+    items.append(segment[pos:])
+    return items
+
+
+def _cap_list_segment(segment, sep):
+    if len(segment) <= LONG_LIST_SHOWN_CHARS:
+        return segment
+    items = _split_list_items(segment, sep)
+    if len(items) <= 1:
+        return segment
+    shown, chars = [], 0
+    for item in items:
+        if len(shown) >= LONG_LIST_SHOWN_ITEMS:
+            break
+        if shown and chars + len(sep) + len(item) \
+                > LONG_LIST_SHOWN_CHARS:
+            break
+        shown.append(item)
+        chars += len(item) + (len(sep) if len(shown) > 1 else 0)
+    if not shown:
+        shown = [_capped_name_run(items[0])]
+    return (sep.join(shown)
+            + f"{sep}… ({len(items)} items total, "
+              f"{len(items) - len(shown)} more)")
+
+
+def _cap_list_segments(text):
+    spans = _quoted_spans(text)
+    starts = [start for start, _end in spans]
+
+    def inside_quotes(idx):
+        at = bisect.bisect_right(starts, idx) - 1
+        return at >= 0 and spans[at][0] <= idx < spans[at][1]
+
+    for pattern, sep, terminators in _LIST_ANCHORS:
+        pos = 0
+        while True:
+            match = pattern.search(text, pos)
+            if match is None:
+                break
+            if inside_quotes(match.start()):
+                pos = match.end()
+                continue
+            start = match.end()
+            end = len(text)
+            for terminator in terminators:
+                at = text.find(terminator, start)
+                while at >= 0 and inside_quotes(at):
+                    at = text.find(terminator, at + 1)
+                if at >= 0:
+                    end = min(end, at)
+            segment = text[start:end]
+            capped = _cap_list_segment(segment, sep)
+            text = text[:start] + capped + text[end:]
+            if len(capped) != len(segment):
+                spans = _quoted_spans(text)
+                starts = [start for start, _end in spans]
+            pos = start + len(capped)
+    return text
+
+
+def _cap_display_segment(segment):
+    segment = _cap_quoted_spans(segment)
+    segment = _cap_list_segments(segment)
+    idc = _ident_class(segment)
+    segment = re.sub(
+        idc + "{%d,}" % (LONG_NAME_EXACT_LIMIT + 1),
+        lambda m: _capped_name_run(m.group(0)), segment)
+    if len(segment) > DISPLAY_TEXT_LIMIT:
+        # Backstop for a long segment with no quoted, list
+        # or identifier part to cap (a contract expression
+        # of thousands of terms, a nested type spelling):
+        # head and tail stay -- the tail carries the Arabic
+        # half / the template suffix -- with the full
+        # length and hash declared between them.
+        segment = (segment[:768]
+                   + f"…({len(segment)} chars "
+                     f"#{_text_digest(segment)}; "
+                     f"middle omitted)…"
+                   + segment[-192:])
+    return segment
+
+
+def cap_long_names(text, protected=()):
+    """``text`` with long names/texts/lists capped at the
+    declared display bounds (see LONG_NAME_EXACT_LIMIT).
+    ``protected`` substrings -- compiler path slots,
+    quoted and raw -- are kept whole: capping a path
+    component would break the envelope scrubber's exact
+    replacement of that slot and leak the capped prefix
+    of an absolute path."""
+    if not text or len(text) <= LONG_NAME_EXACT_LIMIT:
+        return text
+    segments = [(text, False)]
+    for item in protected or ():
+        if not item:
+            continue
+        for form in (quote_literal(str(item)), str(item)):
+            split_segments = []
+            for segment, keep in segments:
+                if keep or form not in segment:
+                    split_segments.append((segment, keep))
+                    continue
+                parts = segment.split(form)
+                for index, part in enumerate(parts):
+                    if index:
+                        split_segments.append((form, True))
+                    if part:
+                        split_segments.append((part, False))
+            segments = split_segments
+    out = []
+    for segment, keep in segments:
+        if keep or len(segment) <= LONG_NAME_EXACT_LIMIT:
+            out.append(segment)
+        else:
+            out.append(_cap_display_segment(segment))
+    return "".join(out)
+
+
+def _cap_data_value(value, protected=(), key=None):
+    """Display-capped diagnostic data value.
+
+    The ``file`` key is a path, kept exact like a path
+    slot.  ``detail`` is the message text, capped as a
+    message (quoted/list/identifier parts, path slots
+    protected for the scrubber).  Every other string --
+    data.name, data.contract, data.counterexample, a
+    type spelling -- is one value: past the exact limit
+    it is capped whole with its length and hash declared,
+    whatever spaces or commas it contains, unless it
+    carries a protected path slot the scrubber must
+    still replace exactly.  A list (data.missing) keeps
+    at most LONG_LIST_SHOWN_ITEMS items /
+    LONG_DATA_LIST_SHOWN_CHARS chars plus a marker
+    element declaring the total, never a silent linear
+    copy of a 20000-variant enum."""
+    if isinstance(value, str):
+        if key == "file":
+            return value
+        capped = cap_long_names(value, protected)
+        if key == "detail" or len(capped) <= LONG_NAME_EXACT_LIMIT:
+            return capped
+        if any(item and (str(item) in value
+                         or quote_literal(str(item)) in value)
+               for item in protected or ()):
+            return capped
+        return _capped_name_run(value)
+    if isinstance(value, (list, tuple)):
+        items = [_cap_data_value(item, protected)
+                 for item in value]
+        if len(items) <= LONG_LIST_SHOWN_ITEMS and sum(
+                len(str(item)) for item in items) \
+                <= LONG_DATA_LIST_SHOWN_CHARS:
+            return items
+        shown, chars = [], 0
+        for item in items:
+            if len(shown) >= LONG_LIST_SHOWN_ITEMS:
+                break
+            if shown and chars + len(str(item)) \
+                    > LONG_DATA_LIST_SHOWN_CHARS:
+                break
+            shown.append(item)
+            chars += len(str(item))
+        shown.append(f"… ({len(items)} items total, "
+                     f"{len(items) - len(shown)} more)")
+        return shown
+    if isinstance(value, dict):
+        return {(_capped_name_run(k)
+                 if isinstance(k, str)
+                 and len(k) > LONG_NAME_EXACT_LIMIT else k):
+                _cap_data_value(item, protected, key=k)
+                for k, item in value.items()}
+    return value
 
 
 def _quoted_emptied(message):
@@ -937,9 +1280,10 @@ def _extract_data(code, message_en, extra):
     # "nope", the module is "helper").
     name = None
     # Test names are inserted escaped (quote_literal), so the
-    # captured content is unescaped back to the exact name --
-    # however long it is, and whatever quotes, backslashes or
-    # " / " + Arabic it contains.
+    # captured content is unescaped back to the exact name,
+    # whatever quotes, backslashes or " / " + Arabic it
+    # contains (past LONG_NAME_EXACT_LIMIT the stored form
+    # is capped in make_diagnostic, never dropped here).
     for pattern in (r'duplicate test name "([^"]+)"',
                     r'embedded test "([^"]+)"'):
         m = re.search(pattern, masked)
@@ -974,7 +1318,8 @@ def _extract_data(code, message_en, extra):
                 r'undefined variable "([^"]+)"',
                 r'unknown (?:function|type|ui element) "([^"]+)"',
                 # mut families: the parameter is the subject
-                # name in these templates, however long it is.
+                # name in these templates (exact up to
+                # LONG_NAME_EXACT_LIMIT; see cap_long_names).
                 r'parameter "([^"]+)" is mut',
                 r'"([^"]+)" is a read-only parameter',
                 r'"([^"]+)" is mutated by this call',
@@ -1004,9 +1349,11 @@ def _extract_data(code, message_en, extra):
                     r"=\s*$", subject[:m.start()]):
                 continue
             quoted.append(value)
-        # No length cap: a name over 80 chars (a long test or
-        # identifier name) used to fall out of data.name
-        # silently here.  The first quoted token is the
+        # No silent drop here: a name over 80 chars (a long
+        # test or identifier name) used to fall out of
+        # data.name at this fallback; it is captured whole
+        # and only capped, past LONG_NAME_EXACT_LIMIT, when
+        # make_diagnostic stores it.  The first quoted token is the
         # subject by the compiler's message conventions (see
         # below); specific shapes above already claimed the
         # templates where it is not.
@@ -1030,7 +1377,7 @@ class Diagnostic:
     def __init__(self, code, message_en, message_ar, line=None, col=None,
                  file=None, data=None, fix_kind="manual",
                  fix_en=None, fix_ar=None, related=None,
-                 scrub_paths=None):
+                 scrub_paths=None, machine_name=None):
         entry = REGISTRY[code]
         self.code = code
         self.severity = entry["severity"]
@@ -1060,6 +1407,14 @@ class Diagnostic:
         # rewritten, because only the template that embedded a
         # path can mark it here.
         self.scrub_paths = list(scrub_paths or [])
+        # The subject name exactly as extracted, before the
+        # display cap shortened data.name: an internal
+        # channel for _machine_edits only, never serialized
+        # (to_dict emits data, not this).  Comparing source
+        # tokens against the capped data.name silently lost
+        # the read-only-parameter machine fix for every
+        # parameter name past LONG_NAME_EXACT_LIMIT.
+        self._machine_name = machine_name
         self.edits = []                # filled by enrich() when proven
         self.source_sha256 = None
 
@@ -1083,8 +1438,8 @@ class Diagnostic:
         if source_text is None:
             return self
         if source_bytes is None:
-            source_bytes = source_text.encode("utf-8")
-        self.source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+            source_bytes = _encode_source(source_text)
+        self.source_sha256 = _source_sha256(source_bytes)
         edits = _machine_edits(self, source_text)
         if edits:
             self.fix_kind = "machine_applicable"
@@ -1181,26 +1536,60 @@ def make_diagnostic(message, line=None, col=None, fix_en=None, fix_ar=None,
         message_ar = entry["message"]["ar"]
     if fix_en is not None and fix_ar is None:
         fix_ar = entry["fix"]["ar"]
+    # Classification, the bilingual split and data
+    # extraction above ran on the full text; only the
+    # stored/displayed forms are capped at the declared
+    # display bounds (see cap_long_names), path slots
+    # protected, so a 50000-char type name -- or a quoted
+    # "word word ..." text, or a 20000-item name list --
+    # cannot repeat whole in en/ar/detail/name per
+    # diagnostic.  The exact subject name rides along
+    # internally for the machine fix (see Diagnostic).
+    extracted = _extract_data(code, message_en, data)
+    machine_name = extracted.get("name")
+    if not isinstance(machine_name, str):
+        machine_name = None
+    data = _cap_data_value(extracted, scrub_paths)
+    message_en = cap_long_names(message_en, scrub_paths)
+    message_ar = cap_long_names(message_ar, scrub_paths)
+    if fix_en is not None:
+        fix_en = cap_long_names(fix_en, scrub_paths)
+    if fix_ar is not None:
+        fix_ar = cap_long_names(fix_ar, scrub_paths)
+    if related:
+        related = [
+            (item[0], item[1],
+             cap_long_names(item[2], scrub_paths),
+             cap_long_names(item[3], scrub_paths))
+            + tuple(item[4:])
+            for item in related]
     return Diagnostic(
         code, message_en, message_ar, line=line, col=col, file=file,
-        data=_extract_data(code, message_en, data),
+        data=data,
         fix_en=fix_en, fix_ar=fix_ar, related=related,
-        scrub_paths=scrub_paths)
+        scrub_paths=scrub_paths, machine_name=machine_name)
 
 
-def _split_lines(source_text):
-    """[(line_text, terminator)] splitting on LF, CRLF, or CR.
+# Per-source index cache: one JSON envelope (or LSP batch)
+# converts every diagnostic on a file through _split_lines
+# and _position, so splitting the file and re-summing byte
+# lengths of every preceding line per diagnostic was
+# O(diagnostics x file size) -- 49 diagnostics at the end
+# of a 10000-line file re-split it 196 times.  The split
+# lines and their byte/character prefix offsets are now
+# computed once per source text and reused.  The cache is
+# bounded (entries and total characters, oldest evicted)
+# so a long-lived LSP server cannot retain every document
+# it ever saw; callers must not mutate the returned lines.
+_SOURCE_INDEX_CACHE = {}
+_SOURCE_INDEX_CACHE_CHARS = 0
+_SOURCE_INDEX_CACHE_LIMIT_ENTRIES = 4
+_SOURCE_INDEX_CACHE_LIMIT_CHARS = 20_000_000
+_DIGEST_CACHE = {}
+_DIGEST_CACHE_BYTES = 0
 
-    The compiler normalizes all three to LF, so line/column agree
-    across them; byte offsets must still count the terminator
-    actually on disk (a CR-only file's line 2 does not start after
-    a phantom LF).  A trailing terminator yields a final empty
-    line, matching split("\n") behaviour for LF files.
-    """
-    # Regex scan (C speed), same result as the old character
-    # loop: splitting a multi-megabyte file once per diagnostic
-    # was the LSP server's quadratic blowup, and even once per
-    # batch the character loop cost real time on large files.
+
+def _split_lines_uncached(source_text):
     lines = []
     start = 0
     for match in re.finditer(r"\r\n|\r|\n", source_text):
@@ -1211,15 +1600,121 @@ def _split_lines(source_text):
     return lines
 
 
-def _byte_len(text):
-    """UTF-8 byte length; surrogateescape chars count one byte.
+def _source_index(source_text):
+    """(lines, byte_prefix, char_prefix) for one source text.
+
+    ``lines`` is _split_lines' [(line_text, terminator)];
+    ``byte_prefix[i]`` / ``char_prefix[i]`` is the offset
+    of line ``i + 1``'s first character.  Cached by source
+    identity (the text itself is held, so its id cannot be
+    recycled while cached); a source past the declared
+    cache budget is indexed fresh and not retained.
+    """
+    global _SOURCE_INDEX_CACHE_CHARS
+    key = id(source_text)
+    hit = _SOURCE_INDEX_CACHE.get(key)
+    if hit is not None and hit[0] is source_text:
+        return hit[1], hit[2], hit[3]
+    lines = _split_lines_uncached(source_text)
+    byte_prefix = [0]
+    char_prefix = [0]
+    for text, term in lines:
+        byte_prefix.append(byte_prefix[-1] + _byte_len(text)
+                           + _byte_len(term))
+        char_prefix.append(char_prefix[-1] + len(text)
+                           + len(term))
+    if len(source_text) <= _SOURCE_INDEX_CACHE_LIMIT_CHARS:
+        while _SOURCE_INDEX_CACHE and (
+                len(_SOURCE_INDEX_CACHE)
+                >= _SOURCE_INDEX_CACHE_LIMIT_ENTRIES
+                or _SOURCE_INDEX_CACHE_CHARS + len(source_text)
+                > _SOURCE_INDEX_CACHE_LIMIT_CHARS):
+            _old_key, old = next(
+                iter(_SOURCE_INDEX_CACHE.items()))
+            _SOURCE_INDEX_CACHE_CHARS -= len(old[0])
+            del _SOURCE_INDEX_CACHE[_old_key]
+        _SOURCE_INDEX_CACHE[key] = (
+            source_text, lines, byte_prefix, char_prefix)
+        _SOURCE_INDEX_CACHE_CHARS += len(source_text)
+    return lines, byte_prefix, char_prefix
+
+
+def _source_sha256(source_bytes):
+    """SHA-256 of one source, cached by identity like
+    _source_index: enrich() runs per diagnostic on the
+    same bytes, and re-hashing the whole file for each of
+    49 diagnostics is the same quadratic shape."""
+    global _DIGEST_CACHE_BYTES
+    if type(source_bytes) is not bytes:
+        return hashlib.sha256(source_bytes).hexdigest()
+    key = id(source_bytes)
+    hit = _DIGEST_CACHE.get(key)
+    if hit is not None and hit[0] is source_bytes:
+        return hit[1]
+    digest = hashlib.sha256(source_bytes).hexdigest()
+    if len(source_bytes) <= _SOURCE_INDEX_CACHE_LIMIT_CHARS:
+        while _DIGEST_CACHE and (
+                len(_DIGEST_CACHE)
+                >= _SOURCE_INDEX_CACHE_LIMIT_ENTRIES
+                or _DIGEST_CACHE_BYTES + len(source_bytes)
+                > _SOURCE_INDEX_CACHE_LIMIT_CHARS):
+            _old_key, old = next(iter(_DIGEST_CACHE.items()))
+            _DIGEST_CACHE_BYTES -= len(old[0])
+            del _DIGEST_CACHE[_old_key]
+        _DIGEST_CACHE[key] = (source_bytes, digest)
+        _DIGEST_CACHE_BYTES += len(source_bytes)
+    return digest
+
+
+def _split_lines(source_text):
+    """[(line_text, terminator)] splitting on LF, CRLF, or CR.
+
+    The compiler normalizes all three to LF, so line/column agree
+    across them; byte offsets must still count the terminator
+    actually on disk (a CR-only file's line 2 does not start after
+    a phantom LF).  A trailing terminator yields a final empty
+    line, matching split("\\n") behaviour for LF files.
+    Cached per source text (see _source_index); do not
+    mutate the returned list.
+    """
+    # Regex scan (C speed), same result as the old character
+    # loop: splitting a multi-megabyte file once per diagnostic
+    # was the LSP server's quadratic blowup, and even once per
+    # batch the character loop cost real time on large files.
+    return _source_index(source_text)[0]
+
+def _encode_source(text):
+    """Source text as bytes; lone surrogates never raise.
 
     Source text for a file that is not valid UTF-8 is decoded
     with surrogateescape, so each undecodable byte is one
-    character here and byte offsets stay exact instead of
-    inflating by the replacement character's three bytes.
+    character here (U+DC80..U+DCFF) and encodes back to that
+    one byte: byte offsets and the source hash stay exact
+    instead of inflating by the replacement character's three
+    bytes.  Any other lone surrogate (U+D800..U+DC7F, e.g. a
+    \\ud800 pasted into an open document over LSP JSON) has
+    no UTF-8 form and no byte on disk; it encodes as its
+    three-byte CESU-8/WTF-8 form -- the same count lsp.py
+    gives it -- so positions after it stay deterministic
+    instead of raising UnicodeEncodeError into the session.
     """
-    return len(text.encode("utf-8", "surrogateescape"))
+    try:
+        return text.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return b"".join(
+            ch.encode("utf-8", "surrogatepass")
+            if 0xD800 <= ord(ch) <= 0xDC7F
+            else ch.encode("utf-8", "surrogateescape")
+            for ch in text)
+
+
+def _byte_len(text):
+    """UTF-8 byte length of _encode_source(text).
+
+    Surrogateescape chars count one byte; other lone
+    surrogates count three (see _encode_source).
+    """
+    return len(_encode_source(text))
 
 
 def _position(source_text, line, col):
@@ -1230,19 +1725,18 @@ def _position(source_text, line, col):
     """
     if source_text is None:
         return 0, col
-    lines = _split_lines(source_text)
+    lines, byte_prefix, _char_prefix = _source_index(source_text)
     if line < 1 or line > len(lines):
         # Past the end: offset of EOF, column as given.
-        return _byte_len(source_text), col
+        return byte_prefix[-1], col
     text_line = lines[line - 1][0]
     start = 0
     if line == 1 and text_line.startswith("\ufeff"):
         start = 1
     index = start + max(col - 1, 0)
     index = min(index, len(text_line))
-    byte_offset = sum(_byte_len(t) + _byte_len(term)
-                      for t, term in lines[:line - 1])
-    byte_offset += _byte_len(text_line[:index])
+    byte_offset = byte_prefix[line - 1] \
+        + _byte_len(text_line[:index])
     utf16_col = sum(2 if ord(c) > 0xFFFF else 1
                     for c in text_line[start:index]) + 1
     return byte_offset, utf16_col
@@ -1298,13 +1792,16 @@ def _multiline_string_end(source_text, line, col, quote_index,
     so a caller converting many diagnostics on one file (the
     LSP server) splits it once, not once per diagnostic.
     """
+    _cached_lines, _byte_prefix, char_prefix = \
+        _source_index(source_text)
     if lines is None:
-        lines = _split_lines(source_text)
+        lines = _cached_lines
     text_line = lines[line - 1][0]
     quote = text_line[quote_index]
-    # Absolute index of the opening quote in the whole source.
-    absolute = sum(len(t) + len(term) for t, term in lines[:line - 1]) \
-        + quote_index
+    # Absolute index of the opening quote in the whole
+    # source, from the cached prefix offsets (re-summing
+    # every preceding line per diagnostic was quadratic).
+    absolute = char_prefix[line - 1] + quote_index
     i = absolute + 3
     while i < len(source_text):
         if source_text[i] == "\\":
@@ -1312,14 +1809,14 @@ def _multiline_string_end(source_text, line, col, quote_index,
             continue
         if source_text.startswith(quote * 3, i):
             end_abs = i + 3
-            pos = 0
-            for n, (text, term) in enumerate(lines, 1):
-                line_end = pos + len(text)
-                if end_abs <= line_end:
-                    bom = 1 if n == 1 and text.startswith("\ufeff") \
-                        else 0
+            n = bisect.bisect_right(char_prefix, end_abs - 1)
+            if 1 <= n <= len(lines):
+                pos = char_prefix[n - 1]
+                text = lines[n - 1][0]
+                if end_abs <= pos + len(text):
+                    bom = 1 if n == 1 \
+                        and text.startswith("\ufeff") else 0
                     return n, end_abs - pos - bom + 1
-                pos = line_end + len(term)
             return len(lines), len(lines[-1][0]) + 1
         i += 1
     return None
@@ -1548,7 +2045,13 @@ def _machine_edits(diag, source_text):
             return [(line, end, line, end, ".copy()")]
         return []
     if diag.code == "ONX-E1007" and "read-only parameter" in msg:
-        name = diag.data.get("name")
+        # The exact name, not the display-capped data.name:
+        # past LONG_NAME_EXACT_LIMIT the capped form matches
+        # no source token and the fix silently downgraded
+        # to manual (257-char parameter: manual, 256:
+        # machine_applicable).
+        name = getattr(diag, "_machine_name", None) \
+            or diag.data.get("name")
         if name:
             hits = []
             for i, src_line in enumerate(lines, 1):
@@ -1600,15 +2103,33 @@ def _machine_edits(diag, source_text):
 
 
 def envelope(command, tool_version, diagnostics, ok, contracts=None,
-             checks_skipped=None, output=None, sources=None):
+             checks_skipped=None, output=None, sources=None,
+             skipped_nested=None):
     """The section-3.1 JSON envelope as a dict.
 
     ``sources`` maps display file -> source text for span offsets.
     Ordering is deterministic: file, start position, code.
-    One invariant: ``contracts`` present means the verifier ran
-    and ``checks_skipped`` is empty; ``contracts`` absent always
-    names the reason there (``["contracts"]``), for every
-    command including --help/--version and usage errors.
+    One invariant: ``contracts`` absent always names the
+    reason in ``checks_skipped`` (``["contracts"]`` at
+    least), for every command including --help/--version
+    and usage errors; ``onx check`` also names
+    ``embedded_tests`` there always, and ``nested_projects``
+    whenever a directory check skipped nested projects.
+    ``machine_fix_verification`` is named there whenever a
+    candidate machine fix was downgraded to manual without
+    verification (other errors remain in its entry, or the
+    declared per-envelope verification budget ran out).
+    ``skipped_nested`` is always present in a check
+    envelope (``{"total", "shown", "truncated",
+    "incomplete"}``, total 0 when none were skipped): the
+    shown paths under the declared announcement caps and
+    the total always named, exactly as the text summary
+    declares the same skip.  ``incomplete`` (with
+    ``truncated`` set and ``nested_projects`` in
+    ``checks_skipped``) means the walk never enumerated
+    the whole tree -- a declared cap, an unreadable
+    directory, or the root package gate failing first --
+    so ``total`` is a lower bound, not an exact count.
     """
     if contracts is None and not checks_skipped:
         checks_skipped = ["contracts"]
@@ -1634,6 +2155,14 @@ def envelope(command, tool_version, diagnostics, ok, contracts=None,
     }
     if contracts is not None:
         doc["contracts"] = contracts
+    if skipped_nested is not None:
+        doc["skipped_nested"] = {
+            "total": skipped_nested["total"],
+            "shown": list(skipped_nested["shown"]),
+            "truncated": bool(skipped_nested["truncated"]),
+            "incomplete": bool(
+                skipped_nested.get("incomplete", False)),
+        }
     if output is not None:
         doc["output"] = output
     return doc

@@ -1350,11 +1350,21 @@ class SplitEscapeTest(unittest.TestCase):
             "a,b\nb\n2\n")
 
     def test_08_annotated_assign(self):
-        _report, rust = self.check_borrowed(
+        # Annotated assignment lowers like plain assignment:
+        # len-only reads count without materializing parts,
+        # a part read keeps the borrowed Vec<&str>.
+        report, rust = self.check_borrowed(
             "text = \"a,b\"\n"
             "parts: list[str] = text.split(\",\")\n"
             "print(len(parts))\n",
             "2\n")
+        self.assertIn("counted without materializing", report)
+        self.assertIn("let parts: i64", rust)
+        _report, rust = self.check_borrowed(
+            "text = \"a,b\"\n"
+            "parts: list[str] = text.split(\",\")\n"
+            "print(parts[0])\n",
+            "a\n")
         self.assertIn("let parts: Vec<&str>", rust)
 
     def test_09_split_ws_python_whitespace(self):
@@ -1908,10 +1918,12 @@ class SplitEscapeTest(unittest.TestCase):
             sites=6)
         # The fast paths are really the generated ones: bounded
         # capacity estimate, one-byte char dispatch, and no
-        # matches() pre-scan anywhere in the prelude.
+        # matches() pre-scan in the split helpers -- matches()
+        # appears only in __onyx_split_count, where counting
+        # matches is the whole operation (the len-only p3).
         self.assertIn("__onyx_split_capacity", rust)
         self.assertIn("sep.as_bytes()[0] as char", rust)
-        self.assertNotIn("s.matches(sep)", rust)
+        self.assertEqual(rust.count("s.matches(sep)"), 1)
         # Separator kind is a runtime property: variable and
         # call-result separators of each kind dispatch the same.
         self.check_borrowed(
@@ -2139,6 +2151,254 @@ class StringLenCountTest(unittest.TestCase):
             "print(len(parts[1]))\n")
         self.assertEqual(out, "5\n0\n5\n3\n5\n5\n7\n4\n3\n2\n")
         self.assertIn("__onyx_char_count", rust)
+
+
+    def test_borrowed_struct_iteration_scalar_fields(self):
+        # for pt in pts reading only scalar fields borrows
+        # each element: no cloned Particle (and no cloned
+        # name String) per iteration, and no copy site.
+        # Reading the String field or escaping the whole
+        # struct keeps the cloned lowering, listed.
+        head = ("struct Pt:\n"
+                "    name: str\n"
+                "    x: int\n"
+                "\n"
+                "pts: list[Pt] = [Pt(name=\"a\", x=1), "
+                "Pt(name=\"bb\", x=2)]\n")
+        out, report, rust = run_checked(
+            head +
+            "total = 0\n"
+            "for pt in pts:\n"
+            "    total += pt.x\n"
+            "print(total)\n")
+        self.assertEqual(out, "3\n")
+        self.assertIn("copies: none", report)
+        self.assertNotIn(".cloned()", rust.split("fn main")[1])
+        out, report, _rust = run_checked(
+            head +
+            "for pt in pts:\n"
+            "    print(pt.name)\n")
+        self.assertEqual(out, "a\nbb\n")
+        self.assertIn("list element read of Pt", report)
+        out, report, _rust = run_checked(
+            head +
+            "copies: list[Pt] = []\n"
+            "for pt in pts:\n"
+            "    copies.append(pt.copy())\n"
+            "print(copies[1].x)\n")
+        self.assertEqual(out, "2\n")
+        self.assertIn("list element read of Pt", report)
+
+
+class LenFusionTest(unittest.TestCase):
+    """len(s.upper()) / len(s.lower()) / len(s.split(...))
+    compute the count by scanning, with no materialized
+    string or parts list, and exactly CPython's count:
+    case expansions (sharp s, ligatures, dotted capital I),
+    CPython exception chars Rust maps differently, Greek
+    sigma context (which sigma, never how many), overlapping
+    and multi-byte separators, empty text, whitespace split.
+    A split result read only through len() is counted the
+    same way; any other read keeps the borrowed parts."""
+
+    def test_len_upper_lower_counts(self):
+        out, _report, rust = run_checked(
+            "print(len(\"Hello\".upper()))\n"
+            "print(len(\"straße\".upper()))\n"
+            "print(len(\"straße\".lower()))\n"
+            "print(len(\"\ufb00\u0149\u01f0\u0390\u0587\".upper()))\n"
+            "print(len(\"\u019bx\".upper()))\n"
+            "print(len(\"\".upper()))\n"
+            "print(len(\"مرحبا\".upper()))\n"
+            "print(len(\"\u0130\u03a3\u03a3\".lower()))\n"
+            "print(len(\"\u039f\u03a3\".lower()))\n"
+            "print(len(\"\u1c89\u1c8a\".lower()))\n"
+            "text = \"AbC\"\n"
+            "print(len(text.lower()) + len(text.upper()))\n")
+        self.assertEqual(out, "5\n7\n6\n11\n2\n0\n5\n4\n2\n2\n6\n")
+        self.assertIn("__onyx_upper_char_count", rust)
+        self.assertIn("__onyx_lower_char_count", rust)
+
+    def test_case_exception_arms_cannot_drift(self):
+        # The count helpers duplicate the case helpers'
+        # CPython exception arms; pin the lists equal so a
+        # future table update cannot change one without the
+        # other and silently split len(s.upper()) from
+        # len of the string s.upper() builds.
+        import re
+        prelude = onyx.prelude()
+
+        def arms(fn):
+            body = re.search(
+                r"fn " + fn + r"\(s: &str\).*?\n\}\n",
+                prelude, re.S).group(0)
+            return re.findall(r"'(\\u\{[0-9a-f]+\})' =>", body)
+
+        self.assertEqual(arms("__onyx_upper"),
+                         arms("__onyx_upper_char_count"))
+        self.assertEqual(arms("__onyx_lower"),
+                         arms("__onyx_lower_char_count"))
+        self.assertGreater(len(arms("__onyx_upper")), 50)
+
+    def test_len_split_counts(self):
+        out, _report, rust = run_checked(
+            "print(len(\"a,bb,,c,\".split(\",\")))\n"
+            "print(len(\"\".split(\",\")))\n"
+            "print(len(\"aaa\".split(\"aa\")))\n"
+            "print(len(\"aébé\".split(\"é\")))\n"
+            "print(len(\"xyz\".split(\"q\")))\n"
+            "print(len(\"  a  b\\tc\\n\".split()))\n"
+            "print(len(\"\".split()))\n"
+            "print(len(\"   \".split()))\n"
+            "sep = \",\"\n"
+            "text = \"x,y,z\"\n"
+            "print(len(text.split(sep)))\n")
+        self.assertEqual(out, "5\n1\n2\n3\n1\n3\n0\n0\n3\n")
+        self.assertIn("__onyx_split_count", rust)
+        self.assertIn("__onyx_split_ws_count", rust)
+
+    def test_counted_split_variable(self):
+        out, report, rust = run_checked(
+            "text = \"a,bb,c\"\n"
+            "parts = text.split(\",\")\n"
+            "print(len(parts))\n"
+            "print(len(parts) + 10)\n"
+            "ws = \" one two  three \"\n"
+            "pieces = ws.split()\n"
+            "print(len(pieces))\n")
+        self.assertEqual(out, "3\n13\n3\n")
+        self.assertIn("counted without materializing", report)
+        self.assertIn("__onyx_split_count", rust)
+        self.assertNotIn("Vec<&str> = ", rust.split(
+            "fn main")[1] if "fn main" in rust else rust)
+
+    def test_split_read_beyond_len_stays_borrowed(self):
+        out, report, rust = run_checked(
+            "text = \"a,bb,c\"\n"
+            "parts = text.split(\",\")\n"
+            "print(len(parts))\n"
+            "print(parts[1])\n")
+        self.assertEqual(out, "3\nbb\n")
+        self.assertIn("split lowered to borrowed parts", report)
+        self.assertNotIn("counted without materializing", report)
+        self.assertIn("__onyx_split_ref", rust)
+
+    def test_len_fusion_errors_unchanged(self):
+        for source, needle in [
+                ("x = 5\nprint(len(x.upper()))\n",
+                 "upper() needs a string, got int"),
+                ("x = 5\nprint(len(x.split(\",\")))\n",
+                 "split() needs a string, got int"),
+                ("text = \"a\"\nprint(len(text.upper(1)))\n",
+                 "upper() takes no arguments"),
+                ("text = \"a\"\n"
+                 "print(len(text.split(\",\", \";\")))\n",
+                 "split() takes no argument"),
+                ("text = \"a\"\nprint(len(text.split(5)))\n",
+                 "split(sep) needs a string separator")]:
+            with self.assertRaises(onyx.OnyxError) as ctx:
+                onyx.compile_source(source, include_tests=False)
+            self.assertIn(needle, str(ctx.exception))
+
+    def test_counted_split_empty_separator_fails(self):
+        rust, _compiler = onyx.compile_source(
+            "text = \"a,b\"\nsep = \"\"\n"
+            "parts = text.split(sep)\nprint(len(parts))\n",
+            include_tests=False)
+        with tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True) as tmp:
+            exe = prog_path(tmp)
+            onyx.rustc_build(rust, exe)
+            proc = subprocess.run([exe], capture_output=True,
+                                  text=True, encoding="utf-8",
+                                  errors="replace")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("split separator must not be empty (line 3)",
+                      proc.stderr)
+
+
+class IndexCheckSharingTest(unittest.TestCase):
+    """pts[j].x = pts[j].x + pts[j].vx resolves the index
+    once when the RHS is pure and starts with that element;
+    a call in the RHS, or an earlier RHS failure, keeps the
+    ordinary per-read checks and Python's failure order."""
+
+    PT = ("struct Pt:\n"
+          "    x: int\n"
+          "    vx: int\n"
+          "\n")
+
+    def test_shared_index_values_and_code(self):
+        out, _report, rust = run_checked(
+            self.PT +
+            "pts: list[Pt] = []\n"
+            "i = 0\n"
+            "while i < 3:\n"
+            "    pts.append(Pt(x=i, vx=2))\n"
+            "    i += 1\n"
+            "j = -1\n"
+            "pts[j].x = pts[j].x + pts[j].vx\n"
+            "j = 0\n"
+            "while j < 3:\n"
+            "    pts[j].x += pts[j].vx\n"
+            "    j += 1\n"
+            "print(pts[0].x + pts[1].x + pts[2].x)\n")
+        self.assertEqual(out, "11\n")
+        main = rust.split("fn main")[1]
+        # Two statements share their index: one bounds check
+        # each, where the unshared lowering emitted three
+        # per statement; the final print reads three
+        # elements separately (three more checks).
+        self.assertEqual(main.count("__onyx_index_usize"), 5)
+
+    def test_call_in_rhs_keeps_per_read_checks(self):
+        out, _report, rust = run_checked(
+            self.PT +
+            "def grow(mut pts: list[Pt]) -> int:\n"
+            "    pts.append(Pt(x=9, vx=1))\n"
+            "    return 10\n"
+            "\n"
+            "pts: list[Pt] = [Pt(x=1, vx=2)]\n"
+            "j = 0\n"
+            "pts[j].x = pts[j].x + grow(pts)\n"
+            "print(pts[0].x)\n"
+            "print(len(pts))\n")
+        self.assertEqual(out, "11\n2\n")
+        main = rust.split("fn main")[1]
+        self.assertGreater(main.count("__onyx_index_usize"), 2)
+
+    def run_failing(self, source):
+        rust, _compiler = onyx.compile_source(
+            source, include_tests=False)
+        with tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True) as tmp:
+            exe = prog_path(tmp)
+            onyx.rustc_build(rust, exe)
+            return subprocess.run([exe], capture_output=True,
+                                  text=True, encoding="utf-8",
+                                  errors="replace")
+
+    def test_first_failure_order_preserved(self):
+        # Out-of-range element is the leftmost operand: the
+        # index failure comes first, as in Python.
+        proc = self.run_failing(
+            self.PT +
+            "pts: list[Pt] = [Pt(x=1, vx=2)]\n"
+            "j = 5\n"
+            "pts[j].x = pts[j].x // 0\n")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("list index out of range (line 7)",
+                      proc.stderr)
+        # Division is leftmost: it fails before the index is
+        # ever read, so no sharing may preempt it.
+        proc = self.run_failing(
+            self.PT +
+            "pts: list[Pt] = [Pt(x=1, vx=2)]\n"
+            "j = 5\n"
+            "pts[j].x = 1 // 0 + pts[j].x\n")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("division by zero (line 7)", proc.stderr)
+
 
 
 if __name__ == "__main__":
