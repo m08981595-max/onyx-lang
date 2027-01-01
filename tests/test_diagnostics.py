@@ -2691,6 +2691,22 @@ class Review50TenthTest(_DiagnoseMixin, unittest.TestCase):
 
 
 class Review50EleventhTest(_DiagnoseMixin, unittest.TestCase):
+    def test_windows_stripped_path_components(self):
+        # Run 90: Win32 strips trailing dots/spaces per
+        # component when opening, so the output pre-check
+        # judges existence on the stripped spelling.
+        strip = onyx._windows_stripped_path
+        sep = os.sep
+        self.assertEqual(
+            strip("outdir " + sep + "x"),
+            "outdir" + sep + "x")
+        self.assertEqual(
+            strip("a." + sep + "b " + sep + "c.. "),
+            sep.join(["a", "b", "c"]))
+        # Navigation components are never cut.
+        self.assertEqual(
+            strip(".." + sep + "." + sep + "x "),
+            sep.join(["..", ".", "x"]))
     """Durable cases for the eleventh 5.0 review breaks."""
 
     def diag(self, source, files=None, argv=None):

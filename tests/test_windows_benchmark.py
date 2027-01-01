@@ -488,11 +488,24 @@ def _failure_excerpt(stdout, stderr):
         detail = ""
         for follow in lines[index + 1:]:
             if follow.startswith(("=====", "FAIL: ",
-                                  "ERROR: ")):
+                                  "ERROR: ", "Ran ",
+                                  "FAILED", "OK")):
+                # The last failure block is followed by
+                # the Ran/FAILED summary, not a separator:
+                # run 90's seventh failure detail was the
+                # summary line itself and its cause stayed
+                # unreadable.
                 break
-            if follow.strip() and not follow.startswith(
+            stripped = follow.strip()
+            if stripped.startswith("AssertionError"):
+                # The assertion line itself, not the last
+                # line of a multi-line diff under it
+                # (run 90: "+ C:\\...lock-victim.txt").
+                detail = stripped
+                break
+            if stripped and not follow.startswith(
                     ("-----", "Traceback")):
-                detail = follow.strip()
+                detail = stripped
         headers.append(head)
         if detail and not detail.startswith(
                 ("File \"", "self.assert")):
@@ -1258,6 +1271,22 @@ class SliceTestsStageTest(unittest.TestCase):
                 self.assertIn(
                     f"FAIL: test_{name[5:-3]}_case_{i}", line)
         self.assertIn("AssertionError: cause", line)
+
+    def test_failure_detail_is_assertion_not_summary(self):
+        # Run 90: the last failure's detail was the
+        # FAILED summary and a multi-line diff's last
+        # line, so two causes stayed unreadable.
+        err = (
+            b"FAIL: test_last (Cls.test_last)\n"
+            b"Traceback (most recent call last):\n"
+            b"AssertionError: 'a' != 'b'\n"
+            b"- a\n+ b\n\n"
+            b"Ran 7 tests in 1.0s\n\n"
+            b"FAILED (failures=1)\n")
+        text = _failure_excerpt(b"", err)
+        self.assertIn("  AssertionError: 'a' != 'b'", text)
+        self.assertNotIn("  FAILED (failures=1)", text)
+        self.assertNotIn("  + b", text)
 
     def test_missing_required_slice_fails(self):
         rc, ran, text = self._run(missing={"test_fmt.py"})

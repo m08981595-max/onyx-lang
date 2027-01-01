@@ -7231,6 +7231,25 @@ class TimingSmokeTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertLess(elapsed, 2.0)
 
+    def test_check_startup_loads_no_formatter_or_rules(self):
+        # Run 90 check_timing: stdlib/nums.onx p95 346ms
+        # over the 300ms target with the prover budget
+        # exhausted, so startup overhead is the margin.
+        # Importing the compiler must not load the
+        # formatter (fmt only) or compile the diagnostics
+        # classification rules (first error only).
+        proc = subprocess.run(
+            [sys.executable, "-c",
+             "import sys, onyx, diagnostics;"
+             "assert 'formatter' not in sys.modules;"
+             "assert diagnostics._COMPILED is None;"
+             "assert onyx.formatter is not None;"
+             "assert diagnostics.classify("
+             "'file not found: x') == 'ONX-E7001'"],
+            cwd=ROOT, capture_output=True, text=True,
+            timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_ten_thousand_line_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = "".join(
