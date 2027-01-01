@@ -161,7 +161,9 @@ if __name__ == "__main__" and _argv_is_check(sys.argv[1:]):
 
 import collections.abc
 import diagnostics
-import formatter
+# formatter is imported lazily by _formatter(): only the
+# fmt command needs it, and its import taxed every check
+# startup (run 90 check_timing).
 import packages as _packages
 import frontend as ir
 import verifier
@@ -179,6 +181,16 @@ import tempfile
 import threading
 import time
 import types
+
+
+def __getattr__(name):
+    # Lazy module attribute: onyx.formatter loads the
+    # formatter on first access (fmt command, tests),
+    # never at compiler startup.
+    if name == "formatter":
+        return _formatter()
+    raise AttributeError(
+        f"module {__name__!r} has no attribute {name!r}")
 
 VERSION = "0.1.0"
 # Declared source-size cap (SECURITY-AUDIT.md F4): one .onx
@@ -449,6 +461,29 @@ def _path_slot(path):
     display form instead of leaking the absolute spelling.
     """
     return diagnostics.quote_literal(str(path))
+
+
+def _windows_stripped_path(path):
+    """Path with each component's trailing dots/spaces cut.
+
+    Win32 strips trailing dots and spaces from every
+    component when it opens a path, so ``outdir /x`` names
+    the existing ``outdir/x`` directory there -- but
+    os.path.isdir of the unstripped spelling answered
+    False for it in CI run 90, and the output pre-check
+    waved a directory output through to a misleading
+    "no embedded tests" refusal.  Existence checks judge
+    the stripped spelling (the name Windows will really
+    open); messages keep the spelling the user gave.
+    ``.``/``..`` components are navigation, never cut.
+    """
+    drive, rest = os.path.splitdrive(str(path))
+    parts = []
+    for part in rest.replace("/", os.sep).split(os.sep):
+        if part not in ("", ".", ".."):
+            part = part.rstrip(". ")
+        parts.append(part)
+    return drive + os.sep.join(parts)
 
 
 class OnyxError(Exception):
@@ -21869,10 +21904,11 @@ def _snapshot_sources(compiler, source, source_path):
             # abspath already cancelled the ..
             # lexically, which names a different file
             # when the cancelled component is a link
-            # (link/.. is the target's parent): only
-            # a realpath of the spelling as given
-            # resolves that.
-            real = os.path.realpath(named)
+            # (link/.. is the target's parent): resolve
+            # the spelling as given without lexical
+            # cancellation (Windows realpath cancels
+            # first, run 90).
+            real = _real_path_no_lexical_cancel(named)
         else:
             # Derived from the shared nodes, never a
             # fresh realpath walk per file (see
@@ -25070,6 +25106,63 @@ def _installed_tree_project(entry_dir):
     return None
 
 
+def _real_path_no_lexical_cancel(path):
+    """Real path, never cancelling ``..`` across a link.
+
+    os.path.realpath on Windows lexically cancels
+    ``proj/linkdir/../main.onx`` to ``proj/main.onx``
+    before resolving the link (run 90: the entry gate
+    lent proj's packages to elsewhere/main.onx, the
+    exact borrowing _package_context exists to refuse),
+    while POSIX realpath walks component by component.
+    When a ``..`` would cancel a link component, resolve
+    the link first, apply the ``..`` to its target's
+    parent, and judge the remaining spelling afresh --
+    the same rule _check_dir_path applies to directory
+    checks.  Every other spelling keeps plain realpath.
+    """
+    drive, rest = os.path.splitdrive(str(path))
+    sep = os.sep
+    normalized = rest.replace(os.altsep, sep) \
+        if os.altsep else rest
+    absolute = normalized.startswith(sep)
+    components = normalized.split(sep)
+    stack = []  # (component, traversed prefix path)
+    prefix = drive + (sep if absolute else "")
+    for index, component in enumerate(components):
+        if component in ("", "."):
+            continue
+        if component == "..":
+            if stack and stack[-1][0] != "..":
+                traversed = stack[-1][1]
+                is_junction = getattr(
+                    os.path, "isjunction",
+                    lambda _p: False)
+                if os.path.islink(traversed) \
+                        or is_junction(traversed):
+                    resolved = os.path.dirname(
+                        _canonical_path(
+                            os.path.realpath(traversed)))
+                    remaining = [c for c in
+                                 components[index + 1:] if c]
+                    if remaining:
+                        resolved = os.path.join(
+                            resolved, *remaining)
+                    return _real_path_no_lexical_cancel(
+                        resolved)
+                stack.pop()
+                prefix = stack[-1][1] if stack else \
+                    drive + (sep if absolute else "")
+                continue
+            if absolute:
+                continue
+        traversed = os.path.join(prefix, component) \
+            if prefix else component
+        stack.append((component, traversed))
+        prefix = traversed
+    return os.path.realpath(path)
+
+
 def _package_context(path, strict_snapshot=False,
                      entry_fingerprint=None):
     """Verified package context for the project beside path.
@@ -25124,7 +25217,7 @@ def _package_context(path, strict_snapshot=False,
     exactly as before) so the source/module snapshot
     merge binds the plain project the same way.
     """
-    real_file = os.path.realpath(path)
+    real_file = _real_path_no_lexical_cancel(path)
     entry_dir = os.path.dirname(real_file)
     if entry_fingerprint is None:
         entry_fingerprint = _packages._path_fingerprint(path)
@@ -26294,9 +26387,21 @@ def _fmt_parse(source, path):
     return module, [name for name, _line in test_names], ui
 
 
+_formatter_module = None
+
+
+def _formatter():
+    global _formatter_module
+    if _formatter_module is None:
+        import formatter
+        _formatter_module = formatter
+    return _formatter_module
+
+
 def _fmt_diff(original, formatted, path):
     """Unified diff, linear-time (formatter.diff_source)."""
-    return formatter.diff_source(original, formatted, path)
+    return _formatter().diff_source(
+        original, formatted, path)
 
 def _fmt_first_difference(original, formatted):
     """1-based first line whose content or ending differs."""
@@ -26484,7 +26589,7 @@ def cmd_fmt(path, mode="print"):
         raise OnyxError(e.message, e.line, col=e.col,
                         fix_en=e.fix_en, fix_ar=e.fix_ar, file=path)
     try:
-        formatted = formatter.format_source(original)
+        formatted = _formatter().format_source(original)
         after = _fmt_parse(formatted, path)
     except (ValueError, ir.FrontendSyntaxError, OnyxError,
             RecursionError) as e:
@@ -29934,28 +30039,35 @@ def _main_inner(argv, json_mode):
             _diag_sink["output"] = output
     if output is not None:
         import stat as _stat
-        if not output or os.path.isdir(output):
+        # Existence is judged on the spelling the OS will
+        # really open: Win32 strips trailing dots/spaces
+        # per component (run 90), POSIX does not.
+        output_check = _windows_stripped_path(output) \
+            if os.name == "nt" else output
+        if not output or os.path.isdir(output_check):
             _report_error(
                 f"error: output path is not a file: "
                 f"{_path_slot(output)}",
                 code="ONX-E7001", file=output,
                 data={"file": output}, scrub_paths=[output])
             return 1, None
-        if os.path.exists(output) and not _stat.S_ISREG(
-                os.stat(output).st_mode):
+        if os.path.exists(output_check) and not _stat.S_ISREG(
+                os.stat(output_check).st_mode):
             _report_error(
                 f"error: output path is not a regular file: "
                 f"{_path_slot(output)}",
                 code="ONX-E7001", file=output, data={"file": output},
                 scrub_paths=[output])
             return 1, None
-        if _same_path(output, rest[0]):
+        if _same_path(output_check, rest[0]):
             _report_error("error: output path is the source file itself",
                           code="ONX-E7001", file=output,
                           data={"file": output})
             return 1, None
         parent = os.path.dirname(os.path.abspath(output))
-        if not os.path.isdir(parent):
+        parent_check = _windows_stripped_path(parent) \
+            if os.name == "nt" else parent
+        if not os.path.isdir(parent_check):
             _report_error(
                 f"error: output directory does not exist: "
                 f"{_path_slot(parent)}",
