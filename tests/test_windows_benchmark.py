@@ -24,7 +24,8 @@ explicit bridge, not a hidden side effect:
     test_packages.py (a missing
     required slice fails the step; a missing test_lsp.py is an
     explicit printed skip, never silent; test_packages.py runs
-    as parallel shards -- run 106 below), (3) tools/check_timing.py
+    in parallel queue workers -- run 114 below), (3)
+    tools/check_timing.py
     publishing raw p50/p95/max per target, (4) the full benchmark
     suite (benchmarks/run_suite.py, defaults: 7 timed runs per
     variant, Python variant included; only --out points at a temp
@@ -65,25 +66,27 @@ explicit bridge, not a hidden side effect:
     children inherit the environment with PYTHONUTF8 defaulted to
     1 (as the workflow sets) so Arabic diagnostics cannot crash a
     child on a cp1252 console.
-  * Run 106: test_packages.py timed out at 1200s a third time,
-    its watchdog naming a near-last alphabetical test inside
-    mkdtemp -- broad cumulative slowness on the Windows runner,
-    not one hang.  The bridge therefore runs that one slice as
-    PACKAGES_SHARDS parallel shard processes: names discovered
-    from the suite's own --list-tests (the unittest loader, so
-    nothing is silently left out), partitioned deterministically
-    by known test weight (run 110: equal counts timed out with
-    five shards done and one still running; heaviest-first
-    dealing to the lightest shard balances total work), every
-    test exactly once, each
-    shard under the same 1200s slice timeout with its own
-    watchdog naming shard and current test.  Coverage is proven
-    at runtime, not assumed: the partition must reproduce the
-    discovered set disjointly and the shards' "Ran N tests"
-    counts must sum to the discovered count, or the slice fails.
-    No timeout was raised and no test is skipped or dropped;
-    any shard failure fails the slice and its FAIL/ERROR headers
-    ride the same aggregated annotation.
+  * Run 106/110/114: test_packages.py timed out at 1200s
+    three times, each time one static shard killed while
+    the others finished (run 114: 130 of 149 ran, the
+    missing 19 exactly the killed shard, its watchdog
+    naming test_write_errors inside staging creation) --
+    broad cumulative slowness on the Windows runner, not
+    one hang, and Windows per-test cost does not follow
+    Linux weights.  The bridge therefore runs that one
+    slice in PACKAGES_WORKERS queue workers: names
+    discovered from the suite's own --list-tests (the
+    unittest loader, so nothing is silently left out),
+    dispatched heaviest-known first to whichever worker
+    is free, every test exactly once, the whole wave
+    under the same 1200s slice timeout with watchdogs
+    naming worker and current test.  Coverage is proven
+    at runtime, not assumed: every discovered name must
+    answer exactly once with ran=1, or the slice fails.
+    No timeout was raised and no test is skipped or
+    dropped; any failure fails the slice and its
+    FAIL/ERROR headers ride the same aggregated
+    annotation.
   * windows-latest is Windows Server, not Windows 11 and not a
     personal device; the numbers are CI proof at that level only.
     Limit of the gate: win32 + GITHUB_ACTIONS=true also fires on
@@ -115,6 +118,7 @@ claim Windows Server):
 """
 import contextlib
 import io
+import json
 import os
 import re
 import signal
@@ -150,29 +154,22 @@ OPTIONAL_SLICE_TESTS = frozenset({"test_lsp.py"})
 # slices are tens of seconds each; 1200s leaves wide headroom
 # for a slower Windows runner while still bounding a hang.
 # Worst case total (1200 + 6*1200 + packages discovery 300 +
-# one parallel shard wave 1200 + 900 + 3600) stays under the
+# one parallel queue wave 1200 + 900 + 3600) stays under the
 # default 6h GitHub job limit.
 MILESTONE4_TIMEOUT_S = 1200
 SLICE_TIMEOUT_S = 1200
 CHECK_TIMING_TIMEOUT_S = 900
 BENCHMARK_TIMEOUT_S = 3600
 
-# Run 106: test_packages.py as parallel shards (see the module
-# docstring).  Run 110: eight processes, weighted (see
-# _PACKAGES_TEST_WEIGHTS): six round-robin shards left five
-# finished inside 1200s on Windows and one killed at the
-# timeout, so equal counts were not equal work; weighting
-# balances the totals and eight shards cut each shard's work
-# by a quarter against the six-shard wave, for a clear margin
-# under the same 1200s -- the suite is wait-bound
-# (subprocesses, filesystem identity work), and locally the
-# weighted eight-shard wave's heaviest shard measured faster
-# than the weighted six-shard wave's (PLAN.md run-110 entry).
-# Each shard keeps the full 1200s slice timeout (they run in
-# parallel, so the stage bound does not grow) and arms the
-# suite watchdog at 600s so a slow shard names its current
-# test well before any timeout kill.
-PACKAGES_SHARDS = 8
+# Run 106/110/114: test_packages.py in parallel queue
+# workers (see the module docstring and
+# _PACKAGES_TEST_WEIGHTS): static shards kept dying on
+# one unlucky shard while the rest finished, so workers
+# pull names from a shared heaviest-first queue.  The
+# whole wave keeps the 1200s slice timeout and each
+# worker arms the suite watchdog at 600s naming worker
+# and current test.
+PACKAGES_WORKERS = 8
 PACKAGES_DISCOVERY_TIMEOUT_S = 300
 PACKAGES_WATCHDOG_S = 600
 
@@ -339,7 +336,7 @@ def _child_env(extra=None):
     defaulted to 1 exactly as the workflow sets it, so a forced
     local run matches CI and Arabic diagnostics cannot crash a
     child on a cp1252 Windows console.  ``extra`` carries only
-    the packages-shard label/watchdog the bridge itself sets;
+    the packages-worker label/watchdog the bridge itself sets;
     the hook itself does no network access or downloads."""
     env = dict(os.environ)
     env.setdefault("PYTHONUTF8", "1")
@@ -697,11 +694,11 @@ def _discover_package_tests(path, out=None):
     Names come from the suite's own --list-tests (the
     unittest loader), never from parsing the file here, so
     a test the loader would run cannot be left out of
-    every shard.  Anything unexpected -- child failure,
+    the queue.  Anything unexpected -- child failure,
     no names, a duplicate, a name that is not
     Class.test_method (a _FailedTest load error included)
     -- returns names=None with the child's output, and the
-    slice fails rather than sharding a shrunk set."""
+    slice fails rather than queueing a shrunk set."""
     rc, child_out, child_err = _run_child_captured(
         [sys.executable, path, "--list-tests"],
         "test_packages.py --list-tests", out=out,
@@ -718,81 +715,87 @@ def _discover_package_tests(path, out=None):
                   f"{len(names)} name(s), {len(bad)} malformed"
                   f" {bad[:3]!r}, "
                   f"{len(names) - len(set(names))} duplicate(s)"
-                  "; refusing to shard a set that is not "
+                  "; refusing to queue a set that is not "
                   "exactly the suite\n").encode()
         return None, 1, child_out, detail + child_err
     return names, 0, child_out, child_err
 
 
-# Run 110: sorted round-robin still timed out -- five
-# shards finished inside 1200s (their "Ran N" counts sum
-# to 123 of 148) while shard 1 was still on its last
-# test (test_write_errors...) at the 1050s watchdog and
-# was killed at 1200s.  Equal counts are not equal work:
-# the heavy tests (comb walks, many lock/install/verify
-# rounds, subprocess builds) cost 10-40x the median, and
-# round-robin by name dealt shard 1 several of them.
-# Weights are twice the local per-test seconds from the
-# timing run recorded in PLAN.md (run 110 entry; tests
-# under 1.5s local weigh the default), except the comb
-# walks and test_write_errors, raised for their Windows
-# evidence (identity walks are the Windows-expensive
-# shape, runs 98/102, and write_errors is the test
-# shard 1 died inside).  A stale weight only unbalances
-# a shard;
-# coverage never depends on it (the partition guard and
-# the "Ran N" sum below still prove every test ran).
+# Run 114: static shards timed out a third shape -- run
+# 106 six round-robin shards (five done, one killed), run
+# 110 eight weighted shards (seven done, shard 2 killed
+# inside test_write_errors at the 1050s watchdog; 130 of
+# 149 ran, the missing 19 exactly the killed shard).
+# Equal Linux weights are not equal Windows work: a
+# lock/install round is ~600 lstat + ~90 scandir + ~110
+# open for a 7-file project (measured locally), and on
+# Windows each identity/lstat is a CreateFileW handle
+# open re-resolving the path, while each onx subprocess
+# spawn re-compiles the 1.4MB compiler under AV -- so
+# spawn-heavy and round-heavy tests cost far more there
+# than their Linux seconds, and no static partition can
+# know by how much on a given runner.  The queue removes
+# the guess: PACKAGES_WORKERS worker processes pull the
+# next test name when free, heaviest-known first (so the
+# tail is light tests), and a worker that finishes early
+# takes work the static shard would have died holding.
+# The multi-round tests that stacked rounds in one unit
+# were also split (write_errors into lock/install/
+# reserved, zero-packages and build-output each into
+# two), every case kept.  Weights below only order the
+# queue: twice the fresh local per-test seconds (run 114
+# timing, suite sum 118s) for tests over ~1.4s, raised
+# for the Windows-expensive shapes (comb identity walks,
+# subprocess-spawn loops, lock/install rounds).  A stale
+# weight only misorders the queue; coverage never
+# depends on it (the result-name guard below proves
+# every discovered test ran exactly once).
 _PACKAGES_TEST_WEIGHTS = {
-    "PackageProject.test_comb_empty_dirs_refused_by_budget": 30,
-    "PackageProject.test_zero_packages_lock_only_every_command": 29,
-    "PackageProject.test_verify_extras_zero_packages_and_empty_dirs": 27,
-    "PackageProject.test_long_name_binary_comb_refused_by_char_budget": 26,
-    "PackageProject.test_package_files_checked_as_imported_modules": 26,
-    "PackageProject.test_install_preserves_unknown_previous_content": 21,
-    "PackageProject.test_lock_semantic_tamper_and_canonical_bytes": 20,
-    "PackageProject.test_validate_lock_trie_linear_deep_collisions": 19,
-    "PackageProject.test_no_traceback_malformed_inputs": 18,
-    "PackageProject.test_size_limits_enforced_before_reading": 17,
-    "PackageProject.test_submodule_named_as_package_or_dependency": 17,
-    "PackageProject.test_tampered_installed_lock_and_source_fail": 17,
-    "PackageProject.test_post_final_print_report_and_run_windows": 16,
-    "PackageProject.test_run_json_envelope_guard": 15,
-    "PackageProject.test_build_output_never_destroys_package_files": 14,
-    "PackageProject.test_manifest_strictness": 14,
-    "PackageProject.test_package_name_and_path_portability": 13,
-    "PackageProject.test_package_own_lock_and_git_file_ignored": 13,
-    "PackageProject.test_clean_reinstall_reproduces_hashes_and_output": 12,
-    "PackageProject.test_misleading_package_messages_named": 12,
-    "PackageProject.test_zero_packages_empty_onx_shapes_equivalent": 12,
-    "PackageProject.test_snapshot_comb_shares_component_prefixes": 12,
-    "PackageProject.test_write_errors_package_error_and_reserved_names": 12,
-    "PackageProject.test_check_dir_skips_nested_and_vendored_projects": 11,
-    "PackageProject.test_output_at_root_metadata_tamper_binds": 11,
-    "PackageProject.test_protected_ancestors_metadata_binds": 11,
-    "PackageProject.test_stale_lock_and_missing_install_are_explicit": 11,
-    "PackageProject.test_terminal_injection_in_errors_is_escaped": 11,
-    "PackageProject.test_bom_package_file_locks_installs_and_runs": 9,
-    "PackageProject.test_entry_package_gate_follows_real_file": 9,
-    "PackageProject.test_moved_symlink_source_not_hash_mismatch": 9,
-    "PackageProject.test_local_module_shadowing_package_is_ambiguous": 8,
-    "PackageProject.test_snapshot_path_strings_budgeted_and_shared": 7,
-    "PackageProject.test_deep_package_path_too_long_named_not_tamper": 6,
-    "PackageProject.test_ghost_dependencies_root_and_package": 6,
-    "PackageProject.test_project_without_manifest_unchanged": 6,
-    "PackageProject.test_reserved_names_unified_with_compiler": 6,
-    "PackageProject.test_restore_and_install_bind_parent_identity": 6,
-    "PackageProject.test_embedded_test_destroying_protected_fails": 5,
-    "PackageProject.test_gate_not_bypassed_by_dot_onx_component": 5,
-    "PackageProject.test_hostile_names_no_traceback_in_check": 5,
-    "PackageProject.test_install_script_package_refused_nothing_runs": 5,
-    "PackageProject.test_dependency_cycle_and_extra_installed_file": 4,
-    "PackageProject.test_hardlink_from_outside_project_refused": 4,
-    "PackageProject.test_missing_locked_version_says_where_it_searched": 4,
-    "PackageProject.test_staging_orphan_named_on_double_failure": 4,
-    "PackageProject.test_empty_root_unified_everywhere": 3,
-    "PackageProject.test_extra_files_char_budget_refused": 3,
+    "PackageProject.test_comb_empty_dirs_refused_by_budget": 20,
+    "PackageProject.test_build_output_never_destroys_package_files": 18,
+    "PackageProject.test_zero_packages_lock_only_every_command": 16,
+    "PackageProject.test_clean_reinstall_reproduces_hashes_and_output": 8,
+    "PackageProject.test_misleading_package_messages_named": 8,
+    "PackageProject.test_package_files_checked_as_imported_modules": 8,
+    "PackageProject.test_verify_extras_zero_packages_and_empty_dirs": 8,
+    "PackageProject.test_write_errors_install_write_package_error": 8,
+    "PackageProject.test_reserved_names_refused_everywhere": 8,
+    "PackageProject.test_check_dir_skips_nested_and_vendored_projects": 7,
+    "PackageProject.test_install_preserves_unknown_previous_content": 7,
+    "PackageProject.test_long_name_binary_comb_refused_by_char_budget": 8,
+    "PackageProject.test_bom_package_file_locks_installs_and_runs": 6,
+    "PackageProject.test_entry_package_gate_follows_real_file": 6,
+    "PackageProject.test_gate_not_bypassed_by_dot_onx_component": 6,
+    "PackageProject.test_lock_semantic_tamper_and_canonical_bytes": 6,
+    "PackageProject.test_submodule_named_as_package_or_dependency": 6,
+    "PackageProject.test_tampered_installed_lock_and_source_fail": 6,
+    "PackageProject.test_validate_lock_trie_linear_deep_collisions": 6,
+    "PackageProject.test_write_errors_lock_write_package_error": 6,
+    "PackageProject.test_moved_symlink_source_not_hash_mismatch": 6,
+    "PackageProject.test_build_output_default_and_empty_dir_refused": 9,
+    "PackageProject.test_zero_packages_lock_only_json_and_build": 10,
+    "PackageProject.test_ghost_dependencies_root_and_package": 5,
+    "PackageProject.test_manifest_strictness": 5,
+    "PackageProject.test_no_traceback_malformed_inputs": 5,
+    "PackageProject.test_snapshot_comb_shares_component_prefixes": 6,
+    "PackageProject.test_all_tests_completed_rewrite_message": 4,
+    "PackageProject.test_deep_package_path_too_long_named_not_tamper": 4,
+    "PackageProject.test_hostile_names_no_traceback_in_check": 4,
+    "PackageProject.test_package_name_and_path_portability": 4,
+    "PackageProject.test_package_own_lock_and_git_file_ignored": 4,
+    "PackageProject.test_post_final_print_report_and_run_windows": 4,
+    "PackageProject.test_run_json_envelope_guard": 4,
+    "PackageProject.test_size_limits_enforced_before_reading": 4,
+    "PackageProject.test_stale_lock_and_missing_install_are_explicit": 4,
+    "PackageProject.test_terminal_injection_in_errors_is_escaped": 4,
+    "PackageProject.test_dependency_cycle_and_extra_installed_file": 3,
+    "PackageProject.test_embedded_test_destroying_protected_fails": 3,
     "PackageProject.test_final_build_window_reverified": 3,
-    "PackageProject.test_no_network_source_and_socket_blocked_install": 3,
+    "PackageProject.test_hardlink_from_outside_project_refused": 3,
+    "PackageProject.test_output_at_root_metadata_tamper_binds": 3,
+    "PackageProject.test_protected_ancestors_metadata_binds": 3,
+    "PackageProject.test_stdlib_shadow_inside_package_refused": 3,
+    "PackageProject.test_zero_packages_empty_onx_shapes_equivalent": 3,
 }
 _PACKAGES_DEFAULT_WEIGHT = 1
 
@@ -802,138 +805,270 @@ def _packages_test_weight(name):
         name, _PACKAGES_DEFAULT_WEIGHT)
 
 
-def _partition_shards(names, count):
-    """Deterministic partition of ``names`` into ``count``
-    shards, balanced by known test weight (run 110):
-    heaviest first, each test dealt to the currently
-    lightest shard (ties: fewer tests, then lower index),
-    so the heaviest shard's total weight stays close to
-    the mean instead of wherever alphabetical round-robin
-    happened to stack the heavy tests.  Names inside a
-    shard run in sorted order.  Pure: same set in, same
-    shards out, whatever order discovery printed."""
-    if count < 1:
-        raise ValueError("shard count must be positive")
-    shards = [[] for _ in range(count)]
-    loads = [0] * count
-    for name in sorted(
-            names,
-            key=lambda n: (-_packages_test_weight(n), n)):
-        index = min(
-            range(count),
-            key=lambda i: (loads[i], len(shards[i]), i))
-        shards[index].append(name)
-        loads[index] += _packages_test_weight(name)
-    return [sorted(shard) for shard in shards if shard]
+def _queue_order(names):
+    """Dispatch order: heaviest known first, name breaks
+    ties.  Pure and deterministic whatever order
+    discovery printed; the queue itself, not this order,
+    is what balances the workers (run 114)."""
+    return sorted(
+        names,
+        key=lambda n: (-_packages_test_weight(n), n))
 
 
-def _run_packages_sharded(path, out=None):
-    """Run test_packages.py as PACKAGES_SHARDS parallel
-    processes; return (rc, stdout, stderr, detail).
+def _run_packages_queued(path, out=None):
+    """Run test_packages.py in PACKAGES_WORKERS queue
+    workers; return (rc, stdout, stderr, detail).
 
-    Run 106 (module docstring): broad cumulative slowness,
-    not a hang, so the same tests run concurrently instead
-    of under a raised timeout.  Every discovered test runs
-    exactly once -- the partition is checked disjoint and
-    complete before anything spawns, and the shards' "Ran
-    N tests" counts must sum to the discovered count or
-    the slice fails even if every shard exited 0.  Each
-    shard keeps the 1200s slice timeout and arms the suite
-    watchdog (ONYX_PACKAGES_WATCHDOG_S) with its shard
-    label, so a timeout annotation names shard and current
-    test.  Shard output is replayed to the log in shard
-    order after the wave (never interleaved), and the
-    returned stderr carries every failing shard's output
-    under its shard header for the annotation excerpt."""
+    Run 114 (see _PACKAGES_TEST_WEIGHTS): static shards
+    kept dying on one unlucky shard while the rest
+    finished, so workers pull the next test name from a
+    shared heaviest-first queue instead of holding a
+    fixed partition.  Every discovered test is dispatched
+    exactly once and must answer exactly once with its
+    own name and ran=1, or the slice fails -- coverage is
+    proven from the answers, not assumed.  The whole
+    wave keeps the 1200s slice timeout (a timer kills
+    every worker tree; rc 124) and each worker arms the
+    suite watchdog naming worker and current test; the
+    bridge also prints the in-flight tests at the
+    watchdog mark and the slowest tests at the end, so a
+    future timeout annotation names what was running and
+    what Windows actually charged per test.  A worker
+    that dies mid-test fails that test by name and the
+    surviving workers drain the queue; names never
+    dispatched because every worker died fail by name
+    too.  No timeout was raised and no test is skipped.
+    """
     if out is None:
         out = sys.stdout.buffer
     sink = io.BytesIO()
     names, rc, child_out, child_err = \
         _discover_package_tests(path, out=sink)
     if names is None:
-        # The name list itself is log noise on success;
-        # a failed discovery replays in full.
         out.write(sink.getvalue())
         out.flush()
         return rc, child_out, child_err, "discovery failed"
-    shards = _partition_shards(names, PACKAGES_SHARDS)
-    dealt = [name for shard in shards for name in shard]
-    if sorted(dealt) != sorted(names) or \
-            len(set(dealt)) != len(names):
-        detail = (f"shard partition does not reproduce the "
-                  f"{len(names)} discovered tests exactly "
-                  f"once ({len(dealt)} dealt, "
-                  f"{len(set(dealt))} distinct); refusing "
-                  "to run a shrunk or doubled suite\n")
-        return 1, b"", detail.encode(), "partition guard"
-    total = len(shards)
+    queue = _queue_order(names)
+    workers = min(PACKAGES_WORKERS, len(queue))
     print(f"[windows-benchmark] test_packages.py: "
-          f"{len(names)} tests in {total} parallel shards "
-          f"({', '.join(str(len(s)) for s in shards)} tests, "
-          f"weights {', '.join(str(sum(_packages_test_weight(n) for n in s)) for s in shards)}), "
-          f"each timeout {SLICE_TIMEOUT_S}s, watchdog "
+          f"{len(names)} tests, {workers} queue workers "
+          f"(heaviest first), wave timeout "
+          f"{SLICE_TIMEOUT_S}s, watchdog "
           f"{PACKAGES_WATCHDOG_S}s.", flush=True)
-    results = [None] * total
+    lock = threading.Lock()
+    state = {"next": 0, "results": {}, "in_flight": {},
+             "timed_out": False, "worker_stderr": {},
+             "worker_done": {}}
+    procs = []
+    started = time.monotonic()
 
-    def run_shard(index, shard):
-        label = (f"test_packages.py shard "
-                 f"{index + 1}/{total}")
-        buffer = io.BytesIO()
-        start = time.monotonic()
-        shard_rc, shard_out, shard_err = \
-            _run_child_captured(
-                [sys.executable, path] + shard, label,
-                out=buffer, timeout=SLICE_TIMEOUT_S,
-                env_extra={
-                    "ONYX_PACKAGES_SHARD":
-                        f"{index + 1}/{total}",
+    def take(index):
+        with lock:
+            if state["next"] >= len(queue):
+                return None
+            name = queue[state["next"]]
+            state["next"] += 1
+            state["in_flight"][index] = name
+            return name
+
+    def record(index, name, answer):
+        with lock:
+            state["results"][name] = answer
+            state["in_flight"].pop(index, None)
+            state["worker_done"][index] = \
+                state["worker_done"].get(index, 0) + 1
+
+    def run_worker(index):
+        label = f"{index + 1}/{workers}"
+        kwargs = {}
+        if os.name == "posix":
+            kwargs["start_new_session"] = True
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, path, "--worker"],
+                cwd=ROOT, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=_child_env({
+                    "ONYX_PACKAGES_WORKER": label,
                     "ONYX_PACKAGES_WATCHDOG_S":
-                        str(PACKAGES_WATCHDOG_S)})
-        results[index] = (shard_rc, shard_out, shard_err,
-                          buffer.getvalue(),
-                          time.monotonic() - start)
+                        str(PACKAGES_WATCHDOG_S)}),
+                **kwargs)
+        except OSError as exc:
+            with lock:
+                state["worker_stderr"][index] = \
+                    f"worker {label} failed to start: " \
+                    f"{exc}\n".encode()
+            return
+        with lock:
+            procs.append(proc)
+        err_parts = []
 
-    threads = [threading.Thread(target=run_shard,
-                                 args=(index, shard))
-               for index, shard in enumerate(shards)]
+        def drain_stderr():
+            try:
+                while True:
+                    chunk = proc.stderr.read(65536)
+                    if not chunk:
+                        break
+                    err_parts.append(chunk)
+            except (OSError, ValueError):
+                pass
+
+        drainer = threading.Thread(target=drain_stderr)
+        drainer.daemon = True
+        drainer.start()
+        while True:
+            name = take(index)
+            if name is None:
+                break
+            try:
+                proc.stdin.write((name + "\n").encode())
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+            except (OSError, ValueError):
+                line = b""
+            if not line:
+                record(index, name, {
+                    "name": name, "ok": False, "ran": 0,
+                    "seconds": 0,
+                    "detail":
+                        f"ERROR: {name.rsplit('.', 1)[-1]} "
+                        f"({name})\nworker {label} died "
+                        f"mid-test (exit "
+                        f"{proc.poll()}); the test did not "
+                        f"answer\n"})
+                break
+            try:
+                answer = json.loads(
+                    line.decode("utf-8", "replace"))
+            except ValueError:
+                answer = None
+            if not isinstance(answer, dict) or \
+                    answer.get("name") != name:
+                record(index, name, {
+                    "name": name, "ok": False, "ran": 0,
+                    "seconds": 0,
+                    "detail":
+                        f"ERROR: {name.rsplit('.', 1)[-1]} "
+                        f"({name})\nworker {label} answered "
+                        f"a malformed protocol line: "
+                        f"{line[:200]!r}\n"})
+                break
+            record(index, name, answer)
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            proc.wait()
+        drainer.join(timeout=10)
+        with lock:
+            state["worker_stderr"][index] = b"".join(err_parts)
+
+    def watchdog():
+        with lock:
+            flying = sorted(state["in_flight"].items())
+            done = len(state["results"])
+        print(f"[windows-benchmark] WATCHDOG "
+              f"test_packages queue still running after "
+              f"{time.monotonic() - started:.0f}s; "
+              f"{done}/{len(names)} done; in flight: "
+              + ", ".join(
+                  f"worker {i + 1}/{workers} {name}"
+                  for i, name in flying),
+              flush=True)
+
+    def deadline():
+        with lock:
+            state["timed_out"] = True
+            live = list(procs)
+        watchdog()
+        for proc in live:
+            if proc.poll() is None:
+                _kill_tree(proc)
+
+    timers = [threading.Timer(PACKAGES_WATCHDOG_S, watchdog),
+              threading.Timer(SLICE_TIMEOUT_S, deadline)]
+    for timer in timers:
+        timer.daemon = True
+        timer.start()
+    threads = [threading.Thread(target=run_worker,
+                                 args=(index,))
+               for index in range(workers)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    for index, (shard_rc, _o, _e, replay, elapsed) in \
-            enumerate(results):
-        out.write(replay)
-        print(f"[windows-benchmark] test_packages.py shard "
-              f"{index + 1}/{total}: rc={shard_rc} in "
-              f"{elapsed:.0f}s ({len(shards[index])} tests).",
+    for timer in timers:
+        timer.cancel()
+    elapsed = time.monotonic() - started
+    results = state["results"]
+    # Names never dispatched (every worker died) or still
+    # in flight at the kill are failures by name, never
+    # silently absent from the count.
+    missing = [name for name in names if name not in results]
+    for name in missing:
+        results[name] = {
+            "name": name, "ok": False, "ran": 0, "seconds": 0,
+            "detail":
+                f"ERROR: {name.rsplit('.', 1)[-1]} ({name})\n"
+                f"never answered (timed out or every worker "
+                f"died before dispatch)\n"}
+    ran = sum(int(answer.get("ran", 0))
+              for answer in results.values())
+    failing = [name for name in queue
+               if not results[name].get("ok")]
+    for index in range(workers):
+        print(f"[windows-benchmark] test_packages.py worker "
+              f"{index + 1}/{workers}: "
+              f"{state['worker_done'].get(index, 0)} tests.",
               flush=True)
+    slowest = sorted(
+        results.values(),
+        key=lambda a: -float(a.get("seconds", 0)))[:15]
+    print("[windows-benchmark] test_packages.py slowest: "
+          + ", ".join(
+              f"{a['name'].rsplit('.', 1)[-1]} "
+              f"{float(a.get('seconds', 0)):.0f}s"
+              for a in slowest), flush=True)
+    print(f"[windows-benchmark] test_packages.py queue: "
+          f"{ran}/{len(names)} ran in {elapsed:.0f}s, "
+          f"{len(failing)} failing.", flush=True)
     out.flush()
-    ran = 0
-    for _rc, _o, shard_err, _r, _t in results:
-        match = _RAN_TESTS_RE.search(shard_err)
-        if match:
-            ran += int(match.group(1))
-    failing = [(index, result) for index, result
-               in enumerate(results) if result[0] != 0]
     stderr_parts = []
-    for index, (shard_rc, shard_out, shard_err, _r, _t) \
-            in failing:
+    for index in range(workers):
+        err = state["worker_stderr"].get(index, b"")
+        if err:
+            stderr_parts.append(
+                f"--- test_packages.py worker "
+                f"{index + 1}/{workers} stderr ---\n".encode())
+            stderr_parts.append(err)
+            if not err.endswith(b"\n"):
+                stderr_parts.append(b"\n")
+    for name in failing:
+        detail = results[name].get("detail") or (
+            f"FAIL: {name.rsplit('.', 1)[-1]} ({name})\n"
+            f"worker reported failure without detail\n")
+        stderr_parts.append(detail.encode(
+            "utf-8", "replace")
+            if isinstance(detail, str) else detail)
+        if not stderr_parts[-1].endswith(b"\n"):
+            stderr_parts.append(b"\n")
+    if ran != len(names) or missing:
         stderr_parts.append(
-            f"--- test_packages.py shard {index + 1}/{total}"
-            f" rc={shard_rc} ---\n".encode())
-        stderr_parts.append(shard_err or shard_out)
-    if ran != len(names):
-        stderr_parts.append(
-            f"FAIL: test_packages shards ran {ran} tests, "
+            f"FAIL: test_packages queue ran {ran} tests, "
             f"discovery listed {len(names)}; coverage is "
-            "not proven, failing the slice\n".encode())
-    if any(result[0] == 124 for result in results):
+            f"not proven, failing the slice\n".encode())
+    if state["timed_out"]:
         rc = 124
     elif failing or ran != len(names):
         rc = 1
     else:
         rc = 0
-    detail = f"{total} shards, {len(names)} tests"
+    detail = f"{workers} workers, {len(names)} tests"
     return rc, b"", b"".join(stderr_parts), detail
 
 
@@ -981,10 +1116,10 @@ def run_slice_tests():
         start = time.monotonic()
         detail = ""
         if name == "test_packages.py":
-            # Run 106: parallel shards, same tests, same
-            # per-shard timeout (see _run_packages_sharded).
+            # Run 114: queue workers, same tests, same
+            # wave timeout (see _run_packages_queued).
             rc, child_out, child_err, detail = \
-                _run_packages_sharded(path)
+                _run_packages_queued(path)
             detail = f" ({detail})"
         else:
             rc, child_out, child_err = _run_child_captured(
@@ -1399,7 +1534,7 @@ class SliceTestsStageTest(unittest.TestCase):
             return codes.get(label, 0), child_out, child_err
 
         def fake_packages(path):
-            # Run 106: packages runs sharded; the shard
+            # Run 114: packages runs queued; the worker
             # machinery has its own tests below, here it is
             # one slice result like the others.
             ran.append("test_packages.py")
@@ -1407,7 +1542,7 @@ class SliceTestsStageTest(unittest.TestCase):
                 "test_packages.py", (b"", b""))
             return (codes.get("test_packages.py", 0),
                     child_out, child_err,
-                    f"{PACKAGES_SHARDS} shards, 148 tests")
+                    f"{PACKAGES_WORKERS} workers, 153 tests")
 
         real_isfile = os.path.isfile
 
@@ -1420,7 +1555,7 @@ class SliceTestsStageTest(unittest.TestCase):
         with mock.patch.object(sys.modules[__name__],
                                "_run_child_captured", fake_child), \
                 mock.patch.object(sys.modules[__name__],
-                                  "_run_packages_sharded",
+                                  "_run_packages_queued",
                                   fake_packages), \
                 mock.patch("os.path.isfile", fake_isfile), \
                 contextlib.redirect_stdout(stdout):
@@ -1643,70 +1778,46 @@ class SliceTestsStageTest(unittest.TestCase):
         self.assertIn("test_lsp.py: SKIPPED (not present)", text)
 
 
-class PackagesShardTest(unittest.TestCase):
-    """Run 106 permanent guards: test_packages.py sharded
-    across parallel processes with exactly the same
-    coverage -- union of shards is every discovered test,
-    once each, deterministically; any shard failure or a
-    short "Ran N" sum fails the slice and names its tests
-    in the excerpt; discovery failure runs nothing."""
+class PackagesQueueTest(unittest.TestCase):
+    """Run 114 permanent guards: test_packages.py in queue
+    workers with exactly the same coverage -- every
+    discovered test dispatched once, heaviest first, and
+    answering once with ran=1; a failure, a dead worker, a
+    short ran sum or a discovery failure fails the slice
+    and names its tests.  Static shards (runs 106/110)
+    died on one unlucky shard while the rest finished;
+    the queue is the balance, so these guards prove the
+    dispatch/coverage contract, not a partition."""
 
     NAMES = [f"PackageProject.test_{letter}"
              for letter in "abcdefghijkl"]
 
-    def test_partition_is_complete_disjoint_deterministic(self):
-        shards = _partition_shards(
-            list(reversed(self.NAMES)), PACKAGES_SHARDS)
-        dealt = [name for shard in shards for name in shard]
-        self.assertEqual(sorted(dealt), sorted(self.NAMES))
-        self.assertEqual(len(set(dealt)), len(self.NAMES))
-        sizes = [len(shard) for shard in shards]
-        self.assertLessEqual(max(sizes) - min(sizes), 1)
-        # Sorted round-robin, whatever the input order.
-        self.assertEqual(shards, _partition_shards(
-            self.NAMES, PACKAGES_SHARDS))
-        self.assertEqual(shards[0], [self.NAMES[0],
-                                     self.NAMES[PACKAGES_SHARDS]])
-
-    def test_partition_balances_known_heavy_tests(self):
-        # Run 110: round-robin by name dealt shard 1
-        # several heavy tests; five shards finished in
-        # 1200s and shard 1 died on its last test.
-        # Weighted dealing must separate the known heavy
-        # tests and keep the heaviest shard's total
-        # weight near the mean, on the real suite names.
-        path = _slice_path("test_packages.py")
-        names, rc, _out, _err = _discover_package_tests(
-            path, out=io.BytesIO())
-        self.assertEqual(rc, 0)
-        shards = _partition_shards(names, PACKAGES_SHARDS)
-        loads = [sum(_packages_test_weight(n) for n in s)
-                 for s in shards]
-        mean = sum(loads) / len(loads)
-        self.assertLessEqual(max(loads), mean * 1.2, loads)
-        # The heaviest PACKAGES_SHARDS tests each start
-        # their own shard (the seventh-heaviest then
-        # joins the lightest, by design).
-        heavy = sorted(
-            names,
-            key=lambda n: (-_packages_test_weight(n), n)
-        )[:PACKAGES_SHARDS]
-        homes = [next(i for i, s in enumerate(shards)
-                      if n in s) for n in heavy]
-        self.assertEqual(len(set(homes)), len(heavy),
-                         (heavy, homes))
-        # Deterministic whatever the discovery order.
+    def test_queue_order_heaviest_first_deterministic(self):
+        # Known-heavy tests dispatch first (the tail is
+        # light tests a free worker can absorb), whatever
+        # order discovery printed.
+        names = [
+            "PackageProject.test_zzz_light",
+            "PackageProject.test_comb_empty_dirs_refused_by_budget",
+            "PackageProject.test_aaa_light",
+            "PackageProject.test_build_output_never_destroys_package_files",
+        ]
+        order = _queue_order(list(reversed(names)))
+        self.assertEqual(order, _queue_order(names))
         self.assertEqual(
-            shards,
-            _partition_shards(list(reversed(names)),
-                              PACKAGES_SHARDS))
+            order[0],
+            "PackageProject.test_comb_empty_dirs_refused_by_budget")
+        self.assertEqual(
+            order[1],
+            "PackageProject.test_build_output_never_destroys_package_files")
+        self.assertEqual(sorted(order), sorted(names))
 
-    def test_discovery_matches_source_and_shards_cover_it(self):
+    def test_discovery_matches_source_and_queue_covers_it(self):
         # The real suite: --list-tests (unittest loader)
         # must name exactly the test methods in the source,
-        # and the shards must cover that set once each.
-        # A future dynamically generated test fails here
-        # loudly instead of silently changing coverage.
+        # and the queue order must cover that set once
+        # each.  A future dynamically generated test fails
+        # here loudly instead of silently changing coverage.
         import ast
         path = _slice_path("test_packages.py")
         names, rc, _out, _err = _discover_package_tests(
@@ -1723,106 +1834,202 @@ class PackagesShardTest(unittest.TestCase):
             and item.name.startswith("test_")}
         self.assertEqual(set(names), source_names)
         self.assertEqual(len(names), len(source_names))
-        shards = _partition_shards(names, PACKAGES_SHARDS)
-        dealt = [name for shard in shards for name in shard]
-        self.assertEqual(sorted(dealt), sorted(names))
-        self.assertEqual(len(set(dealt)), len(names))
+        order = _queue_order(names)
+        self.assertEqual(sorted(order), sorted(names))
+        self.assertEqual(len(set(order)), len(names))
+        # The split multi-round tests are separate queue
+        # units, so no single unit stacks their rounds.
+        for part in (
+                "test_write_errors_lock_write_package_error",
+                "test_write_errors_install_write_package_error",
+                "test_reserved_names_refused_everywhere",
+                "test_zero_packages_lock_only_every_command",
+                "test_zero_packages_lock_only_json_and_build",
+                "test_build_output_never_destroys_package_files",
+                "test_build_output_default_and_empty_dir_refused"):
+            self.assertIn(f"PackageProject.{part}", source_names)
 
-    def _run_sharded(self, shard_results, names=None):
-        """_run_packages_sharded with discovery and children
-        faked.  shard_results maps shard index (0-based) to
-        (rc, stderr bytes); unlisted shards pass with a
-        truthful "Ran N" line."""
+    def _run_queued(self, answers=None, names=None,
+                    die_after=None, block=False):
+        """_run_packages_queued with discovery and worker
+        processes faked.  answers maps test name to its
+        answer dict overrides; unlisted tests pass with
+        ran=1.  die_after: a worker answers that many
+        tests then its stdout hits EOF mid-test."""
         names = self.NAMES if names is None else names
-        calls = []
+        answers = answers or {}
+        dispatched = []
+        spawned = []
+        lock = threading.Lock()
 
-        def fake_child(cmd, label, out=None, timeout=None,
-                       env_extra=None):
-            calls.append((cmd, label, timeout, env_extra))
-            index = int(env_extra["ONYX_PACKAGES_SHARD"]
-                        .split("/")[0]) - 1
-            rc, err = shard_results.get(
-                index,
-                (0, f"Ran {len(cmd) - 2} tests in 1.0s\n\n"
-                    "OK\n".encode()))
-            return rc, b"", err
+        class FakeStdin:
+            def __init__(self, worker):
+                self.worker = worker
+                self.pending = None
+
+            def write(self, data):
+                name = data.decode().strip()
+                self.pending = name
+                with lock:
+                    dispatched.append(name)
+                return len(data)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        class FakeStdout:
+            def __init__(self, worker):
+                self.worker = worker
+
+            def readline(self):
+                if block:
+                    self.worker.released.wait(30)
+                    return b""
+                name = self.worker.stdin.pending
+                if die_after is not None and \
+                        self.worker.index == 0 and \
+                        self.worker.answered >= die_after:
+                    return b""
+                self.worker.answered += 1
+                # A breath per answer, so no worker can
+                # drain the fake queue before a peer takes
+                # its next name (the dead-worker guard).
+                time.sleep(0.005)
+                answer = {"name": name, "ok": True,
+                          "ran": 1, "skipped": 0,
+                          "seconds": 0.1}
+                answer.update(answers.get(name, {}))
+                return (json.dumps(answer) + "\n").encode()
+
+        class FakeStderr:
+            def read(self, _size):
+                return b""
+
+        class FakeProc:
+            def __init__(self, cmd, **kwargs):
+                with lock:
+                    self.index = len(spawned)
+                    spawned.append(self)
+                self.cmd = cmd
+                self.kwargs = kwargs
+                self.answered = 0
+                self.stdin = FakeStdin(self)
+                self.stdout = FakeStdout(self)
+                self.stderr = FakeStderr()
+                self.pid = 424242
+                self.released = threading.Event()
+                self.dead = False
+
+            def poll(self):
+                return 0 if self.dead else None
+
+            def wait(self, timeout=None):
+                self.dead = True
+                return 0
+
+            def kill(self):
+                self.dead = True
+                self.released.set()
 
         stdout = io.StringIO()
         with mock.patch.object(
                 sys.modules[__name__],
                 "_discover_package_tests",
                 lambda path, out=None: (names, 0, b"", b"")), \
-                mock.patch.object(sys.modules[__name__],
-                                  "_run_child_captured",
-                                  fake_child), \
+                mock.patch.object(
+                    sys.modules[__name__].subprocess,
+                    "Popen", FakeProc), \
                 contextlib.redirect_stdout(stdout):
-            result = _run_packages_sharded(
+            result = _run_packages_queued(
                 _slice_path("test_packages.py"),
                 out=io.BytesIO())
-        return result, calls, stdout.getvalue()
+        return result, dispatched, stdout.getvalue()
 
-    def test_shards_run_every_test_once_with_watchdog(self):
-        (rc, _out, err, detail), calls, _text = \
-            self._run_sharded({})
+    def test_queue_runs_every_test_once_heaviest_first(self):
+        (rc, _out, err, detail), dispatched, text = \
+            self._run_queued()
         self.assertEqual(rc, 0)
         self.assertEqual(err, b"")
-        self.assertIn(f"{PACKAGES_SHARDS} shards", detail)
+        self.assertIn(f"{PACKAGES_WORKERS} workers", detail)
         self.assertIn(f"{len(self.NAMES)} tests", detail)
-        self.assertEqual(len(calls), PACKAGES_SHARDS)
-        dealt = [name for cmd, _l, _t, _e in calls
-                 for name in cmd[2:]]
-        self.assertEqual(sorted(dealt), sorted(self.NAMES))
-        self.assertEqual(len(set(dealt)), len(self.NAMES))
-        for _cmd, _label, timeout, env_extra in calls:
-            self.assertEqual(timeout, SLICE_TIMEOUT_S)
-            self.assertEqual(
-                env_extra["ONYX_PACKAGES_WATCHDOG_S"],
-                str(PACKAGES_WATCHDOG_S))
-            self.assertRegex(
-                env_extra["ONYX_PACKAGES_SHARD"],
-                rf"^[1-{PACKAGES_SHARDS}]/{PACKAGES_SHARDS}$")
+        self.assertEqual(sorted(dispatched),
+                         sorted(self.NAMES))
+        self.assertEqual(len(set(dispatched)),
+                         len(self.NAMES))
+        # First wave dispatched is the head of the queue
+        # order (all weights equal here: name order).
+        self.assertEqual(
+            sorted(dispatched[:PACKAGES_WORKERS]),
+            sorted(_queue_order(self.NAMES)
+                   [:PACKAGES_WORKERS]))
+        self.assertIn("slowest:", text)
 
-    def test_one_shard_failure_fails_and_names_its_test(self):
-        err = (b"FAIL: test_c (PackageProject.test_c)\n"
-               b"AssertionError: boom\n"
-               b"Ran 2 tests in 1.0s\n\nFAILED (failures=1)\n")
-        (rc, _out, agg, _detail), calls, _text = \
-            self._run_sharded({2: (1, err)})
+    def test_one_failure_fails_and_names_its_test(self):
+        name = "PackageProject.test_c"
+        detail = ("FAIL: test_c (PackageProject.test_c)\n"
+                  "AssertionError: boom\n")
+        (rc, _out, agg, _detail), dispatched, _text = \
+            self._run_queued({name: {"ok": False,
+                                     "detail": detail}})
         self.assertEqual(rc, 1)
-        # Every shard still ran.
-        self.assertEqual(len(calls), PACKAGES_SHARDS)
+        # Every test still ran.
+        self.assertEqual(sorted(dispatched),
+                         sorted(self.NAMES))
         excerpt = _failure_excerpt(b"", agg)
         self.assertIn("FAIL: test_c", excerpt)
-        self.assertIn(f"shard 3/{PACKAGES_SHARDS}",
-                      agg.decode())
+        self.assertIn("boom", excerpt)
 
-    def test_shard_timeout_is_124_and_watchdog_named(self):
-        err = (b"WATCHDOG test_packages shard 2/4 still "
-               b"running after 600s; current test: "
-               b"PackageProject.test_slow_one\n")
-        (rc, _out, agg, _detail), _calls, _text = \
-            self._run_sharded({1: (124, err)})
-        self.assertEqual(rc, 124)
-        excerpt = _failure_excerpt(b"", agg)
-        self.assertIn("WATCHDOG", excerpt)
-        self.assertIn("test_slow_one", excerpt)
+    def test_dead_worker_fails_its_test_queue_drains(self):
+        # A worker dying mid-test fails that test by name;
+        # survivors still drain the rest of the queue.
+        names = [f"PackageProject.test_{i:02d}"
+                 for i in range(40)]
+        (rc, _out, agg, _detail), dispatched, _text = \
+            self._run_queued(die_after=1, names=names)
+        self.assertEqual(rc, 1)
+        self.assertIn("died", agg.decode())
+        # The queue still drained: every name dispatched.
+        self.assertEqual(sorted(dispatched), sorted(names))
 
-    def test_short_ran_sum_fails_even_if_shards_pass(self):
-        # A shard exiting 0 having run fewer tests than it
-        # was dealt is lost coverage, never a pass.
-        err = b"Ran 1 test in 1.0s\n\nOK\n"
-        (rc, _out, agg, _detail), _calls, _text = \
-            self._run_sharded({0: (0, err)})
+    def test_short_ran_sum_fails_even_if_answers_pass(self):
+        # An answer with ran=0 is lost coverage, never a
+        # pass, even when ok=True.
+        name = self.NAMES[0]
+        (rc, _out, agg, _detail), _d, _text = \
+            self._run_queued({name: {"ran": 0}})
         self.assertEqual(rc, 1)
         self.assertIn("coverage is", agg.decode())
         self.assertIn("not proven", agg.decode())
 
-    def test_discovery_failure_runs_no_shard(self):
+    def test_wave_timeout_is_124_and_names_in_flight(self):
+        # Workers blocked mid-test at the deadline: the
+        # wave is killed, rc is 124, and the watchdog /
+        # failure detail names tests that never answered.
+        with mock.patch.object(
+                sys.modules[__name__], "SLICE_TIMEOUT_S",
+                0.3), mock.patch.object(
+                    sys.modules[__name__],
+                    "PACKAGES_WATCHDOG_S", 0.1), \
+                mock.patch.object(
+                    sys.modules[__name__], "_kill_tree",
+                    lambda proc: proc.kill()):
+            (rc, _out, agg, _detail), dispatched, text = \
+                self._run_queued(block=True)
+        self.assertEqual(rc, 124)
+        self.assertIn("WATCHDOG", text)
+        self.assertIn("in flight:", text)
+        self.assertIn("never answered", agg.decode())
+        self.assertTrue(dispatched)
+
+    def test_discovery_failure_runs_no_worker(self):
         calls = []
 
-        def fake_child(*args, **kwargs):
+        def fake_popen(*args, **kwargs):
             calls.append(args)
-            return 0, b"", b""
+            raise AssertionError("no worker may spawn")
 
         stdout = io.StringIO()
         with mock.patch.object(
@@ -1830,11 +2037,11 @@ class PackagesShardTest(unittest.TestCase):
                 "_discover_package_tests",
                 lambda path, out=None: (
                     None, 1, b"", b"discovery boom\n")), \
-                mock.patch.object(sys.modules[__name__],
-                                  "_run_child_captured",
-                                  fake_child), \
+                mock.patch.object(
+                    sys.modules[__name__].subprocess,
+                    "Popen", fake_popen), \
                 contextlib.redirect_stdout(stdout):
-            rc, _out, err, _detail = _run_packages_sharded(
+            rc, _out, err, _detail = _run_packages_queued(
                 _slice_path("test_packages.py"),
                 out=io.BytesIO())
         self.assertEqual(rc, 1)
