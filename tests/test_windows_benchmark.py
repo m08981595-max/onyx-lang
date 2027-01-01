@@ -23,7 +23,8 @@ explicit bridge, not a hidden side effect:
     test_claude_fixes.py, test_lsp.py when present, and
     test_packages.py (a missing
     required slice fails the step; a missing test_lsp.py is an
-    explicit printed skip, never silent), (3) tools/check_timing.py
+    explicit printed skip, never silent; test_packages.py runs
+    as parallel shards -- run 106 below), (3) tools/check_timing.py
     publishing raw p50/p95/max per target, (4) the full benchmark
     suite (benchmarks/run_suite.py, defaults: 7 timed runs per
     variant, Python variant included; only --out points at a temp
@@ -64,6 +65,22 @@ explicit bridge, not a hidden side effect:
     children inherit the environment with PYTHONUTF8 defaulted to
     1 (as the workflow sets) so Arabic diagnostics cannot crash a
     child on a cp1252 console.
+  * Run 106: test_packages.py timed out at 1200s a third time,
+    its watchdog naming a near-last alphabetical test inside
+    mkdtemp -- broad cumulative slowness on the Windows runner,
+    not one hang.  The bridge therefore runs that one slice as
+    PACKAGES_SHARDS parallel shard processes: names discovered
+    from the suite's own --list-tests (the unittest loader, so
+    nothing is silently left out), partitioned deterministically
+    by sorted name round-robin, every test exactly once, each
+    shard under the same 1200s slice timeout with its own
+    watchdog naming shard and current test.  Coverage is proven
+    at runtime, not assumed: the partition must reproduce the
+    discovered set disjointly and the shards' "Ran N tests"
+    counts must sum to the discovered count, or the slice fails.
+    No timeout was raised and no test is skipped or dropped;
+    any shard failure fails the slice and its FAIL/ERROR headers
+    ride the same aggregated annotation.
   * windows-latest is Windows Server, not Windows 11 and not a
     personal device; the numbers are CI proof at that level only.
     Limit of the gate: win32 + GITHUB_ACTIONS=true also fires on
@@ -101,6 +118,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -128,12 +146,26 @@ OPTIONAL_SLICE_TESTS = frozenset({"test_lsp.py"})
 # Per-child timeouts (seconds).  Linux reference times for the
 # slices are tens of seconds each; 1200s leaves wide headroom
 # for a slower Windows runner while still bounding a hang.
-# Worst case total (1200 + 7*1200 + 900 + 3600) stays under the
+# Worst case total (1200 + 6*1200 + packages discovery 300 +
+# one parallel shard wave 1200 + 900 + 3600) stays under the
 # default 6h GitHub job limit.
 MILESTONE4_TIMEOUT_S = 1200
 SLICE_TIMEOUT_S = 1200
 CHECK_TIMING_TIMEOUT_S = 900
 BENCHMARK_TIMEOUT_S = 3600
+
+# Run 106: test_packages.py as parallel shards (see the module
+# docstring).  Six processes: the suite is wait-bound
+# (subprocesses, filesystem identity work), so modest
+# oversubscription past the windows-latest runner's four
+# cores measured fastest locally (PLAN.md run-106 entry);
+# each shard keeps the full 1200s slice timeout (they run in
+# parallel, so the stage bound does not grow) and arms the
+# suite watchdog at 600s so a slow shard names its current
+# test well before any timeout kill.
+PACKAGES_SHARDS = 6
+PACKAGES_DISCOVERY_TIMEOUT_S = 300
+PACKAGES_WATCHDOG_S = 600
 
 BEGIN_MARKER = "===== ONYX WINDOWS BENCHMARK RAW RESULTS BEGIN ====="
 END_MARKER = "===== ONYX WINDOWS BENCHMARK RAW RESULTS END ====="
@@ -293,14 +325,17 @@ def annotation_lines(report):
             + _annotation_escape("\n".join(messages))]
 
 
-def _child_env():
+def _child_env(extra=None):
     """Environment for hook children: inherited, with PYTHONUTF8
     defaulted to 1 exactly as the workflow sets it, so a forced
     local run matches CI and Arabic diagnostics cannot crash a
-    child on a cp1252 Windows console.  Nothing else is added;
+    child on a cp1252 Windows console.  ``extra`` carries only
+    the packages-shard label/watchdog the bridge itself sets;
     the hook itself does no network access or downloads."""
     env = dict(os.environ)
     env.setdefault("PYTHONUTF8", "1")
+    if extra:
+        env.update(extra)
     return env
 
 
@@ -326,7 +361,8 @@ def _replay_child(label, rc, stdout, stderr, out, timed_out=False):
     out.flush()
 
 
-def _run_child_captured(cmd, label, out=None, timeout=None):
+def _run_child_captured(cmd, label, out=None, timeout=None,
+                        env_extra=None):
     """Run a child, capture both streams, replay them in full to
     the CI log, and return (exit code, stdout bytes, stderr
     bytes).
@@ -360,7 +396,7 @@ def _run_child_captured(cmd, label, out=None, timeout=None):
     proc = subprocess.Popen(cmd, cwd=ROOT,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
-                            env=_child_env(), **kwargs)
+                            env=_child_env(env_extra), **kwargs)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -641,6 +677,168 @@ def _slice_annotation(results, details):
     return "\n".join(lines)
 
 
+_PACKAGE_TEST_NAME_RE = re.compile(
+    r"[A-Za-z_]\w*\.test_\w+\Z")
+_RAN_TESTS_RE = re.compile(rb"Ran (\d+) tests? in ")
+
+
+def _discover_package_tests(path, out=None):
+    """(names, rc, stdout, stderr) for test_packages.py.
+
+    Names come from the suite's own --list-tests (the
+    unittest loader), never from parsing the file here, so
+    a test the loader would run cannot be left out of
+    every shard.  Anything unexpected -- child failure,
+    no names, a duplicate, a name that is not
+    Class.test_method (a _FailedTest load error included)
+    -- returns names=None with the child's output, and the
+    slice fails rather than sharding a shrunk set."""
+    rc, child_out, child_err = _run_child_captured(
+        [sys.executable, path, "--list-tests"],
+        "test_packages.py --list-tests", out=out,
+        timeout=PACKAGES_DISCOVERY_TIMEOUT_S)
+    if rc != 0:
+        return None, rc, child_out, child_err
+    names = [line.strip() for line in
+             child_out.decode("utf-8", "replace").splitlines()
+             if line.strip()]
+    bad = [name for name in names
+           if not _PACKAGE_TEST_NAME_RE.match(name)]
+    if not names or bad or len(set(names)) != len(names):
+        detail = (f"test_packages.py --list-tests gave "
+                  f"{len(names)} name(s), {len(bad)} malformed"
+                  f" {bad[:3]!r}, "
+                  f"{len(names) - len(set(names))} duplicate(s)"
+                  "; refusing to shard a set that is not "
+                  "exactly the suite\n").encode()
+        return None, 1, child_out, detail + child_err
+    return names, 0, child_out, child_err
+
+
+def _partition_shards(names, count):
+    """Deterministic partition of ``names`` into ``count``
+    shards: sorted by name, dealt round-robin, so shard
+    sizes differ by at most one and alphabetical neighbours
+    (often one theme, one cost profile) land in different
+    shards.  Pure: same set in, same shards out, whatever
+    order discovery printed."""
+    if count < 1:
+        raise ValueError("shard count must be positive")
+    shards = [[] for _ in range(count)]
+    for index, name in enumerate(sorted(names)):
+        shards[index % count].append(name)
+    return [shard for shard in shards if shard]
+
+
+def _run_packages_sharded(path, out=None):
+    """Run test_packages.py as PACKAGES_SHARDS parallel
+    processes; return (rc, stdout, stderr, detail).
+
+    Run 106 (module docstring): broad cumulative slowness,
+    not a hang, so the same tests run concurrently instead
+    of under a raised timeout.  Every discovered test runs
+    exactly once -- the partition is checked disjoint and
+    complete before anything spawns, and the shards' "Ran
+    N tests" counts must sum to the discovered count or
+    the slice fails even if every shard exited 0.  Each
+    shard keeps the 1200s slice timeout and arms the suite
+    watchdog (ONYX_PACKAGES_WATCHDOG_S) with its shard
+    label, so a timeout annotation names shard and current
+    test.  Shard output is replayed to the log in shard
+    order after the wave (never interleaved), and the
+    returned stderr carries every failing shard's output
+    under its shard header for the annotation excerpt."""
+    if out is None:
+        out = sys.stdout.buffer
+    sink = io.BytesIO()
+    names, rc, child_out, child_err = \
+        _discover_package_tests(path, out=sink)
+    if names is None:
+        # The name list itself is log noise on success;
+        # a failed discovery replays in full.
+        out.write(sink.getvalue())
+        out.flush()
+        return rc, child_out, child_err, "discovery failed"
+    shards = _partition_shards(names, PACKAGES_SHARDS)
+    dealt = [name for shard in shards for name in shard]
+    if sorted(dealt) != sorted(names) or \
+            len(set(dealt)) != len(names):
+        detail = (f"shard partition does not reproduce the "
+                  f"{len(names)} discovered tests exactly "
+                  f"once ({len(dealt)} dealt, "
+                  f"{len(set(dealt))} distinct); refusing "
+                  "to run a shrunk or doubled suite\n")
+        return 1, b"", detail.encode(), "partition guard"
+    total = len(shards)
+    print(f"[windows-benchmark] test_packages.py: "
+          f"{len(names)} tests in {total} parallel shards "
+          f"({', '.join(str(len(s)) for s in shards)}), "
+          f"each timeout {SLICE_TIMEOUT_S}s, watchdog "
+          f"{PACKAGES_WATCHDOG_S}s.", flush=True)
+    results = [None] * total
+
+    def run_shard(index, shard):
+        label = (f"test_packages.py shard "
+                 f"{index + 1}/{total}")
+        buffer = io.BytesIO()
+        start = time.monotonic()
+        shard_rc, shard_out, shard_err = \
+            _run_child_captured(
+                [sys.executable, path] + shard, label,
+                out=buffer, timeout=SLICE_TIMEOUT_S,
+                env_extra={
+                    "ONYX_PACKAGES_SHARD":
+                        f"{index + 1}/{total}",
+                    "ONYX_PACKAGES_WATCHDOG_S":
+                        str(PACKAGES_WATCHDOG_S)})
+        results[index] = (shard_rc, shard_out, shard_err,
+                          buffer.getvalue(),
+                          time.monotonic() - start)
+
+    threads = [threading.Thread(target=run_shard,
+                                 args=(index, shard))
+               for index, shard in enumerate(shards)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    for index, (shard_rc, _o, _e, replay, elapsed) in \
+            enumerate(results):
+        out.write(replay)
+        print(f"[windows-benchmark] test_packages.py shard "
+              f"{index + 1}/{total}: rc={shard_rc} in "
+              f"{elapsed:.0f}s ({len(shards[index])} tests).",
+              flush=True)
+    out.flush()
+    ran = 0
+    for _rc, _o, shard_err, _r, _t in results:
+        match = _RAN_TESTS_RE.search(shard_err)
+        if match:
+            ran += int(match.group(1))
+    failing = [(index, result) for index, result
+               in enumerate(results) if result[0] != 0]
+    stderr_parts = []
+    for index, (shard_rc, shard_out, shard_err, _r, _t) \
+            in failing:
+        stderr_parts.append(
+            f"--- test_packages.py shard {index + 1}/{total}"
+            f" rc={shard_rc} ---\n".encode())
+        stderr_parts.append(shard_err or shard_out)
+    if ran != len(names):
+        stderr_parts.append(
+            f"FAIL: test_packages shards ran {ran} tests, "
+            f"discovery listed {len(names)}; coverage is "
+            "not proven, failing the slice\n".encode())
+    if any(result[0] == 124 for result in results):
+        rc = 124
+    elif failing or ran != len(names):
+        rc = 1
+    else:
+        rc = 0
+    detail = f"{total} shards, {len(names)} tests"
+    return rc, b"", b"".join(stderr_parts), detail
+
+
 def run_slice_tests():
     """Run every milestone 5.x slice test in allowlist order;
     return 0 only if all present required slices passed.
@@ -683,16 +881,26 @@ def run_slice_tests():
         print(f"[windows-benchmark] slice: {' '.join(cmd)}",
               flush=True)
         start = time.monotonic()
-        rc, child_out, child_err = _run_child_captured(
-            cmd, name, timeout=SLICE_TIMEOUT_S)
+        detail = ""
+        if name == "test_packages.py":
+            # Run 106: parallel shards, same tests, same
+            # per-shard timeout (see _run_packages_sharded).
+            rc, child_out, child_err, detail = \
+                _run_packages_sharded(path)
+            detail = f" ({detail})"
+        else:
+            rc, child_out, child_err = _run_child_captured(
+                cmd, name, timeout=SLICE_TIMEOUT_S)
         elapsed = time.monotonic() - start
         if rc == 0:
-            results.append(f"{name}: PASS in {elapsed:.0f}s")
+            results.append(
+                f"{name}: PASS in {elapsed:.0f}s{detail}")
         else:
             print(f"[windows-benchmark] FAILED: {name} exited "
                   f"{rc} after {elapsed:.0f}s.", flush=True)
             results.append(
-                f"{name}: FAIL rc={rc} in {elapsed:.0f}s")
+                f"{name}: FAIL rc={rc} in {elapsed:.0f}s"
+                f"{detail}")
             excerpt = _failure_excerpt(child_out, child_err)
             if excerpt:
                 details.append((name, excerpt))
@@ -1092,6 +1300,17 @@ class SliceTestsStageTest(unittest.TestCase):
             child_out, child_err = outputs.get(label, (b"", b""))
             return codes.get(label, 0), child_out, child_err
 
+        def fake_packages(path):
+            # Run 106: packages runs sharded; the shard
+            # machinery has its own tests below, here it is
+            # one slice result like the others.
+            ran.append("test_packages.py")
+            child_out, child_err = outputs.get(
+                "test_packages.py", (b"", b""))
+            return (codes.get("test_packages.py", 0),
+                    child_out, child_err,
+                    f"{PACKAGES_SHARDS} shards, 148 tests")
+
         real_isfile = os.path.isfile
 
         def fake_isfile(path):
@@ -1102,6 +1321,9 @@ class SliceTestsStageTest(unittest.TestCase):
         stdout = io.StringIO()
         with mock.patch.object(sys.modules[__name__],
                                "_run_child_captured", fake_child), \
+                mock.patch.object(sys.modules[__name__],
+                                  "_run_packages_sharded",
+                                  fake_packages), \
                 mock.patch("os.path.isfile", fake_isfile), \
                 contextlib.redirect_stdout(stdout):
             rc = run_slice_tests()
@@ -1321,6 +1543,172 @@ class SliceTestsStageTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("test_lsp.py", ran)
         self.assertIn("test_lsp.py: SKIPPED (not present)", text)
+
+
+class PackagesShardTest(unittest.TestCase):
+    """Run 106 permanent guards: test_packages.py sharded
+    across parallel processes with exactly the same
+    coverage -- union of shards is every discovered test,
+    once each, deterministically; any shard failure or a
+    short "Ran N" sum fails the slice and names its tests
+    in the excerpt; discovery failure runs nothing."""
+
+    NAMES = [f"PackageProject.test_{letter}"
+             for letter in "abcdefghijkl"]
+
+    def test_partition_is_complete_disjoint_deterministic(self):
+        shards = _partition_shards(
+            list(reversed(self.NAMES)), PACKAGES_SHARDS)
+        dealt = [name for shard in shards for name in shard]
+        self.assertEqual(sorted(dealt), sorted(self.NAMES))
+        self.assertEqual(len(set(dealt)), len(self.NAMES))
+        sizes = [len(shard) for shard in shards]
+        self.assertLessEqual(max(sizes) - min(sizes), 1)
+        # Sorted round-robin, whatever the input order.
+        self.assertEqual(shards, _partition_shards(
+            self.NAMES, PACKAGES_SHARDS))
+        self.assertEqual(shards[0], [self.NAMES[0],
+                                     self.NAMES[PACKAGES_SHARDS]])
+
+    def test_discovery_matches_source_and_shards_cover_it(self):
+        # The real suite: --list-tests (unittest loader)
+        # must name exactly the test methods in the source,
+        # and the shards must cover that set once each.
+        # A future dynamically generated test fails here
+        # loudly instead of silently changing coverage.
+        import ast
+        path = _slice_path("test_packages.py")
+        names, rc, _out, _err = _discover_package_tests(
+            path, out=io.BytesIO())
+        self.assertEqual(rc, 0)
+        with open(path, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        source_names = {
+            f"{node.name}.{item.name}"
+            for node in tree.body
+            if isinstance(node, ast.ClassDef)
+            for item in node.body
+            if isinstance(item, ast.FunctionDef)
+            and item.name.startswith("test_")}
+        self.assertEqual(set(names), source_names)
+        self.assertEqual(len(names), len(source_names))
+        shards = _partition_shards(names, PACKAGES_SHARDS)
+        dealt = [name for shard in shards for name in shard]
+        self.assertEqual(sorted(dealt), sorted(names))
+        self.assertEqual(len(set(dealt)), len(names))
+
+    def _run_sharded(self, shard_results, names=None):
+        """_run_packages_sharded with discovery and children
+        faked.  shard_results maps shard index (0-based) to
+        (rc, stderr bytes); unlisted shards pass with a
+        truthful "Ran N" line."""
+        names = self.NAMES if names is None else names
+        calls = []
+
+        def fake_child(cmd, label, out=None, timeout=None,
+                       env_extra=None):
+            calls.append((cmd, label, timeout, env_extra))
+            index = int(env_extra["ONYX_PACKAGES_SHARD"]
+                        .split("/")[0]) - 1
+            rc, err = shard_results.get(
+                index,
+                (0, f"Ran {len(cmd) - 2} tests in 1.0s\n\n"
+                    "OK\n".encode()))
+            return rc, b"", err
+
+        stdout = io.StringIO()
+        with mock.patch.object(
+                sys.modules[__name__],
+                "_discover_package_tests",
+                lambda path, out=None: (names, 0, b"", b"")), \
+                mock.patch.object(sys.modules[__name__],
+                                  "_run_child_captured",
+                                  fake_child), \
+                contextlib.redirect_stdout(stdout):
+            result = _run_packages_sharded(
+                _slice_path("test_packages.py"),
+                out=io.BytesIO())
+        return result, calls, stdout.getvalue()
+
+    def test_shards_run_every_test_once_with_watchdog(self):
+        (rc, _out, err, detail), calls, _text = \
+            self._run_sharded({})
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, b"")
+        self.assertIn(f"{PACKAGES_SHARDS} shards", detail)
+        self.assertIn(f"{len(self.NAMES)} tests", detail)
+        self.assertEqual(len(calls), PACKAGES_SHARDS)
+        dealt = [name for cmd, _l, _t, _e in calls
+                 for name in cmd[2:]]
+        self.assertEqual(sorted(dealt), sorted(self.NAMES))
+        self.assertEqual(len(set(dealt)), len(self.NAMES))
+        for _cmd, _label, timeout, env_extra in calls:
+            self.assertEqual(timeout, SLICE_TIMEOUT_S)
+            self.assertEqual(
+                env_extra["ONYX_PACKAGES_WATCHDOG_S"],
+                str(PACKAGES_WATCHDOG_S))
+            self.assertRegex(
+                env_extra["ONYX_PACKAGES_SHARD"],
+                rf"^[1-{PACKAGES_SHARDS}]/{PACKAGES_SHARDS}$")
+
+    def test_one_shard_failure_fails_and_names_its_test(self):
+        err = (b"FAIL: test_c (PackageProject.test_c)\n"
+               b"AssertionError: boom\n"
+               b"Ran 2 tests in 1.0s\n\nFAILED (failures=1)\n")
+        (rc, _out, agg, _detail), calls, _text = \
+            self._run_sharded({2: (1, err)})
+        self.assertEqual(rc, 1)
+        # Every shard still ran.
+        self.assertEqual(len(calls), PACKAGES_SHARDS)
+        excerpt = _failure_excerpt(b"", agg)
+        self.assertIn("FAIL: test_c", excerpt)
+        self.assertIn(f"shard 3/{PACKAGES_SHARDS}",
+                      agg.decode())
+
+    def test_shard_timeout_is_124_and_watchdog_named(self):
+        err = (b"WATCHDOG test_packages shard 2/4 still "
+               b"running after 600s; current test: "
+               b"PackageProject.test_slow_one\n")
+        (rc, _out, agg, _detail), _calls, _text = \
+            self._run_sharded({1: (124, err)})
+        self.assertEqual(rc, 124)
+        excerpt = _failure_excerpt(b"", agg)
+        self.assertIn("WATCHDOG", excerpt)
+        self.assertIn("test_slow_one", excerpt)
+
+    def test_short_ran_sum_fails_even_if_shards_pass(self):
+        # A shard exiting 0 having run fewer tests than it
+        # was dealt is lost coverage, never a pass.
+        err = b"Ran 1 test in 1.0s\n\nOK\n"
+        (rc, _out, agg, _detail), _calls, _text = \
+            self._run_sharded({0: (0, err)})
+        self.assertEqual(rc, 1)
+        self.assertIn("coverage is", agg.decode())
+        self.assertIn("not proven", agg.decode())
+
+    def test_discovery_failure_runs_no_shard(self):
+        calls = []
+
+        def fake_child(*args, **kwargs):
+            calls.append(args)
+            return 0, b"", b""
+
+        stdout = io.StringIO()
+        with mock.patch.object(
+                sys.modules[__name__],
+                "_discover_package_tests",
+                lambda path, out=None: (
+                    None, 1, b"", b"discovery boom\n")), \
+                mock.patch.object(sys.modules[__name__],
+                                  "_run_child_captured",
+                                  fake_child), \
+                contextlib.redirect_stdout(stdout):
+            rc, _out, err, _detail = _run_packages_sharded(
+                _slice_path("test_packages.py"),
+                out=io.BytesIO())
+        self.assertEqual(rc, 1)
+        self.assertEqual(calls, [])
+        self.assertIn(b"discovery boom", err)
 
 
 _SAMPLE_TIMING_OK = """\
