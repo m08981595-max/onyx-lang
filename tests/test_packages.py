@@ -2639,7 +2639,15 @@ class PackageProject(unittest.TestCase):
             shutil.rmtree(os.path.join(
                 self.tmp, "greeter", "sub\u00a0dir"))
 
-    def test_write_errors_package_error_and_reserved_names(self):
+    # Run 114: write-error and reserved-name cases were one
+    # test carrying ~15 full lock/install rounds -- on
+    # Windows each round is hundreds of identity opens, so
+    # the single test was a shard tail by itself (the test
+    # shard 2/8 died inside at the 1050s watchdog).  Split
+    # into lock-write, install-write and reserved-name
+    # tests with every case kept, so the rounds distribute
+    # across queue workers instead of stacking in one.
+    def test_write_errors_lock_write_package_error(self):
         self.direct_lock_install()
         before = self.installed_greeter()
         with open(os.path.join(self.app, "onx.lock"),
@@ -2674,6 +2682,10 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(
             [entry for entry in os.listdir(self.app)
              if entry.startswith(".onx-lock-")], [])
+
+    def test_write_errors_install_write_package_error(self):
+        self.direct_lock_install()
+        before = self.installed_greeter()
 
         # Install write failures: staging creation, staged
         # file write, moving the previous tree aside and
@@ -2751,6 +2763,9 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(self.installed_greeter(), before)
         self.assertEqual(self.staging_leftovers(), [])
         packages.verify_installed(self.app, self.app)
+
+    def test_reserved_names_refused_everywhere(self):
+        self.direct_lock_install()
 
         # Reserved names: async/await/nonlocal (keywords),
         # print/str (builtins) and requires/ensures
@@ -6894,6 +6909,13 @@ class PackageProject(unittest.TestCase):
                           proc.stderr)
             with open(target, "rb") as f:
                 self.assertEqual(f.read(), before, target)
+    def test_build_output_default_and_empty_dir_refused(self):
+        # Run 114 split of the destroys-package-files test
+        # above: default-output and empty-directory refusals
+        # are their own scenario (three more build spawns).
+        proj = self.make_vendored_proj()
+        proc = self.onx("pkg", "lock", "proj/vendor/greeter")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         # The default output of onx.lock.onx is onx.lock:
         # refused in the project and anywhere else.
         write(os.path.join(proj, "onx.lock.onx"),
@@ -10175,6 +10197,20 @@ class PackageProject(unittest.TestCase):
                              (args, proc.stderr))
             self.assertFalse(os.path.lexists(
                 os.path.join(self.app, ".onx")), args)
+    def test_zero_packages_lock_only_json_and_build(self):
+        # Run 114 split of the every-command test above:
+        # the JSON-envelope checks and the build are their
+        # own lock-only scenario, so its subprocess spawns
+        # do not stack behind the command loop on Windows.
+        write(os.path.join(self.app, "onx.toml"),
+              manifest("app", "0.1.0"))
+        write(os.path.join(self.app, "main.onx"),
+              "def main() -> None:\n    print(1)\n\n"
+              'test "t":\n    assert 1 == 1\n')
+        proc = self.onx("pkg", "lock", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.lexists(
+            os.path.join(self.app, ".onx")))
         for target in ("app/main.onx", "app"):
             proc = self.onx("--format", "json", "check",
                             target)
@@ -11315,13 +11351,21 @@ class _WatchdogResult(unittest.TextTestResult):
         super().startTest(test)
 
 
+_WATCHDOG_STREAM = [None]
+
+
 def _watchdog_fire(elapsed, stream=None):
-    stream = sys.stderr if stream is None else stream
-    # Run 106: the Windows bridge runs this suite as
-    # parallel shards and labels each shard process, so a
-    # watchdog line names its shard as well as its test.
-    shard = os.environ.get("ONYX_PACKAGES_SHARD", "")
-    label = f" shard {shard}" if shard else ""
+    if stream is None:
+        # Worker mode dup()s the real stderr before tests
+        # redirect fd 2 into capture, so the stack dump
+        # still reaches the bridge log (run 114).
+        stream = _WATCHDOG_STREAM[0] or sys.stderr
+    # Run 106/114: the Windows bridge runs this suite in
+    # parallel queue workers and labels each worker
+    # process, so a watchdog line names its worker as
+    # well as its test.
+    worker = os.environ.get("ONYX_PACKAGES_WORKER", "")
+    label = f" worker {worker}" if worker else ""
     print(f"WATCHDOG test_packages{label} still running "
           f"after {elapsed:.0f}s; current test: "
           f"{_CURRENT_TEST[0]}", file=stream, flush=True)
@@ -11356,13 +11400,13 @@ def _list_test_names():
     """Every test id in this module, as
     ``ClassName.test_name``, in loader order.
 
-    Run 106: the Windows bridge shards this suite across
-    parallel processes; it discovers the names through
-    ``--list-tests`` (the unittest loader itself, so a
-    dynamically added test cannot be silently left out
-    of every shard) and partitions them deterministically
-    by name.  A load failure surfaces as a _FailedTest id,
-    which the bridge rejects instead of sharding."""
+    Run 106/114: the Windows bridge runs this suite in
+    parallel queue workers; it discovers the names
+    through ``--list-tests`` (the unittest loader itself,
+    so a dynamically added test cannot be silently left
+    out of the queue).  A load failure surfaces as a
+    _FailedTest id, which the bridge rejects instead of
+    queueing."""
     suite = unittest.defaultTestLoader.loadTestsFromModule(
         sys.modules["__main__"])
     names = []
@@ -11381,10 +11425,95 @@ def _list_test_names():
     return names
 
 
+
+def _worker_main(stdin=None, stdout=None):
+    """Queue-worker mode for the Windows bridge (run 114).
+
+    Reads one ``ClassName.test_name`` per stdin line, runs
+    exactly that test, and answers one JSON line per name
+    on stdout: name, ok, ran, skipped, seconds, and --
+    only on failure -- the captured output tail.  The
+    protocol rides a dup() of fd 1 and each test runs
+    with fd 1/2 redirected into a capture file, because
+    a test can execute a program that prints to the real
+    stdout (cmd_run's "wrote" corrupted the first queue
+    run); the watchdog keeps a dup() of the real stderr
+    for its stack dump.  Static shards
+    (runs 106/110) died on one unlucky shard while the
+    others finished -- 130 of 149 ran in run 114, the
+    missing 19 exactly the killed shard -- because
+    Windows cost per test does not follow the Linux
+    weights.  A queue makes the tail the longest single
+    test, not the unluckiest sum: a worker that finishes
+    early takes the next name.  An unknown name answers
+    ok=False, never a silent skip; EOF ends the worker.
+    """
+    stdin = sys.stdin if stdin is None else stdin
+    if stdout is None:
+        stdout = os.fdopen(os.dup(1), "w", encoding="utf-8")
+        _WATCHDOG_STREAM[0] = os.fdopen(
+            os.dup(2), "w", encoding="utf-8")
+    loader = unittest.defaultTestLoader
+    module = sys.modules["__main__"]
+    for line in stdin:
+        name = line.strip()
+        if not name:
+            continue
+        started = time.monotonic()
+        captured = io.StringIO()
+        result_stream = io.StringIO()
+        try:
+            suite = loader.loadTestsFromName(name, module)
+        except Exception as exc:  # unknown name: named failure
+            answer = {"name": name, "ok": False, "ran": 0,
+                      "skipped": 0,
+                      "seconds": time.monotonic() - started,
+                      "detail": f"ERROR: {name} ({name})\n"
+                                f"{type(exc).__name__}: {exc}\n"}
+            stdout.write(json.dumps(answer) + "\n")
+            stdout.flush()
+            continue
+        # fd-level capture: a program the test executes
+        # inherits fd 1/2, not sys.stdout (see docstring).
+        fd_capture = tempfile.TemporaryFile()
+        saved_fds = (os.dup(1), os.dup(2))
+        try:
+            os.dup2(fd_capture.fileno(), 1)
+            os.dup2(fd_capture.fileno(), 2)
+            with contextlib.redirect_stdout(captured), \
+                    contextlib.redirect_stderr(captured):
+                result = unittest.TextTestRunner(
+                    stream=result_stream, verbosity=2,
+                    resultclass=_WatchdogResult).run(suite)
+        finally:
+            os.dup2(saved_fds[0], 1)
+            os.dup2(saved_fds[1], 2)
+            os.close(saved_fds[0])
+            os.close(saved_fds[1])
+        fd_capture.seek(0)
+        captured.write(fd_capture.read().decode(
+            "utf-8", "replace"))
+        fd_capture.close()
+        answer = {"name": name,
+                  "ok": result.wasSuccessful(),
+                  "ran": result.testsRun,
+                  "skipped": len(result.skipped),
+                  "seconds": time.monotonic() - started}
+        if not answer["ok"]:
+            detail = captured.getvalue() + \
+                result_stream.getvalue()
+            answer["detail"] = detail[-20000:]
+        stdout.write(json.dumps(answer) + "\n")
+        stdout.flush()
+    return 0
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--list-tests"]:
         print("\n".join(_list_test_names()))
         raise SystemExit(0)
     _arm_watchdog()
+    if sys.argv[1:] == ["--worker"]:
+        raise SystemExit(_worker_main())
     unittest.main(testRunner=unittest.TextTestRunner(
         resultclass=_WatchdogResult))
