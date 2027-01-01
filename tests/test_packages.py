@@ -2681,7 +2681,11 @@ class PackageProject(unittest.TestCase):
 
         def staging_mkdir_fails(path, mode=0o777, *,
                                 dir_fd=None):
-            if str(path).startswith(".staging-"):
+            # POSIX creates staging by relative name under
+            # the pinned .onx; Windows mkdtemp creates it
+            # by full path (run 90) -- judge the basename.
+            if os.path.basename(str(path)).startswith(
+                    ".staging-"):
                 raise PermissionError(13, "Permission denied")
             if dir_fd is None:
                 return real_mkdir(path, mode)
@@ -3116,9 +3120,16 @@ class PackageProject(unittest.TestCase):
             os.path, "isjunction", lambda path: False)
 
         def junction_only(target):
+            # Canonical comparison: the product reaches the
+            # source tree through its realpath (long
+            # spelling on Windows) while the test spelled
+            # the target through the short temp path
+            # (RUNNER~1, run 90), and a real junction
+            # answers True under either spelling.
             def fake_isjunction(path):
-                return os.path.abspath(str(path)) == \
-                    os.path.abspath(target)
+                return os.path.normcase(os.path.realpath(
+                    str(path))) == os.path.normcase(
+                        os.path.realpath(target))
             return fake_isjunction
 
         # A junction where .onx/packages belongs refuses
@@ -3399,10 +3410,12 @@ class PackageProject(unittest.TestCase):
         real_package_files = packages.package_files
 
         def altered_manifest(root, name, budget=None,
-                             fingerprints=None):
+                             fingerprints=None,
+                             root_real=None):
             files = real_package_files(
                 root, name, budget=budget,
-                fingerprints=fingerprints)
+                fingerprints=fingerprints,
+                root_real=root_real)
             files = dict(files)
             files["onx.toml"] = files["onx.toml"] + b"#x\n"
             return files
@@ -6684,6 +6697,25 @@ class PackageProject(unittest.TestCase):
                        os.path.join(elsewhere, "link.onx"))
         except (OSError, NotImplementedError) as e:
             self.skipTest(f"symlinks unavailable: {e}")
+        # Run 90: Windows realpath lexically cancels
+        # linkdir/.. before resolving the link.  Simulate
+        # that realpath and prove the gate's resolver
+        # still lands on elsewhere/main.onx.
+        real_realpath = os.path.realpath
+
+        def lexical_realpath(path):
+            return real_realpath(os.path.normpath(
+                os.path.join(self.tmp, path)))
+
+        with mock.patch("os.path.realpath",
+                        lexical_realpath):
+            resolved = onyx._real_path_no_lexical_cancel(
+                os.path.join(
+                    proj, "linkdir", "..", "main.onx"))
+        self.assertEqual(
+            os.path.normcase(resolved),
+            os.path.normcase(real_realpath(
+                os.path.join(elsewhere, "main.onx"))))
         for args in (("check", "proj/link2.onx"),
                      ("check", "proj/linkdir/../main.onx"),
                      ("emit-rust", "proj/link2.onx")):
@@ -7893,6 +7925,27 @@ class PackageProject(unittest.TestCase):
         self.assertNotIn("refusing to build", message)
         self.assertNotIn("package lock check", message)
         self.assertEqual(self.staging_leftovers(), [])
+
+    def test_root_identity_binds_windows_change_time(self):
+        # Run 90: Windows st_ctime is creation time, so a
+        # root renamed away and back kept dev/ino/ctime
+        # and install blessed the moved root.  NTFS
+        # ChangeTime moves on rename; simulate it moving
+        # alone and prove the identity check refuses.
+        self.direct_lock_install()
+        changes = iter([100, 100, 200, 200])
+        with mock.patch.object(
+                packages, "_windows_change_time",
+                side_effect=lambda **kwargs: next(changes)):
+            snapshot = packages._project_root_identity(
+                self.app)
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                packages._check_project_root_identity(
+                    self.app, snapshot, self.app,
+                    operation="install")
+        self.assertIn("changed during install",
+                      str(caught.exception))
 
     def test_gate_snapshot_binds_every_window(self):
         # The protected snapshot used to be taken after
@@ -10414,7 +10467,14 @@ class PackageProject(unittest.TestCase):
                 f.write(lock_bytes)
         else:
             assert_refused_preserved(lock, "not a regular file")
-            self.assertEqual(os.readlink(lock), victim)
+            # readlink spells the target long on Windows
+            # (runneradmin) where the temp path spelled it
+            # short (RUNNER~1, run 90): same file, judged
+            # by canonical path, not spelling.
+            self.assertEqual(
+                os.path.normcase(os.path.realpath(
+                    os.readlink(lock))),
+                os.path.normcase(os.path.realpath(victim)))
             with open(victim, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "victim\n")
             os.unlink(lock)

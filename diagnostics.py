@@ -297,7 +297,19 @@ _RULES = [
     ("ONX-E7101", r"usage|only valid with|needs an output path|"
                   r"is not valid here|unknown command|invalid --format"),
 ]
-_COMPILED = [(code, re.compile(pat, re.IGNORECASE)) for code, pat in _RULES]
+# Compiled on first classification, not at import: a
+# successful check (the timing-critical path) never
+# classifies, and compiling ~200 patterns at startup
+# taxed every invocation (run 90 check_timing).
+_COMPILED = None
+
+
+def _compiled_rules():
+    global _COMPILED
+    if _COMPILED is None:
+        _COMPILED = [(code, re.compile(pat, re.IGNORECASE))
+                     for code, pat in _RULES]
+    return _COMPILED
 
 _HINT_FALLBACK = {
     "syntax": "ONX-E0001",
@@ -835,7 +847,7 @@ def classify(message, hint=None):
 @functools.lru_cache(maxsize=512)
 def _classify_template(template, hint):
     text = _classify_text(template)
-    for code, pattern in _COMPILED:
+    for code, pattern in _compiled_rules():
         if pattern.search(text):
             # A ui-raised message that only matched a generic
             # syntax family still belongs to the ui range.

@@ -543,9 +543,18 @@ class PathToUriTest(unittest.TestCase):
                 lsp_module.path_to_uri(
                     "C:\\Users\\RUNNER~1\\helper.onx"),
                 "file:///C:/Users/RUNNER~1/helper.onx")
+        # A rooted path without a drive is on the current
+        # drive on Windows (run 90: abspath spelled it
+        # D:\tmp\... and the POSIX expectation failed);
+        # the URI still carries exactly three slashes.
+        rooted = os.path.abspath("/tmp/x/helper.onx")
+        drive, rest = os.path.splitdrive(rooted)
+        expected = "file:///" + (
+            drive + rest.replace(os.sep, "/")
+            if drive else rest.lstrip("/"))
         self.assertEqual(
             lsp_module.path_to_uri("/tmp/x/helper.onx"),
-            "file:///tmp/x/helper.onx")
+            expected)
         self.assertEqual(
             lsp_module.uri_to_path(
                 "file:///C:/Users/RUNNER~1/helper.onx")
