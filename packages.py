@@ -254,6 +254,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import unicodedata
 
@@ -2251,20 +2252,103 @@ def _bound_raw_intact(root, manifest_raw, lock_raw):
     return True
 
 
+def _windows_change_time(path=None, fd=None, follow=False):
+    """NTFS ChangeTime of a directory, or None off Windows.
+
+    Python's st_ctime on Windows is creation time: a
+    directory renamed away and back keeps dev/ino and
+    ctime, so the swap-and-restore the identities below
+    exist to refuse was invisible there (run 90).
+    ChangeTime (FILE_BASIC_INFO, GetFileInformation-
+    ByHandleEx) moves on rename and metadata change, the
+    Windows counterpart of POSIX ctime.  The handle is
+    opened on the entry itself (backup semantics for a
+    directory, open-reparse-point for a link), read-only
+    attributes only; any failure degrades to None, the
+    pre-existing identity, never a false refusal from
+    this field alone at snapshot time.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        import msvcrt
+        kernel32 = ctypes.WinDLL(
+            "kernel32", use_last_error=True)
+
+        class BasicInfo(ctypes.Structure):
+            _fields_ = [
+                ("creation", ctypes.c_int64),
+                ("access", ctypes.c_int64),
+                ("write", ctypes.c_int64),
+                ("change", ctypes.c_int64),
+                ("attributes", ctypes.c_uint32)]
+
+        if fd is not None:
+            handle = msvcrt.get_osfhandle(fd)
+            owned = False
+        else:
+            spelling = os.path.abspath(path).replace(
+                "/", "\\")
+            if spelling.startswith("\\\\?\\") or \
+                    spelling.startswith("\\\\.\\"):
+                pass
+            elif spelling.startswith("\\\\"):
+                spelling = "\\\\?\\UNC\\" + spelling[2:]
+            else:
+                spelling = "\\\\?\\" + spelling
+            kernel32.CreateFileW.argtypes = [
+                ctypes.c_wchar_p, ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_void_p,
+                ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_void_p]
+            kernel32.CreateFileW.restype = ctypes.c_void_p
+            # FILE_READ_ATTRIBUTES, share read/write/delete,
+            # OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+            # FILE_FLAG_OPEN_REPARSE_POINT.
+            handle = kernel32.CreateFileW(
+                spelling, 0x0080,
+                0x0001 | 0x0002 | 0x0004, None, 3,
+                0x02000000
+                | (0 if follow else 0x00200000), None)
+            owned = True
+        if handle in (None, 0, -1):
+            return None
+        try:
+            info = BasicInfo()
+            kernel32.GetFileInformationByHandleEx.argtypes = [
+                ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.GetFileInformationByHandleEx.restype = \
+                ctypes.c_int
+            # FileBasicInfo = 0.
+            if not kernel32.GetFileInformationByHandleEx(
+                    handle, 0, ctypes.byref(info),
+                    ctypes.sizeof(info)):
+                return None
+            return info.change
+        finally:
+            if owned:
+                kernel32.CloseHandle(handle)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def _dir_identity(path=None, fd=None):
-    """(dev, ino, ctime, is_dir, is_link) of a directory.
+    """(dev, ino, ctime, is_dir, is_link, change) of a dir.
 
     The identity an enumeration is bound to: device and
     inode name the directory itself, ctime moves when it
     is renamed away and back (a swap-and-restore leaves
-    dev/ino restored but not ctime), and the link flag
-    refuses a symlink/junction spelling of it.  ``fd``
-    identities come from a pinned descriptor reached
-    without following a link, so their link flag is False
-    and a path identity must match them exactly -- the
-    path still names the pinned directory, not a swapped
-    identical tree outside it.  None when it cannot be
-    stat'ed at all.
+    dev/ino restored but not ctime; on Windows ctime is
+    creation time, so the NTFS ChangeTime rides along),
+    and the link flag refuses a symlink/junction spelling
+    of it.  ``fd`` identities come from a pinned
+    descriptor reached without following a link, so
+    their link flag is False and a path identity must
+    match them exactly -- the path still names the
+    pinned directory, not a swapped identical tree
+    outside it.  None when it cannot be stat'ed at all.
     """
     try:
         st = os.fstat(fd) if fd is not None else \
@@ -2273,7 +2357,8 @@ def _dir_identity(path=None, fd=None):
         return None
     return (st.st_dev, st.st_ino, st.st_ctime_ns,
             stat.S_ISDIR(st.st_mode),
-            _is_link(path) if fd is None else False)
+            _is_link(path) if fd is None else False,
+            _windows_change_time(path=path, fd=fd))
 
 
 def _project_root_identity(root):
@@ -2298,7 +2383,13 @@ def _project_root_identity(root):
             link_st.st_ctime_ns,
             stat.S_ISDIR(link_st.st_mode), _is_link(root),
             st.st_dev, st.st_ino, st.st_ctime_ns,
-            stat.S_ISDIR(st.st_mode))
+            stat.S_ISDIR(st.st_mode),
+            # Windows ctime is creation time, so a root
+            # renamed away and back kept this whole tuple
+            # (run 90); NTFS ChangeTime moves on rename,
+            # for the link itself and the followed dir.
+            _windows_change_time(path=root),
+            _windows_change_time(path=root, follow=True))
 
 
 def _check_project_root_identity(root, snapshot, display_root,
@@ -2755,7 +2846,8 @@ def _check_package_component(name, rel, component, is_dir):
 
 
 
-def _read_package_file(root, rel, name, limit):
+def _read_package_file(root, rel, name, limit,
+                       root_real=None):
     """Bytes of one inventoried package file, or None vanished.
 
     The inventory walk refuses symlinks it sees, but that is
@@ -2914,16 +3006,29 @@ def _read_package_file(root, rel, name, limit):
     # No O_NOFOLLOW/dir_fd (Windows): refuse any symlinked
     # component, require the real path inside the root, and
     # re-check real path and identity after the read.
+    # ``root_real`` is the caller's already-resolved root
+    # (resolution paid that realpath once per package);
+    # with clean inventoried components, all link-checked
+    # below, the file's real path is that root plus the
+    # components -- re-deriving it by realpath per file
+    # made a dense graph pay three realpaths per file
+    # (run 90: 85 where the bound is one per package).
     full = os.path.join(root, *parts)
     if _is_link(root):
         changed()
-    root_real = os.path.realpath(root)
+    derived = root_real is not None and all(
+        part not in ("", ".", "..")
+        and "/" not in part and "\\" not in part
+        for part in parts)
+    if not derived:
+        root_real = os.path.realpath(root)
     probe = root
     for part in parts:
         probe = os.path.join(probe, part)
         if _is_link(probe):
             changed()
-    before_real = os.path.realpath(full)
+    before_real = os.path.join(root_real, *parts) \
+        if derived else os.path.realpath(full)
     try:
         inside = os.path.commonpath(
             [root_real, before_real]) == root_real
@@ -2945,8 +3050,20 @@ def _read_package_file(root, rel, name, limit):
         after = os.lstat(full)
     except (OSError, ValueError):
         changed()
+    if derived:
+        # The after-read binding without a fresh realpath:
+        # every component is still link-free (a junction
+        # swapped in during the read is refused here) and
+        # the file identity below is unchanged (a plain
+        # copy swapped in has a different identity).
+        probe = root
+        for part in parts:
+            probe = os.path.join(probe, part)
+            if _is_link(probe):
+                changed()
     if _is_link(full) or after.st_nlink > 1 or \
-            os.path.realpath(full) != before_real or \
+            (not derived
+             and os.path.realpath(full) != before_real) or \
             (after.st_ino, after.st_ctime_ns, after.st_size,
              after.st_mtime_ns, after.st_nlink) != \
             (before.st_ino, before.st_ctime_ns,
@@ -2957,7 +3074,7 @@ def _read_package_file(root, rel, name, limit):
 
 
 def package_files(root, name, budget=None,
-                  fingerprints=None):
+                  fingerprints=None, root_real=None):
     """{relative posix path: bytes} for a package directory.
 
     Only onx.toml and .onx files; anything else (install
@@ -3342,7 +3459,8 @@ def package_files(root, name, budget=None,
     for rel, full, _size in inventory:
         limit = MAX_MANIFEST_BYTES if rel == MANIFEST_NAME \
             else MAX_FILE_BYTES
-        raw = _read_package_file(root, rel, name, limit)
+        raw = _read_package_file(
+            root, rel, name, limit, root_real=root_real)
         if raw is None:
             _err("ONX-E7401",
                  f'package "{name}" file "{rel}" vanished '
@@ -3645,7 +3763,11 @@ def resolve(root, display_root=None):
         inventory_fingerprints = {}
         files = package_files(
             dep_root, name, budget=budget,
-            fingerprints=inventory_fingerprints)
+            fingerprints=inventory_fingerprints,
+            # dep_root is resolution's realpath of the
+            # package directory: reuse it instead of
+            # re-deriving it per file on Windows.
+            root_real=dep_root)
         if inventory_fingerprints.get(MANIFEST_NAME) != \
                 source_fingerprints[MANIFEST_NAME]:
             _err("ONX-E7402",
