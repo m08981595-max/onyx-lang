@@ -2167,7 +2167,8 @@ _WINDOWS_CHANGE_TIME_API = None
 
 
 def _windows_change_time_api():
-    """(ctypes, msvcrt, kernel32, BasicInfo), built once.
+    """(ctypes, msvcrt, kernel32, BasicInfo, HandleInfo),
+    built once.
 
     Every directory identity in a walk asks for the
     ChangeTime, and rebuilding the WinDLL handle, the
@@ -2202,11 +2203,65 @@ def _windows_change_time_api():
             ctypes.c_void_p, ctypes.c_uint32]
         kernel32.GetFileInformationByHandleEx.restype = \
             ctypes.c_int
+
+        class HandleInfo(ctypes.Structure):
+            # BY_HANDLE_FILE_INFORMATION as thirteen
+            # DWORDs: attributes, creation/access/write
+            # FILETIMEs (low, high each), volume serial,
+            # size high/low, link count, file index
+            # high/low.  One handle then answers dev,
+            # ino, creation time and the link/dir
+            # attributes beside the ChangeTime, so a
+            # directory identity is one open, not an
+            # lstat open plus a ChangeTime open (run
+            # 102: the suite still timed out at 1200s
+            # on Windows after run 98; every identity
+            # in a comb walk re-resolves the deep path
+            # per open there).
+            _fields_ = [
+                ("attributes", ctypes.c_uint32),
+                ("creation_low", ctypes.c_uint32),
+                ("creation_high", ctypes.c_uint32),
+                ("access_low", ctypes.c_uint32),
+                ("access_high", ctypes.c_uint32),
+                ("write_low", ctypes.c_uint32),
+                ("write_high", ctypes.c_uint32),
+                ("volume", ctypes.c_uint32),
+                ("size_high", ctypes.c_uint32),
+                ("size_low", ctypes.c_uint32),
+                ("links", ctypes.c_uint32),
+                ("index_high", ctypes.c_uint32),
+                ("index_low", ctypes.c_uint32)]
+
+        kernel32.GetFileInformationByHandle.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.GetFileInformationByHandle.restype = \
+            ctypes.c_int
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.CloseHandle.restype = ctypes.c_int
         _WINDOWS_CHANGE_TIME_API = (
-            ctypes, msvcrt, kernel32, BasicInfo)
+            ctypes, msvcrt, kernel32, BasicInfo,
+            HandleInfo)
     return _WINDOWS_CHANGE_TIME_API
+
+
+def _windows_extended_spelling(path):
+    """Extended-length spelling of an absolute path.
+
+    Walk paths are already absolute; abspath's normpath
+    scan of a deep comb path per identity is pure tax
+    there (run 98).
+    """
+    spelling = path if os.path.isabs(path) else \
+        os.path.abspath(path)
+    if "/" in spelling:
+        spelling = spelling.replace("/", "\\")
+    if spelling.startswith("\\\\?\\") or \
+            spelling.startswith("\\\\.\\"):
+        return spelling
+    if spelling.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + spelling[2:]
+    return "\\\\?\\" + spelling
 
 
 def _windows_change_time(path=None, fd=None, follow=False):
@@ -2228,26 +2283,13 @@ def _windows_change_time(path=None, fd=None, follow=False):
     if sys.platform != "win32":
         return None
     try:
-        ctypes, msvcrt, kernel32, BasicInfo = \
+        ctypes, msvcrt, kernel32, BasicInfo, _Handle = \
             _windows_change_time_api()
         if fd is not None:
             handle = msvcrt.get_osfhandle(fd)
             owned = False
         else:
-            # Walk paths are already absolute; abspath's
-            # normpath scan of a deep comb path per
-            # identity is pure tax there (run 98).
-            spelling = path if os.path.isabs(path) else \
-                os.path.abspath(path)
-            if "/" in spelling:
-                spelling = spelling.replace("/", "\\")
-            if spelling.startswith("\\\\?\\") or \
-                    spelling.startswith("\\\\.\\"):
-                pass
-            elif spelling.startswith("\\\\"):
-                spelling = "\\\\?\\UNC\\" + spelling[2:]
-            else:
-                spelling = "\\\\?\\" + spelling
+            spelling = _windows_extended_spelling(path)
             # FILE_READ_ATTRIBUTES, share read/write/delete,
             # OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
             # FILE_FLAG_OPEN_REPARSE_POINT.
@@ -2273,6 +2315,74 @@ def _windows_change_time(path=None, fd=None, follow=False):
     except (OSError, ValueError, AttributeError):
         return None
 
+
+def _windows_dir_identity(path=None, fd=None):
+    """_dir_identity tuple from one Windows handle, or None.
+
+    The lstat spelling opened the path twice per
+    identity: os.lstat (its own CreateFile plus handle
+    queries) and the ChangeTime CreateFile beside it,
+    each re-resolving every component of a deep comb
+    path (run 102).  One CreateFileW on the entry
+    itself (backup semantics, open-reparse-point) plus
+    two handle queries -- BY_HANDLE_FILE_INFORMATION
+    for volume/file-index/creation/attributes and
+    FileBasicInfo for ChangeTime -- answers the same
+    tuple: dev is the volume serial and ino the file
+    index, exactly what Python's Windows stat reports,
+    ctime_ns is the creation FILETIME in Unix
+    nanoseconds, and the directory/reparse attribute
+    bits are the is_dir/is_link the lstat spelling
+    derived from mode and st_file_attributes.  The fd
+    spelling derives from the pinned descriptor's own
+    handle the same way, so path and fd identities of
+    one directory still match exactly.  Any failure
+    returns None and the caller falls back to the
+    lstat spelling, never a weaker identity.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        ctypes, msvcrt, kernel32, BasicInfo, \
+            HandleInfo = _windows_change_time_api()
+        if fd is not None:
+            handle = msvcrt.get_osfhandle(fd)
+            owned = False
+        else:
+            handle = kernel32.CreateFileW(
+                _windows_extended_spelling(path), 0x0080,
+                0x0001 | 0x0002 | 0x0004, None, 3,
+                0x02000000 | 0x00200000, None)
+            owned = True
+        if handle in (None, 0, -1):
+            return None
+        try:
+            basic = BasicInfo()
+            if not kernel32.GetFileInformationByHandleEx(
+                    handle, 0, ctypes.byref(basic),
+                    ctypes.sizeof(basic)):
+                return None
+            info = HandleInfo()
+            if not kernel32.GetFileInformationByHandle(
+                    handle, ctypes.byref(info)):
+                return None
+            creation = (info.creation_high << 32) | \
+                info.creation_low
+            return (
+                info.volume,
+                (info.index_high << 32) | info.index_low,
+                (creation - 116444736000000000) * 100,
+                bool(info.attributes & 0x10),
+                bool(info.attributes & 0x400)
+                if fd is None else False,
+                basic.change)
+        finally:
+            if owned:
+                kernel32.CloseHandle(handle)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def _dir_identity(path=None, fd=None):
     """(dev, ino, ctime, is_dir, is_link, change) of a dir.
 
@@ -2289,6 +2399,10 @@ def _dir_identity(path=None, fd=None):
     pinned directory, not a swapped identical tree
     outside it.  None when it cannot be stat'ed at all.
     """
+    if sys.platform == "win32":
+        identity = _windows_dir_identity(path=path, fd=fd)
+        if identity is not None:
+            return identity
     try:
         st = os.fstat(fd) if fd is not None else \
             os.lstat(path)
@@ -2427,9 +2541,17 @@ def _listdir_bounded(path, code, what_en, what_ar,
     """
     snapshot = _dir_identity(fd=root_fd) \
         if root_fd is not None else _dir_identity(path)
+    # The path re-check binds the spelling to the pinned
+    # descriptor; without one the snapshot came from
+    # this same path a moment ago, and the after-scan
+    # comparison against it already refuses a swap
+    # during the listing -- re-identifying here paid a
+    # second deep-path open per listing for no verdict
+    # the after-check does not already give (run 102).
     if snapshot is not None and \
             (snapshot[4] or not snapshot[3] or
-             _dir_identity(path) != snapshot):
+             (root_fd is not None and
+              _dir_identity(path) != snapshot)):
         _enumeration_changed(code, what_en, what_ar)
     names = []
     try:
@@ -2549,7 +2671,7 @@ def _charge_file_chars(budget, rel_len, extra=False):
 
 
 def _walk_bounded(root, code, what_en, what_ar, budget=None,
-                  root_fd=None):
+                  root_fd=None, entry_kinds_out=None):
     """os.walk shape with bounded enumeration, iterative.
 
     Yields (dirpath, dirnames, filenames, node) with both lists
@@ -2576,15 +2698,33 @@ def _walk_bounded(root, code, what_en, what_ar, budget=None,
     depth.  Every directory's identity (link, device,
     inode, ctime -- the root's from the pinned ``root_fd``
     when the caller holds one, each child's snapshotted
-    when its parent listing names it) is re-checked before
-    and after its scan and again after the whole walk:
+    when its parent listing names it) is re-checked after
+    its scan and again after the whole walk (and, for a
+    pinned root, the path spelling is bound to the
+    descriptor before the scan too):
     enumeration is by path, so a directory swapped for a
     symlink to an identical tree while it is listed, then
     swapped back before the caller hashes or inventories
     the names, would otherwise hide the real tree's extra
     entries behind the outside listing (hashing itself is
     fd-relative and would still match).  The re-checks
-    refuse that instead of trusting the listing.
+    refuse that instead of trusting the listing.  The
+    after-scan comparison against the snapshot taken
+    when the parent listing named the directory already
+    refuses a listing taken through a swapped directory
+    (the swap, or the swap back, moves the identity the
+    after-check reads), so a second identity taken
+    immediately before the scan added a deep-path open
+    per directory for no verdict of its own (run 102).
+    ``entry_kinds_out``, when given, is cleared and
+    filled per yield with {name: (is_link, is_dir,
+    is_reg)} from the scan's own entry stat -- on
+    Windows that stat is the directory enumeration's
+    cached data, not a fresh deep-path open -- so
+    callers refusing link directories/files by name do
+    not re-stat every entry the walk just classified.
+    A name absent from it could not be stat'ed during
+    the scan; callers fall back to _is_link for it.
     """
     if budget is None:
         budget = {"entries": 0}
@@ -2598,7 +2738,11 @@ def _walk_bounded(root, code, what_en, what_ar, budget=None,
     # bound to (see above).
     root_snapshot = _dir_identity(fd=root_fd) \
         if root_fd is not None else _dir_identity(root)
-    stack = [(root, 0, 0, (None, ""), root_snapshot)]
+    # The last field binds the root path spelling to a
+    # pinned root_fd before its scan; children carry
+    # their snapshot from the parent listing instead.
+    stack = [(root, 0, 0, (None, ""), root_snapshot,
+              root_fd is not None)]
     # (node, snapshot) for the final pass: the node chain
     # shares each name once, where retaining every full
     # dirpath retained the sum of all prefix lengths
@@ -2607,7 +2751,8 @@ def _walk_bounded(root, code, what_en, what_ar, budget=None,
     # one path at a time from its chain.
     visited = []
     while stack:
-        dirpath, depth, rel_len, node, snapshot = stack.pop()
+        dirpath, depth, rel_len, node, snapshot, \
+            bind_path = stack.pop()
         if depth > MAX_PACKAGE_PATH_DEPTH or \
                 rel_len > MAX_PORTABLE_PATH_CHARS:
             _err(code,
@@ -2626,10 +2771,12 @@ def _walk_bounded(root, code, what_en, what_ar, budget=None,
                  "سطّح الشجرة تحت حدود شكل المسار المعلنة")
         if snapshot is not None and \
                 (snapshot[4] or not snapshot[3] or
-                 _dir_identity(dirpath) != snapshot):
+                 (bind_path and
+                  _dir_identity(dirpath) != snapshot)):
             _enumeration_changed(code, what_en, what_ar)
         dirnames = []
         filenames = []
+        kinds = {}
         try:
             with os.scandir(dirpath) as entries:
                 for entry in entries:
@@ -2656,21 +2803,36 @@ def _walk_bounded(root, code, what_en, what_ar, budget=None,
                              "declared enumeration limits",
                              "قلّل المداخل تحت حدود التعداد "
                              "المعلنة")
-                    full = os.path.join(dirpath, entry.name)
                     try:
-                        # A junction reports as a plain
-                        # directory to is_dir on Windows;
-                        # _is_link is what keeps it a link
-                        # directory: listed for the caller
-                        # to refuse, never descended below.
-                        is_link_dir = _is_link(full) and \
-                            os.path.isdir(full)
-                        is_dir = not is_link_dir and \
-                            entry.is_dir(
-                                follow_symlinks=False)
+                        # One entry stat classifies the
+                        # entry: a junction's stat carries
+                        # the reparse bit (see
+                        # _stat_is_link), keeping it a
+                        # link directory -- listed for the
+                        # caller to refuse, never
+                        # descended below.  On Windows
+                        # the stat is the enumeration's
+                        # cached data; the old spelling
+                        # paid a fresh _is_link lstat (a
+                        # deep-path open) per entry, then
+                        # paid it again when pushing and
+                        # again in the caller (run 102).
+                        entry_st = entry.stat(
+                            follow_symlinks=False)
+                        is_link = _stat_is_link(entry_st)
+                        is_dir = stat.S_ISDIR(
+                            entry_st.st_mode)
+                        if is_link and not is_dir:
+                            # A symlink to a directory:
+                            # only the followed stat says
+                            # so (links are the rare case).
+                            is_dir = entry.is_dir()
+                        kinds[entry.name] = (
+                            is_link, is_dir,
+                            stat.S_ISREG(entry_st.st_mode))
                     except OSError:
-                        is_dir = is_link_dir = False
-                    if is_dir or is_link_dir:
+                        is_link = is_dir = False
+                    if is_dir:
                         dirnames.append(entry.name)
                     else:
                         filenames.append(entry.name)
@@ -2691,15 +2853,22 @@ def _walk_bounded(root, code, what_en, what_ar, budget=None,
         visited.append((node, snapshot))
         dirnames.sort()
         filenames.sort()
+        if entry_kinds_out is not None:
+            entry_kinds_out.clear()
+            entry_kinds_out.update(kinds)
         yield dirpath, dirnames, filenames, node
         for dirname in reversed(dirnames):
+            kind = kinds.get(dirname)
+            if kind is not None and kind[0]:
+                continue
             full = os.path.join(dirpath, dirname)
-            if not _is_link(full):
-                stack.append((full, depth + 1,
-                              rel_len + len(dirname) +
-                              (1 if rel_len else 0),
-                              (node, dirname),
-                              _dir_identity(full)))
+            if kind is None and _is_link(full):
+                continue
+            stack.append((full, depth + 1,
+                          rel_len + len(dirname) +
+                          (1 if rel_len else 0),
+                          (node, dirname),
+                          _dir_identity(full), False))
     # After the whole walk: a directory swapped while a
     # sibling subtree was being listed (and swapped back
     # before its own scan, or after it) still moved its
@@ -3119,9 +3288,11 @@ def package_files(root, name, budget=None,
                  "الأحرف", data={"package": name})
         return node[2]
 
+    entry_kinds = {}
     for dirpath, dirnames, filenames, walk_node in _walk_bounded(
             root, "ONX-E7401", f'package "{name}"',
-            f'الحزمة "{name}"', budget=budget):
+            f'الحزمة "{name}"', budget=budget,
+            entry_kinds_out=entry_kinds):
         if walk_node[0] is None:
             claim_children = claim_root
             dir_rel, dir_depth = "", 0
@@ -3130,6 +3301,28 @@ def package_files(root, name, budget=None,
                 (id(walk_node[0]), walk_node[1]))
             dir_rel, dir_depth = _walk_dir_rel(
                 pending_rels, walk_node, ("", 0))
+            # The directory fingerprint is captured at
+            # this visit, with this walk scan as its
+            # listing -- not when the parent named the
+            # directory, which paid an lstat plus a
+            # listing scandir for every frontier
+            # directory of a comb before the budget
+            # refused it (run 102).  An entry planted or
+            # removed between the parent listing and
+            # this scan moves the directory identity the
+            # walk's after/final checks bind, and a
+            # planted entry that stays is inventoried
+            # or refused below, never hidden.
+            dir_fingerprint = _path_fingerprint(dirpath)
+            dir_fingerprint["listing_recorded"] = True
+            names = dirnames + filenames
+            if len(names) <= 4096 and sum(
+                    len(entry_name)
+                    for entry_name in names) <= 262144:
+                dir_fingerprint["listing"] = \
+                    tuple(sorted(names))
+            file_fingerprints[dir_rel + "/"] = \
+                dir_fingerprint
             if not dirnames and not filenames:
                 # Refused at the visit: deferring this to
                 # after the walk made a comb tree pay for
@@ -3182,7 +3375,15 @@ def package_files(root, name, budget=None,
                      "المسار المعلن", data={"package": name})
             full = os.path.join(dirpath, dirname)
             rel = _child_rel(dir_rel, dirname)
-            if _is_link(full) or dirname.startswith("."):
+            # The walk scan already classified this entry
+            # (cached enumeration data on Windows); the
+            # fingerprint itself is captured when the
+            # directory is visited, so a comb frontier
+            # the budget refuses never pays for it.
+            kind = entry_kinds.get(dirname)
+            if dirname.startswith(".") or \
+                    (kind[0] if kind is not None else
+                     _is_link(full)):
                 _err("ONX-E7404",
                      f'package "{name}" contains directory '
                      f'"{rel}", which is not allowed (no hidden '
@@ -3196,8 +3397,6 @@ def package_files(root, name, budget=None,
                 claim_children, dirname, rel, True)
             pending_rels[(id(walk_node), dirname)] = \
                 (rel, dir_depth + 1)
-            file_fingerprints[rel + "/"] = \
-                _path_fingerprint(full, listing=True)
             kept.append(dirname)
         dirnames[:] = kept
         for filename in filenames:
@@ -3317,7 +3516,7 @@ def package_files(root, name, budget=None,
                      "صلّح صلاحيات الملف وبعدين حاول تاني",
                      file=rel, data={"package": name,
                                      "kind": "unreadable"})
-            if st is None or _is_link(full) or \
+            if st is None or _stat_is_link(st) or \
                     not stat.S_ISREG(st.st_mode):
                 _err("ONX-E7401",
                      f'"{rel}" is not a regular file (a '
@@ -5654,11 +5853,13 @@ def _installed_files(root, packages):
             pending_rels = {}
             extras_sample = []
             extras_count = 0
+            entry_kinds = {}
             for dirpath, dirnames, filenames, walk_node in _walk_bounded(
                     pkg_root, "ONX-E7402",
                     f'installed package "{name}"',
                     f'الحزمة المثبتة "{name}"',
-                    budget=walk_budget, root_fd=pkg_fd):
+                    budget=walk_budget, root_fd=pkg_fd,
+                    entry_kinds_out=entry_kinds):
                 dir_rel, dir_depth = _walk_dir_rel(
                     pending_rels, walk_node, ("", 0))
                 for dirname in dirnames:
@@ -5700,7 +5901,9 @@ def _installed_files(root, packages):
                     pending_rels[(id(walk_node),
                                   dirname)] = \
                         (rel, dir_depth + 1)
-                    if _is_link(full):
+                    kind = entry_kinds.get(dirname)
+                    if kind[0] if kind is not None else \
+                            _is_link(full):
                         _err("ONX-E7402",
                              f'installed package "{name}" contains '
                              f'symlinked/junction directory "{rel}"; refusing '
@@ -7362,11 +7565,13 @@ def _inventory_packages_base(base, display_prefix):
         claims = {}
         pkg_files = 0
         pkg_bytes = 0
+        entry_kinds = {}
         for dirpath, dirnames, filenames, walk_node in _walk_bounded(
                 pkg_root, "ONX-E7404",
                 f'previous installed package "{entry}"',
                 f'الحزمة المثبتة السابقة "{entry}"',
-                budget=walk_budget):
+                budget=walk_budget,
+                entry_kinds_out=entry_kinds):
             if walk_node[0] is None:
                 dir_rel, dir_depth, dir_len = \
                     entry, 0, len(entry)
@@ -7374,6 +7579,14 @@ def _inventory_packages_base(base, display_prefix):
                 dir_rel, dir_depth, dir_len = \
                     pending_rels.pop(
                         (id(walk_node[0]), walk_node[1]))
+                # Fingerprint at the visit, not when the
+                # parent named it: a comb frontier the
+                # path budget refuses never pays the
+                # lstat (run 102).  The walk identity
+                # checks bind the directory between the
+                # parent listing and this visit.
+                fingerprint.append(fingerprint_entry(
+                    dirpath, dir_rel, "dir"))
             if not dirnames and not filenames:
                 refuse(
                     f'empty directory '
@@ -7389,14 +7602,14 @@ def _inventory_packages_base(base, display_prefix):
                 rel = _child_rel(dir_rel, dirname)
                 pending_rels[(id(walk_node), dirname)] = \
                     (rel, child_depth, child_len)
-                if _is_link(full) or \
+                kind = entry_kinds.get(dirname)
+                if (kind[0] if kind is not None else
+                        _is_link(full)) or \
                         dirname.startswith(".") or \
                         not _is_portable_component(dirname):
                     refuse(f'"{display_prefix}/{rel}"',
                            f'"{display_prefix}/{rel}"')
                 claim(claims, rel.split("/")[1:], True, rel)
-                fingerprint.append(
-                    fingerprint_entry(full, rel, "dir"))
             for filename in filenames:
                 file_depth = dir_depth + 1
                 file_len = dir_len + 1 + len(filename)
@@ -7407,8 +7620,11 @@ def _inventory_packages_base(base, display_prefix):
                 rel = _child_rel(dir_rel, filename)
                 stem = filename[:-4] \
                     if filename.endswith(".onx") else None
-                if _is_link(full) or \
-                        not os.path.isfile(full) or \
+                kind = entry_kinds.get(filename)
+                if (kind[0] or not kind[2]
+                        if kind is not None else
+                        _is_link(full) or
+                        not os.path.isfile(full)) or \
                         not _is_portable_component(filename) or \
                         (filename == MANIFEST_NAME and
                          dirpath != pkg_root) or \
@@ -7603,11 +7819,13 @@ def _verify_locked_base(base, packages, abort, label_en,
             pending_rels = {}
             extras_sample = []
             extras_count = 0
+            entry_kinds = {}
             for dirpath, dirnames, filenames, walk_node in _walk_bounded(
                     pkg_root, "ONX-E7402",
                     f'{label_en} package "{name}"',
                     f'{label_ar_pkg} "{name}"',
-                    budget=walk_budget, root_fd=pkg_fd):
+                    budget=walk_budget, root_fd=pkg_fd,
+                    entry_kinds_out=entry_kinds):
                 dir_rel, dir_depth = _walk_dir_rel(
                     pending_rels, walk_node, ("", 0))
                 for dirname in dirnames:
@@ -7640,7 +7858,9 @@ def _verify_locked_base(base, packages, abort, label_en,
                     pending_rels[(id(walk_node),
                                   dirname)] = \
                         (rel, dir_depth + 1)
-                    if _is_link(full):
+                    kind = entry_kinds.get(dirname)
+                    if kind[0] if kind is not None else \
+                            _is_link(full):
                         abort(
                             f'{label_en} package "{name}" '
                             f'contains symlinked/junction directory '

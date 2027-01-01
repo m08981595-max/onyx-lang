@@ -2741,7 +2741,8 @@ class Review50EleventhTest(_DiagnoseMixin, unittest.TestCase):
                     "is not a regular file",
                     str(caught.exception))
                 self.assertIn(
-                    'outdir / lead"', str(caught.exception))
+                    "outdir " + os.sep + ' lead"',
+                    str(caught.exception))
                 self.assertEqual(
                     onyx.read_source(spelled_file),
                     "print(1)\n")

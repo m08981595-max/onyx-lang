@@ -15,6 +15,7 @@ import ast
 import gc
 import json
 import contextlib
+import faulthandler
 import copy
 import io
 import os
@@ -23,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tracemalloc
 import unicodedata
@@ -3193,8 +3195,21 @@ class PackageProject(unittest.TestCase):
             with self.assertRaises(
                     packages.PackageError) as caught:
                 packages.cmd_lock(self.app, self.app)
-            self.assertIn("not allowed",
-                          str(caught.exception))
+            # Refused either by name at the parent
+            # listing ("not allowed": the real Windows
+            # enumeration stat carries the reparse bit,
+            # so the walk classifies it a link there)
+            # or by the walk identity bound (this
+            # simulation mocks os.lstat only, so the
+            # scan's entry stat cannot see the planted
+            # bit and the pushed identity refuses the
+            # listing instead).  Never descended, never
+            # locked either way.
+            self.assertTrue(
+                "not allowed" in str(caught.exception)
+                or "symlink/junction" in
+                str(caught.exception),
+                str(caught.exception))
         shutil.rmtree(sub)
         packages.cmd_lock(self.app, self.app)
         if sys.platform == "win32":
@@ -6891,10 +6906,32 @@ class PackageProject(unittest.TestCase):
               manifest("combpkg", "1.0.0"))
         write(os.path.join(root, "combpkg.onx"),
               "def g() -> int:\n    return 1\n")
+        # Run 102: the refusal must stay cheap in opens,
+        # not only in seconds -- the old spelling paid
+        # ~46k lstats and ~9.3k scandirs here (three
+        # deep-path opens per frontier directory).
+        real_lstat, real_scandir = os.lstat, os.scandir
+        counts = {"lstat": 0, "scandir": 0}
+
+        def counting_lstat(path):
+            counts["lstat"] += 1
+            return real_lstat(path)
+
+        def counting_scandir(path):
+            counts["scandir"] += 1
+            return real_scandir(path)
+
         started = time.monotonic()
-        with self.assertRaises(packages.PackageError) as caught:
+        with mock.patch.object(os, "lstat",
+                               counting_lstat), \
+                mock.patch.object(os, "scandir",
+                                  counting_scandir), \
+                self.assertRaises(
+                    packages.PackageError) as caught:
             packages.package_files(root, "combpkg")
         elapsed = time.monotonic() - started
+        self.assertLess(counts["lstat"], 12000, counts)
+        self.assertLess(counts["scandir"], 1000, counts)
         self.assertIn("path components",
                       str(caught.exception))
         self.assertLess(elapsed, 10,
@@ -8050,6 +8087,196 @@ class PackageProject(unittest.TestCase):
             self.assertEqual(built, ["kernel32"])
         finally:
             packages._WINDOWS_CHANGE_TIME_API = saved
+
+    def test_windows_dir_identity_one_open(self):
+        # Run 102 permanent case: a Windows directory
+        # identity is ONE CreateFileW plus two handle
+        # queries, not an lstat open plus a ChangeTime
+        # open -- each open re-resolves a deep comb
+        # path there.  Simulated with a fake kernel32
+        # on any platform: the tuple carries volume,
+        # file index, creation FILETIME as Unix ns,
+        # directory/reparse attribute bits and the
+        # ChangeTime, and _dir_identity pays no lstat.
+        import ctypes as real_ctypes
+        import types as types_module
+        calls = []
+
+        class FakeKernel32:
+            # Plain functions, not bound methods: the API
+            # builder sets argtypes/restype on them.
+            def __init__(self):
+                self.CreateFileW = \
+                    lambda *args: self._create(*args)
+                self.GetFileInformationByHandleEx = \
+                    lambda *args: self._basic(*args)
+                self.GetFileInformationByHandle = \
+                    lambda *args: self._handle(*args)
+                self.CloseHandle = \
+                    lambda *args: self._close(*args)
+
+            def _create(self, *args):
+                calls.append(("create", args[0]))
+                return 123
+
+            def _basic(self, handle, kind, ref, size):
+                calls.append(("basic", handle, kind))
+                ref._obj.change = 999
+                return 1
+
+            def _handle(self, handle, ref):
+                calls.append(("handle", handle))
+                info = ref._obj
+                info.attributes = 0x10 | 0x400
+                creation = 116444736000000000 + 50000000
+                info.creation_low = creation & 0xFFFFFFFF
+                info.creation_high = creation >> 32
+                info.volume = 7
+                info.index_high = 1
+                info.index_low = 2
+                return 1
+
+            def _close(self, handle):
+                calls.append(("close", handle))
+                return 1
+
+        fake_ctypes = types_module.SimpleNamespace(
+            WinDLL=lambda name, use_last_error=False:
+                FakeKernel32(),
+            Structure=real_ctypes.Structure,
+            c_int64=real_ctypes.c_int64,
+            c_uint32=real_ctypes.c_uint32,
+            c_wchar_p=real_ctypes.c_wchar_p,
+            c_void_p=real_ctypes.c_void_p,
+            c_int=real_ctypes.c_int,
+            byref=real_ctypes.byref,
+            sizeof=real_ctypes.sizeof)
+        fake_msvcrt = types_module.SimpleNamespace(
+            get_osfhandle=lambda fd: fd)
+        saved = packages._WINDOWS_CHANGE_TIME_API
+        packages._WINDOWS_CHANGE_TIME_API = None
+        real_lstat = os.lstat
+        lstats = []
+        try:
+            with mock.patch.dict(
+                    sys.modules,
+                    {"ctypes": fake_ctypes,
+                     "msvcrt": fake_msvcrt}), \
+                    mock.patch.object(
+                        sys, "platform", "win32"), \
+                    mock.patch.object(
+                        os, "lstat",
+                        lambda path: (
+                            lstats.append(path),
+                            real_lstat(path))[1]):
+                identity = packages._dir_identity(
+                    "/deep/comb/dir")
+        finally:
+            packages._WINDOWS_CHANGE_TIME_API = saved
+        self.assertEqual(
+            identity,
+            (7, (1 << 32) | 2, 5000000000, True, True,
+             999))
+        self.assertEqual(lstats, [])
+        self.assertEqual(
+            [call[0] for call in calls],
+            ["create", "basic", "handle", "close"])
+
+    def test_walk_kinds_and_deferred_fingerprint(self):
+        # Run 102 permanent case: the walk classifies
+        # entries from its own scan (callers do not
+        # re-stat each name), a link directory is
+        # classified as a link and never descended,
+        # and package_files' directory fingerprint
+        # listing is the walk scan of that directory.
+        root = os.path.join(self.tmp, "kindpkg")
+        write(os.path.join(root, "onx.toml"),
+              manifest("kindpkg", "1.0.0"))
+        write(os.path.join(root, "kindpkg.onx"),
+              "def g() -> int:\n    return 1\n")
+        write(os.path.join(root, "sub", "helper.onx"),
+              "def helper() -> int:\n    return 1\n")
+        kinds = {}
+        seen = []
+        for dirpath, dirnames, filenames, _node in \
+                packages._walk_bounded(
+                    root, "ONX-E7401", "kindpkg",
+                    "kindpkg", entry_kinds_out=kinds):
+            seen.append((os.path.basename(dirpath),
+                         list(dirnames),
+                         list(filenames), dict(kinds)))
+        self.assertEqual(seen[0][1], ["sub"])
+        self.assertEqual(
+            seen[0][3]["sub"], (False, True, False))
+        self.assertEqual(
+            seen[0][3]["kindpkg.onx"],
+            (False, False, True))
+        fingerprints = {}
+        files = packages.package_files(
+            root, "kindpkg", fingerprints=fingerprints)
+        self.assertIn("sub/helper.onx", files)
+        self.assertEqual(
+            fingerprints["sub/"]["listing"],
+            ("helper.onx",))
+        self.assertTrue(
+            fingerprints["sub/"]["listing_recorded"])
+        # A junction as the Windows enumeration reports
+        # it (directory mode plus the reparse bit in
+        # the entry stat) is a link directory in the
+        # kinds, listed and never descended.
+        import stat as stat_module
+
+        class FakeEntry:
+            name = "sub"
+
+            def stat(self, follow_symlinks=False):
+                class ReparseStat:
+                    st_mode = stat_module.S_IFDIR | 0o755
+                    st_file_attributes = 0x10 | 0x400
+                return ReparseStat()
+
+            def is_dir(self, follow_symlinks=True):
+                return True
+
+        class FakeScandir:
+            def __enter__(self):
+                return iter([FakeEntry()])
+
+            def __exit__(self, *args):
+                return False
+
+        kinds = {}
+        with mock.patch.object(
+                os, "scandir",
+                lambda path: FakeScandir()):
+            yields = list(packages._walk_bounded(
+                root, "ONX-E7401", "kindpkg", "kindpkg",
+                entry_kinds_out=kinds))
+        self.assertEqual(len(yields), 1)
+        self.assertEqual(yields[0][1], ["sub"])
+        self.assertEqual(kinds["sub"], (True, True, False))
+
+    def test_watchdog_names_current_test(self):
+        # Run 102 permanent case: the timeout watchdog
+        # names the running test and dumps stacks, and
+        # arming it is silent until it fires.
+        saved = _CURRENT_TEST[0]
+        try:
+            _CURRENT_TEST[0] = (
+                "PackageProject.test_watchdog_names_"
+                "current_test")
+            with tempfile.TemporaryFile(
+                    mode="w+", encoding="utf-8") as stream:
+                _watchdog_fire(900, stream=stream)
+                stream.seek(0)
+                text = stream.read()
+            self.assertIn("WATCHDOG test_packages", text)
+            self.assertIn(
+                "test_watchdog_names_current_test", text)
+            self.assertIn("Current thread", text)
+            self.assertIsNone(_arm_watchdog(first=0))
+        finally:
+            _CURRENT_TEST[0] = saved
 
     def test_lock_own_write_windows_change_time_move_ok(
             self):
@@ -10953,5 +11180,58 @@ class PackageProject(unittest.TestCase):
         self.assertIn("path limit", str(caught.exception))
 
 
+# Run 102: this suite timed out at the bridge's 1200s on
+# Windows with only dots/skips/build-guard lines in the
+# annotation tail -- nothing named the test that was
+# running (or whether one test hung versus the whole
+# suite merely running slow).  A watchdog now names the
+# current test and dumps every thread's stack, first
+# after 900s and then every 150s, so a future timeout
+# annotation carries the running test's name (the bridge
+# excerpt lifts WATCHDOG lines into its header budget).
+# A suite that finishes sooner prints nothing extra.
+_CURRENT_TEST = [None]
+
+
+class _WatchdogResult(unittest.TextTestResult):
+    def startTest(self, test):
+        _CURRENT_TEST[0] = test.id()
+        super().startTest(test)
+
+
+def _watchdog_fire(elapsed, stream=None):
+    stream = sys.stderr if stream is None else stream
+    print(f"WATCHDOG test_packages still running after "
+          f"{elapsed:.0f}s; current test: "
+          f"{_CURRENT_TEST[0]}", file=stream, flush=True)
+    faulthandler.dump_traceback(file=stream)
+
+
+def _arm_watchdog(first=None, repeat=150.0):
+    if first is None:
+        raw = os.environ.get(
+            "ONYX_PACKAGES_WATCHDOG_S", "900")
+        try:
+            first = float(raw)
+        except ValueError:
+            first = 900.0
+    if first <= 0:
+        return None
+    started = time.monotonic()
+
+    def fire():
+        _watchdog_fire(time.monotonic() - started)
+        timer = threading.Timer(repeat, fire)
+        timer.daemon = True
+        timer.start()
+
+    timer = threading.Timer(first, fire)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
 if __name__ == "__main__":
-    unittest.main()
+    _arm_watchdog()
+    unittest.main(testRunner=unittest.TextTestRunner(
+        resultclass=_WatchdogResult))
