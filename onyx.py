@@ -14660,6 +14660,22 @@ class Ctx:
             idx = self._fresh_temp()
             lets.append(f"let {idx} = __onyx_index_usize("
                         f"{parts}.len(), {icode}, {node.lineno});")
+            if not self._is_place_chain(node.value.func.value):
+                # Fresh receiver (make().split(...)[i],
+                # (s + ",b").split(...)[i], s.upper()...):
+                # the source temp is bound inside lets, so a
+                # &str element escaping the caller's block
+                # (print/str()/int() format it outside) reached
+                # rustc as E0597 (speed-slice review,
+                # 2027-01-02).  Materialize exactly the chosen
+                # part, listed as the element read it is; a
+                # place receiver (s, bx.name, rows[0], a loop
+                # variable) outlives the block and keeps the
+                # borrowed element with no copy.
+                self.c.note_copy(node, "list element read", "str")
+                lets.append(
+                    f"let {temp} = {parts}[{idx}].to_string();")
+                return lets, f"&{temp}", "str", temp
             lets.append(f"let {temp} = {parts}[{idx}];")
             return lets, temp, "str_ref", None
         code, t, is_ref = self.gen_borrow(node, depth)
@@ -14728,6 +14744,21 @@ class Ctx:
                 if isinstance(node, ir.Name) and node.id == root \
                         and not isinstance(node.ctx, ir.Load):
                     return True
+                # A place target (bx.name = ..., rows[0] = ...,
+                # bx.name += ...) writes through the root while
+                # the root Name itself stays ctx=Load, so the
+                # Name check above missed it and the borrowed
+                # parts reached rustc as E0506 (speed-slice
+                # review, 2027-01-02).  Any assignment target
+                # rooted at root is a write of the source.
+                if isinstance(node, (ir.Assign, ir.AugAssign,
+                                     ir.AnnAssign)):
+                    targets = (node.targets
+                               if isinstance(node, ir.Assign)
+                               else [node.target])
+                    if any(self._root_name(t) == root
+                           for t in targets):
+                        return True
                 if isinstance(node, ir.arg) and node.arg == root:
                     return True
                 if isinstance(node, ir.alias) and (
@@ -15440,37 +15471,43 @@ class Ctx:
         # (int(s) cloned the string before parsing it).
         lets, code, t, _owned = self._gen_borrowed_operand(
             node.args[0], depth)
-        if lets:
-            code = "{ " + " ".join(lets) + f" {code} }}"
+        # The conversion consumes the borrow INSIDE the lets
+        # block: wrapping only the operand let a reference to a
+        # fresh owned temp (int(make().split(",")[0])) escape
+        # the block into the parse call -- rustc E0597.
+        def wrap(expr):
+            if lets:
+                return "{ " + " ".join(lets) + f" {expr} }}"
+            return expr
         if name == "abs":
             if t == "int":
-                return f"__onyx_abs({code}, {node.lineno})", t
+                return wrap(f"__onyx_abs({code}, {node.lineno})"), t
             if t == "float":
-                return f"({code}).abs()", t
+                return wrap(f"({code}).abs()"), t
             raise err(node, f"abs needs a number, got {disp_type(t)}")
         if name == "int":
             if t == "int":
-                return code, "int"
+                return wrap(code), "int"
             if t == "float":
-                return f"__onyx_float_to_int({code}, {node.lineno})", "int"
+                return wrap(f"__onyx_float_to_int({code}, {node.lineno})"), "int"
             if t == "bool":
-                return f"(if {code} {{ 1i64 }} else {{ 0i64 }})", "int"
+                return wrap(f"(if {code} {{ 1i64 }} else {{ 0i64 }})"), "int"
             if t in ("str", "str_ref"):
-                return f"__onyx_parse_int(&({code}), {node.lineno})", "int"
+                return wrap(f"__onyx_parse_int(&({code}), {node.lineno})"), "int"
             raise err(node, f"cannot convert {disp_type(t)} to int")
         if name == "float":
             if t == "float":
-                return code, "float"
+                return wrap(code), "float"
             if t == "int":
-                return f"({code} as f64)", "float"
+                return wrap(f"({code} as f64)"), "float"
             if t in ("str", "str_ref"):
-                return f"__onyx_parse_float(&({code}), {node.lineno})", "float"
+                return wrap(f"__onyx_parse_float(&({code}), {node.lineno})"), "float"
             raise err(node, f"cannot convert {disp_type(t)} to float")
         if name == "bool":
             if t == "bool":
-                return code, "bool"
+                return wrap(code), "bool"
             if t in ("int", "float"):
-                return f"({code} != 0{'i64' if t == 'int' else 'f64'})", "bool"
+                return wrap(f"({code} != 0{'i64' if t == 'int' else 'f64'})"), "bool"
             raise err(node, f"cannot convert {disp_type(t)} to bool in v0.1")
         raise err(node, f"unknown built-in {name}")
 
@@ -16632,7 +16669,12 @@ fn __onyx_floordiv(a: i64, b: i64, line: i64) -> i64 {
         __onyx_fail_line("division by zero", line);
     }
     if a == i64::MIN && b == -1 {
-        __onyx_fail_line("integer overflow in //", line);
+        // SPEC: --unchecked-overflow wraps silently, like
+        // every other operator; only safe mode fails here.
+        if __ONYX_OVERFLOW_CHECKS {
+            __onyx_fail_line("integer overflow in //", line);
+        }
+        return i64::MIN;
     }
     if (a >= 0 && b > 0) || (a <= 0 && b < 0) {
         a / b
