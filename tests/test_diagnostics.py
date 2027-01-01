@@ -2737,12 +2737,33 @@ class Review50EleventhTest(_DiagnoseMixin, unittest.TestCase):
                 with self.assertRaises(
                         onyx.OnyxError) as caught:
                     onyx.read_source(spelled_dir)
+                self.assertEqual(
+                    caught.exception.code, "ONX-E7001")
+                message = str(caught.exception)
                 self.assertIn(
-                    "is not a regular file",
-                    str(caught.exception))
+                    "is not a regular file", message)
+                # Run 106: the path slot is quote_literal,
+                # which doubles every backslash, so on
+                # Windows the message really carries
+                # 'outdir \\ lead"' (two backslash bytes)
+                # and expecting one sep byte failed there
+                # while passing on POSIX.  Assert the exact
+                # quoted slot -- the user's spelling, the
+                # trailing space on "outdir " and the
+                # leading space on " lead" included -- in
+                # the form the product contract defines,
+                # plus the two spaced components on their
+                # own, so no escaping representation can
+                # make this brittle again.
+                self.assertEqual(
+                    diagnostics.quote_literal(
+                        "outdir \\ lead"),
+                    '"outdir \\\\ lead"')
                 self.assertIn(
-                    "outdir " + os.sep + ' lead"',
-                    str(caught.exception))
+                    diagnostics.quote_literal(spelled_dir),
+                    message)
+                self.assertIn("outdir ", message)
+                self.assertIn(" lead", message)
                 self.assertEqual(
                     onyx.read_source(spelled_file),
                     "print(1)\n")

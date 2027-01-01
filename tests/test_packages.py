@@ -11201,8 +11201,13 @@ class _WatchdogResult(unittest.TextTestResult):
 
 def _watchdog_fire(elapsed, stream=None):
     stream = sys.stderr if stream is None else stream
-    print(f"WATCHDOG test_packages still running after "
-          f"{elapsed:.0f}s; current test: "
+    # Run 106: the Windows bridge runs this suite as
+    # parallel shards and labels each shard process, so a
+    # watchdog line names its shard as well as its test.
+    shard = os.environ.get("ONYX_PACKAGES_SHARD", "")
+    label = f" shard {shard}" if shard else ""
+    print(f"WATCHDOG test_packages{label} still running "
+          f"after {elapsed:.0f}s; current test: "
           f"{_CURRENT_TEST[0]}", file=stream, flush=True)
     faulthandler.dump_traceback(file=stream)
 
@@ -11231,7 +11236,39 @@ def _arm_watchdog(first=None, repeat=150.0):
     return timer
 
 
+def _list_test_names():
+    """Every test id in this module, as
+    ``ClassName.test_name``, in loader order.
+
+    Run 106: the Windows bridge shards this suite across
+    parallel processes; it discovers the names through
+    ``--list-tests`` (the unittest loader itself, so a
+    dynamically added test cannot be silently left out
+    of every shard) and partitions them deterministically
+    by name.  A load failure surfaces as a _FailedTest id,
+    which the bridge rejects instead of sharding."""
+    suite = unittest.defaultTestLoader.loadTestsFromModule(
+        sys.modules["__main__"])
+    names = []
+
+    def collect(item):
+        if isinstance(item, unittest.TestSuite):
+            for child in item:
+                collect(child)
+        else:
+            test_id = item.id()
+            if test_id.startswith("__main__."):
+                test_id = test_id[len("__main__."):]
+            names.append(test_id)
+
+    collect(suite)
+    return names
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--list-tests"]:
+        print("\n".join(_list_test_names()))
+        raise SystemExit(0)
     _arm_watchdog()
     unittest.main(testRunner=unittest.TextTestRunner(
         resultclass=_WatchdogResult))
