@@ -1833,7 +1833,19 @@ class PackageProject(unittest.TestCase):
     def test_cf_category_complete_zwnj_zwj_allowlist(self):
         # The whole Cf category is hostile, checked by
         # category, with exactly the ZWNJ/ZWJ allowlist
-        # Arabic-script names need.
+        # Arabic-script names need.  Run 118 fast path:
+        # no code point below U+00A0 is hostile format
+        # (every hostile set and Cf itself start above
+        # it), and U+00A0 itself is -- the boundary the
+        # shortcut in _is_hostile_format relies on.
+        for code in range(0xa0):
+            self.assertFalse(
+                packages._is_hostile_format(chr(code)),
+                hex(code))
+        self.assertTrue(
+            packages._is_hostile_format("\u00a0"))
+        self.assertTrue(
+            packages._is_hostile_format("\u00ad"))
         for code in range(0x110000):
             ch = chr(code)
             if unicodedata.category(ch) != "Cf":
@@ -2647,6 +2659,20 @@ class PackageProject(unittest.TestCase):
     # into lock-write, install-write and reserved-name
     # tests with every case kept, so the rounds distribute
     # across queue workers instead of stacking in one.
+    # Run 118: the install-write unit alone still had not
+    # answered when the 1200s wave was killed (152/153,
+    # watchdog worker 2/8 inside it at 1050s) -- it stacks
+    # a lock+install setup, four full failed-install
+    # rounds (each re-verifies the lock, re-inventories
+    # and re-fingerprints before its write can fail) and
+    # a final verify, ~2000 lstat + ~380 open measured
+    # locally for a 7-file project, and on Windows every
+    # identity is a CreateFileW path re-resolution under
+    # eight contending workers.  No retry/wait loop is in
+    # the path; the cost is the rounds themselves.  Split
+    # into one test per write-failure point below, every
+    # case and assertion kept, so each queue unit carries
+    # one setup and one failed round instead of four.
     def test_write_errors_lock_write_package_error(self):
         self.direct_lock_install()
         before = self.installed_greeter()
@@ -2683,14 +2709,12 @@ class PackageProject(unittest.TestCase):
             [entry for entry in os.listdir(self.app)
              if entry.startswith(".onx-lock-")], [])
 
-    def test_write_errors_install_write_package_error(self):
+    def test_write_errors_install_staging_create(self):
         self.direct_lock_install()
         before = self.installed_greeter()
 
-        # Install write failures: staging creation, staged
-        # file write, moving the previous tree aside and
-        # the swap itself -- all PackageErrors, previous
-        # tree untouched or restored, nothing orphaned.
+        # Install write failure at staging creation: a
+        # PackageError, previous tree untouched.
         real_mkdir = os.mkdir
 
         def staging_mkdir_fails(path, mode=0o777, *,
@@ -2712,7 +2736,15 @@ class PackageProject(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, OSError)
         self.assertIn("cannot write", str(caught.exception))
         self.assertEqual(self.installed_greeter(), before)
+        self.assertEqual(self.staging_leftovers(), [])
 
+    def test_write_errors_install_staged_write(self):
+        self.direct_lock_install()
+        before = self.installed_greeter()
+
+        # Install write failure writing a staged file:
+        # a PackageError, previous tree untouched,
+        # nothing orphaned.
         real_open = open
 
         def failing_open(path, mode="r", *args, **kwargs):
@@ -2730,6 +2762,13 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(self.installed_greeter(), before)
         self.assertEqual(self.staging_leftovers(), [])
 
+    def test_write_errors_install_move_aside(self):
+        self.direct_lock_install()
+        before = self.installed_greeter()
+
+        # Install write failure moving the previous tree
+        # aside: a PackageError, previous tree untouched,
+        # nothing orphaned.
         real_replace = os.replace
 
         def move_aside_fails(src, dst, **kwargs):
@@ -2746,6 +2785,15 @@ class PackageProject(unittest.TestCase):
                       str(caught.exception))
         self.assertEqual(self.installed_greeter(), before)
         self.assertEqual(self.staging_leftovers(), [])
+
+    def test_write_errors_install_swap(self):
+        self.direct_lock_install()
+        before = self.installed_greeter()
+
+        # Install write failure at the swap itself: a
+        # PackageError, previous tree restored by the
+        # rollback, nothing orphaned, verify passes.
+        real_replace = os.replace
 
         def swap_fails(src, dst, **kwargs):
             if os.path.basename(str(src)) == "packages" and \
@@ -6916,8 +6964,13 @@ class PackageProject(unittest.TestCase):
         proj = self.make_vendored_proj()
         proc = self.onx("pkg", "lock", "proj/vendor/greeter")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        # The default output of onx.lock.onx is onx.lock:
-        # refused in the project and anywhere else.
+        # The default output of onx.lock.onx is onx.lock
+        # on POSIX and onx.lock.exe on Windows (cmd_build
+        # appends .exe there): refused in the project and
+        # anywhere else, on every platform.  Run 118:
+        # judging only the bare basename let the Windows
+        # spelling build rc=0 -- the reserved stem is the
+        # policy, the appended suffix does not launder it.
         write(os.path.join(proj, "onx.lock.onx"),
               "def main() -> None:\n    print(1)\n")
         with open(os.path.join(proj, "onx.lock"), "rb") as f:
@@ -6926,8 +6979,13 @@ class PackageProject(unittest.TestCase):
             ONX + ["build", "onx.lock.onx"], cwd=proj,
             capture_output=True, text=True, timeout=180)
         self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("choose a different -o path",
+                      proc.stderr)
         with open(os.path.join(proj, "onx.lock"), "rb") as f:
             self.assertEqual(f.read(), lock_before)
+        for artifact in ("onx.lock.exe", "onx.lock.html"):
+            self.assertFalse(os.path.exists(
+                os.path.join(proj, artifact)), artifact)
         empty = os.path.join(self.tmp, "empty")
         os.makedirs(empty)
         proc = self.onx("build", "proj/main.onx", "-o",
@@ -6935,6 +6993,31 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertFalse(os.path.exists(
             os.path.join(empty, "onx.lock")))
+        # The reserved-stem judgement itself, every
+        # spelling: bare and .exe/.html-suffixed on any
+        # platform, plus the Windows spellings Win32
+        # strips or treats as a stream of the same file;
+        # genuinely other names stay allowed.
+        for name, windows, kind in (
+                ("onx.lock", False, "lock"),
+                ("onx.toml", True, "manifest"),
+                ("onx.lock.exe", True, "lock"),
+                ("onx.lock.exe", False, "lock"),
+                ("ONX.TOML.HTML", False, "manifest"),
+                ("onx.lock ", True, "lock"),
+                ("onx.lock.", True, "lock"),
+                ("onx.lock:evil", True, "lock"),
+                ("onx.lock.exe ", True, "lock"),
+                ("onx.lock ", False, None),
+                ("onx.lock:evil", False, None),
+                ("main.exe", True, None),
+                ("onx.lock.exe.exe", True, None),
+                ("onx.lock.txt", True, None),
+                ("myonx.lock", True, None)):
+            self.assertEqual(
+                onyx._reserved_output_kind(
+                    name, windows=windows),
+                kind, (name, windows))
 
     def test_comb_empty_dirs_refused_by_budget(self):
         # Depth 700, 39 empty side directories per level

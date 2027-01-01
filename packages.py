@@ -580,6 +580,18 @@ def _is_noncharacter(ch):
 
 
 def _is_hostile_format(ch):
+    # Fast path, verdict-identical: every hostile set
+    # above starts at or above U+00A0 (hostile spaces;
+    # invisibles at U+034F, separators at U+2028,
+    # noncharacters at U+FDD0) and no Cf character is
+    # below U+00AD, so a code point under U+00A0 -- all
+    # of ASCII, which is nearly every manifest/name
+    # character this judges per lock/install round --
+    # is never hostile format.  Without it each such
+    # character paid a unicodedata.category call (run
+    # 118: the install-write rounds stack these scans).
+    if ord(ch) < 0xa0:
+        return False
     return ord(ch) in _HOSTILE_SEPARATORS or \
         _is_invisible(ch) or _is_noncharacter(ch) or (
             ord(ch) not in _ALLOWED_FORMAT and
