@@ -21228,23 +21228,44 @@ def run_embedded_tests(compiler, source, quiet=False, source_path=None,
     return True
 
 
-def _link_state(path):
+def _stat_is_link(st):
+    """True when an lstat result is a symlink or junction.
+
+    A junction is a directory reparse point os.path.islink
+    does not report; its lstat carries the Windows
+    FILE_ATTRIBUTE_REPARSE_POINT bit (0x400) in
+    st_file_attributes, exactly as a symlink's does, so one
+    lstat answers link/plain/missing -- the old
+    islink+isjunction+lexists spelling paid three stats
+    per component, and on Windows each stat re-resolves
+    every component of a deep comb path (run 98: the
+    packages suite timed out at 1200s there while the
+    same suite took ~116s on Linux).  POSIX lstat results
+    have no st_file_attributes; S_ISLNK alone decides.
+    """
+    return stat.S_ISLNK(st.st_mode) or bool(
+        getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _link_state(path, st=None):
     """('link', target) / ('plain',) / ('missing',) for one path.
 
     Junctions count as links where the platform reports them:
     realpath resolves them, so a junction retargeted during the
     test run is the same tamper as a retargeted symlink.
+    ``st`` may carry an lstat the caller already paid for.
     """
-    is_junction = getattr(os.path, "isjunction", None)
-    if os.path.islink(path) or (is_junction is not None
-                                and is_junction(path)):
+    if st is None:
+        try:
+            st = os.lstat(path)
+        except (OSError, ValueError):
+            return ("missing",)
+    if _stat_is_link(st):
         try:
             return ("link", os.readlink(path))
         except OSError:
             return ("link", None)
-    if os.path.lexists(path):
-        return ("plain",)
-    return ("missing",)
+    return ("plain",)
 
 
 def _link_states_equal(a, b):
@@ -21523,6 +21544,7 @@ def _path_components(path, cache=None):
                 prefix = root + os.sep.join(parts[:index])
             prefix = os.path.join(prefix, part) \
                 if index else root + part
+            component_st = None
             try:
                 component_st = os.lstat(prefix)
                 identity = (component_st.st_dev,
@@ -21564,16 +21586,25 @@ def _path_components(path, cache=None):
                 except _SnapshotComponentBudgetExceeded:
                     xattrs = None
                     xattrs_unobservable = True
-            state = _link_state(prefix)
+            # Link state and is_dir derive from the lstat
+            # already paid for (one stat per component, not
+            # five: run 98); only a link needs the followed
+            # isdir, for target_is_directory on recreation.
+            state = _link_state(prefix, component_st) \
+                if component_st is not None else ("missing",)
             if state[0] == "link" and state[1]:
                 # The retained link target charges the
                 # component budget like a component name;
                 # past it this component is refused
                 # before its node is retained.
                 _charge_component(cache, len(state[1]))
+            is_dir = os.path.isdir(prefix) \
+                if state[0] == "link" else \
+                component_st is not None and \
+                stat.S_ISDIR(component_st.st_mode)
             node = _ComponentNode(
                 parent, part, state,
-                os.path.isdir(prefix), identity, xattrs,
+                is_dir, identity, xattrs,
                 xattrs_unobservable)
             cache["nodes"][(parent, part)] = node
         elif prefix is not None:
@@ -22493,22 +22524,29 @@ def _components_match(components, match_cache=None,
                         for n in components[:index + 1])
             else:
                 prefix = os.path.join(prefix, node.part)
+            # One lstat answers link state and identity /
+            # metadata together (run 98: the old spelling
+            # paid it twice, plus islink/isjunction/
+            # lexists inside _link_state).
+            try:
+                current_st = os.lstat(prefix)
+            except (OSError, ValueError):
+                current_st = None
             matched = _link_states_equal(
-                _link_state(prefix), node.state)
+                _link_state(prefix, current_st)
+                if current_st is not None else ("missing",),
+                node.state)
             # A component recorded missing and still
             # missing is intact: it has no identity or
-            # metadata to compare, and lstat'ing it would
-            # fail every legitimately absent ancestor
-            # (zero packages locked but not installed:
-            # .onx/packages' immediate parent .onx is
-            # absent too, and _metadata_indexes names
-            # that absent parent).  A planted component
-            # mismatches the link state above instead.
+            # metadata to compare (zero packages locked
+            # but not installed: .onx/packages' immediate
+            # parent .onx is absent too, and
+            # _metadata_indexes names that absent parent).
+            # A planted component mismatches the link
+            # state above instead.
             if matched and node.state[0] != "missing" and (
                     check_identity or check_metadata):
-                try:
-                    current_st = os.lstat(prefix)
-                except OSError:
+                if current_st is None:
                     matched = False
                 else:
                     if check_identity:
@@ -24988,12 +25026,25 @@ def read_source(path):
     waiting for a pipe writer (module files go through here
     too, and _resolve_module rejects a non-regular candidate
     before it can fall through to another module)."""
+    # Existence/regularity/reading judge the spelling
+    # Windows really opens, exactly like the build output
+    # pre-check (run 90): an intermediate component with a
+    # trailing space ("outdir / lead") is not stripped by
+    # Win32 stat/open there, so the unstripped spelling
+    # answered "file not found" for an existing directory
+    # in run 98, while the output check on the same
+    # spelling correctly named it a directory.  Messages,
+    # data and scrub paths keep the user's spelling.
+    check_path = _windows_stripped_path(path) \
+        if os.name == "nt" else path
+
     def unreadable(error):
         # One cause per file: a directory check that reaches
         # this file through an import and as an entry (or a
         # walk error for the same broken link) reports it
         # once, whatever path spelling each route used.
-        error._check_unreadable_cause = os.path.realpath(path)
+        error._check_unreadable_cause = \
+            os.path.realpath(check_path)
         return error
 
     def cannot_read(detail):
@@ -25009,7 +25060,7 @@ def read_source(path):
             data={"file": path}, scrub_paths=[path]))
 
     try:
-        os.lstat(path)
+        os.lstat(check_path)
     except PermissionError as e:
         # A parent directory without execute permission
         # (e.g. mode 444: listable, not traversable) makes
@@ -25018,7 +25069,8 @@ def read_source(path):
         raise cannot_read(e.strerror or e)
     except OSError:
         pass
-    if os.path.lexists(path) and not _is_regular_file(path):
+    if os.path.lexists(check_path) and not \
+            _is_regular_file(check_path):
         raise unreadable(OnyxError(
             f"the source file {_path_slot(path)} is not a "
             f"regular file (a FIFO, directory, device, or "
@@ -25041,11 +25093,11 @@ def read_source(path):
             data={"file": path}, scrub_paths=[path]))
 
     try:
-        if os.path.getsize(path) > SOURCE_FILE_LIMIT_BYTES:
+        if os.path.getsize(check_path) > SOURCE_FILE_LIMIT_BYTES:
             raise too_large()
     except OSError:
         pass
-    data = _read_regular_bytes(path)
+    data = _read_regular_bytes(check_path)
     if data is None:
         # Missing (the common case) keeps the FileNotFound
         # the caller already reports.  A regular file that
@@ -25053,17 +25105,17 @@ def read_source(path):
         # error naming the real cause (permission denied),
         # never the false "not a regular file"; anything
         # else changed under us into a non-regular file.
-        if not os.path.lexists(path):
+        if not os.path.lexists(check_path):
             raise FileNotFoundError(2, "No such file or "
                                     "directory", path)
         try:
-            if os.path.getsize(path) > SOURCE_FILE_LIMIT_BYTES:
+            if os.path.getsize(check_path) > SOURCE_FILE_LIMIT_BYTES:
                 raise too_large()
         except OSError:
             pass
-        if _is_regular_file(path):
+        if _is_regular_file(check_path):
             try:
-                fd = os.open(path, os.O_RDONLY
+                fd = os.open(check_path, os.O_RDONLY
                              | getattr(os, "O_NONBLOCK", 0)
                              | getattr(os, "O_BINARY", 0))
             except OSError as e:
@@ -25071,7 +25123,7 @@ def read_source(path):
             os.close(fd)
             # It opened: the first read raced a replacement.
             # Retry once; success falls through to decoding.
-            data = _read_regular_bytes(path)
+            data = _read_regular_bytes(check_path)
         if data is None:
             raise unreadable(OnyxError(
                 f"the source file {_path_slot(path)} is not a "
