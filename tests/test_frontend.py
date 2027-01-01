@@ -129,6 +129,68 @@ class TreeEquivalenceTest(unittest.TestCase):
             compared += 1
         self.assertGreaterEqual(compared, 150)
 
+    def test_fast_paths_keep_exact_semantics(self):
+        # Run 94 check_timing margin: walk collects
+        # children inline, operators match by first
+        # character, ASCII names scan/normalize in one
+        # match, rust_str_literal escapes via a table.
+        # Each fast path must be indistinguishable from
+        # the straightforward form it replaced.
+        def reference_walk(node):
+            yield node
+            for child in fe.iter_child_nodes(node):
+                yield from reference_walk(child)
+
+        for src in SNIPPETS:
+            tree = fe.parse_module(src, onyx_syntax=False)[0]
+            self.assertEqual(
+                [type(n).__name__ for n in fe.walk(tree)],
+                [type(n).__name__
+                 for n in reference_walk(tree)], src[:40])
+        # ASCII run followed by a wider name character
+        # is one candidate name, not the ASCII prefix.
+        self.assertEqual(fe.scan_name("abc"), 3)
+        self.assertEqual(fe.scan_name("abc "), 3)
+        self.assertEqual(fe.scan_name("abc\u064e"), 4)
+        self.assertEqual(fe.normalize_name("abc_1", 1, 1),
+                         "abc_1")
+        with self.assertRaises(fe.FrontendSyntaxError):
+            fe.normalize_name("x\u00b2", 1, 1)
+        # Longest operator still wins within its group.
+        tree = fe.parse_module("x **= 2\ny = a // b\n")[0]
+        self.assertEqual(type(tree.body[0].op).__name__,
+                         "Pow")
+        self.assertEqual(type(tree.body[1].value.op).__name__,
+                         "FloorDiv")
+
+        def reference_literal(s):
+            out = []
+            for ch in s:
+                if ch == '"':
+                    out.append('\\"')
+                elif ch == "\\":
+                    out.append("\\\\")
+                elif ch == "\n":
+                    out.append("\\n")
+                elif ch == "\r":
+                    out.append("\\r")
+                elif ch == "\t":
+                    out.append("\\t")
+                elif ord(ch) < 0x20 or \
+                        0x202a <= ord(ch) <= 0x202e or \
+                        0x2066 <= ord(ch) <= 0x2069:
+                    out.append("\\u{%x}" % ord(ch))
+                else:
+                    out.append(ch)
+            return '"' + "".join(out) + '"'
+
+        sample = "".join(
+            chr(code) for code in
+            (*range(0x00, 0x300), *range(0x2020, 0x2070),
+             0x7f, 0x627, 0x1f600))
+        self.assertEqual(onyx.rust_str_literal(sample),
+                         reference_literal(sample))
+
 
 class NativeOnyxSyntaxTest(unittest.TestCase):
     def test_contracts_test_and_mut_parse_natively(self):
@@ -782,10 +844,13 @@ class NoPythonAstTest(unittest.TestCase):
         self.assertIn("no-ast ok", proc.stdout)
 
     def test_no_ast_reference_in_compiler_sources(self):
-        # packages.py is imported by onyx.py at startup, so it
-        # is a compiler source for this rule too (its top-level
-        # ``import inspect`` once pulled in ast transitively).
-        for name in ("onyx.py", "frontend.py", "packages.py"):
+        # packages.py is loaded by onyx.py for package
+        # projects, and fingerprint.py at every startup, so
+        # both are compiler sources for this rule too (a
+        # top-level ``import inspect`` in packages once
+        # pulled in ast transitively).
+        for name in ("onyx.py", "frontend.py", "packages.py",
+                     "fingerprint.py"):
             with open(os.path.join(ROOT, name), encoding="utf-8") as f:
                 text = f.read()
             self.assertNotIn("import ast", text, name)

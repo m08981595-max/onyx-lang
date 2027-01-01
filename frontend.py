@@ -10,6 +10,7 @@ parser crashing or silently accepting them.
 
 Syntax errors carry line, column and a suggested fix (English/Arabic).
 """
+import re
 import sys
 import unicodedata
 
@@ -56,10 +57,11 @@ class Node:
     _fields = ()
 
     def __init__(self, **kw):
-        self.lineno = kw.pop("lineno", 1)
-        self.col_offset = kw.pop("col_offset", 0)
+        values = self.__dict__
+        values["lineno"] = kw.pop("lineno", 1)
+        values["col_offset"] = kw.pop("col_offset", 0)
         for field in self._fields:
-            setattr(self, field, kw.pop(field, None))
+            values[field] = kw.pop(field, None)
         if kw:
             raise TypeError(f"{type(self).__name__} got unexpected {sorted(kw)}")
 
@@ -167,25 +169,59 @@ Eq, NotEq, Lt, LtE, Gt, GtE, Is, IsNot, In, NotIn = (
     _op("Eq"), _op("NotEq"), _op("Lt"), _op("LtE"), _op("Gt"), _op("GtE"),
     _op("Is"), _op("IsNot"), _op("In"), _op("NotIn"))
 
+# Binary-operator tables per precedence level, built
+# once instead of per expression (run 94 margin).
+_BITOR_OPS = {"|": BitOr}
+_BITXOR_OPS = {"^": BitXor}
+_BITAND_OPS = {"&": BitAnd}
+_SHIFT_OPS = {"<<": LShift, ">>": RShift}
+_ARITH_OPS = {"+": Add, "-": Sub}
+_TERM_OPS = {"*": Mult, "@": MatMult, "/": Div,
+             "//": FloorDiv, "%": Mod}
+
 
 def iter_child_nodes(node):
+    """Child nodes in field/list order, as a list.
+
+    Every caller iterates the whole sequence (often
+    list()ing it first); returning the list directly
+    drops the generator round-trip from the compiler's
+    hottest traversals (run 94 check_timing margin)."""
+    children = []
     for field in node._fields:
         value = getattr(node, field, None)
         if isinstance(value, Node):
-            yield value
+            children.append(value)
         elif isinstance(value, list):
             for item in value:
                 if isinstance(item, Node):
-                    yield item
+                    children.append(item)
+    return children
 
 
 def walk(node):
-    """Iterative preorder walk (deep trees must not crash the compiler)."""
+    """Iterative preorder walk (deep trees must not crash the compiler).
+
+    Children are collected inline (same field/list order
+    as iter_child_nodes, pushed reversed so they pop in
+    order): walk is the compiler's hottest traversal --
+    collect-mode snapshots and sign analysis walk every
+    statement subtree -- and the generator + list +
+    reversed round-trip taxed every check (run 94
+    check_timing margin)."""
     stack = [node]
     while stack:
         current = stack.pop()
         yield current
-        children = list(iter_child_nodes(current))
+        children = []
+        for field in current._fields:
+            value = getattr(current, field, None)
+            if isinstance(value, Node):
+                children.append(value)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, Node):
+                        children.append(item)
         stack.extend(reversed(children))
 
 
@@ -278,6 +314,22 @@ _OPERATORS = [
     ">", "=", "(", ")", "[", "]", "{", "}", ",", ":", ";", ".", "?",
 ]
 _STRING_PREFIXES = {"", "f", "r", "b", "u", "fr", "rf", "br", "rb"}
+# Operators grouped by first character, order preserved
+# within each group: the lexer only ever tries the
+# candidates that can match at this position instead of
+# startswith-ing the whole table per operator token
+# (run 94 check_timing margin).  Matching is unchanged:
+# a startswith hit must share the first character, and
+# longest-first order inside the group is the table's.
+_OPERATORS_BY_FIRST = {}
+for _op_text in _OPERATORS:
+    _OPERATORS_BY_FIRST.setdefault(
+        _op_text[0], []).append(_op_text)
+del _op_text
+# A plain ASCII name is already XID and NFKC-stable, so
+# scan/normalize can take it in one C-level match; any
+# other spelling falls through to the exact checks.
+_ASCII_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class Token:
@@ -309,23 +361,31 @@ _OTHER_ID_CONTINUE = (
 def _is_xid_start(ch):
     # CPython's str.isidentifier() is XID plus the Other_ID exceptions
     # above; removing those exceptions leaves XID_Start (plus "_").
-    return ch == "_" or (ch not in _OTHER_ID_START and ch.isidentifier())
+    if ch.isascii():
+        return ch == "_" or ch.isalpha()
+    return ch not in _OTHER_ID_START and ch.isidentifier()
 
 
 def _is_xid_continue(ch):
-    return ch == "_" or (ch not in _OTHER_ID_CONTINUE
-                         and ("x" + ch).isidentifier())
+    if ch.isascii():
+        return ch == "_" or ch.isalnum()
+    return ch not in _OTHER_ID_CONTINUE \
+        and ("x" + ch).isidentifier()
 
 
 def _is_name_start(ch):
     # Candidate name starts are deliberately a little wider than XID
     # (e.g. Other_ID_Start) so the lexer can reject the whole name with
     # a clear XID message instead of a bare "unexpected character".
-    return ch == "_" or ch.isalpha() or ch.isidentifier()
+    if ch.isascii():
+        return ch == "_" or ch.isalpha()
+    return ch.isalpha() or ch.isidentifier()
 
 
 def _is_name_char(ch):
-    return (ch == "_" or ch.isalnum() or ch in _OTHER_ID_CONTINUE
+    if ch.isascii():
+        return ch == "_" or ch.isalnum()
+    return (ch.isalnum() or ch in _OTHER_ID_CONTINUE
             or ch in _OTHER_ID_START
             or unicodedata.category(ch) in ("Mn", "Mc", "Me", "Pc"))
 
@@ -481,6 +541,14 @@ def scan_name(text, start=0):
     (x², x·y) explicitly at the offending character."""
     if start >= len(text) or not _is_name_start(text[start]):
         return start
+    match = _ASCII_NAME_RE.match(text, start)
+    if match is not None:
+        end = match.end()
+        # The ASCII run is the whole candidate only when
+        # no wider name character follows it (an Arabic
+        # name or combining mark continues the name).
+        if end >= len(text) or not _is_name_char(text[end]):
+            return end
     end = start + 1
     while end < len(text) and _is_name_char(text[end]):
         end += 1
@@ -514,6 +582,12 @@ def normalize_name(word, line, col):
     into x2, exactly as CPython rejects it. Shared by the lexer and
     the ui block parser so a ui state/action name and a reference to
     it in code always agree."""
+    if _ASCII_NAME_RE.fullmatch(word):
+        # ASCII letters/digits/underscore: XID start and
+        # continue hold, NFKC is the identity, and the
+        # keyword-normalization rejection below (which
+        # needs normalized != word) cannot fire.
+        return word
     for index, ch in enumerate(word):
         ok = _is_xid_start(ch) if index == 0 else _is_xid_continue(ch)
         if not ok:
@@ -569,8 +643,9 @@ class Lexer:
         raise _syntax(message, self.line, self.col_of(pos), fix_en, fix_ar)
 
     def emit(self, kind, value, start, line=None, col=None):
-        self.tokens.append(Token(kind, value, line or self.line,
-                                 col or self.col_of(start), start, self.i))
+        self.tokens.append(Token(
+            kind, value, line or self.line,
+            col or start - self.line_start + 1, start, self.i))
 
     def tokenize(self):
         while self.i < self.n:
@@ -713,7 +788,8 @@ class Lexer:
             self._number(start)
             self.pending_newline = True
             return
-        if unicodedata.category(ch).startswith("N") or (
+        if (not ch.isascii()
+                and unicodedata.category(ch).startswith("N")) or (
                 ch == "." and unicodedata.category(
                     self.src[self.i + 1:self.i + 2] or " ").startswith("N")):
             # ², ①, Arabic-Indic digits (١٢٣) and friends: CPython
@@ -729,7 +805,7 @@ class Lexer:
             self._string("", start)
             self.pending_newline = True
             return
-        for op in _OPERATORS:
+        for op in _OPERATORS_BY_FIRST.get(ch, ()):
             if self.src.startswith(op, self.i):
                 self.i += len(op)
                 if op in "([{":
@@ -1180,9 +1256,16 @@ class Parser:
         self.test_names = []   # [(name, line)] in order
 
     # -- token helpers ------------------------------------------------------
+    # peek/at_op/at_name are the parser's hottest calls
+    # (tens of thousands per file); pos never passes the
+    # final END token (advance caps it), so the common
+    # ahead=0 read is a direct index, no min/len.
     def peek(self, ahead=0):
-        idx = min(self.pos + ahead, len(self.tokens) - 1)
-        return self.tokens[idx]
+        if ahead:
+            idx = min(self.pos + ahead,
+                      len(self.tokens) - 1)
+            return self.tokens[idx]
+        return self.tokens[self.pos]
 
     def advance(self):
         tok = self.tokens[self.pos]
@@ -1191,11 +1274,11 @@ class Parser:
         return tok
 
     def at_op(self, *ops):
-        tok = self.peek()
+        tok = self.tokens[self.pos]
         return tok.kind == "OP" and tok.value in ops
 
     def at_name(self, *names):
-        tok = self.peek()
+        tok = self.tokens[self.pos]
         return tok.kind == "NAME" and tok.value in names
 
     def error(self, message, tok=None, fix_en="check the syntax near here",
@@ -2153,33 +2236,32 @@ class Parser:
 
     def _binary_level(self, sub, ops):
         left = sub()
-        while self.peek().kind == "OP" and self.peek().value in ops:
+        tok = self.tokens[self.pos]
+        while tok.kind == "OP" and tok.value in ops:
             op_tok = self.advance()
             right = sub()
             left = self._node(BinOp, op_tok, left=left,
                               op=ops[op_tok.value](), right=right)
+            tok = self.tokens[self.pos]
         return left
 
     def _parse_bitor(self):
-        return self._binary_level(self._parse_bitxor, {"|": BitOr})
+        return self._binary_level(self._parse_bitxor, _BITOR_OPS)
 
     def _parse_bitxor(self):
-        return self._binary_level(self._parse_bitand, {"^": BitXor})
+        return self._binary_level(self._parse_bitand, _BITXOR_OPS)
 
     def _parse_bitand(self):
-        return self._binary_level(self._parse_shift, {"&": BitAnd})
+        return self._binary_level(self._parse_shift, _BITAND_OPS)
 
     def _parse_shift(self):
-        return self._binary_level(self._parse_arith,
-                                  {"<<": LShift, ">>": RShift})
+        return self._binary_level(self._parse_arith, _SHIFT_OPS)
 
     def _parse_arith(self):
-        return self._binary_level(self._parse_term, {"+": Add, "-": Sub})
+        return self._binary_level(self._parse_term, _ARITH_OPS)
 
     def _parse_term(self):
-        return self._binary_level(
-            self._parse_factor,
-            {"*": Mult, "@": MatMult, "/": Div, "//": FloorDiv, "%": Mod})
+        return self._binary_level(self._parse_factor, _TERM_OPS)
 
     def _parse_factor(self):
         tok = self.peek()

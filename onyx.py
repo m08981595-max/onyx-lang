@@ -163,8 +163,12 @@ import collections.abc
 import diagnostics
 # formatter is imported lazily by _formatter(): only the
 # fmt command needs it, and its import taxed every check
-# startup (run 90 check_timing).
-import packages as _packages
+# startup (run 90 check_timing).  packages is lazy too
+# (_LazyModule below): a plain check/build with no
+# onx.toml beside the entry never touches the package
+# manager, and the source fingerprints it needs live
+# in the small fingerprint module (run 94).
+import fingerprint as _fingerprint
 import frontend as ir
 import verifier
 import functools
@@ -173,14 +177,51 @@ import itertools
 import json
 import os
 import re
-import secrets
 import shutil
 import stat
-import subprocess
 import tempfile
 import threading
 import time
 import types
+
+
+class _LazyModule:
+    """A module imported on first attribute use.
+
+    subprocess and secrets serve only build/run/test
+    (rustc, program execution, test tokens), and the
+    package manager only a project with an onx.toml
+    (or the pkg command); importing them at compiler
+    startup taxed every `onx check` (run 94
+    check_timing margin, where the prover budget is
+    exhausted and startup is the margin).  First
+    attribute access imports the real module and
+    replaces this proxy in the module globals, so every
+    later use is the plain module, unchanged."""
+
+    def __init__(self, name, global_name=None):
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(
+            self, "_global_name", global_name or name)
+        object.__setattr__(self, "_module", None)
+
+    def __getattr__(self, item):
+        module = object.__getattribute__(self, "_module")
+        if module is None:
+            name = object.__getattribute__(self, "_name")
+            module = __import__(name)
+            object.__setattr__(self, "_module", module)
+            globals()[object.__getattribute__(
+                self, "_global_name")] = module
+        return getattr(module, item)
+
+    def __repr__(self):
+        return f"<lazy module {self._name!r}>"
+
+
+secrets = _LazyModule("secrets")
+subprocess = _LazyModule("subprocess")
+_packages = _LazyModule("packages", "_packages")
 
 
 def __getattr__(name):
@@ -474,7 +515,13 @@ def _windows_stripped_path(path):
     waved a directory output through to a misleading
     "no embedded tests" refusal.  Existence checks judge
     the stripped spelling (the name Windows will really
-    open); messages keep the spelling the user gave.
+    open); the human message keeps the spelling the
+    user gave, while the JSON envelope's display form
+    is canonical by design (_display_path: relative to
+    the entry dir regardless of command-line spelling),
+    so an existing directory displays by its on-disk
+    name there -- no trailing space on Windows, where
+    the disk name cannot carry one (run 94).
     ``.``/``..`` components are navigation, never cut.
     """
     drive, rest = os.path.splitdrive(str(path))
@@ -1961,25 +2008,26 @@ def _unprintable_advice(t):
             _PRINTABLE_FIX[0], _PRINTABLE_FIX[1])
 
 
+# Exactly the escapes rust_str_literal has always
+# produced, as a translate table: quote, backslash,
+# \n/\r/\t by name, other C0 controls and the bidi
+# embedding/isolate controls as \u{...}, everything
+# else (DEL included) verbatim.  The per-character
+# Python loop taxed every generated string in check's
+# validate pass (run 94 check_timing margin).
+_RUST_STR_ESCAPES = {
+    ord('"'): '\\"', ord("\\"): "\\\\",
+    ord("\n"): "\\n", ord("\r"): "\\r", ord("\t"): "\\t",
+    **{code: "\\u{%x}" % code for code in range(0x20)
+       if code not in (0x09, 0x0a, 0x0d)},
+    **{code: "\\u{%x}" % code
+       for code in (*range(0x202a, 0x202f),
+                    *range(0x2066, 0x206a))},
+}
+
+
 def rust_str_literal(s):
-    out = []
-    for ch in s:
-        if ch == '"':
-            out.append('\\"')
-        elif ch == "\\":
-            out.append("\\\\")
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif ch == "\t":
-            out.append("\\t")
-        elif ord(ch) < 0x20 or 0x202a <= ord(ch) <= 0x202e \
-                or 0x2066 <= ord(ch) <= 0x2069:
-            out.append("\\u{%x}" % ord(ch))
-        else:
-            out.append(ch)
-    return '"' + "".join(out) + '"'
+    return '"' + s.translate(_RUST_STR_ESCAPES) + '"'
 
 
 # --------------------------------------------------------------------------
@@ -7722,7 +7770,7 @@ class Compiler:
                 if self._early_snapshot or \
                         self._snapshot_source_path:
                     self._module_fingerprints[path] = \
-                        _packages._path_fingerprint(
+                        _fingerprint._path_fingerprint(
                             self._cached_realpath(path))
                     named_fingerprints = \
                         self._module_named_fingerprints \
@@ -7731,7 +7779,7 @@ class Compiler:
                             self._module_named_paths.get(
                                 path, []):
                         named_fingerprints[named] = \
-                            _packages._path_fingerprint(
+                            _fingerprint._path_fingerprint(
                                 named)
                 # The actual storage marks "no override"
                 # (see _override_source_text): a None/
@@ -10451,25 +10499,30 @@ class Ctx:
     # -- blocks and dead code -------------------------------------------------
     @staticmethod
     def _defined_names(stmt):
-        """Names a statement would define (for cascade poison)."""
+        """Names a statement would define (for cascade poison).
+
+        Exact-type dispatch: IR node classes are never
+        subclassed, and this walks every statement
+        subtree in collect mode (`onx check`), so the
+        isinstance chain taxed the check_timing margin
+        (run 94).  The name set is unchanged."""
         names = set()
         for node in ir.walk(stmt):
-            if isinstance(node, ir.Name) and \
-                    isinstance(node.ctx, ir.Store):
-                names.add(node.id)
-            elif isinstance(node, (ir.FunctionDef,
-                                   ir.AsyncFunctionDef,
-                                   ir.ClassDef)):
+            kind = type(node)
+            if kind is ir.Name:
+                if type(node.ctx) is ir.Store:
+                    names.add(node.id)
+            elif kind in (ir.FunctionDef,
+                          ir.AsyncFunctionDef, ir.ClassDef,
+                          ir.StructDef, ir.EnumDef):
                 names.add(node.name)
-            elif isinstance(node, ir.alias):
+            elif kind is ir.alias:
                 names.add(node.asname or node.name.split(".")[0])
-            elif isinstance(node, ir.MatchCase):
+            elif kind is ir.MatchCase:
                 for sub in ir.walk(node.pattern):
-                    if isinstance(sub, ir.Name) and sub.id != "_":
+                    if type(sub) is ir.Name and sub.id != "_":
                         names.add(sub.id)
-            elif isinstance(node, ir.ExceptHandler) and node.name:
-                names.add(node.name)
-            elif isinstance(node, (ir.StructDef, ir.EnumDef)):
+            elif kind is ir.ExceptHandler and node.name:
                 names.add(node.name)
         return names
 
@@ -16980,6 +17033,14 @@ def _extract_ui_collect(source):
                 e.message, e.line, col=e.col,
                 fix_en=e.fix_en, fix_ar=e.fix_ar))
         scan = scan.replace("\x00", " ")
+    if raised is None and not re.search(r"(?m)^ui\b", scan):
+        # No line even attempts a ui block (a header
+        # needs ^ui\s+, a broken attempt ^ui\b), so the
+        # per-character line-context scan -- which only
+        # decides whether a ui line is structural --
+        # has nothing to judge.  It taxed every check
+        # of a ui-free file (run 94 check_timing).
+        return scan, None
     lines = scan.split("\n")
     contexts = _line_contexts(scan)
 
@@ -17183,6 +17244,10 @@ def extract_ui(source, collect_errors=False, forbid_ui=False):
     except ir.FrontendSyntaxError as e:
         raise OnyxError(e.message, e.line, col=e.col,
                         fix_en=e.fix_en, fix_ar=e.fix_ar)
+    if not re.search(r"(?m)^ui\b", source):
+        # No ui attempt on any line: see the collect
+        # path's identical fast path.
+        return source, None
     lines = source.split("\n")
     contexts = _line_contexts(source)
 
@@ -19822,6 +19887,13 @@ def generate_ui_html(compiler, _collect_semantic=False):
 # Build driver
 # --------------------------------------------------------------------------
 def _assert_no_unsafe(rust):
+    if "unsafe" not in rust:
+        # No unsafe anywhere, strings included: the
+        # strip-and-search below cannot find any.
+        # Generated Rust is tens of KB even for a
+        # stdlib file and check's validate pass runs
+        # this per entry (run 94 check_timing margin).
+        return
     rust_no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', rust)
     assert not re.search(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)",
                          rust_no_strings), \
@@ -24468,7 +24540,7 @@ def _register_run_guard(compiler):
             if path not in baseline:
                 baseline[path] = (
                     entry["display"], raw_limit, listing,
-                    _packages._path_fingerprint(
+                    _fingerprint._path_fingerprint(
                         path, raw_limit=raw_limit,
                         listing=listing))
 
@@ -24476,7 +24548,7 @@ def _register_run_guard(compiler):
         changed = []
         for path, (display, raw_limit, listing,
                    fingerprint) in baseline.items():
-            if _packages._path_fingerprint(
+            if _fingerprint._path_fingerprint(
                     path, raw_limit=raw_limit,
                     listing=listing) != fingerprint \
                     and display not in changed:
@@ -25045,7 +25117,7 @@ def _read_source_fingerprinted(path):
     read_source as snapshot truth, and the tamper
     stayed beside a successful result.
     """
-    fingerprint = _packages._path_fingerprint(path)
+    fingerprint = _fingerprint._path_fingerprint(path)
     return read_source(path), fingerprint
 
 
@@ -25220,7 +25292,7 @@ def _package_context(path, strict_snapshot=False,
     real_file = _real_path_no_lexical_cancel(path)
     entry_dir = os.path.dirname(real_file)
     if entry_fingerprint is None:
-        entry_fingerprint = _packages._path_fingerprint(path)
+        entry_fingerprint = _fingerprint._path_fingerprint(path)
         caller_fingerprint = False
     else:
         caller_fingerprint = True
@@ -25258,7 +25330,7 @@ def _verified_package_context(project, display_root,
                               entry_spelling=None,
                               entry_fingerprint=None):
     if entry_fingerprint is None:
-        entry_fingerprint = _packages._path_fingerprint(
+        entry_fingerprint = _fingerprint._path_fingerprint(
             entry_spelling or entry_file)
     try:
         _manifest, context, pkgs = \
@@ -25433,7 +25505,7 @@ def _package_context_dir(path):
     """
     real_dir = os.path.realpath(path)
     entry_spelling = os.path.join(real_dir, "main.onx")
-    entry_fingerprint = _packages._path_fingerprint(
+    entry_fingerprint = _fingerprint._path_fingerprint(
         entry_spelling)
     project = _installed_tree_project(real_dir)
     if project is not None:
@@ -27025,7 +27097,7 @@ def _check_one_entry(path, fast, package_modules=None):
     saved_sink, _diag_sink = _diag_sink, None
     compiler = None
     try:
-        entry_fingerprint = _packages._path_fingerprint(path)
+        entry_fingerprint = _fingerprint._path_fingerprint(path)
         try:
             source = read_source(path)
         except FileNotFoundError:
