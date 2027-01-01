@@ -113,6 +113,91 @@ class NestedSplitTest(unittest.TestCase):
             'print(text)\n')
         self.assertEqual((rc, out), (0, "a\nc\nx,y\n"), err)
 
+    def test_place_write_in_body_keeps_outer_owned(self):
+        # Review 2027-01-02: a place target (bx.name = ...,
+        # rows[0] = ..., +=) writes through the split source
+        # root while the root Name stays ctx=Load; the body
+        # check missed it and rustc rejected E0506.  Every
+        # shape keeps the owned parts Python materialized.
+        for source, expected in (
+                ('struct Box:\n'
+                 '    name: str\n'
+                 'bx = Box(name="a,b\\nc,d")\n'
+                 'for line in bx.name.split("\\n"):\n'
+                 '    print(line)\n'
+                 '    bx.name = "x,y"\n'
+                 'print(bx.name)\n',
+                 "a,b\nc,d\nx,y\n"),
+                ('rows = ["a,b\\nc,d"]\n'
+                 'for line in rows[0].split("\\n"):\n'
+                 '    print(line)\n'
+                 '    rows[0] = "x,y"\n'
+                 'print(rows[0])\n',
+                 "a,b\nc,d\nx,y\n"),
+                ('struct Box:\n'
+                 '    name: str\n'
+                 'bx = Box(name="a\\nb")\n'
+                 'for line in bx.name.split("\\n"):\n'
+                 '    print(line)\n'
+                 '    bx.name += "!"\n'
+                 'print(bx.name)\n',
+                 "a\nb\na\nb!!\n"),
+                ('rows = ["a\\nb"]\n'
+                 'for line in rows[0].split("\\n"):\n'
+                 '    print(line)\n'
+                 '    rows[0] += "!"\n'
+                 'print(rows[0])\n',
+                 "a\nb\na\nb!!\n")):
+            rc, out, err, _report, _rust = run_checked(source)
+            self.assertEqual((rc, out), (0, expected), err)
+
+    def test_fresh_receiver_element_in_print_str_int(self):
+        # Review 2027-01-02: print(make().split(",")[0]) and
+        # kin -- the fresh source temp died inside the lets
+        # block and the &str element escaped it (rustc E0597).
+        # The chosen part materializes, listed; place
+        # receivers keep the borrowed element, no copy.
+        for source, expected in (
+                ('def make() -> str:\n'
+                 '    return "a,b"\n'
+                 'print(make().split(",")[0])\n', "a\n"),
+                ('def make() -> str:\n'
+                 '    return "a,b"\n'
+                 'print(str(make().split(",")[0]))\n', "a\n"),
+                ('def make() -> str:\n'
+                 '    return "42,7"\n'
+                 'print(int(make().split(",")[0]))\n', "42\n"),
+                ('def make() -> str:\n'
+                 '    return "1.5,7"\n'
+                 'print(float(make().split(",")[0]))\n', "1.5\n"),
+                ('s = "a"\n'
+                 'print((s + ",b").split(",")[0])\n', "a\n"),
+                ('s = "a,b"\n'
+                 'print(s.upper().split(",")[0])\n', "A\n"),
+                ('xs = ["a", "b"]\n'
+                 'print(",".join(xs).split(",")[0])\n', "a\n"),
+                ('def make() -> str:\n'
+                 '    return "a,b"\n'
+                 'print(len(make().split(",")[0]))\n', "1\n"),
+                ('def make() -> str:\n'
+                 '    return "a,b"\n'
+                 'print(make().split(",")[0] == "a")\n',
+                 "True\n")):
+            rc, out, err, report, _rust = run_checked(source)
+            self.assertEqual((rc, out), (0, expected), err)
+        rc, out, err, report, _rust = run_checked(
+            'def make() -> str:\n'
+            '    return "a,b"\n'
+            'print(make().split(",")[0])\n')
+        self.assertIn("list element read", report)
+        rc, out, err, report, _rust = run_checked(
+            'struct Box:\n'
+            '    name: str\n'
+            'bx = Box(name="a,b")\n'
+            'print(bx.name.split(",")[0])\n')
+        self.assertEqual((rc, out), (0, "a\n"), err)
+        self.assertIn("copies: none", report)
+
     def test_transient_element_parse_len_contains(self):
         rc, out, err, report, _rust = run_checked(
             's = "abc,42,xyz"\n'
@@ -374,6 +459,22 @@ class OverflowHelperTest(unittest.TestCase):
             overflow_checks=False)
         self.assertEqual(
             (rc, out), (0, "-9223372036854775808\n"), err)
+        # SPEC: unchecked wraps silently for every operator,
+        # including // at MIN // -1 (review 2027-01-02: the
+        # helper failed in both modes); safe mode still fails
+        # with the ONYX line, and % stays 0 in both.
+        src = ('x = -9223372036854775808\n'
+               'y = 0 - 1\n'
+               'print(x // y)\n'
+               'print(x % y)\n')
+        rc, out, err, _report, _rust = run_checked(
+            src, overflow_checks=False)
+        self.assertEqual(
+            (rc, out),
+            (0, "-9223372036854775808\n0\n"), err)
+        rc, _out, err, _report, _rust = run_checked(src)
+        self.assertEqual(rc, 1)
+        self.assertIn("integer overflow in // (line 3)", err)
 
     def test_index_bounds_and_negative(self):
         rc, out, err, _report, _rust = run_checked(

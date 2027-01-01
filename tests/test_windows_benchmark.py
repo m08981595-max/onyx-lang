@@ -20,8 +20,8 @@ explicit bridge, not a hidden side effect:
   * Stages, in order: (1) tests/test_milestone4.py, (2) the
     milestone 5.x slice tests -- test_diagnostics.py,
     test_ai_repair_corpus.py, test_check.py, test_fmt.py,
-    test_claude_fixes.py, test_lsp.py when present, and
-    test_packages.py (a missing
+    test_claude_fixes.py, test_lsp.py when present,
+    test_speed_slice.py, and test_packages.py (a missing
     required slice fails the step; a missing test_lsp.py is an
     explicit printed skip, never silent; test_packages.py runs
     in parallel queue workers -- run 114 below), (3)
@@ -146,6 +146,7 @@ SLICE_TESTS = (
     "test_fmt.py",
     "test_claude_fixes.py",
     "test_lsp.py",
+    "test_speed_slice.py",
     "test_packages.py",
 )
 OPTIONAL_SLICE_TESTS = frozenset({"test_lsp.py"})
@@ -314,6 +315,17 @@ def annotation_lines(report):
             raise ValueError(f"bad workload name in Summary row: {line!r}")
         for label, value in (("ONYX", onyx), ("Rust", rust),
                              ("Python", python)):
+            # run_suite.py renders an em dash in the Python
+            # cell for workloads whose Python variant is
+            # declared not to run by default (the claude_*
+            # loads, added 2027-01-01): that exact cell is
+            # accepted for Python only and reported as not
+            # run, never as a number.  CI runs 132-135 went
+            # red on exactly this: the suite itself passed,
+            # extraction raised "bad Python median", and the
+            # benchmark stage failed with no numbers at all.
+            if label == "Python" and value == "\u2014":
+                continue
             if value is not None and not _SECONDS_RE.match(value):
                 raise ValueError(
                     f"bad {label} median in Summary row: {line!r}")
@@ -321,7 +333,9 @@ def annotation_lines(report):
             raise ValueError(f"bad ONYX/Rust ratio in Summary row: {line!r}")
         message = (f"{name}: ONYX median {onyx}s, "
                    f"Rust median {rust}s, ")
-        if python is not None:
+        if python == "\u2014":
+            message += "Python not run (declared), "
+        elif python is not None:
             message += f"Python median {python}s, "
         message += f"ONYX/Rust {ratio}"
         messages.append(message)
@@ -1269,6 +1283,19 @@ def run_check_timing():
     return 0
 
 
+def _benchmark_error_annotation(message):
+    """One ::error annotation for a benchmark-stage failure.
+
+    Runs 132-135: the stage failed but emitted no annotation of
+    its own, so the cause stayed locked in the admin-only log
+    and only "benchmark suite (rc=1)" was readable.  Every
+    failure path below now publishes its reason (plus a tail
+    excerpt for a suite failure) through the public
+    annotations API, truncated to GitHub's ~4 KiB budget."""
+    return ("::error title=ONYX Windows benchmark::"
+            + _annotation_escape(message[:3500]))
+
+
 def run_benchmark(env, forced=False):
     """Run the suite, print the full raw report to stdout between the
     markers, and return the exit code to propagate (0 only if the
@@ -1280,6 +1307,7 @@ def run_benchmark(env, forced=False):
             cmd = _suite_command(env, report_path)
         except ValueError as exc:
             print(f"[windows-benchmark] ERROR: {exc}", flush=True)
+            print(_benchmark_error_annotation(str(exc)), flush=True)
             return 1
         print(f"[windows-benchmark] command: {' '.join(cmd)}",
               flush=True)
@@ -1291,12 +1319,17 @@ def run_benchmark(env, forced=False):
         # failure the suite's complete stdout/stderr -- the
         # OUTPUT MISMATCH detail, the rustc diagnostics --
         # is printed between markers in this log.
-        rc = _run_child(cmd, "run_suite.py",
-                        timeout=BENCHMARK_TIMEOUT_S)
+        rc, child_out, child_err = _run_child_captured(
+            cmd, "run_suite.py", timeout=BENCHMARK_TIMEOUT_S)
         if rc != 0:
             print(f"[windows-benchmark] FAILED: run_suite.py exited "
                   f"{rc}; failing this step so the "
                   "failure is visible, not absorbed.", flush=True)
+            tail = (child_out + child_err).decode(
+                "utf-8", "replace")[-3000:]
+            print(_benchmark_error_annotation(
+                f"run_suite.py exited {rc}; output tail:\n{tail}"),
+                flush=True)
             return rc
         try:
             with open(report_path, encoding="utf-8") as f:
@@ -1304,11 +1337,17 @@ def run_benchmark(env, forced=False):
         except OSError as exc:
             print(f"[windows-benchmark] ERROR: suite exited 0 but "
                   f"its report is unreadable: {exc}", flush=True)
+            print(_benchmark_error_annotation(
+                f"suite exited 0 but its report is unreadable: "
+                f"{exc}"), flush=True)
             return 1
         if not report.strip():
             print("[windows-benchmark] ERROR: suite exited 0 but "
                   "its report is empty; refusing to report success "
                   "without numbers.", flush=True)
+            print(_benchmark_error_annotation(
+                "suite exited 0 but its report is empty"),
+                flush=True)
             return 1
         print(BEGIN_MARKER, flush=True)
         print(report, end="" if report.endswith("\n") else "\n",
@@ -1325,6 +1364,8 @@ def run_benchmark(env, forced=False):
                   f"into annotations ({exc}); failing this step "
                   "rather than going green with numbers nobody "
                   "can read without admin.", flush=True)
+            print(_benchmark_error_annotation(
+                f"Summary extraction failed: {exc}"), flush=True)
             return 1
         for notice in notices:
             print(notice, flush=True)
@@ -2193,6 +2234,30 @@ class AnnotationLinesTest(unittest.TestCase):
             "Rust median 0.118s, ONYX/Rust 0.53x",
         ])
 
+    def test_python_not_run_dash_row_is_reported_not_rejected(self):
+        # CI runs 132-135 regression: claude_* workloads declare
+        # no Python variant, run_suite renders an em dash, and
+        # extraction must report that, not fail the stage.
+        report = _SAMPLE_REPORT.replace(
+            "| allocation | 0.062 | 0.118 | 0.53x | 0.974 |",
+            "| claude_mixed | 0.062 | 0.118 | 0.53x | \u2014 |")
+        lines = annotation_lines(report)
+        self.assertIn("claude_mixed: ONYX median 0.062s, "
+                      "Rust median 0.118s, Python not run "
+                      "(declared), ONYX/Rust 0.53x", lines[0])
+        # The dash is Python-only: ONYX/Rust dashes stay errors.
+        for bad in ("| compute | \u2014 | 0.325 | 1.02x | 5.239 |",
+                    "| compute | 0.330 | \u2014 | 1.02x | 5.239 |"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                annotation_lines(_SAMPLE_REPORT.replace(
+                    "| compute | 0.330 | 0.325 | 1.02x | 5.239 |",
+                    bad))
+
+    def test_speed_slice_is_a_required_bridge_slice(self):
+        self.assertIn("test_speed_slice.py", SLICE_TESTS)
+        self.assertNotIn("test_speed_slice.py",
+                         OPTIONAL_SLICE_TESTS)
+
     def test_missing_summary_is_an_error(self):
         with self.assertRaises(ValueError):
             annotation_lines("# report\n\nno summary here\n")
@@ -2224,13 +2289,15 @@ class AnnotationLinesTest(unittest.TestCase):
                          "100%25%0D%0Anext")
 
     def _run_benchmark_with_report(self, report):
-        def fake_child(cmd, label, out=None, timeout=None):
+        def fake_child(cmd, label, out=None, timeout=None,
+                       env_extra=None):
             with open(cmd[cmd.index("--out") + 1], "w",
                       encoding="utf-8") as f:
                 f.write(report)
-            return 0
+            return 0, b"", b""
         stdout = io.StringIO()
-        with mock.patch.object(sys.modules[__name__], "_run_child",
+        with mock.patch.object(sys.modules[__name__],
+                               "_run_child_captured",
                                fake_child), \
                 contextlib.redirect_stdout(stdout):
             rc = run_benchmark({}, forced=True)
@@ -2257,6 +2324,27 @@ class AnnotationLinesTest(unittest.TestCase):
         self.assertLess(text.index("numbers but no summary table"),
                         text.index(END_MARKER))
         self.assertNotIn("::notice", text)
+        self.assertIn("::error title=ONYX Windows benchmark::",
+                      text)
+        self.assertIn("Summary extraction failed", text)
+
+    def test_run_benchmark_suite_failure_annotates_tail(self):
+        def fake_child(cmd, label, out=None, timeout=None,
+                       env_extra=None):
+            return 1, b"[claude_mixed] building\n", \
+                b"OUTPUT MISMATCH in workload claude_mixed\n"
+        stdout = io.StringIO()
+        with mock.patch.object(sys.modules[__name__],
+                               "_run_child_captured",
+                               fake_child), \
+                contextlib.redirect_stdout(stdout):
+            rc = run_benchmark({}, forced=True)
+        text = stdout.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("::error title=ONYX Windows benchmark::",
+                      text)
+        self.assertIn("run_suite.py exited 1", text)
+        self.assertIn("OUTPUT MISMATCH", text)
 
 
 class ChildOutputTest(unittest.TestCase):
