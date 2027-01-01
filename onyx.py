@@ -16254,7 +16254,84 @@ fn __onyx_valid_underscores(s: &str) -> bool {
     }
     true
 }
+fn __onyx_parse_int_ascii(s: &str) -> Option<i64> {
+    // Fast path for the common shape: after the same trim the
+    // slow path uses, an optional sign and ASCII digits only.
+    // For that shape the slow path is provably the identity
+    // pipeline (digit normalization changes nothing, there is
+    // no underscore to validate or strip) ending in this same
+    // parse, so returning its value cannot differ.  Anything
+    // else -- Unicode digits, underscores, inner spaces, a
+    // lone sign, empty text, i64 overflow -- returns None and
+    // the caller runs the full path below unchanged, errors
+    // included.  No allocation: trim borrows, parse reads the
+    // slice in place.
+    let t = __onyx_trim_for_parse(s);
+    let bytes = t.as_bytes();
+    let start = if matches!(bytes.first(), Some(b'+') | Some(b'-')) {
+        1
+    } else {
+        0
+    };
+    if bytes.len() <= start
+        || !bytes[start..].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<i64>().ok()
+}
+fn __onyx_parse_float_ascii(s: &str) -> Option<f64> {
+    // Fast path, same contract as __onyx_parse_int_ascii: the
+    // plain decimal grammar [+-]?(digits[.digits*]?|.digits)
+    // ([eE][+-]?digits)? after the same trim.  For that shape
+    // the slow path is the identity pipeline ending in this
+    // same correctly-rounded parse (overflow to inf and
+    // underflow to zero/subnormal match CPython), so the
+    // value cannot differ.  inf/nan words, underscores,
+    // Unicode digits, and every malformed shape return None
+    // and run the full path below unchanged.
+    let t = __onyx_trim_for_parse(s);
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    if matches!(bytes.first(), Some(b'+') | Some(b'-')) {
+        i = 1;
+    }
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return None;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    t.parse::<f64>().ok()
+}
 fn __onyx_parse_int(s: &str, line: i64) -> i64 {
+    if let Some(v) = __onyx_parse_int_ascii(s) {
+        return v;
+    }
     let cleaned = __onyx_normalize_digits(__onyx_trim_for_parse(s));
     if !__onyx_valid_underscores(&cleaned) {
         __onyx_fail_line("invalid integer literal in int(...) conversion", line);
@@ -16273,6 +16350,9 @@ fn __onyx_parse_int(s: &str, line: i64) -> i64 {
 }
 
 fn __onyx_parse_float(s: &str, line: i64) -> f64 {
+    if let Some(v) = __onyx_parse_float_ascii(s) {
+        return v;
+    }
     let raw = __onyx_normalize_digits(__onyx_trim_for_parse(s));
     if !__onyx_valid_underscores(&raw) {
         __onyx_fail_line("invalid float literal in float(...) conversion", line);
@@ -16456,6 +16536,9 @@ fn __onyx_exit(code: i64, line: i64) -> ! {
     std::process::exit(code as i32)
 }
 fn __onyx_parse_int_result(s: &str) -> Result<i64, String> {
+    if let Some(v) = __onyx_parse_int_ascii(s) {
+        return Ok(v);
+    }
     let cleaned = __onyx_normalize_digits(
         __onyx_trim_for_parse(s));
     if !__onyx_valid_underscores(&cleaned) {
@@ -16467,6 +16550,9 @@ fn __onyx_parse_int_result(s: &str) -> Result<i64, String> {
     }
 }
 fn __onyx_parse_float_result(s: &str) -> Result<f64, String> {
+    if let Some(v) = __onyx_parse_float_ascii(s) {
+        return Ok(v);
+    }
     let cleaned = __onyx_normalize_digits(
         __onyx_trim_for_parse(s));
     if !__onyx_valid_underscores(&cleaned) {
