@@ -1188,6 +1188,97 @@ class TestReview2Fixes(RejectMixin, unittest.TestCase):
                          "2 a b\n" * 19
                          + "2\n0 0\n1\n12\n1.5\nparse rejected\n")
 
+    def test_parse_int_ascii_fast_path_and_fallback(self):
+        # The ASCII fast path (optional sign + ASCII digits
+        # after trim, parsed in place) must be indistinguishable
+        # from the full Python-semantics path: underscores and
+        # Unicode digits still work through the fallback, and
+        # every malformed or overflowing shape still errors.
+        proc, _ = run_source(
+            'def show(s: str) -> None:\n'
+            '    match parse_int(s):\n'
+            '        case ok(v):\n'
+            '            print(v)\n'
+            '        case err(e):\n'
+            '            print("err")\n'
+            'def main() -> None:\n'
+            '    for s in ["42", "+42", "-42", "007", "-0", "0",\n'
+            '              " 42 ", "\\t-13\\n", "\\xa042\\u2003",\n'
+            '              "9223372036854775807",\n'
+            '              "-9223372036854775808",\n'
+            '              "00000000000000000000042",\n'
+            '              "1_000", "1_0_0", "٤٢", "４２", "4٢",\n'
+            '              "1__000", "_100", "100_", "+_100",\n'
+            '              "9223372036854775808",\n'
+            '              "-9223372036854775809",\n'
+            '              "0009223372036854775808",\n'
+            '              "99999999999999999999999999",\n'
+            '              "+", "-", "", "   ", "4 2", "42a",\n'
+            '              "++42", "+-42", "−42", "\\x1c42"]:\n'
+            '        show(s)\n'
+            '    print(int("  +007 "))\n'
+            '    print(int("1_000"))\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "".join(
+            line + "\n" for line in [
+                "42", "42", "-42", "7", "0", "0",
+                "42", "-13", "42",
+                "9223372036854775807",
+                "-9223372036854775808",
+                "42",
+                "1000", "100", "42", "42", "42",
+                "err", "err", "err", "err",
+                "err", "err", "err", "err",
+                "err", "err", "err", "err",
+                "err", "err", "err", "err", "err", "err",
+                "7", "1000"]))
+        # Overflow through int(...) keeps the loud line error.
+        proc, _ = run_source('print(int("9223372036854775808"))\n')
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(
+            "invalid integer literal in int(...) conversion (line 1)",
+            proc.stderr)
+
+    def test_parse_float_ascii_fast_path_and_fallback(self):
+        # Same contract for float: plain decimal shapes take
+        # the fast path; inf/nan words, underscores, and
+        # Unicode digits keep the full path and its results.
+        proc, _ = run_source(
+            'def show(s: str) -> None:\n'
+            '    match parse_float(s):\n'
+            '        case ok(v):\n'
+            '            print(v)\n'
+            '        case err(e):\n'
+            '            print("err")\n'
+            'def main() -> None:\n'
+            '    for s in ["1.5", "+1.5", "-1.5", "42", "007.50",\n'
+            '              ".5", "5.", "5.e2", "-.5", "+.5e-2",\n'
+            '              "1e3", "1E-3", "1e+3", " 1.5 ", "0.1",\n'
+            '              "1e999", "-1e999", "1e-999", "-0.0",\n'
+            '              "1_000.5", "1e1_0", "١.٥",\n'
+            '              "inf", "+inf", "-inf", "Infinity", "INF",\n'
+            '              "nan", "-nan", "+nan",\n'
+            '              "1__0.5", "_1.5", "1.5_", "1_.5", "1._5",\n'
+            '              "1e_3", "1_e3", "", "+", ".", "e3",\n'
+            '              "1e", "1e+", "1.2.3", "1,5"]:\n'
+            '        show(s)\n'
+            '    print(float(" .5e2 "))\n'
+            '    print(float("1_000.5"))\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "".join(
+            line + "\n" for line in [
+                "1.5", "1.5", "-1.5", "42.0", "7.5",
+                "0.5", "5.0", "500.0", "-0.5", "0.005",
+                "1000.0", "0.001", "1000.0", "1.5", "0.1",
+                "inf", "-inf", "0.0", "-0.0",
+                "1000.5", "10000000000.0", "1.5",
+                "inf", "inf", "-inf", "inf", "inf",
+                "nan", "nan", "nan",
+                "err", "err", "err", "err", "err",
+                "err", "err", "err", "err", "err", "err",
+                "err", "err", "err", "err",
+                "50.0", "1000.5"]))
+
     def test_deep_struct_chain_and_cycle(self):
         n = 13000
         lines = []
