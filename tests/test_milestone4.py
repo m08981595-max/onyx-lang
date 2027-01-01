@@ -1762,7 +1762,9 @@ class SplitEscapeTest(unittest.TestCase):
             "print(len(p1) + len(p2) + len(p3) + len(p4)\n"
             "      + len(p5) + len(p6))\n",
             "12\n")
-        self.check_owned(
+        # Speed slice: a loop-variable source now borrows too
+        # (nested split); the value is unchanged.
+        self.check_borrowed(
             "names = [\"a,b\"]\n"
             "for text in names:\n"
             "    parts = text.split(\",\")\n"
@@ -2409,10 +2411,11 @@ class IndexCheckSharingTest(unittest.TestCase):
         self.assertEqual(out, "11\n")
         main = rust.split("fn main")[1]
         # Two statements share their index: one bounds check
-        # each, where the unshared lowering emitted three
-        # per statement; the final print reads three
-        # elements separately (three more checks).
-        self.assertEqual(main.count("__onyx_index_usize"), 5)
+        # each; the final print reads three elements
+        # separately (three more checks). Speed slice: the
+        # while j < 3 field loop converts to iter_mut, so it
+        # emits no index check at all (was one shared check).
+        self.assertEqual(main.count("__onyx_index_usize"), 4)
 
     def test_call_in_rhs_keeps_per_read_checks(self):
         out, _report, rust = run_checked(
@@ -2639,14 +2642,15 @@ class ReadOnlyOperandBorrowTest(unittest.TestCase):
         self.assertIn("__onyx_split_ref", main)
         self.assertNotIn("__onyx_split(", main)
 
-    def test_transient_split_index_materializes_one_part(self):
+    def test_transient_split_index_borrows_one_part(self):
         out, report, rust = run_checked(
             's = "a,bb,c"\n'
             'print(s.split(",")[1])\n'
             'print(s.split(",")[-1])\n')
         self.assertEqual(out, "bb\nc\n")
-        self.assertIn("copies: 2 site(s)", report)
-        self.assertIn("list element read of str", report)
+        # Speed slice: printing the transient part borrows it;
+        # no materialized copy remains.
+        self.assertIn("copies: none", report)
         self.assertNotIn("__onyx_split(",
                          rust.split("fn main")[1])
 

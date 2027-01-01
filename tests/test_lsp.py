@@ -310,6 +310,20 @@ section 6:
   a rejected didOpen, a cancelled shutdown) bounding
   supersession so a stale version published although its
   newer version was already queued;
+* one file under two URI spellings with different texts
+  (TwoSpellingDiagnosticsTest, adversarial review
+  2027-01-01): diagnostics grouped onto every spelling
+  of the file regardless of text, so the loser's far-line
+  error published on the winner's one-line document under
+  the winner's version stamp (and vice versa), a loser
+  edit added a diagnostic to the winner under an old
+  stamp, and fixing the winner never cleared the loser's
+  diagnostic from it.  Each URI now publishes only its
+  own document text's diagnostics under its own version
+  -- symlink and hardlink spellings, both directions,
+  edit, fix and close -- while the first-opened winner
+  still decides what an importer and hover check, and
+  identical texts keep the full set on both spellings;
 
 NOT covered here, by design: acceptance criterion 4, a real
 editor on Windows and Linux with recorded evidence.  That is
@@ -11741,6 +11755,507 @@ class FourteenthReReviewBreaksTest(LspTestCase):
             == "textDocument/publishDiagnostics"]
         self.assertEqual(versions, [1, 2, None, 1])
         client.close()
+
+
+
+class TwoSpellingDiagnosticsTest(LspTestCase):
+    """Permanent cases for the 2027-01-01 adversarial
+    review break: one file open under two URI spellings
+    with different unsaved texts published each spelling's
+    diagnostics on both URIs.  The existing winner cases
+    pinned the importer and hover, never the diagnostics
+    published on the two spellings themselves."""
+
+    CLEAN = "print(1)\n"
+    CLEAN2 = "print(2)\n"
+    BAD_FAR = ("".join(f"print({i})\n" for i in range(99))
+               + "print(nope_far)\n")
+    BAD_FAR2 = ("".join(f"print({i})\n" for i in range(99))
+                + "print(nope_farther)\n")
+
+    def _server(self):
+        out = io.BytesIO()
+        server = lsp_module.LspServer(
+            onyx_module, io.BytesIO(), out,
+            errstream=io.StringIO())
+        messages = []
+        self._send(server, out, messages, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"capabilities": {},
+                       "rootUri": pathlib.Path(
+                           self.tmp.name).as_uri()}})
+        return server, out, messages
+
+    @staticmethod
+    def _send(server, out, messages, message, **kwargs):
+        server.handle(message, **kwargs)
+        messages.extend(
+            SixthReviewBreaksTest.drain_frames(out))
+
+    @staticmethod
+    def _open(uri, text, version=1):
+        return {"jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri, "languageId": "onyx",
+                    "version": version, "text": text}}}
+
+    @staticmethod
+    def _change(uri, text, version):
+        return {"jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": uri,
+                                     "version": version},
+                    "contentChanges": [{"text": text}]}}
+
+    @staticmethod
+    def _close(uri):
+        return {"jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": {"textDocument": {"uri": uri}}}
+
+    @staticmethod
+    def _publishes(messages, uri, start=0):
+        return [m["params"] for m in messages[start:]
+                if m.get("method")
+                == "textDocument/publishDiagnostics"
+                and m["params"]["uri"] == uri]
+
+    def _latest(self, messages, uri):
+        published = self._publishes(messages, uri)
+        self.assertTrue(published, uri)
+        return published[-1]
+
+    def _assert_latest(self, messages, uri, version, codes):
+        params = self._latest(messages, uri)
+        self.assertEqual(params.get("version"), version, uri)
+        self.assertEqual(
+            [d["code"] for d in params["diagnostics"]],
+            codes, uri)
+        return params
+
+    def _symlink_dir(self, target, link):
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+
+    def _hardlink(self, source, name):
+        path = os.path.join(self.tmp.name, name)
+        try:
+            os.link(source, path)
+        except (OSError, NotImplementedError):
+            self.skipTest("hardlinks unavailable")
+        return path, pathlib.Path(path).as_uri()
+
+    def _exercise_two_spellings(self, winner_uri, loser_uri,
+                                winner_bad):
+        # The reviewer's reproduction and its mirror, with
+        # distinct versions so a stamp borrowed from the
+        # other spelling cannot hide: one spelling is a
+        # clean one-line document, the other breaks at
+        # line 99.  Editing the loser, fixing the winner,
+        # closing and reopening the loser, and closing the
+        # winner (promoting the loser) must never move a
+        # diagnostic across the spellings.
+        server, out, messages = self._server()
+        winner_text = self.BAD_FAR if winner_bad else self.CLEAN
+        loser_text = self.CLEAN if winner_bad else self.BAD_FAR
+        winner_codes = ["ONX-E2001"] if winner_bad else []
+        loser_codes = [] if winner_bad else ["ONX-E2001"]
+        self._send(server, out, messages,
+                   self._open(winner_uri, winner_text, 7))
+        self._send(server, out, messages,
+                   self._open(loser_uri, loser_text, 3))
+        params = self._assert_latest(
+            messages, winner_uri, 7, winner_codes)
+        if winner_bad:
+            self.assertEqual(
+                params["diagnostics"][0]["range"]["start"]
+                ["line"], 99)
+        params = self._assert_latest(
+            messages, loser_uri, 3, loser_codes)
+        if not winner_bad:
+            self.assertEqual(
+                params["diagnostics"][0]["range"]["start"]
+                ["line"], 99)
+        # No intermediate publish crossed either: every
+        # winner publish is its own version's list, every
+        # loser publish its own.
+        for params in self._publishes(messages, winner_uri):
+            self.assertEqual(params.get("version"), 7)
+            self.assertEqual(
+                [d["code"] for d in params["diagnostics"]],
+                winner_codes)
+        for params in self._publishes(messages, loser_uri):
+            self.assertEqual(params.get("version"), 3)
+            self.assertEqual(
+                [d["code"] for d in params["diagnostics"]],
+                loser_codes)
+        # Editing the loser (breaking it, or moving its
+        # far error) adds nothing to the winner and does
+        # not restamp it.
+        mark = len(messages)
+        self._send(server, out, messages, self._change(
+            loser_uri,
+            self.BAD_FAR if winner_bad else self.BAD_FAR2, 4))
+        params = self._assert_latest(
+            messages, loser_uri, 4, ["ONX-E2001"])
+        self.assertEqual(
+            params["diagnostics"][0]["range"]["start"]
+            ["line"], 99)
+        self._assert_latest(
+            messages, winner_uri, 7, winner_codes)
+        for params in self._publishes(
+                messages, winner_uri, start=mark):
+            self.assertEqual(params.get("version"), 7)
+            self.assertEqual(
+                [d["code"] for d in params["diagnostics"]],
+                winner_codes)
+        # Fixing the winner clears only the winner; the
+        # loser's diagnostic stays on the loser under the
+        # loser's version, neither cleared from the winner
+        # (it was never the winner's) nor stranded there.
+        mark = len(messages)
+        self._send(server, out, messages, self._change(
+            winner_uri, self.CLEAN2, 8))
+        self._assert_latest(messages, winner_uri, 8, [])
+        self._assert_latest(
+            messages, loser_uri, 4, ["ONX-E2001"])
+        for params in self._publishes(
+                messages, loser_uri, start=mark):
+            self.assertEqual(params.get("version"), 4)
+            self.assertEqual(
+                [d["code"] for d in params["diagnostics"]],
+                ["ONX-E2001"])
+        # Closing the loser clears only its URI; reopening
+        # it broken publishes only there; closing the
+        # winner clears only the winner and promotes the
+        # loser's own diagnostic, still its own version.
+        self._send(server, out, messages,
+                   self._close(loser_uri))
+        self._assert_latest(messages, loser_uri, None, [])
+        self._assert_latest(messages, winner_uri, 8, [])
+        self._send(server, out, messages,
+                   self._open(loser_uri, self.BAD_FAR, 1))
+        self._assert_latest(
+            messages, loser_uri, 1, ["ONX-E2001"])
+        self._assert_latest(messages, winner_uri, 8, [])
+        self._send(server, out, messages,
+                   self._close(winner_uri))
+        self._assert_latest(messages, winner_uri, None, [])
+        self._assert_latest(
+            messages, loser_uri, 1, ["ONX-E2001"])
+        self._send(server, out, messages,
+                   self._close(loser_uri))
+        self._assert_latest(messages, loser_uri, None, [])
+
+    def test_symlink_spellings_diagnostics_stay_own(self):
+        for label, winner_bad in (("winner_clean", False),
+                                  ("winner_bad", True)):
+            with self.subTest(label=label):
+                real_dir = os.path.join(self.tmp.name, label)
+                os.makedirs(real_dir)
+                with open(os.path.join(real_dir, "dup.onx"),
+                          "w", encoding="utf-8",
+                          newline="") as f:
+                    f.write(self.CLEAN)
+                link_dir = os.path.join(
+                    self.tmp.name, label + "_link")
+                self._symlink_dir(real_dir, link_dir)
+                winner_uri = pathlib.Path(
+                    os.path.join(real_dir, "dup.onx")).as_uri()
+                loser_uri = pathlib.Path(
+                    os.path.join(link_dir, "dup.onx")).as_uri()
+                self._exercise_two_spellings(
+                    winner_uri, loser_uri, winner_bad)
+                # The link spelling opened first is the
+                # winner instead: diagnostics still stay
+                # with the text each URI holds.
+                self._exercise_two_spellings(
+                    loser_uri, winner_uri, not winner_bad)
+
+    def test_hardlink_spellings_diagnostics_stay_own(self):
+        for label, winner_bad in (("winner_clean", False),
+                                  ("winner_bad", True)):
+            with self.subTest(label=label):
+                helper_path, winner_uri = self.write(
+                    f"{label}.onx", self.CLEAN)
+                _alias_path, loser_uri = self._hardlink(
+                    helper_path, f"{label}_alias.onx")
+                self._exercise_two_spellings(
+                    winner_uri, loser_uri, winner_bad)
+                self._exercise_two_spellings(
+                    loser_uri, winner_uri, not winner_bad)
+
+    def test_identical_texts_full_set_then_diverge(self):
+        # Identical texts keep the full distinct set on
+        # both spellings -- including a contract broken
+        # only through the importer -- each under its own
+        # version.  An interface-preserving winner edit
+        # that diverges the texts drops the importer's
+        # broken-contract copy from the loser (the importer
+        # checks the winner) while keeping it on the
+        # winner through the reuse prune, and the loser
+        # keeps only its own entry diagnostic.
+        server, out, messages = self._server()
+        helper = ("def inc(n: int) -> int:\n"
+                  "    requires n >= 0\n"
+                  "    ensures result > 0\n"
+                  "    return n + 1\n")
+        helper_path, helper_uri = self.write(
+            "helper.onx", helper)
+        _alias_path, alias_uri = self._hardlink(
+            helper_path, "alias.onx")
+        main = ("import helper\n"
+                "def main() -> int:\n"
+                "    return helper.inc(-1)\n")
+        _mp, main_uri = self.write("main.onx", main)
+        self._send(server, out, messages,
+                   self._open(helper_uri, helper, 7))
+        self._send(server, out, messages,
+                   self._open(alias_uri, helper, 3))
+        self._send(server, out, messages,
+                   self._open(main_uri, main, 1))
+        for uri, version in ((helper_uri, 7), (alias_uri, 3)):
+            self._assert_latest(
+                messages, uri, version,
+                ["ONX-E3002", "ONX-W8002"])
+        self._assert_latest(messages, main_uri, 1, [])
+        self._send(server, out, messages, self._change(
+            helper_uri, helper + "# winner\n", 8))
+        self._assert_latest(
+            messages, helper_uri, 8,
+            ["ONX-E3002", "ONX-W8002"])
+        self._assert_latest(
+            messages, alias_uri, 3, ["ONX-W8002"])
+        self._assert_latest(messages, main_uri, 1, [])
+        self._send(server, out, messages, self._change(
+            alias_uri, helper + "# loser\n", 4))
+        self._assert_latest(
+            messages, alias_uri, 4, ["ONX-W8002"])
+        self._assert_latest(
+            messages, helper_uri, 8,
+            ["ONX-E3002", "ONX-W8002"])
+        # Fixing the importer clears the broken contract
+        # from the winner; both spellings keep their own
+        # unproven-ensures warning.
+        self._send(server, out, messages, self._change(
+            main_uri, main.replace("inc(-1)", "inc(1)"), 2))
+        self._assert_latest(
+            messages, helper_uri, 8, ["ONX-W8002"])
+        self._assert_latest(
+            messages, alias_uri, 4, ["ONX-W8002"])
+
+    def test_loser_self_import_module_diags_stay_winner(self):
+        # A loser entry importing its own file checks the
+        # winner's text as the module: the module's
+        # diagnostic belongs on the winner URI and the
+        # entry's on the loser, although both spellings
+        # share one path key and the module candidate is
+        # spelled exactly like the entry.
+        server, out, messages = self._server()
+        real_dir = os.path.join(self.tmp.name, "real")
+        os.makedirs(real_dir)
+        winner = ("def inc(n: int) -> int:\n"
+                  "    return n + nope_winner\n")
+        with open(os.path.join(real_dir, "dup.onx"), "w",
+                  encoding="utf-8", newline="") as f:
+            f.write(winner)
+        link_dir = os.path.join(self.tmp.name, "link")
+        self._symlink_dir(real_dir, link_dir)
+        winner_uri = pathlib.Path(
+            os.path.join(real_dir, "dup.onx")).as_uri()
+        loser_uri = pathlib.Path(
+            os.path.join(link_dir, "dup.onx")).as_uri()
+        loser = ("import dup\n"
+                 "print(nope_loser)\n"
+                 "print(dup.inc(1))\n")
+        self._send(server, out, messages,
+                   self._open(winner_uri, winner, 7))
+        self._send(server, out, messages,
+                   self._open(loser_uri, loser, 3))
+        params = self._assert_latest(
+            messages, winner_uri, 7, ["ONX-E2001"])
+        self.assertEqual(
+            [d["data"]["name"]
+             for d in params["diagnostics"]], ["nope_winner"])
+        params = self._assert_latest(
+            messages, loser_uri, 3, ["ONX-E2001"])
+        self.assertEqual(
+            [d["data"]["name"]
+             for d in params["diagnostics"]], ["nope_loser"])
+        self._send(server, out, messages, self._change(
+            loser_uri, loser.replace("nope_loser", "1"), 4))
+        self._assert_latest(messages, loser_uri, 4, [])
+        self._assert_latest(
+            messages, winner_uri, 7, ["ONX-E2001"])
+        self._send(server, out, messages, self._change(
+            winner_uri, winner.replace("nope_winner", "1"), 8))
+        self._assert_latest(messages, winner_uri, 8, [])
+        self._assert_latest(messages, loser_uri, 4, [])
+
+    def test_deferred_divergence_publishes_own_only(self):
+        # Identical broken texts, then one spelling is
+        # fixed behind a priority request and drains
+        # first while the other spelling's re-check is
+        # still pending: the drained spelling publishes
+        # clean under its new version without waiting for
+        # (or being blocked by) the pending spelling's
+        # stale cross contribution, and the pending
+        # spelling's diagnostic stays published under its
+        # own version until it drains.  Both directions.
+        bad = "print(nope_same)\n"
+        for label, fix_winner in (("fix_loser", False),
+                                  ("fix_winner", True)):
+            with self.subTest(label=label):
+                real_dir = os.path.join(self.tmp.name, label)
+                os.makedirs(real_dir)
+                with open(os.path.join(real_dir, "dup.onx"),
+                          "w", encoding="utf-8",
+                          newline="") as f:
+                    f.write(bad)
+                link_dir = os.path.join(
+                    self.tmp.name, label + "_link")
+                self._symlink_dir(real_dir, link_dir)
+                winner_uri = pathlib.Path(
+                    os.path.join(real_dir, "dup.onx")).as_uri()
+                loser_uri = pathlib.Path(
+                    os.path.join(link_dir, "dup.onx")).as_uri()
+                server, out, messages = self._server()
+                self._send(server, out, messages,
+                           self._open(winner_uri, bad, 7))
+                self._send(server, out, messages,
+                           self._open(loser_uri, bad, 3))
+                self._assert_latest(
+                    messages, winner_uri, 7, ["ONX-E2001"])
+                self._assert_latest(
+                    messages, loser_uri, 3, ["ONX-E2001"])
+                fixed_uri, fixed_version = (
+                    (winner_uri, 8) if fix_winner
+                    else (loser_uri, 4))
+                other_uri, other_version = (
+                    (loser_uri, 3) if fix_winner
+                    else (winner_uri, 7))
+                self._send(
+                    server, out, messages,
+                    self._change(fixed_uri, self.CLEAN,
+                                 fixed_version),
+                    defer_analysis=True)
+                self.assertIn(fixed_uri,
+                              server._pending_analyses)
+                del server._pending_analyses[fixed_uri]
+                server._analyze_documents(
+                    [fixed_uri], changed_uri=fixed_uri,
+                    defer_dependents=True)
+                messages.extend(
+                    SixthReviewBreaksTest.drain_frames(out))
+                self._assert_latest(
+                    messages, fixed_uri, fixed_version, [])
+                self._assert_latest(
+                    messages, other_uri, other_version,
+                    ["ONX-E2001"])
+                self.assertIn(other_uri,
+                              server._pending_analyses)
+                del server._pending_analyses[other_uri]
+                server._analyze_documents(
+                    [other_uri], changed_uri=other_uri,
+                    defer_dependents=True)
+                messages.extend(
+                    SixthReviewBreaksTest.drain_frames(out))
+                self._assert_latest(
+                    messages, other_uri, other_version,
+                    ["ONX-E2001"])
+                self._assert_latest(
+                    messages, fixed_uri, fixed_version, [])
+
+
+    def test_cap_notice_stays_on_own_spelling(self):
+        # The 50-diagnostic cap and its single ONX-W8003
+        # belong to the spelling whose text produced the
+        # errors: a clean winner gets no truncation notice
+        # from the loser's sixty errors, and vice versa.
+        server, out, messages = self._server()
+        many = "".join(f"print(undefined_{i})\n"
+                       for i in range(60))
+        helper_path, winner_uri = self.write(
+            "cap.onx", self.CLEAN)
+        _alias_path, loser_uri = self._hardlink(
+            helper_path, "cap_alias.onx")
+        self._send(server, out, messages,
+                   self._open(winner_uri, self.CLEAN, 7))
+        self._send(server, out, messages,
+                   self._open(loser_uri, many, 3))
+        params = self._latest(messages, loser_uri)
+        self.assertEqual(params.get("version"), 3)
+        self.assertEqual(len(params["diagnostics"]), 50)
+        self.assertEqual(params["diagnostics"][-1]["code"],
+                         "ONX-W8003")
+        self._assert_latest(messages, winner_uri, 7, [])
+        self._send(server, out, messages,
+                   self._change(loser_uri, self.CLEAN, 4))
+        self._send(server, out, messages,
+                   self._change(winner_uri, many, 8))
+        params = self._latest(messages, winner_uri)
+        self.assertEqual(params.get("version"), 8)
+        self.assertEqual(len(params["diagnostics"]), 50)
+        self.assertEqual(params["diagnostics"][-1]["code"],
+                         "ONX-W8003")
+        self._assert_latest(messages, loser_uri, 4, [])
+
+    def test_save_text_and_duplicate_reopen_stay_own(self):
+        # A didSave carrying different text (no version
+        # move) and a strictly-newer duplicate didOpen
+        # diverge the spellings through doors other than
+        # didChange: each still publishes only its own
+        # text's diagnostics under its own version.
+        server, out, messages = self._server()
+        bad = "print(nope_same)\n"
+        helper_path, winner_uri = self.write(
+            "save.onx", bad)
+        _alias_path, loser_uri = self._hardlink(
+            helper_path, "save_alias.onx")
+        self._send(server, out, messages,
+                   self._open(winner_uri, bad, 7))
+        self._send(server, out, messages,
+                   self._open(loser_uri, bad, 3))
+        self._assert_latest(
+            messages, winner_uri, 7, ["ONX-E2001"])
+        self._assert_latest(
+            messages, loser_uri, 3, ["ONX-E2001"])
+
+        def save(uri, text):
+            return {"jsonrpc": "2.0",
+                    "method": "textDocument/didSave",
+                    "params": {"textDocument": {"uri": uri},
+                               "text": text}}
+
+        self._send(server, out, messages,
+                   save(loser_uri, self.CLEAN))
+        self._assert_latest(messages, loser_uri, 3, [])
+        self._assert_latest(
+            messages, winner_uri, 7, ["ONX-E2001"])
+        self._send(server, out, messages,
+                   save(winner_uri, self.CLEAN2))
+        self._assert_latest(messages, winner_uri, 7, [])
+        self._assert_latest(messages, loser_uri, 3, [])
+        self._send(server, out, messages,
+                   self._open(loser_uri, bad, 4))
+        self._assert_latest(
+            messages, loser_uri, 4, ["ONX-E2001"])
+        self._assert_latest(messages, winner_uri, 7, [])
+        self._send(server, out, messages,
+                   self._open(winner_uri, bad, 8))
+        self._assert_latest(
+            messages, winner_uri, 8, ["ONX-E2001"])
+        self._assert_latest(
+            messages, loser_uri, 4, ["ONX-E2001"])
+        self._send(server, out, messages,
+                   self._close(winner_uri))
+        self._assert_latest(messages, winner_uri, None, [])
+        self._assert_latest(
+            messages, loser_uri, 4, ["ONX-E2001"])
 
 
 class CliTest(unittest.TestCase):
