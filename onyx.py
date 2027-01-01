@@ -24740,6 +24740,45 @@ def _source_identities(source_path, compiler):
     return identities
 
 
+def _reserved_output_kind(basename, windows=None):
+    """ "manifest"/"lock" if basename is a reserved output
+    name, else None.
+
+    The reserved stems are onx.toml/onx.lock, and the
+    artifact suffixes cmd_build itself appends (.exe on
+    Windows, .html for UI) do not launder them: the
+    default output of onx.lock.onx is onx.lock on POSIX
+    but onx.lock.exe on Windows, and judging only the
+    bare name let the Windows spelling build rc=0 in
+    CI run 118 while POSIX refused -- the declared
+    policy (that name is never a build artifact; choose
+    -o) is about the stem, so it is judged the same on
+    every platform.  On Windows the spelling Win32 will
+    really open is judged too: trailing dots/spaces are
+    stripped from the component and a ":stream" suffix
+    names an alternate data stream of the same file, so
+    "onx.lock ", "onx.lock." and "onx.lock:evil" in an
+    empty directory would otherwise create the lock
+    name itself.  On POSIX those are genuinely other
+    files and stay allowed.
+    """
+    if windows is None:
+        windows = sys.platform == "win32"
+    name = str(basename).lower()
+    if windows:
+        name = name.split(":", 1)[0].rstrip(". ")
+    for suffix in ("", ".exe", ".html"):
+        stem = name
+        if suffix:
+            if not name.endswith(suffix):
+                continue
+            stem = name[:-len(suffix)]
+        if stem in ("onx.toml", "onx.lock"):
+            return "manifest" if stem == "onx.toml" \
+                else "lock"
+    return None
+
+
 def _output_clash(output, source_path, compiler,
                   identities=None):
     """(kind, path) if writing output would destroy a source.
@@ -24763,10 +24802,13 @@ def _output_clash(output, source_path, compiler,
     way: build -o proj/onx.lock used to succeed and
     destroy the lock, and a source named onx.lock.onx
     built by default over onx.lock.  An output whose real
-    basename is onx.toml/onx.lock is refused outright,
-    wherever it points -- that name is a manifest/lock
-    name, never a build artifact (the default output of
-    onx.lock.onx included; choose -o).
+    basename is onx.toml/onx.lock -- or that stem with
+    the .exe/.html suffix cmd_build appends, which is
+    what the Windows/UI default output spells -- is
+    refused outright, wherever it points: that name is
+    a manifest/lock name, never a build artifact (the
+    default output of onx.lock.onx included on every
+    platform; choose -o).  See _reserved_output_kind.
     """
     if _same_path(output, source_path):
         return ("source", _canonical_path(source_path))
@@ -24798,10 +24840,10 @@ def _output_clash(output, source_path, compiler,
             return ("protected_dir",
                     _canonical_path(protected_dir))
     real_output = os.path.realpath(output)
-    basename = os.path.basename(real_output).lower()
-    if basename in ("onx.toml", "onx.lock"):
-        return ("manifest" if basename == "onx.toml"
-                else "lock", _canonical_path(real_output))
+    reserved = _reserved_output_kind(
+        os.path.basename(real_output))
+    if reserved is not None:
+        return (reserved, _canonical_path(real_output))
     if identities:
         try:
             st = os.stat(output)
