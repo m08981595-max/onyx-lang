@@ -24630,10 +24630,47 @@ def _rebaseline_output_dir(compiler, output,
         current = os.lstat(output_dir)
     except OSError:
         return
+    # Same directory, judged by identity and resolved
+    # spelling -- never by raw spelling alone.  The
+    # snapshot's component prefixes carry the realpath
+    # spelling (long: C:\Users\runneradmin\...) while
+    # the user's -o may spell the same directory short
+    # (C:\Users\RUNNER~1\..., run 110) or through a
+    # link: _path_key folds case and strips the
+    # extended prefix but resolves neither short names
+    # nor links, so the refresh silently missed the
+    # output directory's node, its install-moved mtime
+    # stayed stale in the snapshot, and the contract
+    # report check named the project root changed
+    # (its immediate parent is that directory) beside
+    # a build that changed nothing protected.  A
+    # (dev, ino) match is the same directory by
+    # construction; the resolved-spelling comparison
+    # covers an identity the platform could not report.
+    current_identity = (current.st_dev, current.st_ino)
+    output_key = _path_key(os.path.realpath(output_dir))
+    resolved = {}
+
+    def same_directory(spelling, identity):
+        if identity is not None and len(identity) >= 2 \
+                and identity[1] and current_identity[1]:
+            # Both identities reported: equality is the
+            # whole answer, and a comb snapshot's
+            # hundreds of component prefixes pay no
+            # realpath walk each to learn they are not
+            # the output directory.
+            return tuple(identity[:2]) == \
+                current_identity
+        key = resolved.get(spelling)
+        if key is None:
+            key = _path_key(os.path.realpath(spelling))
+            resolved[spelling] = key
+        return key == output_key
+
     for entry in snapshot:
         if entry.get("is_directory") and \
-                _path_key(entry["real"]) == \
-                _path_key(output_dir):
+                same_directory(entry["real"],
+                               entry.get("inode")):
             entry["ctime_ns"] = current.st_ctime_ns
             entry["mtime_ns"] = current.st_mtime_ns
             entry["atime_ns"] = current.st_atime_ns
@@ -24645,9 +24682,9 @@ def _rebaseline_output_dir(compiler, output,
         for components in component_lists:
             for node, prefix in _component_prefixes(
                     components):
-                if _path_key(prefix) == \
-                        _path_key(output_dir) and \
-                        node.identity is not None:
+                if node.identity is not None and \
+                        same_directory(prefix,
+                                       node.identity):
                     identity = list(node.identity)
                     identity[3] = current.st_ctime_ns
                     identity[4] = current.st_mtime_ns
