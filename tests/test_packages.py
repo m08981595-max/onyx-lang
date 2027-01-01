@@ -3154,10 +3154,21 @@ class PackageProject(unittest.TestCase):
                     return st
                 inside.append(True)
                 try:
-                    match = os.path.normcase(
-                        os.path.realpath(str(path))) == \
-                        os.path.normcase(
-                            os.path.realpath(target))
+                    # Canonical key, extended prefix
+                    # stripped first: the product may
+                    # spell the same directory \\?\C:\...
+                    # where the test spelled it short
+                    # (RUNNER~1) or plain long, and a real
+                    # junction answers under every
+                    # spelling (run 110 family).
+                    match = onyx._path_key(
+                        os.path.realpath(
+                            onyx._canonical_path(
+                                str(path)))) == \
+                        onyx._path_key(
+                            os.path.realpath(
+                                onyx._canonical_path(
+                                    target)))
                 finally:
                     inside.pop()
                 return ReparseStat(st) if match else st
@@ -3191,6 +3202,9 @@ class PackageProject(unittest.TestCase):
         sub = os.path.join(self.tmp, "greeter", "sub")
         write(os.path.join(sub, "helper.onx"),
               "def h() -> int:\n    return 2\n")
+        with open(os.path.join(self.app, "onx.lock"),
+                  "rb") as f:
+            lock_before = f.read()
         with junction_only(sub):
             with self.assertRaises(
                     packages.PackageError) as caught:
@@ -3198,18 +3212,34 @@ class PackageProject(unittest.TestCase):
             # Refused either by name at the parent
             # listing ("not allowed": the real Windows
             # enumeration stat carries the reparse bit,
-            # so the walk classifies it a link there)
-            # or by the walk identity bound (this
+            # so the walk classifies it a link there),
+            # by the walk identity bound (this
             # simulation mocks os.lstat only, so the
             # scan's entry stat cannot see the planted
             # bit and the pushed identity refuses the
-            # listing instead).  Never descended, never
-            # locked either way.
+            # listing instead), or -- on real Windows,
+            # where _dir_identity is one CreateFileW
+            # handle and never consults the mocked
+            # os.lstat at all (run 102), so neither the
+            # scan nor the identity can see the planted
+            # bit -- by the read-time component check
+            # ("changed while reading it: a path
+            # component is now a symlink...", run 110).
+            # That third refusal is the simulation's
+            # limit, not a product gap: a real junction
+            # is classified at the listing there.  In
+            # every spelling the lock is refused and
+            # the previous lock bytes stand.
             self.assertTrue(
                 "not allowed" in str(caught.exception)
                 or "symlink/junction" in
+                str(caught.exception)
+                or "changed while reading it" in
                 str(caught.exception),
                 str(caught.exception))
+        with open(os.path.join(self.app, "onx.lock"),
+                  "rb") as f:
+            self.assertEqual(f.read(), lock_before)
         shutil.rmtree(sub)
         packages.cmd_lock(self.app, self.app)
         if sys.platform == "win32":
@@ -8045,7 +8075,19 @@ class PackageProject(unittest.TestCase):
         with mock.patch.object(os, "lstat", counting_lstat):
             self.assertFalse(packages._is_link(self.app))
             identity = packages._dir_identity(self.app)
-        self.assertEqual(len(calls), 2, calls)
+        # _is_link is one lstat everywhere.  _dir_identity
+        # is one more lstat off Windows, but on Windows
+        # run 102 replaced its lstat+ChangeTime opens with
+        # one CreateFileW handle (proven by
+        # test_windows_dir_identity_one_open, which asserts
+        # zero lstats there) -- so the honest count on
+        # Windows is 1, not 2 (run 110: this expectation
+        # still demanded the pre-102 spelling and failed
+        # 1 != 2 on the real platform while passing on
+        # Linux, where the lstat spelling is the product).
+        self.assertEqual(
+            len(calls),
+            1 if sys.platform == "win32" else 2, calls)
         self.assertFalse(identity[4])
         # The ChangeTime API is built once, however many
         # identities ask for it.
@@ -10147,6 +10189,73 @@ class PackageProject(unittest.TestCase):
         self.assertFalse(os.path.lexists(
             os.path.join(self.app, ".onx")))
 
+    def test_rebaseline_output_dir_matches_by_identity(self):
+        # Run 110 root cause: _rebaseline_output_dir
+        # matched the output directory by raw spelling
+        # (_path_key only), while snapshot component
+        # prefixes carry the realpath spelling (long
+        # runneradmin) and the user's -o spelled the
+        # same directory short (RUNNER~1).  The refresh
+        # missed, the staging/replace-moved parent mtime
+        # stayed stale in the root entry's immediate-
+        # parent node, and the contract-report check
+        # named the project root changed beside a
+        # zero-package build that changed nothing
+        # protected.  Same directory is judged by
+        # (dev, ino) identity and resolved spelling:
+        # a component whose part is a different name
+        # for the output directory (the short-name
+        # shape) still refreshes, and a different
+        # directory's node never does.
+        import types as types_module
+        parent = os.path.dirname(self.tmp)
+        root_node = onyx._ComponentNode(
+            None, parent + os.sep, None, True)
+        st = os.lstat(self.tmp)
+        old = (st.st_dev, st.st_ino, 0o755,
+               111, 222, 333, st.st_uid, st.st_gid)
+        short_node = onyx._ComponentNode(
+            root_node, "SHORT~1", ("plain",), True,
+            identity=old)
+        app_st = os.lstat(self.app)
+        app_old = (app_st.st_dev, app_st.st_ino, 0o755,
+                   111, 222, 333,
+                   app_st.st_uid, app_st.st_gid)
+        app_node = onyx._ComponentNode(
+            short_node, "app", ("plain",), True,
+            identity=app_old)
+        entry = {
+            "is_directory": True,
+            "real": os.path.join(parent, "SHORT~1"),
+            "inode": (st.st_dev, st.st_ino),
+            "ctime_ns": 111, "mtime_ns": 222,
+            "atime_ns": 333,
+            "real_components": [short_node, app_node],
+            "named": [],
+        }
+        compiler = types_module.SimpleNamespace(
+            _build_snapshot=[entry])
+        # The install legitimately moves the output
+        # directory's times after the snapshot.
+        write(os.path.join(self.tmp, "zero-prog"), "x\n")
+        current = os.lstat(self.tmp)
+        onyx._rebaseline_output_dir(
+            compiler,
+            os.path.join(self.tmp, "zero-prog"),
+            expected_dir_identity=(st.st_dev, st.st_ino))
+        self.assertEqual(entry["mtime_ns"],
+                         current.st_mtime_ns)
+        self.assertEqual(short_node.identity[4],
+                         current.st_mtime_ns)
+        self.assertEqual(short_node.identity[3],
+                         current.st_ctime_ns)
+        # Identity fields other than times still bind,
+        # and the project root node below the output
+        # directory is not refreshed by its parent's
+        # install.
+        self.assertEqual(short_node.identity[:3], old[:3])
+        self.assertEqual(app_node.identity, app_old)
+
     def test_run_json_envelope_guard(self):
         # Re-review break 2: run registered no guard, so
         # a lock corrupted while the --format json
@@ -10895,12 +11004,19 @@ class PackageProject(unittest.TestCase):
             assert_refused_preserved(lock, "not a regular file")
             # readlink spells the target long on Windows
             # (runneradmin) where the temp path spelled it
-            # short (RUNNER~1, run 90): same file, judged
-            # by canonical path, not spelling.
+            # short (RUNNER~1, run 90), and run 110 showed
+            # it may also spell it extended-length
+            # (\\?\c:\users\... beside c:\users\...):
+            # same file, judged by the product's own
+            # canonical path key (extended prefix stripped
+            # before realpath resolves the short spelling,
+            # case folded where the platform folds it),
+            # never by raw spelling.
             self.assertEqual(
-                os.path.normcase(os.path.realpath(
-                    os.readlink(lock))),
-                os.path.normcase(os.path.realpath(victim)))
+                onyx._path_key(os.path.realpath(
+                    onyx._canonical_path(
+                        os.readlink(lock)))),
+                onyx._path_key(os.path.realpath(victim)))
             with open(victim, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "victim\n")
             os.unlink(lock)
