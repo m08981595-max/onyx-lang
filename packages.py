@@ -470,6 +470,25 @@ def _normalize_roots(root, display_root=None):
     return root, display_root or root
 
 
+def _stat_is_link(st):
+    """True when an lstat result is a symlink or junction.
+
+    A junction is a directory reparse point os.path.islink
+    does not report; its lstat carries the Windows
+    FILE_ATTRIBUTE_REPARSE_POINT bit (0x400) in
+    st_file_attributes, exactly as a symlink's does, so one
+    lstat answers the link question -- the old
+    islink+isjunction spelling paid two stats per entry,
+    and on Windows each stat re-resolves every component
+    of a deep comb path (run 98: the packages suite timed
+    out at 1200s there while the same suite took ~116s
+    on Linux).  POSIX lstat results have no
+    st_file_attributes; S_ISLNK alone decides.
+    """
+    return stat.S_ISLNK(st.st_mode) or bool(
+        getattr(st, "st_file_attributes", 0) & 0x400)
+
+
 def _is_link(path):
     """A symlink OR a Windows junction: both are links here.
 
@@ -482,13 +501,11 @@ def _is_link(path):
     goes through here, so a junction is refused wherever a
     symlink is: package, installed, previous and staging
     trees, .onx itself, and every component read or walked.
-    os.path.isjunction exists on Python 3.12+; where it is
-    absent there are no junctions to report.
     """
-    if os.path.islink(path):
-        return True
-    isjunction = getattr(os.path, "isjunction", None)
-    return bool(isjunction is not None and isjunction(path))
+    try:
+        return _stat_is_link(os.lstat(path))
+    except (OSError, ValueError):
+        return False
 
 
 # Format characters: in a path or file name these spoof the
@@ -2146,6 +2163,52 @@ def _bound_raw_intact(root, manifest_raw, lock_raw):
     return True
 
 
+_WINDOWS_CHANGE_TIME_API = None
+
+
+def _windows_change_time_api():
+    """(ctypes, msvcrt, kernel32, BasicInfo), built once.
+
+    Every directory identity in a walk asks for the
+    ChangeTime, and rebuilding the WinDLL handle, the
+    structure class and the argtypes per call taxed each
+    of the tens of thousands of identities a comb walk
+    takes on Windows (run 98).  The API surface is fixed;
+    only the handle opened per path is per-call.
+    """
+    global _WINDOWS_CHANGE_TIME_API
+    if _WINDOWS_CHANGE_TIME_API is None:
+        import ctypes
+        import msvcrt
+        kernel32 = ctypes.WinDLL(
+            "kernel32", use_last_error=True)
+
+        class BasicInfo(ctypes.Structure):
+            _fields_ = [
+                ("creation", ctypes.c_int64),
+                ("access", ctypes.c_int64),
+                ("write", ctypes.c_int64),
+                ("change", ctypes.c_int64),
+                ("attributes", ctypes.c_uint32)]
+
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.GetFileInformationByHandleEx.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.GetFileInformationByHandleEx.restype = \
+            ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        _WINDOWS_CHANGE_TIME_API = (
+            ctypes, msvcrt, kernel32, BasicInfo)
+    return _WINDOWS_CHANGE_TIME_API
+
+
 def _windows_change_time(path=None, fd=None, follow=False):
     """NTFS ChangeTime of a directory, or None off Windows.
 
@@ -2165,25 +2228,19 @@ def _windows_change_time(path=None, fd=None, follow=False):
     if sys.platform != "win32":
         return None
     try:
-        import ctypes
-        import msvcrt
-        kernel32 = ctypes.WinDLL(
-            "kernel32", use_last_error=True)
-
-        class BasicInfo(ctypes.Structure):
-            _fields_ = [
-                ("creation", ctypes.c_int64),
-                ("access", ctypes.c_int64),
-                ("write", ctypes.c_int64),
-                ("change", ctypes.c_int64),
-                ("attributes", ctypes.c_uint32)]
-
+        ctypes, msvcrt, kernel32, BasicInfo = \
+            _windows_change_time_api()
         if fd is not None:
             handle = msvcrt.get_osfhandle(fd)
             owned = False
         else:
-            spelling = os.path.abspath(path).replace(
-                "/", "\\")
+            # Walk paths are already absolute; abspath's
+            # normpath scan of a deep comb path per
+            # identity is pure tax there (run 98).
+            spelling = path if os.path.isabs(path) else \
+                os.path.abspath(path)
+            if "/" in spelling:
+                spelling = spelling.replace("/", "\\")
             if spelling.startswith("\\\\?\\") or \
                     spelling.startswith("\\\\.\\"):
                 pass
@@ -2191,12 +2248,6 @@ def _windows_change_time(path=None, fd=None, follow=False):
                 spelling = "\\\\?\\UNC\\" + spelling[2:]
             else:
                 spelling = "\\\\?\\" + spelling
-            kernel32.CreateFileW.argtypes = [
-                ctypes.c_wchar_p, ctypes.c_uint32,
-                ctypes.c_uint32, ctypes.c_void_p,
-                ctypes.c_uint32, ctypes.c_uint32,
-                ctypes.c_void_p]
-            kernel32.CreateFileW.restype = ctypes.c_void_p
             # FILE_READ_ATTRIBUTES, share read/write/delete,
             # OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
             # FILE_FLAG_OPEN_REPARSE_POINT.
@@ -2210,11 +2261,6 @@ def _windows_change_time(path=None, fd=None, follow=False):
             return None
         try:
             info = BasicInfo()
-            kernel32.GetFileInformationByHandleEx.argtypes = [
-                ctypes.c_void_p, ctypes.c_int,
-                ctypes.c_void_p, ctypes.c_uint32]
-            kernel32.GetFileInformationByHandleEx.restype = \
-                ctypes.c_int
             # FileBasicInfo = 0.
             if not kernel32.GetFileInformationByHandleEx(
                     handle, 0, ctypes.byref(info),
@@ -2226,7 +2272,6 @@ def _windows_change_time(path=None, fd=None, follow=False):
                 kernel32.CloseHandle(handle)
     except (OSError, ValueError, AttributeError):
         return None
-
 
 def _dir_identity(path=None, fd=None):
     """(dev, ino, ctime, is_dir, is_link, change) of a dir.
@@ -2251,7 +2296,7 @@ def _dir_identity(path=None, fd=None):
         return None
     return (st.st_dev, st.st_ino, st.st_ctime_ns,
             stat.S_ISDIR(st.st_mode),
-            _is_link(path) if fd is None else False,
+            _stat_is_link(st) if fd is None else False,
             _windows_change_time(path=path, fd=fd))
 
 
@@ -2275,7 +2320,8 @@ def _project_root_identity(root):
         return None
     return (link_st.st_dev, link_st.st_ino,
             link_st.st_ctime_ns,
-            stat.S_ISDIR(link_st.st_mode), _is_link(root),
+            stat.S_ISDIR(link_st.st_mode),
+            _stat_is_link(link_st),
             st.st_dev, st.st_ino, st.st_ctime_ns,
             stat.S_ISDIR(st.st_mode),
             # Windows ctime is creation time, so a root

@@ -3106,36 +3106,66 @@ class PackageProject(unittest.TestCase):
         with open(os.path.join(ROOT, "packages.py"),
                   encoding="utf-8") as f:
             source = f.read()
-        # Every link check goes through _is_link: the one
-        # os.path.islink in the module is inside it, and
-        # no DirEntry.is_symlink bypass remains.
-        self.assertEqual(source.count("os.path.islink("), 1)
+        # Every link check goes through _is_link /
+        # _stat_is_link: no os.path.islink or
+        # DirEntry.is_symlink bypass remains, and the
+        # junction answer comes from the reparse-point
+        # bit of the one lstat (run 98).
+        self.assertEqual(source.count("os.path.islink("), 0)
         self.assertNotIn("is_symlink", source)
-        self.assertIn("isjunction", source)
+        self.assertIn("st_file_attributes", source)
         self.direct_lock_install()
         before = self.installed_greeter()
         base = os.path.join(self.app, ".onx", "packages")
         pkg_root = os.path.join(base, "greeter")
-        real_isjunction = getattr(
-            os.path, "isjunction", lambda path: False)
 
         def junction_only(target):
-            # Canonical comparison: the product reaches the
-            # source tree through its realpath (long
-            # spelling on Windows) while the test spelled
-            # the target through the short temp path
-            # (RUNNER~1, run 90), and a real junction
-            # answers True under either spelling.
-            def fake_isjunction(path):
-                return os.path.normcase(os.path.realpath(
-                    str(path))) == os.path.normcase(
-                        os.path.realpath(target))
-            return fake_isjunction
+            # Simulate a junction as Windows lstat reports
+            # one: a plain directory mode carrying the
+            # FILE_ATTRIBUTE_REPARSE_POINT bit.  Canonical
+            # comparison: the product reaches the source
+            # tree through its realpath (long spelling on
+            # Windows) while the test spelled the target
+            # through the short temp path (RUNNER~1,
+            # run 90), and a real junction answers under
+            # either spelling.
+            real_lstat = os.lstat
+
+            class ReparseStat:
+                def __init__(self, st):
+                    self._st = st
+                    self.st_file_attributes = \
+                        getattr(st, "st_file_attributes",
+                                0x10) | 0x400
+
+                def __getattr__(self, name):
+                    return getattr(self._st, name)
+
+            inside = []
+
+            def fake_lstat(path, *args, **kwargs):
+                st = real_lstat(path, *args, **kwargs)
+                if inside:
+                    # realpath below lstat's every
+                    # component; those inner calls are
+                    # the comparison, not the product.
+                    return st
+                inside.append(True)
+                try:
+                    match = os.path.normcase(
+                        os.path.realpath(str(path))) == \
+                        os.path.normcase(
+                            os.path.realpath(target))
+                finally:
+                    inside.pop()
+                return ReparseStat(st) if match else st
+
+            return mock.patch.object(
+                os, "lstat", fake_lstat)
 
         # A junction where .onx/packages belongs refuses
         # install and verify, previous tree untouched.
-        with mock.patch("os.path.isjunction",
-                        junction_only(base)):
+        with junction_only(base):
             self.assertTrue(packages._is_link(base))
             self.assertFalse(os.path.islink(base))
             with self.assertRaises(
@@ -3149,8 +3179,7 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(self.installed_greeter(), before)
         self.assertEqual(self.staging_leftovers(), [])
         # A junction as an installed package root likewise.
-        with mock.patch("os.path.isjunction",
-                        junction_only(pkg_root)):
+        with junction_only(pkg_root):
             with self.assertRaises(packages.PackageError):
                 packages.verify_installed(
                     self.app, self.app)
@@ -3160,8 +3189,7 @@ class PackageProject(unittest.TestCase):
         sub = os.path.join(self.tmp, "greeter", "sub")
         write(os.path.join(sub, "helper.onx"),
               "def h() -> int:\n    return 2\n")
-        with mock.patch("os.path.isjunction",
-                        junction_only(sub)):
+        with junction_only(sub):
             with self.assertRaises(
                     packages.PackageError) as caught:
                 packages.cmd_lock(self.app, self.app)
@@ -7946,6 +7974,82 @@ class PackageProject(unittest.TestCase):
                     operation="install")
         self.assertIn("changed during install",
                       str(caught.exception))
+
+    def test_windows_identity_one_stat_and_cached_api(self):
+        # Run 98: the packages suite timed out at 1200s on
+        # Windows (~116s on Linux).  Every directory
+        # identity paid islink+isjunction stats beside its
+        # lstat, and every ChangeTime rebuilt the WinDLL
+        # handle, structure class and argtypes -- tens of
+        # thousands of times in comb walks, each stat
+        # re-resolving a deep path.  One lstat now answers
+        # link/plain (a junction's lstat carries the
+        # reparse-point attribute bit), and the ChangeTime
+        # API surface is built once.
+        import stat as stat_module
+        import types as types_module
+
+        class FakeStat:
+            st_mode = stat_module.S_IFDIR | 0o755
+            st_file_attributes = 0x10 | 0x400  # dir+reparse
+
+        self.assertTrue(packages._stat_is_link(FakeStat()))
+        FakeStat.st_file_attributes = 0x10
+        self.assertFalse(packages._stat_is_link(FakeStat()))
+        # _is_link is exactly one lstat, never islink +
+        # isjunction beside it.
+        real_lstat = os.lstat
+        calls = []
+
+        def counting_lstat(path):
+            calls.append(path)
+            return real_lstat(path)
+
+        with mock.patch.object(os, "lstat", counting_lstat):
+            self.assertFalse(packages._is_link(self.app))
+            identity = packages._dir_identity(self.app)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertFalse(identity[4])
+        # The ChangeTime API is built once, however many
+        # identities ask for it.
+        import ctypes as real_ctypes
+        built = []
+
+        class FakeKernel32:
+            def __getattr__(self, name):
+                fn = types_module.SimpleNamespace()
+                setattr(self, name, fn)
+                return fn
+
+        def fake_windll(name, use_last_error=False):
+            built.append(name)
+            return FakeKernel32()
+
+        fake_ctypes = types_module.SimpleNamespace(
+            WinDLL=fake_windll,
+            Structure=real_ctypes.Structure,
+            c_int64=real_ctypes.c_int64,
+            c_uint32=real_ctypes.c_uint32,
+            c_wchar_p=real_ctypes.c_wchar_p,
+            c_void_p=real_ctypes.c_void_p,
+            c_int=real_ctypes.c_int,
+            byref=real_ctypes.byref,
+            sizeof=real_ctypes.sizeof)
+        fake_msvcrt = types_module.SimpleNamespace(
+            get_osfhandle=lambda fd: fd)
+        saved = packages._WINDOWS_CHANGE_TIME_API
+        packages._WINDOWS_CHANGE_TIME_API = None
+        try:
+            with mock.patch.dict(
+                    sys.modules,
+                    {"ctypes": fake_ctypes,
+                     "msvcrt": fake_msvcrt}):
+                first = packages._windows_change_time_api()
+                second = packages._windows_change_time_api()
+            self.assertIs(first, second)
+            self.assertEqual(built, ["kernel32"])
+        finally:
+            packages._WINDOWS_CHANGE_TIME_API = saved
 
     def test_lock_own_write_windows_change_time_move_ok(
             self):

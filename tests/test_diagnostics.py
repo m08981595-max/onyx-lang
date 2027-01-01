@@ -2707,6 +2707,47 @@ class Review50EleventhTest(_DiagnoseMixin, unittest.TestCase):
         self.assertEqual(
             strip(".." + sep + "." + sep + "x "),
             sep.join(["..", ".", "x"]))
+
+    def test_read_source_windows_stripped_spelling(self):
+        # Run 98: the source spelling "outdir / <trap>"
+        # (trailing space on an intermediate component)
+        # answered "file not found" on Windows for an
+        # existing directory, while the build output
+        # pre-check on the same spelling correctly named
+        # it a directory -- read_source judged existence
+        # on the unstripped spelling Win32 stat/open does
+        # not resolve.  It now judges (and reads) the
+        # stripped spelling, like the output check, while
+        # the diagnostic keeps the user's spelling.
+        # Simulated on any platform by naming os.name
+        # "nt" for the call: on POSIX the unstripped
+        # spelling genuinely does not exist, so this
+        # fails without the fix everywhere.
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as base:
+            os.makedirs(os.path.join(base, "outdir", " lead"))
+            with open(os.path.join(base, "outdir", "main.onx"),
+                      "w", encoding="utf-8") as f:
+                f.write("print(1)\n")
+            spelled_dir = os.path.join(
+                base, "outdir ", " lead")
+            spelled_file = os.path.join(
+                base, "outdir ", "main.onx")
+            with mock.patch.object(os, "name", "nt"):
+                with self.assertRaises(
+                        onyx.OnyxError) as caught:
+                    onyx.read_source(spelled_dir)
+                self.assertIn(
+                    "is not a regular file",
+                    str(caught.exception))
+                self.assertIn(
+                    'outdir / lead"', str(caught.exception))
+                self.assertEqual(
+                    onyx.read_source(spelled_file),
+                    "print(1)\n")
+                with self.assertRaises(FileNotFoundError):
+                    onyx.read_source(os.path.join(
+                        base, "outdir ", "missing.onx"))
     """Durable cases for the eleventh 5.0 review breaks."""
 
     def diag(self, source, files=None, argv=None):
