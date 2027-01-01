@@ -758,7 +758,10 @@ _PACKAGES_TEST_WEIGHTS = {
     "PackageProject.test_misleading_package_messages_named": 8,
     "PackageProject.test_package_files_checked_as_imported_modules": 8,
     "PackageProject.test_verify_extras_zero_packages_and_empty_dirs": 8,
-    "PackageProject.test_write_errors_install_write_package_error": 8,
+    "PackageProject.test_write_errors_install_staging_create": 6,
+    "PackageProject.test_write_errors_install_staged_write": 6,
+    "PackageProject.test_write_errors_install_move_aside": 6,
+    "PackageProject.test_write_errors_install_swap": 6,
     "PackageProject.test_reserved_names_refused_everywhere": 8,
     "PackageProject.test_check_dir_skips_nested_and_vendored_projects": 7,
     "PackageProject.test_install_preserves_unknown_previous_content": 7,
@@ -1841,7 +1844,10 @@ class PackagesQueueTest(unittest.TestCase):
         # units, so no single unit stacks their rounds.
         for part in (
                 "test_write_errors_lock_write_package_error",
-                "test_write_errors_install_write_package_error",
+                "test_write_errors_install_staging_create",
+                "test_write_errors_install_staged_write",
+                "test_write_errors_install_move_aside",
+                "test_write_errors_install_swap",
                 "test_reserved_names_refused_everywhere",
                 "test_zero_packages_lock_only_every_command",
                 "test_zero_packages_lock_only_json_and_build",
