@@ -1,0 +1,56 @@
+# Benchmark workload: claude_structs -- independent benchmark load
+# (ONYX-Benchmark-Report_2): 2000 structs updated by index with two
+# branches and one replacement per pass. Args: n seed (suite: 100000 7).
+# Mirrors: claude_structs.rs (hand-written Rust), claude_structs.py.
+
+struct Particle:
+    name: str
+    x: int
+    y: int
+    vx: int
+    vy: int
+
+def run(n: int, seed: int):
+    pts: list[Particle] = []
+    i = 0
+    while i < 2000:
+        pts.append(Particle(name="particle", x=i + seed, y=i * 2, vx=(i % 7) + 1, vy=(i % 5) + 1))
+        i += 1
+    p = 0
+    while p < n:
+        j = 0
+        while j < 2000:
+            pts[j].x = pts[j].x + pts[j].vx
+            pts[j].y = pts[j].y + pts[j].vy
+            if pts[j].x > 10000:
+                pts[j].vx = -pts[j].vx
+            if pts[j].x < 0:
+                pts[j].vx = -pts[j].vx
+            j += 1
+        m = (p * 17 + seed) % 2000
+        pts[m] = Particle(name="reborn", x=p % 1000, y=pts[m].y, vx=(p % 7) + 1, vy=pts[m].vy)
+        p += 1
+    total = 0
+    chars = 0
+    for pt in pts:
+        total += pt.x + pt.y + pt.vx + pt.vy
+        chars += len(pt.name)
+    print(str(total) + " " + str(chars))
+
+test "entry compiles":
+    assert 1 + 1 == 2
+
+def main():
+    match args():
+        case ok(argv):
+            match parse_int(argv[0]):
+                case ok(n):
+                    match parse_int(argv[1]):
+                        case ok(seed):
+                            run(n, seed)
+                        case err(e2):
+                            print(e2)
+                case err(e):
+                    print(e)
+        case err(e3):
+            print(e3)

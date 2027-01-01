@@ -10401,6 +10401,11 @@ class Ctx:
         # store then share one bounds check.
         self._index_cse = {}
         self._last_place_index = None
+        # (list name, index name) -> iter_mut item temp, only
+        # while generating a recognized index loop body (see
+        # _iter_mut_pattern): xs[j] place chains then resolve
+        # to (*item) with no per-access bounds check.
+        self._iter_mut_alias = {}
         # Names poisoned by a failed statement in an enclosing
         # block (collect mode): a nested if/while/for/match
         # body inherits them so its use of such a name is the
@@ -10685,6 +10690,7 @@ class Ctx:
             "temp_counter": self._temp_counter,
             "in_contract": self.in_contract,
             "dict_view_node": self._dict_view_node,
+            "iter_mut_alias": dict(self._iter_mut_alias),
             "copies": len(self.c.copy_sites),
             "borrowed": len(self.c.borrowed_sites),
             "genuine": set(self.c._result_genuine)
@@ -10713,6 +10719,7 @@ class Ctx:
         self._temp_counter = snap["temp_counter"]
         self.in_contract = snap["in_contract"]
         self._dict_view_node = snap["dict_view_node"]
+        self._iter_mut_alias = dict(snap["iter_mut_alias"])
         del self.c.copy_sites[snap["copies"]:]
         del self.c.borrowed_sites[snap["borrowed"]:]
         if snap["genuine"] is not None:
@@ -10753,7 +10760,25 @@ class Ctx:
         poisoned = set(outer_poisoned)
         self._collect_poisoned = poisoned
         try:
-            for stmt in stmts:
+            index = 0
+            while index < len(stmts):
+                stmt = stmts[index]
+                index += 1
+                if not self.c.collect_errors and not self._dead \
+                        and index < len(stmts) \
+                        and isinstance(stmts[index], ir.While):
+                    pattern = self._iter_mut_pattern(
+                        stmt, stmts[index], depth)
+                    if pattern is not None:
+                        loop = stmts[index]
+                        index += 1
+                        lines.extend(self.gen_stmt(stmt, depth))
+                        lines.extend(self._gen_iter_mut_loop(
+                            pattern, loop, depth))
+                        if not self._dead \
+                                and self._always_exits(loop):
+                            self._dead += 1
+                        continue
                 if self.c.collect_errors:
                     self.c._check_collect_bound()
                     snap = self._collect_snapshot(stmt)
@@ -11308,14 +11333,31 @@ class Ctx:
         if existing is not None and existing[1] <= depth:
             return None  # not a new variable: reassignment/param/loop
         entry = self.env.get(source)
-        if entry is None or entry[0] != "str" or entry[1] > depth:
+        if entry is None or entry[0] not in ("str", "str_ref") \
+                or entry[1] > depth:
             return None
         if len(entry) > 4 and not entry[4]:
             return None  # may be unassigned: owned path errors
         kind = entry[3] if len(entry) > 3 else "local"
-        if kind not in ("local", "param"):
-            # param_mut (&mut String) and loop/match str_ref
-            # sources stay owned in this version.
+        if entry[0] == "str":
+            if kind not in ("local", "param"):
+                # param_mut (&mut String) sources stay owned.
+                return None
+        elif kind != "loop":
+            # A loop variable is the one str_ref source whose
+            # underlying text cannot be written while the parts
+            # live: the iterated root is guarded against every
+            # write form for the whole loop (iterating), and a
+            # transient outer split only borrows when the body
+            # writes its source nowhere.  That is exactly the
+            # nested pattern -- for line in text.split("\n"):
+            # parts = line.split(",") -- where the inner split
+            # used to allocate a String per part.  A match
+            # binding or a local str_ref borrows text owned by
+            # some other root this analysis cannot name, and a
+            # write to that root after the definition would
+            # reach rustc as a borrow error where the owned
+            # parts compiled, so those sources stay owned.
             return None
         if call.args:
             sep = call.args[0]
@@ -11521,6 +11563,12 @@ class Ctx:
         if mode is None:
             return None
         source = call.func.value.id
+        # The receiver as a &str: an owned String local/param
+        # lends .as_str(), a loop variable already is the &str
+        # (the nested split: its parts borrow through it into
+        # the outer text, which the loop guard keeps unwritten).
+        source_ref = source if self.env[source][0] == "str_ref" \
+            else f"{source}.as_str()"
         pad = "    " * (depth + 1)
         if mode == "counted":
             # Only len(name) is read (the analysis proved it):
@@ -11540,10 +11588,10 @@ class Ctx:
                     [call.args[0]], depth,
                     ["split(sep) needs a string separator"])
                 body = " ".join(lets + [
-                    f"__onyx_split_count({source}.as_str(), "
+                    f"__onyx_split_count({source_ref}, "
                     f"{refs[0]}, {call.lineno})"])
             else:
-                body = f"__onyx_split_ws_count({source}.as_str())"
+                body = f"__onyx_split_ws_count({source_ref})"
             self.c.note_borrowed(stmt, name, kind="counted")
             self.env[name] = ["list_str_ref", depth, name,
                               "split_count", True]
@@ -11558,10 +11606,10 @@ class Ctx:
                 [call.args[0]], depth,
                 ["split(sep) needs a string separator"])
             body = " ".join(lets + [
-                f"__onyx_split_ref({source}.as_str(), {refs[0]}, "
+                f"__onyx_split_ref({source_ref}, {refs[0]}, "
                 f"{call.lineno})"])
         else:
-            body = f"__onyx_split_ws_ref({source}.as_str())"
+            body = f"__onyx_split_ws_ref({source_ref})"
         self.c.note_borrowed(stmt, name)
         self.env[name] = ["list_str_ref", depth, name, "local", True]
         # No `mut`: if the whitelist ever missed a mutating use,
@@ -11695,6 +11743,86 @@ class Ctx:
         self._check_not_iterating(stmt, name, "mutate", "تعديل")
         pad = "    " * (depth + 1)
         if entry[0] == "str" and isinstance(stmt.op, ir.Add):
+            # s += a + b + c: leaves evaluate into temps in
+            # source order, then one reserve and pushes in
+            # place -- no intermediate String per step and no
+            # second copy into s.  A leaf reading s itself
+            # snapshot-clones (listed), as below, because the
+            # pushes grow the string it borrows; a leaf whose
+            # root a later leaf may mutate snapshot-clones
+            # through _gen_str_operands.  Any leaf not provably
+            # str / str(int) keeps the ordinary path.
+            leaves = []
+
+            def collect(n):
+                if isinstance(n, ir.BinOp) and \
+                        isinstance(n.op, ir.Add):
+                    collect(n.left)
+                    collect(n.right)
+                else:
+                    leaves.append(n)
+            collect(stmt.value)
+            if len(leaves) >= 2:
+                env_types = {k: v[0]
+                             for k, v in self.env.items()}
+                kinds = []
+                for leaf in leaves:
+                    if self._str_int_arg(leaf) is not None:
+                        kinds.append("int")
+                    elif self.c.infer(leaf, env_types) in \
+                            ("str", "str_ref"):
+                        kinds.append("str")
+                    else:
+                        kinds = None
+                        break
+                if kinds is not None:
+                    lets, capacities, pushes = [], [], []
+                    for i, leaf in enumerate(leaves):
+                        if kinds[i] == "int":
+                            code, t = self.gen_expr(
+                                self._str_int_arg(leaf), depth)
+                            if t != "int":
+                                raise err(
+                                    leaf,
+                                    "can only append a string "
+                                    "to a string")
+                            temp = self._fresh_temp()
+                            lets.append(f"let {temp} = {code};")
+                            capacities.append("20usize")
+                            pushes.append(
+                                f"__onyx_push_int("
+                                f"&mut {entry[2]}, {temp});")
+                        elif self._root_name(leaf) == name:
+                            code, t = self.gen_expr(leaf, depth)
+                            if t not in ("str", "str_ref"):
+                                raise err(
+                                    stmt,
+                                    "can only append a string "
+                                    "to a string")
+                            if t == "str_ref":
+                                code = self.coerce(
+                                    leaf, code, t, "str")
+                            temp = self._fresh_temp()
+                            lets.append(f"let {temp} = {code};")
+                            capacities.append(f"{temp}.len()")
+                            pushes.append(
+                                f"{entry[2]}.push_str(&{temp});")
+                        else:
+                            slets, refs = self._gen_str_operands(
+                                [leaf], depth,
+                                ["can only append a string "
+                                 "to a string"],
+                                later_nodes=leaves[i + 1:])
+                            lets.extend(slets)
+                            capacities.append(f"{refs[0]}.len()")
+                            pushes.append(
+                                f"{entry[2]}.push_str({refs[0]});")
+                    if len(entry) > 3 and entry[3] == "poisoned":
+                        entry[3] = "local"
+                    body = " ".join(lets + [
+                        f"{entry[2]}.reserve("
+                        f"{' + '.join(capacities)});"] + pushes)
+                    return [f"{pad}{{ {body} }}"]
             # Borrow the RHS: s += t cloned t and s += "x"
             # allocated a temp String per evaluation before.
             # Only s += s itself snapshot-clones (listed): the
@@ -11878,6 +12006,16 @@ class Ctx:
                                 "not supported; read it with match, "
                                 "change the copy, and insert it back: "
                                 "d[key] = value")
+            if isinstance(node.value, ir.Name) \
+                    and isinstance(node.slice, ir.Name):
+                item = self._iter_mut_alias.get(
+                    (node.value.id, node.slice.id))
+                if item is not None:
+                    # Recognized index loop: the iterator
+                    # already proved this element exists, so
+                    # the place is the item itself -- no index
+                    # resolution, no bounds check per field.
+                    return f"(*{item})"
             cse = self._index_cse.get(
                 (node.value.id, node.slice.id)) \
                 if isinstance(node.value, ir.Name) \
@@ -11927,6 +12065,11 @@ class Ctx:
                 or not isinstance(node.slice, ir.Name):
             return None
         root, index = node.value.id, node.slice.id
+        if (root, index) in self._iter_mut_alias:
+            # The iterator already resolved this element; an
+            # index CSE would touch the list the iterator
+            # borrows mutably.
+            return None
         root_entry = self.env.get(root)
         index_entry = self.env.get(index)
         if root_entry is None or index_entry is None \
@@ -12942,6 +13085,367 @@ class Ctx:
                 return False
         return True
 
+    # -- index loop -> iter_mut ----------------------------------------------
+    def _leftmost_access_line(self, node, xs, j):
+        """Line of the xs[j] read that evaluating node reaches
+        first, or None when some other evaluation (a call, a
+        different operand) could run or fail before it."""
+        while True:
+            if isinstance(node, ir.Subscript) \
+                    and isinstance(node.value, ir.Name) \
+                    and node.value.id == xs \
+                    and isinstance(node.slice, ir.Name) \
+                    and node.slice.id == j:
+                return node.lineno
+            if isinstance(node, ir.Attribute):
+                node = node.value
+            elif isinstance(node, ir.BinOp):
+                node = node.left
+            elif isinstance(node, ir.BoolOp):
+                node = node.values[0]
+            elif isinstance(node, ir.Compare):
+                node = node.left
+            elif isinstance(node, ir.UnaryOp):
+                node = node.operand
+            elif isinstance(node, ir.Call) and node.args \
+                    and isinstance(node.func, ir.Name):
+                node = node.args[0]
+            elif isinstance(node, ir.Call) \
+                    and isinstance(node.func, ir.Attribute):
+                node = node.func.value
+            else:
+                return None
+
+    def _iter_mut_pattern(self, zero, stmt, depth):
+        """(j, xs, bound_node, first_access_line) when
+        `j = 0` followed by `while j < bound:` over a
+        list[struct] may lower to iter_mut with identical
+        values, errors and evaluation order, else None.
+
+        The bound is len(xs) or an int expression mentioning
+        neither j nor xs (a literal 2000, a variable n): the
+        generated loop still tests j < bound every iteration,
+        so a bound with side effects runs exactly as often,
+        and when bound exceeds the length the iterator runs
+        out at the first statement -- which must therefore
+        begin by reading xs[j], so the failure is the same
+        list-index error at the same line, before any other
+        side effect of that iteration.  The body may mention
+        xs only as xs[j].field places, may write j only in
+        the final j += 1, and may not continue to this loop
+        (continue would skip the increment in the index form
+        but advance the iterator here); break/return/exit
+        leave j at the current index in both forms.  Any
+        doubt returns None and the index loop runs unchanged:
+        the analysis never rejects a program."""
+        if stmt.orelse or not stmt.body:
+            return None
+        # j = 0 / j: int = 0 immediately before the loop.
+        if isinstance(zero, ir.Assign) and len(zero.targets) == 1 \
+                and isinstance(zero.targets[0], ir.Name):
+            j = zero.targets[0].id
+            value = zero.value
+        elif isinstance(zero, ir.AnnAssign) \
+                and isinstance(zero.target, ir.Name) \
+                and isinstance(zero.annotation, ir.Name) \
+                and zero.annotation.id == "int" \
+                and zero.value is not None:
+            j = zero.target.id
+            value = zero.value
+        else:
+            return None
+        if not (isinstance(value, ir.Constant)
+                and type(value.value) is int and value.value == 0):
+            return None
+        j_entry = self.env.get(j)
+        if j_entry is not None and j_entry[1] <= depth and (
+                j_entry[0] != "int"
+                or (len(j_entry) > 3 and j_entry[3] in
+                    ("loop", "match", "param_mut", "poisoned"))):
+            return None
+        test = stmt.test
+        if not (isinstance(test, ir.Compare)
+                and len(test.ops) == 1
+                and isinstance(test.ops[0], ir.Lt)
+                and isinstance(test.left, ir.Name)
+                and test.left.id == j):
+            return None
+        bound = test.comparators[0]
+        xs = None
+        len_bound = False
+        if isinstance(bound, ir.Call) and not bound.keywords \
+                and isinstance(bound.func, ir.Name) \
+                and bound.func.id == "len" \
+                and len(bound.args) == 1 \
+                and isinstance(bound.args[0], ir.Name):
+            xs = bound.args[0].id
+            len_bound = True
+        if xs is not None and xs == j:
+            return None
+        # The list name comes from the bound or from the
+        # body's xs[j].field places; both must agree.
+        body_xs = {}
+        for node in ir.walk(stmt):
+            if isinstance(node, ir.Subscript) \
+                    and isinstance(node.slice, ir.Name) \
+                    and node.slice.id == j \
+                    and isinstance(node.value, ir.Name):
+                name = node.value.id
+                body_xs[name] = body_xs.get(name, 0) + 1
+        if xs is None:
+            # The iterated list is the most-accessed
+            # list[struct] base; other lists indexed by j are
+            # ordinary reads/writes beside the iterator.
+            candidates = []
+            for name, count in body_xs.items():
+                cand = self.env.get(name)
+                if cand is not None and cand[1] <= depth \
+                        and _is_list(cand[0]) \
+                        and _is_struct(_list_elem(cand[0])):
+                    candidates.append((count, name))
+            if not candidates:
+                return None
+            candidates.sort(reverse=True)
+            xs = candidates[0][1]
+            if xs == j:
+                return None
+            if any(isinstance(n, ir.Name) and n.id in (xs, j)
+                   for n in ir.walk(bound)):
+                return None
+            env_types = {k: v[0] for k, v in self.env.items()}
+            if self.c.infer(bound, env_types) != "int":
+                return None
+        entry = self.env.get(xs)
+        if entry is None or entry[1] > depth \
+                or not _is_list(entry[0]) \
+                or not _is_struct(_list_elem(entry[0])):
+            return None
+        if len(entry) > 4 and not entry[4]:
+            return None
+        kind = entry[3] if len(entry) > 3 else "local"
+        if kind not in ("local", "param", "param_mut",
+                        "loop", "match"):
+            return None
+        fields = dict(self.c.structs[
+            _type_name(_list_elem(entry[0]))]["fields"])
+        # Final increment, exactly once, as the last statement.
+        inc = stmt.body[-1]
+        inc_target = None
+        if isinstance(inc, ir.AugAssign) \
+                and isinstance(inc.target, ir.Name) \
+                and inc.target.id == j \
+                and isinstance(inc.op, ir.Add) \
+                and isinstance(inc.value, ir.Constant) \
+                and type(inc.value.value) is int \
+                and inc.value.value == 1:
+            inc_target = inc.target
+        elif isinstance(inc, ir.Assign) and len(inc.targets) == 1 \
+                and isinstance(inc.targets[0], ir.Name) \
+                and inc.targets[0].id == j \
+                and isinstance(inc.value, ir.BinOp) \
+                and isinstance(inc.value.op, ir.Add) \
+                and isinstance(inc.value.left, ir.Name) \
+                and inc.value.left.id == j \
+                and isinstance(inc.value.right, ir.Constant) \
+                and type(inc.value.right.value) is int \
+                and inc.value.right.value == 1:
+            inc_target = inc.targets[0]
+        else:
+            return None
+        parent = {}
+        for top in stmt.body:
+            for node in ir.walk(top):
+                for child in ir.iter_child_nodes(node):
+                    parent[id(child)] = node
+        stack = [(top, 0) for top in reversed(stmt.body)]
+        while stack:
+            node, nested = stack.pop()
+            if isinstance(node, ir.Continue) and nested == 0:
+                return None
+            if isinstance(node, (ir.FunctionDef,
+                                 ir.AsyncFunctionDef, ir.Lambda,
+                                 ir.ClassDef, ir.StructDef,
+                                 ir.EnumDef)):
+                if any(isinstance(n, ir.Name) and n.id in (xs, j)
+                       for n in ir.walk(node)):
+                    return None
+            if isinstance(node, ir.arg) and node.arg in (xs, j):
+                return None
+            if isinstance(node, ir.alias):
+                bound_name = node.asname or \
+                    node.name.split(".")[0]
+                if bound_name in (xs, j):
+                    return None
+            if isinstance(node, ir.ExceptHandler) \
+                    and node.name in (xs, j):
+                return None
+            if isinstance(node, ir.MatchCase):
+                for sub in ir.walk(node.pattern):
+                    if isinstance(sub, ir.Name) \
+                            and sub.id in (xs, j) \
+                            and sub.id != "_":
+                        # A pattern naming xs/j either binds
+                        # it or is a literal the ordinary path
+                        # rejects; either way stay ordinary.
+                        return None
+            if isinstance(node, ir.For) and any(
+                    isinstance(n, ir.Name) and n.id == xs
+                    for n in ir.walk(node.iter)):
+                # Iterating a field of the current item while
+                # also reaching the item through the alias is
+                # a borrow shape the index form allows and
+                # iter_mut may not; stay ordinary.
+                return None
+            if isinstance(node, ir.Call) \
+                    and isinstance(node.func, ir.Name) \
+                    and node.func.id in self.c.functions:
+                sig = self.c.functions[node.func.id]
+                for (_pn, _pt, is_mut), arg in zip(
+                        sig.params, node.args):
+                    if is_mut and self._root_name(arg) in (xs, j):
+                        return None
+                mut_params = {pn for pn, _pt, is_mut in sig.params
+                              if is_mut}
+                for kw in node.keywords:
+                    if kw.arg in mut_params and \
+                            self._root_name(kw.value) in (xs, j):
+                        return None
+            if isinstance(node, ir.Name):
+                if node.id == xs:
+                    par = parent.get(id(node))
+                    if not (isinstance(par, ir.Subscript)
+                            and par.value is node
+                            and isinstance(par.slice, ir.Name)
+                            and par.slice.id == j):
+                        return None
+                    grand = parent.get(id(par))
+                    if not (isinstance(grand, ir.Attribute)
+                            and grand.value is par
+                            and grand.attr in fields):
+                        return None
+                elif node.id == j:
+                    if not isinstance(node.ctx, ir.Load) \
+                            and node is not inc_target:
+                        return None
+            child_nested = nested + 1 if isinstance(
+                node, (ir.While, ir.For)) else nested
+            for child in ir.iter_child_nodes(node):
+                stack.append((child, child_nested))
+        first_line = None
+        if not len_bound:
+            first = stmt.body[0]
+            if first is inc:
+                return None
+            if isinstance(first, (ir.Assign, ir.AnnAssign)):
+                cand = first.value
+            elif isinstance(first, ir.AugAssign):
+                cand = first.target \
+                    if self._root_name(first.target) == xs \
+                    else None
+            elif isinstance(first, ir.Expr):
+                cand = first.value
+            elif isinstance(first, (ir.If, ir.While, ir.Assert)):
+                cand = first.test
+            elif isinstance(first, ir.Return):
+                cand = first.value
+            elif isinstance(first, ir.Match):
+                cand = first.subject
+            else:
+                cand = None
+            if cand is None:
+                return None
+            first_line = self._leftmost_access_line(cand, xs, j)
+            if first_line is None:
+                return None
+        return (j, xs, None if len_bound else bound, first_line,
+                inc)
+
+    def _gen_iter_mut_loop(self, pattern, stmt, depth):
+        j, xs, bound, first_line, inc = pattern
+        pad = "    " * (depth + 1)
+        entry = self.env[xs]
+        xs_place = f"(*{entry[2]})" \
+            if len(entry) > 3 and entry[3] == "param_mut" \
+            else entry[2]
+        lines = []
+        if bound is None:
+            # len(xs): the list itself cannot change length in
+            # the body (every xs mention is an element field),
+            # so the bound is read once, before the iterator
+            # borrows the list.
+            bound_temp = self._fresh_temp()
+            lines.append(
+                f"{pad}let {bound_temp}: i64 = "
+                f"({xs_place}.len() as i64);")
+            bound_code = bound_temp
+        else:
+            bound_code, bound_t = self.gen_expr(bound, depth)
+            if bound_t != "int":
+                raise err(stmt, "while needs a bool condition")
+            bound_code = f"({bound_code})"
+        idx_temp = self._fresh_temp()
+        item_temp = self._fresh_temp()
+        # for/enumerate is the shape LLVM optimizes like the
+        # hand-written loop; a manual while/next match kept a
+        # per-element Option branch it could not remove.  j is
+        # bound from the index each iteration and incremented
+        # at the end, so break leaves it at the current index
+        # and normal completion at min(bound, len) -- exactly
+        # the index form.  A len/constant bound needs no
+        # per-element test (take caps the iterator; the post
+        # check below still fails a constant bound past the
+        # end at the first access line).  Any other bound
+        # still evaluates once per test, including the final
+        # failing test: at idx == bound inside the loop, or
+        # after exhaustion in the post check.
+        take = ""
+        test_line = True
+        if bound is None:
+            test_line = False
+        elif isinstance(bound, ir.Constant) \
+                and type(bound.value) is int:
+            take = f".take({max(bound.value, 0)}usize)"
+            test_line = False
+        lines.append(
+            f"{pad}for ({idx_temp}, {item_temp}) in "
+            f"{xs_place}.iter_mut().enumerate(){take} {{")
+        lines.append(f"{pad}    {j} = {idx_temp} as i64;")
+        if test_line:
+            lines.append(
+                f"{pad}    if !({j} < {bound_code}) "
+                f"{{ break; }}")
+        saved = self._iter_mut_alias.get((xs, j))
+        self._iter_mut_alias[(xs, j)] = item_temp
+        try:
+            lines.extend(self._gen_loop_body(
+                stmt.body[:-1], depth))
+        finally:
+            if saved is None:
+                self._iter_mut_alias.pop((xs, j), None)
+            else:
+                self._iter_mut_alias[(xs, j)] = saved
+        # j < bound <= i64::MAX on every path that reaches
+        # the increment (the body cannot write j), so the
+        # increment cannot overflow; wrapping_add is the
+        # same value with no fail branch for LLVM to keep.
+        lines.append(
+            f"{pad}    {j} = {j}.wrapping_add(1i64);")
+        lines.append(f"{pad}}}")
+        if bound is not None:
+            # Iterator exhausted with j == len(xs): the index
+            # form would test once more and, if the bound
+            # still holds, fail at the first statement's
+            # xs[j] read.  A break leaves j < len(xs) (or
+            # j == bound <= len(xs), where the bound test
+            # already ran), so the short-circuit keeps the
+            # bound evaluation count identical.
+            lines.append(
+                f"{pad}if {j} == ({xs_place}.len() as i64) "
+                f"&& {j} < {bound_code} {{ "
+                f"__onyx_fail_line(\"list index out of range\", "
+                f"{first_line}); }}")
+        return lines
+
     def _gen_for(self, stmt, depth):
         if not isinstance(stmt.target, ir.Name):
             raise err(stmt, "for loop variable must be a plain name in v0.1")
@@ -13504,6 +14008,89 @@ class Ctx:
             lt = self.c.infer(node.left, {k: v[0] for k, v in self.env.items()})
             rt = self.c.infer(node.right, {k: v[0] for k, v in self.env.items()})
             if lt in ("str", "str_ref") or rt in ("str", "str_ref"):
+                # A chain a + b + c + ... (either nesting)
+                # flattens into one allocation with computed
+                # capacity: pairwise lowering allocated and
+                # copied an intermediate String per step (the
+                # mixed workload's CSV line allocated ten).
+                # Leaves evaluate into temps in source order,
+                # exactly as the pairwise tree evaluated them;
+                # a string leaf whose root a later leaf may
+                # mutate is snapshot-cloned first (listed), so
+                # no borrow is held across a mut call and the
+                # value Python obtained is the value pushed.
+                # str(int) leaves write digits directly, as in
+                # the pairwise fusion below.  Any leaf that is
+                # not provably str / str(int) keeps the pairwise
+                # lowering and its errors byte for byte.
+                leaves = []
+
+                def collect(n):
+                    if isinstance(n, ir.BinOp) and \
+                            isinstance(n.op, ir.Add):
+                        collect(n.left)
+                        collect(n.right)
+                    else:
+                        leaves.append(n)
+                collect(node)
+                if len(leaves) >= 3:
+                    env_types = {k: v[0]
+                                 for k, v in self.env.items()}
+                    kinds = []
+                    for leaf in leaves:
+                        if self._str_int_arg(leaf) is not None:
+                            kinds.append("int")
+                        elif self.c.infer(leaf, env_types) in \
+                                ("str", "str_ref"):
+                            kinds.append("str")
+                        else:
+                            kinds = None
+                            break
+                    if kinds is not None:
+                        lets, capacities, pushes = [], [], []
+                        result = self._fresh_temp()
+                        for i, leaf in enumerate(leaves):
+                            if kinds[i] == "int":
+                                arg = self._str_int_arg(leaf)
+                                code, t = self.gen_expr(arg, depth)
+                                if t != "int":
+                                    advice_en, advice_ar, \
+                                        fix_en, fix_ar = \
+                                        _unprintable_advice(t)
+                                    raise err(
+                                        leaf,
+                                        f"cannot convert "
+                                        f"{disp_type(t)} to str; "
+                                        f"{advice_en} / ما ينفعش "
+                                        f"تحويل {disp_type(t)} "
+                                        f"لـstr؛ {advice_ar}",
+                                        fix_en=fix_en,
+                                        fix_ar=fix_ar)
+                                temp = self._fresh_temp()
+                                lets.append(
+                                    f"let {temp} = {code};")
+                                capacities.append("20usize")
+                                pushes.append(
+                                    f"__onyx_push_int("
+                                    f"&mut {result}, {temp});")
+                            else:
+                                slets, refs = \
+                                    self._gen_str_operands(
+                                        [leaf], depth,
+                                        ["can only add a string "
+                                         "to a string"],
+                                        later_nodes=leaves[i + 1:])
+                                lets.extend(slets)
+                                capacities.append(
+                                    f"{refs[0]}.len()")
+                                pushes.append(
+                                    f"{result}.push_str({refs[0]});")
+                        body = " ".join(lets + [
+                            f"let mut {result} = "
+                            f"String::with_capacity("
+                            f"{' + '.join(capacities)});"]
+                            + pushes + [result])
+                        return f"({{ {body} }})", "str"
                 fused = [self._str_int_arg(node.left),
                          self._str_int_arg(node.right)]
                 if any(arg is not None for arg in fused):
@@ -14009,6 +14596,16 @@ class Ctx:
             refs.append(f"(&*{temp})")
         return lets, refs
 
+    def _split_element_root(self, node):
+        """Receiver root when node is `receiver.split(...)[i]`,
+        else None.  The element borrows the receiver text, so
+        this root is the one a later operand (or the index
+        itself) must not mutate while the element is held."""
+        if isinstance(node, ir.Subscript) \
+                and self._is_split_call(node.value):
+            return self._root_name(node.value.func.value)
+        return None
+
     def _gen_borrowed_operand(self, node, depth, later_nodes=()):
         """Evaluate one read-only operand into a temp, borrowed.
 
@@ -14038,6 +14635,33 @@ class Ctx:
             if _needs_clone(t) or t == "list_str_ref":
                 return lets, f"&{temp}", t, temp
             return lets, temp, t, None
+        split_root = self._split_element_root(node)
+        if isinstance(node, ir.Subscript) \
+                and self._is_split_call(node.value) \
+                and not isinstance(node.slice, ir.Slice) \
+                and split_root not in later \
+                and split_root not in self._mutated_roots(node.slice):
+            # receiver.split(sep)[i] consumed immediately
+            # (parse_int / len / contains / compare / print):
+            # the chosen part borrows the receiver text through
+            # the transient parts bound in lets, instead of
+            # materializing it into a String first.  Receiver,
+            # separator and the empty-separator failure run
+            # before the index, as in the owned lowering; an
+            # index or later operand that may mutate the
+            # receiver root falls back to the materialized
+            # element above/below, whose value Python obtained
+            # before that mutation.
+            lets, parts = self._gen_transient_split(
+                node.value, depth)
+            icode, it = self.gen_expr(node.slice, depth)
+            if it != "int":
+                raise err(node, "a list index must be int")
+            idx = self._fresh_temp()
+            lets.append(f"let {idx} = __onyx_index_usize("
+                        f"{parts}.len(), {icode}, {node.lineno});")
+            lets.append(f"let {temp} = {parts}[{idx}];")
+            return lets, temp, "str_ref", None
         code, t, is_ref = self.gen_borrow(node, depth)
         lets = [f"let {temp} = {code};"]
         if is_ref:
@@ -14145,7 +14769,29 @@ class Ctx:
             # part materializes (listed element read), instead
             # of allocating every part to keep one.  Receiver,
             # separator and the empty-separator failure run
-            # before the index, as in the owned lowering.
+            # before the index, as in the owned lowering.  An
+            # index that may mutate the receiver root
+            # (bx.name.split(",")[grow(bx)]) keeps the owned
+            # parts: Python materialized them before the index
+            # ran, and borrowed parts held across the mut call
+            # reached rustc as E0502.
+            if self._split_element_root(node) \
+                    in self._mutated_roots(node.slice):
+                code, t = self.gen_expr(node.value, depth)
+                if t != "list_str":
+                    raise err(node, "split() needs a string")
+                parts = self._fresh_temp()
+                lets = [f"let {parts} = {code};"]
+                icode, it = self.gen_expr(node.slice, depth)
+                if it != "int":
+                    raise err(node, "a list index must be int")
+                self.c.note_copy(node, "list element read", "str")
+                idx = self._fresh_temp()
+                body = " ".join(lets + [
+                    f"let {idx} = __onyx_index_usize("
+                    f"{parts}.len(), {icode}, {node.lineno});",
+                    f"{parts}[{idx}].clone()"])
+                return f"{{ {body} }}", "str"
             lets, parts = self._gen_transient_split(
                 node.value, depth)
             icode, it = self.gen_expr(node.slice, depth)
@@ -14570,12 +15216,29 @@ class Ctx:
             self.c._type_str("struct", name)
 
     def _gen_io_builtin(self, node, name, depth):
-        def arg_str(index):
-            code, t = self.gen_expr(node.args[index], depth)
+        def arg_str(index, later_nodes=()):
+            # These builtins only read their string argument, so
+            # it borrows: parse_int(parts[1]) cloned the element
+            # String before parsing it, and read_file(path) /
+            # append_file(path, ...) cloned the path on every
+            # call.  A later argument that may mutate this
+            # argument's root snapshot-clones it first (listed),
+            # exactly as in _gen_borrowed_operand, so the value
+            # Python obtained before that mutation is the value
+            # the builtin sees.  Returns (lets, &str ref); the
+            # caller binds the lets in its own block, in source
+            # order, before the call.
+            lets, ref, t, _owned = self._gen_borrowed_operand(
+                node.args[index], depth, later_nodes=later_nodes)
             if t not in ("str", "str_ref"):
                 raise err(node, f"{name}(...) argument {index + 1} "
                                 f"must be str, got {disp_type(t)}")
-            return f"&({code})" if t == "str" else code
+            return lets, ref if t == "str_ref" else f"(&*{ref})"
+
+        def wrap(lets, expr):
+            if not lets:
+                return expr
+            return "({ " + " ".join(lets) + f" {expr} }})"
         if name == "args":
             if node.args:
                 raise err(node, "args() takes no arguments; it "
@@ -14592,8 +15255,11 @@ class Ctx:
             if len(node.args) > 1:
                 raise err(node, "input() takes no argument or one "
                                 "prompt string")
-            prompt = arg_str(0) if node.args else '""'
-            return f"__onyx_input({prompt})", "result<str>"
+            if node.args:
+                lets, prompt = arg_str(0)
+            else:
+                lets, prompt = [], '""'
+            return wrap(lets, f"__onyx_input({prompt})"), "result<str>"
         if name == "exit":
             if len(node.args) != 1:
                 raise err(node, "exit(code) takes one int exit "
@@ -14632,21 +15298,29 @@ class Ctx:
             if len(node.args) != 1:
                 raise err(node, f"{name}(...) takes exactly one "
                                 f"string argument")
-            a = arg_str(0)
+            lets, a = arg_str(0)
             if name == "read_file":
-                return f"__onyx_read_file({a})", "result<str>"
+                return wrap(lets, f"__onyx_read_file({a})"), \
+                    "result<str>"
             if name == "file_exists":
-                return (f"std::path::Path::new({a}).exists()", "bool")
+                return (wrap(lets,
+                             f"std::path::Path::new({a}).exists()"),
+                        "bool")
             if name == "parse_int":
-                return f"__onyx_parse_int_result({a})", "result<int>"
-            return f"__onyx_parse_float_result({a})", "result<float>"
+                return wrap(lets, f"__onyx_parse_int_result({a})"), \
+                    "result<int>"
+            return wrap(lets, f"__onyx_parse_float_result({a})"), \
+                "result<float>"
         # write_file / append_file
         if len(node.args) != 2:
             raise err(node, f"{name}(path, content) takes two "
                             f"string arguments")
-        path, content = arg_str(0), arg_str(1)
+        path_lets, path = arg_str(0, later_nodes=[node.args[1]])
+        content_lets, content = arg_str(1)
         append = "true" if name == "append_file" else "false"
-        return (f"__onyx_write_file({path}, {content}, {append})",
+        return (wrap(path_lets + content_lets,
+                     f"__onyx_write_file({path}, {content}, "
+                     f"{append})"),
                 "result<int>")
 
     def _gen_len_fused(self, node, depth):
@@ -14679,6 +15353,26 @@ class Ctx:
                 self._reads.add(arg.id)
                 return entry[2], "int"
             return None
+        if isinstance(arg, ir.Subscript) \
+                and self._is_split_call(arg.value) \
+                and not isinstance(arg.slice, ir.Slice) \
+                and self._split_element_root(arg) \
+                not in self._mutated_roots(arg.slice):
+            # len(receiver.split(sep)[i]): count the borrowed
+            # part in place instead of materializing it.  An
+            # index that may mutate the receiver root keeps the
+            # ordinary path (owned parts, then the index).
+            lets, parts = self._gen_transient_split(
+                arg.value, depth)
+            icode, it = self.gen_expr(arg.slice, depth)
+            if it != "int":
+                raise err(arg, "a list index must be int")
+            idx = self._fresh_temp()
+            body = " ".join(lets + [
+                f"let {idx} = __onyx_index_usize("
+                f"{parts}.len(), {icode}, {arg.lineno});",
+                f"__onyx_char_count({parts}[{idx}])"])
+            return f"({{ {body} }})", "int"
         if not isinstance(arg, ir.Call) or arg.keywords \
                 or not isinstance(arg.func, ir.Attribute):
             return None
@@ -15789,38 +16483,44 @@ fn __onyx_fmt_float(v: f64) -> String {
 
 #[inline(always)]
 fn __onyx_add(a: i64, b: i64, line: i64) -> i64 {
-    if __ONYX_OVERFLOW_CHECKS {
-        match a.checked_add(b) {
-            Some(v) => v,
-            None => __onyx_fail_line("integer overflow in +", line),
-        }
-    } else {
-        a.wrapping_add(b)
+    // overflowing_* is the shape LLVM turns into a single
+    // sadd/ssub/smul.with.overflow plus a cold fail branch --
+    // the same code overflow-checks=on emits for a + b --
+    // where the checked_* Option match kept an extra select
+    // in hot loops.  The fail keeps the ONYX line.
+    let (v, overflow) = a.overflowing_add(b);
+    if overflow && __ONYX_OVERFLOW_CHECKS {
+        __onyx_fail_line("integer overflow in +", line);
     }
+    v
 }
 
 #[inline(always)]
 fn __onyx_sub(a: i64, b: i64, line: i64) -> i64 {
-    if __ONYX_OVERFLOW_CHECKS {
-        match a.checked_sub(b) {
-            Some(v) => v,
-            None => __onyx_fail_line("integer overflow in -", line),
-        }
-    } else {
-        a.wrapping_sub(b)
+    // overflowing_* is the shape LLVM turns into a single
+    // sadd/ssub/smul.with.overflow plus a cold fail branch --
+    // the same code overflow-checks=on emits for a - b --
+    // where the checked_* Option match kept an extra select
+    // in hot loops.  The fail keeps the ONYX line.
+    let (v, overflow) = a.overflowing_sub(b);
+    if overflow && __ONYX_OVERFLOW_CHECKS {
+        __onyx_fail_line("integer overflow in -", line);
     }
+    v
 }
 
 #[inline(always)]
 fn __onyx_mul(a: i64, b: i64, line: i64) -> i64 {
-    if __ONYX_OVERFLOW_CHECKS {
-        match a.checked_mul(b) {
-            Some(v) => v,
-            None => __onyx_fail_line("integer overflow in *", line),
-        }
-    } else {
-        a.wrapping_mul(b)
+    // overflowing_* is the shape LLVM turns into a single
+    // sadd/ssub/smul.with.overflow plus a cold fail branch --
+    // the same code overflow-checks=on emits for a * b --
+    // where the checked_* Option match kept an extra select
+    // in hot loops.  The fail keeps the ONYX line.
+    let (v, overflow) = a.overflowing_mul(b);
+    if overflow && __ONYX_OVERFLOW_CHECKS {
+        __onyx_fail_line("integer overflow in *", line);
     }
+    v
 }
 
 // Checked arithmetic as handled error values (Claude fix 5):
@@ -15869,26 +16569,20 @@ fn __onyx_checked_div(a: i64, b: i64) -> Result<i64, String> {
 
 #[inline(always)]
 fn __onyx_neg(a: i64, line: i64) -> i64 {
-    if __ONYX_OVERFLOW_CHECKS {
-        match a.checked_neg() {
-            Some(v) => v,
-            None => __onyx_fail_line("integer overflow in unary -", line),
-        }
-    } else {
-        a.wrapping_neg()
+    let (v, overflow) = a.overflowing_neg();
+    if overflow && __ONYX_OVERFLOW_CHECKS {
+        __onyx_fail_line("integer overflow in unary -", line);
     }
+    v
 }
 
 #[inline(always)]
 fn __onyx_abs(a: i64, line: i64) -> i64 {
-    if __ONYX_OVERFLOW_CHECKS {
-        match a.checked_abs() {
-            Some(v) => v,
-            None => __onyx_fail_line("integer overflow in abs(...)", line),
-        }
-    } else {
-        a.wrapping_abs()
+    let (v, overflow) = a.overflowing_abs();
+    if overflow && __ONYX_OVERFLOW_CHECKS {
+        __onyx_fail_line("integer overflow in abs(...)", line);
     }
+    v
 }
 
 #[inline(always)]
@@ -16378,22 +17072,16 @@ fn __onyx_float_to_int(v: f64, line: i64) -> i64 {
     v as i64
 }
 
+#[inline(always)]
 fn __onyx_get_ref<'a, T>(xs: &'a Vec<T>, index: i64, line: i64) -> &'a T {
-    let len = xs.len() as i64;
-    let i = if index < 0 { index + len } else { index };
-    if i < 0 || i >= len {
-        __onyx_fail_line("list index out of range", line);
-    }
-    &xs[i as usize]
+    let i = __onyx_index_usize(xs.len(), index, line);
+    &xs[i]
 }
 
+#[inline(always)]
 fn __onyx_get<T: Clone>(xs: &Vec<T>, index: i64, line: i64) -> T {
-    let len = xs.len() as i64;
-    let i = if index < 0 { index + len } else { index };
-    if i < 0 || i >= len {
-        __onyx_fail_line("list index out of range", line);
-    }
-    xs[i as usize].clone()
+    let i = __onyx_index_usize(xs.len(), index, line);
+    xs[i].clone()
 }
 
 // ---- Milestone 3 runtime helpers (safe Rust only) ----
@@ -16438,9 +17126,14 @@ fn __onyx_dict_contains<K: std::borrow::Borrow<Q>, Q: PartialEq + ?Sized, V>(
 }
 #[inline(always)]
 fn __onyx_index_usize(len: usize, index: i64, line: i64) -> usize {
+    // One unsigned compare covers both ends: a still-negative
+    // adjusted index is a huge u64.  wrapping_add keeps the
+    // adjustment itself from panicking under overflow-checks
+    // on a pathological index; the compare then fails with
+    // the ONYX line, as before.
     let n = len as i64;
-    let i = if index < 0 { index + n } else { index };
-    if i < 0 || i >= n {
+    let i = if index < 0 { index.wrapping_add(n) } else { index };
+    if (i as u64) >= (n as u64) {
         __onyx_fail_line("list index out of range", line);
     }
     i as usize

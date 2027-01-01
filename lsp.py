@@ -138,8 +138,18 @@ nothing else is advertised in the initialize result:
   is declared the same at_least way, on every file the
   analysis publishes to.  One file open under two names
   (a symlink spelling or two hardlink names) shows the
-  full distinct diagnostic set on each open URI, never a
-  share split by open order.  One cause reported by
+  full distinct diagnostic set on each open URI whose
+  text is the text that set was checked from, never a
+  share split by open order: when the two spellings hold
+  different unsaved texts, each URI publishes only the
+  diagnostics of its own document's text under its own
+  version (the first-opened winner still decides whose
+  text an importer and hover/definition resolve), so a
+  loser's far-line error never lands on the winner's
+  one-line document, editing or fixing one spelling
+  never adds or strands a diagnostic on the other, and
+  closing either clears only its own URI.  One cause
+  reported by
   several owners shows the copy a directory check keeps
   (root main first, then entry paths alphabetically, never
   open order), and contracts reconcile by identity and
@@ -4667,13 +4677,17 @@ class LspServer:
         # another importer still reports, and closing the last
         # owner clears them instead of leaving them orphaned.
         # uri -> {owner uri: (diagnostics, at_least, stamp)};
+        # each diagnostic is (cause key, LSP diagnostic,
+        # sha256 of the exact source text it ranges into),
         # at_least declares that the owner's collection bound
         # was hit, so a capped union's dropped count is a
         # lower bound, and stamp is the target version the
         # owner's analysis read, so a union mixing a stale
         # contribution with a newer target version is
         # withheld instead of republishing old diagnostics
-        # under the new stamp (see _publish_union).
+        # under the new stamp, and a contribution checked
+        # from another spelling's different text is never
+        # published on this URI at all (see _publish_union).
         self.diag_contributions = {}
         self.cancelled = CancelledIds()
         # Ids already answered (executed or cancelled): a
@@ -6282,7 +6296,7 @@ class LspServer:
         }
         self._oversize_versions[uri] = version
         self.diag_contributions.setdefault(uri, {})[uri] = (
-            [(None, diag)], False, version)
+            [(None, diag, None)], False, version)
         self._publish_union(uri, force=True)
 
     def _did_open(self, params, analyze=True,
@@ -6433,6 +6447,12 @@ class LspServer:
             "contract_status": {},
             "index": None,
             "analyzed_version": object(),
+            # sha256 of the exact text the last analysis
+            # read: a didSave carrying different text does
+            # not move the version, so the version alone
+            # cannot tell _publish_union the published list
+            # would describe text nobody has checked yet.
+            "analyzed_text_digest": None,
             # What the last analysis actually read, for
             # hover enrichment freshness: the shared
             # source-overrides map it ran with, and
@@ -7431,6 +7451,42 @@ class LspServer:
             return True
         return next(iter(bucket.values())) is document
 
+    @staticmethod
+    def _text_digest(text):
+        return hashlib.sha256(text.encode(
+            "utf-8", "surrogatepass")).hexdigest()
+
+    def _document_text_digest(self, document):
+        """sha256 of the document's current text, cached
+        on the exact text object: publishing a union and
+        grouping a batch's diagnostics judge spellings by
+        this digest, and re-hashing a large document per
+        diagnostic or per publish would make the cure
+        quadratic in exactly the large-file cases the
+        diagnostic conversion cache exists for."""
+        cached = document.get("text_digest_cache")
+        if cached is not None \
+                and cached[0] is document["text"]:
+            return cached[1]
+        digest = self._text_digest(document["text"])
+        document["text_digest_cache"] = (
+            document["text"], digest)
+        return digest
+
+    def _spelling_bucket(self, document):
+        """Every open spelling of `document`'s file, in
+        open order (the first is the winner whose text
+        importers check), or [document] alone when it has
+        no path or no indexed spelling."""
+        if not document.get("path"):
+            return [document]
+        identity = self._document_file_identity(document)
+        key = identity if identity is not None \
+            else self._document_path_key(document)
+        bucket = self._documents_by_identity.get(key)
+        return list(bucket.values()) if bucket \
+            else [document]
+
     def _contribution_stamp(self, uri):
         """The version stamp a contribution about `uri`
         describes right now: the open document's version,
@@ -7463,8 +7519,12 @@ class LspServer:
         for uri, diagnostics in grouped.items():
             # Stamp the contribution with the target
             # version this analysis read (the overrides
-            # snapshot of this batch): if the target is
-            # later re-opened or edited to a newer version
+            # snapshot of this batch): grouping only ever
+            # targets a spelling whose text is the text
+            # each diagnostic was checked from (see
+            # _analyze), so the stamp is that spelling's
+            # own version; if the target is later
+            # re-opened or edited to a newer version
             # whose analysis is still pending, this
             # contribution is stale for that version and
             # _publish_union withholds the union until a
@@ -7616,8 +7676,8 @@ class LspServer:
                 if owners is not None \
                         and changed_uri in owners:
                     changed_old_identities[target] = {
-                        self._diag_identity(cause_key, diag)
-                        for cause_key, diag in owners[changed_uri][0]}
+                        self._diag_identity(item[0], item[1])
+                        for item in owners[changed_uri][0]}
             documents = [changed] + [d for d in documents
                                      if d is not changed]
         changed_grouped = {}
@@ -8026,6 +8086,14 @@ class LspServer:
             return False
         if document.get("analyzed_version") != document["version"]:
             return False
+        analyzed_digest = document.get("analyzed_text_digest")
+        if analyzed_digest is not None and analyzed_digest \
+                != self._document_text_digest(document):
+            # A didSave carrying different text does not
+            # move the version: the kept analysis describes
+            # the previous text, however current its
+            # version stamp looks.
+            return False
         if changed_at_least or any(
                 self.diag_contributions[target][owner][1]
                 for target in targets):
@@ -8087,6 +8155,57 @@ class LspServer:
             identity = self._document_file_identity(changed)
             if identity is not None:
                 shared_keys.add(identity)
+
+        def drop_contribution(target):
+            del self.diag_contributions[target][owner]
+            if not self.diag_contributions[target]:
+                del self.diag_contributions[target]
+            targets_set = document.get("contribution_targets")
+            if targets_set is not None:
+                targets_set.discard(target)
+
+        def spelling_kept(item, target_document, shared):
+            """The kept form of one diagnostic after the
+            reuse prune, or None when it belongs to a
+            different spelling's text than the target's.
+
+            A diagnostic this owner reported as one
+            spelling of the target file (owner in the
+            target's spelling bucket, target another
+            spelling) survives only while the two texts
+            are still identical: once they diverge it is
+            the other document's diagnostic, however
+            interface-preserving the edit was.  The same
+            holds for an importer's diagnostic on a loser
+            spelling: the importer checked the winner's
+            text, so it stays on the loser only while
+            winner, loser and checked text are one text.
+            An importer's kept cause on the winner (or a
+            single spelling) is the reuse proof itself --
+            a contract broken only through this importer
+            still describes the winner's current text
+            after an interface-preserving body edit -- so
+            its source digest rebinds to that current
+            text instead of stranding it as a stale
+            cross-text diagnostic in _publish_union."""
+            if target_document is None or len(item) <= 2 \
+                    or item[2] is None:
+                return item
+            bucket = self._spelling_bucket(target_document)
+            target_digest = self._document_text_digest(
+                target_document)
+            if owner in {doc["uri"] for doc in bucket}:
+                return item if item[2] == target_digest \
+                    else None
+            if len(bucket) > 1 \
+                    and target_document is not bucket[0]:
+                return item if item[2] == target_digest \
+                    == self._document_text_digest(bucket[0]) \
+                    else None
+            if shared:
+                return (item[0], item[1], target_digest)
+            return item
+
         for target in targets:
             contribution = self.diag_contributions[target][owner]
             diagnostics, old_at_least = \
@@ -8127,6 +8246,26 @@ class LspServer:
                     or target_keys.isdisjoint(shared_keys):
                 # A file only this importer reaches: the helper
                 # edit cannot have changed its diagnostics.
+                # A cross-spelling copy whose texts have
+                # since diverged still drops here -- the
+                # edit that diverged them may have reached
+                # this owner through the other spelling --
+                # while every other kept diagnostic and its
+                # old stamp stand exactly as before.
+                kept = [kept_item for item in diagnostics
+                        if (kept_item := spelling_kept(
+                            item, target_document,
+                            shared=False)) is not None]
+                if len(kept) != len(diagnostics):
+                    if kept:
+                        stamp = contribution[2] \
+                            if len(contribution) > 2 \
+                            else self._contribution_stamp(
+                                target)
+                        self.diag_contributions[target][owner] \
+                            = (kept, old_at_least, stamp)
+                    else:
+                        drop_contribution(target)
                 continue
             # A file the edited document also reaches: its
             # diagnostics are now owned by the edited
@@ -8134,15 +8273,18 @@ class LspServer:
             # dependent's copies of causes that analysis owned
             # before or owns now (stale helper errors must not
             # survive beside the fresh ones); keep a cause
-            # only this importer ever reported there.
+            # only this importer ever reported there, and
+            # only on a spelling whose text it describes
+            # (see spelling_kept).
             owned = set(changed_old_identities.get(target, ()))
-            owned |= {self._diag_identity(cause_key, diag)
-                      for cause_key, diag
-                      in changed_grouped.get(target, [])}
-            kept = [(cause_key, diag)
-                    for cause_key, diag in diagnostics
-                    if self._diag_identity(cause_key, diag)
-                    not in owned]
+            owned |= {self._diag_identity(item[0], item[1])
+                      for item in changed_grouped.get(target, [])}
+            kept = [kept_item for item in diagnostics
+                    if self._diag_identity(item[0], item[1])
+                    not in owned
+                    and (kept_item := spelling_kept(
+                        item, target_document,
+                        shared=True)) is not None]
             if kept:
                 # The reuse proof is exactly that these
                 # kept diagnostics still describe the
@@ -8157,13 +8299,7 @@ class LspServer:
                     kept, changed_at_least or old_at_least,
                     self._contribution_stamp(target))
             else:
-                del self.diag_contributions[target][owner]
-                if not self.diag_contributions[target]:
-                    del self.diag_contributions[target]
-                targets_set = document.get(
-                    "contribution_targets")
-                if targets_set is not None:
-                    targets_set.discard(target)
+                drop_contribution(target)
         return True
 
     def _truncation_diagnostic(self, shown, dropped, at_least):
@@ -8244,11 +8380,26 @@ class LspServer:
         contribution carries the stamp of the target
         version its analysis read (see
         _contribution_stamp), and a union is withheld
-        whole while any contribution's stamp differs from
-        the target's current version, or while the target
-        document's current text has not been analyzed yet
-        (a deferred re-open, a superseded didChange, a
-        dependent still pending in the drain).  Stamping
+        whole while a surviving contribution's stamp
+        differs from the target's current version, or
+        while the target document's current text has not
+        been analyzed yet (a deferred re-open, a
+        superseded didChange, a dependent still pending
+        in the drain, a didSave carrying different text
+        under the same version).  A diagnostic checked
+        from another spelling's different text -- the
+        loser of one file open under two URIs, or an
+        importer's winner-text diagnostic left on the
+        loser after the spellings diverged -- is not
+        part of this URI's union at all: it is excluded
+        with its at_least flag and its stamp, never
+        published here out of range under this
+        document's version and never blocking this
+        document's own fresh list while its owner is
+        still pending.  An importer's stale diagnostic
+        on the winner itself is the opposite case: the
+        union would be incomplete without its re-check,
+        so it withholds the union whole.  Stamping
         the union with the document's current version
         regardless republished the previous version's
         diagnostics -- a deferred re-open's old error, a
@@ -8265,12 +8416,22 @@ class LspServer:
         if document is not None and document.get(
                 "analyzed_version") != document["version"]:
             return
-        current_stamp = self._contribution_stamp(uri)
-        for contribution in owners.values():
-            stamp = contribution[2] if len(contribution) > 2 \
-                else current_stamp
-            if stamp != current_stamp:
+        if document is not None:
+            analyzed_digest = document.get(
+                "analyzed_text_digest")
+            if analyzed_digest is not None \
+                    and analyzed_digest != \
+                    self._document_text_digest(document):
                 return
+        current_stamp = self._contribution_stamp(uri)
+        bucket = self._spelling_bucket(document) \
+            if document is not None else []
+        bucket_uris = {doc["uri"] for doc in bucket}
+        winner_uri = bucket[0]["uri"] if bucket else uri
+        target_digest = self._document_text_digest(document) \
+            if document is not None else None
+        winner_digest = self._document_text_digest(bucket[0]) \
+            if bucket else None
 
         def owner_order(owner):
             document = self.documents.get(owner)
@@ -8294,10 +8455,56 @@ class LspServer:
         seen = {}
         at_least = False
         for owner in ordered:
-            owner_diagnostics = owners[owner][0]
-            owner_at_least = owners[owner][1]
-            at_least = at_least or owner_at_least
-            for cause_key, diag in owner_diagnostics:
+            contribution = owners[owner]
+            owner_diagnostics = contribution[0]
+            owner_at_least = contribution[1]
+            stamp = contribution[2] \
+                if len(contribution) > 2 else current_stamp
+            surviving = []
+            for item in owner_diagnostics:
+                source_digest = item[2] \
+                    if len(item) > 2 else None
+                if document is not None \
+                        and source_digest is not None:
+                    if source_digest != target_digest:
+                        if owner not in bucket_uris \
+                                and winner_uri == uri:
+                            # An importer's diagnostic on
+                            # the winner, checked from the
+                            # winner's previous text: the
+                            # union is incomplete until
+                            # that owner re-checks (or the
+                            # reuse prune rebinds it), so
+                            # withhold whole instead of
+                            # publishing the winner's own
+                            # list as if it were complete.
+                            return
+                        # Another spelling's text (or an
+                        # importer's winner text left on
+                        # the loser): never this URI's
+                        # diagnostic, and no reason to
+                        # block this document's own list.
+                        continue
+                    if owner != uri and len(bucket) > 1 \
+                            and source_digest != winner_digest:
+                        # Checked from this spelling's
+                        # text while it still matched, but
+                        # the effective winner text has
+                        # since diverged: an importer's
+                        # (or the winner owner's) copy no
+                        # longer describes what an import
+                        # of this file checks.  The
+                        # spelling's own owner is exempt:
+                        # its entry diagnostics are its
+                        # own text's, winner or loser.
+                        continue
+                surviving.append((item[0], item[1]))
+            if surviving or (not owner_diagnostics
+                             and owner == uri):
+                if stamp != current_stamp:
+                    return
+                at_least = at_least or owner_at_least
+            for cause_key, diag in surviving:
                 # One cause reported by two owners counts
                 # once, by the check core's cause identity
                 # (which strips the import-route decoration:
@@ -8521,8 +8728,11 @@ class LspServer:
         return snapshot, text_hashes
 
     def _analyze(self, document, overrides=None):
-        """({uri: [(cause key or None, LSP diagnostic)]},
-        reached path keys and file identities, at_least).
+        """({uri: [(cause key or None, LSP diagnostic,
+        source-text digest)]}, reached path keys and file
+        identities, at_least).  A diagnostic groups only
+        onto open spellings holding the exact text it was
+        checked from (see the grouping below).
         `overrides` is the
         batch's shared source-overrides map (see
         _analyze_batch); fetched here only for a direct
@@ -8704,6 +8914,8 @@ class LspServer:
         document["compiler"] = compiler
         document["contract_status"] = contract_status
         document["analyzed_version"] = document["version"]
+        document["analyzed_text_digest"] = \
+            self._document_text_digest(document)
         document["analyzed_overrides"] = overrides
         # Keyed by file identity where the module has one,
         # not the loaded spelling's path key alone: hover
@@ -8794,12 +9006,63 @@ class LspServer:
                     if _same_file(node, entry_path):
                         member_at = at
                         break
+            winner = self._open_document_for_path(entry_path)
+            if winner is not None and winner is not document \
+                    and winner["text"] != document["text"]:
+                # This spelling loses its file to a
+                # different text: the cycle the compiler
+                # found runs through the winner's text, and
+                # this entry is an outside importer of it,
+                # exactly like a main outside the cycle.
+                # A member copy at the winner text's import
+                # line would land on this document's
+                # different text, possibly out of range.
+                continue
             if member_at is not None:
                 member = copy.copy(diag)
                 member.file = entry_path
                 member.line, member.col = member_at
+                member._lsp_entry_origin = True
                 error_diags.append(member)
         for diag in error_diags + warnings:
+            if getattr(diag, "_lsp_entry_origin", None) is None:
+                # Which text this diagnostic ranges into,
+                # judged before a file-less diagnostic is
+                # attributed to the entry file below: the
+                # compiler stamps imported-module nodes
+                # with their module path and leaves entry
+                # nodes unstamped, so a file-less diagnostic
+                # is the entry text's and an explicit path
+                # is that module's -- even when the module
+                # is this very file under its winner
+                # spelling (a loser entry importing itself
+                # checks the winner's text as the module,
+                # and its module diagnostics belong on the
+                # winner URI, not on the loser's different
+                # text at the same path key).  Two explicit
+                # entry-path forms exist: the internal-error
+                # diagnostic above and an unproven-contract
+                # warning, whose display name is the plain
+                # entry name where a module contract's is
+                # stamped module.name.
+                if diag.file is None \
+                        or diag.file == document["uri"]:
+                    # A pathless entry's contract warning
+                    # carries the document URI itself as
+                    # its file (see _check_contract_entries
+                    # call above).
+                    diag._lsp_entry_origin = True
+                elif entry_path and diag.file == entry_path:
+                    function = (diag.data or {}).get(
+                        "function") \
+                        if isinstance(diag.data, dict) else None
+                    diag._lsp_entry_origin = (
+                        diag.code == "ONX-E9001"
+                        or (diag.code == "ONX-W8002"
+                            and not (isinstance(function, str)
+                                     and "." in function)))
+                else:
+                    diag._lsp_entry_origin = False
             if diag.file is None:
                 diag.file = entry_path
         # Cause identity for the cross-owner union dedup in
@@ -8861,38 +9124,122 @@ class LspServer:
         # on a 2MB file take ~17s before publishing.
         source_cache = {}
         for diag in shown:
-            uri, lsp_diag = self._to_lsp_diagnostic(
-                document, diag, source_cache)
+            uri, lsp_diag, source_digest, related_meta = \
+                self._to_lsp_diagnostic(
+                    document, diag, source_cache)
             # One file open under two names (a symlink
             # spelling, two hardlink names) shows the full
-            # distinct diagnostic set on EACH open URI.
-            # Grouping onto the identity winner alone split
-            # the set by open order: with a.onx breaking
-            # helper.f's requires and alias.onx linked to
-            # helper.onx, opening a, alias, helper published
-            # [E3002, W8002] on alias and [W8002] alone on
-            # helper -- the broken contract vanished from
-            # one spelling of the very file it sits in, and
-            # reversing the open order reversed which
-            # spelling lost it; closing the carrier moved it
-            # to the other.  The winner still decides whose
-            # unsaved text is checked (the overrides map);
-            # it no longer decides who may see the result.
-            # The primary URI stays in the set, so a file
-            # nobody opened still publishes on its own URI,
-            # and the per-URI union dedupes by cause, so no
+            # distinct diagnostic set on EACH open URI
+            # whose text is the text the set was checked
+            # from.  Grouping onto the identity winner
+            # alone split the set by open order: with
+            # a.onx breaking helper.f's requires and
+            # alias.onx linked to helper.onx, opening a,
+            # alias, helper published [E3002, W8002] on
+            # alias and [W8002] alone on helper -- the
+            # broken contract vanished from one spelling
+            # of the very file it sits in, and reversing
+            # the open order reversed which spelling lost
+            # it; closing the carrier moved it to the
+            # other.  Broadcasting to every spelling
+            # regardless of text was the opposite break:
+            # two spellings holding different unsaved
+            # texts each published the other's diagnostics
+            # -- a loser's error at line 99 on the
+            # winner's one-line document, under the
+            # winner's version stamp, surviving the
+            # winner's fix and added by the loser's edit.
+            # The winner still decides whose unsaved text
+            # an importer checks (the overrides map); it
+            # does not decide who may see the result, and
+            # a spelling whose text differs from the
+            # checked text is not a viewer of it: its own
+            # entry analysis publishes its own text's
+            # diagnostics on its own URI.  Identical texts
+            # keep the full set on both, each under its
+            # own version stamp.  A file nobody opened
+            # still publishes on its own URI, and the
+            # per-URI union dedupes by cause, so no
             # diagnostic counts twice on one URI.
-            targets = {uri}
+            candidates = []
             if diag.file:
                 identity = _file_identity(diag.file)
-                if identity is not None:
-                    targets.update(
-                        self._documents_by_identity.get(
-                            identity, ()))
+                bucket = self._documents_by_identity.get(
+                    identity) if identity is not None else None
+                if not bucket:
+                    bucket = self._documents_by_identity.get(
+                        _path_key(diag.file))
+                if bucket:
+                    candidates = list(bucket.values())
+            elif document["path"]:
+                candidates = self._spelling_bucket(document)
+            else:
+                candidates = [document]
+            primary = self.documents.get(uri)
+            if primary is not None and all(
+                    candidate is not primary
+                    for candidate in candidates):
+                candidates.append(primary)
+            targets = [candidate for candidate in candidates
+                       if source_digest is not None
+                       and self._document_text_digest(
+                           candidate) == source_digest]
+            if not targets:
+                # No open spelling holds the checked text:
+                # an unopened sibling (or stdlib/lock file)
+                # publishes on its own URI.  If that URI
+                # was mapped onto an open spelling whose
+                # text differs, publish on the diagnostic
+                # file's own spelling instead of
+                # contaminating the open document.
+                if primary is not None and diag.file:
+                    targets = [path_to_uri(diag.file)]
+                else:
+                    targets = [uri]
             for target in targets:
-                grouped.setdefault(target, []).append(
+                if isinstance(target, str):
+                    target_uri = target
+                    target_document = None
+                else:
+                    target_uri = target["uri"]
+                    target_document = target
+                published_diag = lsp_diag
+                if target_document is not None \
+                        and related_meta:
+                    # A related location into this same
+                    # file, checked from this spelling's
+                    # identical text, points at this
+                    # spelling in the copy published here,
+                    # not at the winner spelling the
+                    # conversion happened to name.
+                    target_identity = \
+                        self._document_file_identity(
+                            target_document)
+                    target_digest = \
+                        self._document_text_digest(
+                            target_document)
+                    remapped = None
+                    for index, (related_uri,
+                                related_identity,
+                                related_digest) in \
+                            enumerate(related_meta):
+                        if related_uri != target_uri \
+                                and related_identity is not None \
+                                and related_identity \
+                                == target_identity \
+                                and related_digest \
+                                == target_digest:
+                            if remapped is None:
+                                remapped = copy.deepcopy(
+                                    lsp_diag)
+                            remapped["relatedInformation"][
+                                index]["location"]["uri"] = \
+                                target_uri
+                    if remapped is not None:
+                        published_diag = remapped
+                grouped.setdefault(target_uri, []).append(
                     (getattr(diag, "_lsp_cause_key", None),
-                     lsp_diag))
+                     published_diag, source_digest))
         # A syntax error can keep the compiler from reaching an
         # imported helper at all; a cheap line scan for import
         # statements still names it, so dependent re-checks
@@ -8937,7 +9284,8 @@ class LspServer:
                 # scan); source_cache shares the read and the
                 # split with diagnostic conversion.
                 lines = self._source_for(
-                    document, path, source_cache)[2]
+                    document, path, source_cache,
+                    entry_origin=False)[2]
             else:
                 continue
             if lines is not None:
@@ -9194,7 +9542,8 @@ class LspServer:
                         text, stmt.lineno)] = status
         return result
 
-    def _source_for(self, document, path, cache):
+    def _source_for(self, document, path, cache,
+                    entry_origin=None):
         """(text, is_open_text, plain_lines, diag_lines,
         unit_cache, digest) for a diagnostic file, cached per
         analysis batch in `cache` so a file is read and split
@@ -9202,9 +9551,25 @@ class LspServer:
         point into it.  unit_cache carries _range_for's
         per-line encoding-unit checkpoints for the same batch;
         digest identifies the exact text for the shared
-        converted-diagnostic cache."""
-        if path is None or (document["path"] and _path_key(path)
-                            == self._document_path_key(document)):
+        converted-diagnostic cache and for grouping the
+        diagnostic onto the spellings holding that text.
+
+        `entry_origin` says which text `path` names when
+        the path key alone cannot: a loser entry importing
+        its own file checks the winner's text as the
+        module, at the entry's own path key, so judging by
+        path key converted the winner's module diagnostics
+        through the loser's different lines.  True is the
+        entry document's text, False is the effective
+        module text (the open winner's, else disk), and
+        None keeps the path-key judgement for a caller
+        with no origin to declare."""
+        if entry_origin or (entry_origin is None
+                            and (path is None
+                                 or (document["path"]
+                                     and _path_key(path)
+                                     == self._document_path_key(
+                                         document)))):
             key = ""
             text, is_open = document["text"], True
         else:
@@ -9307,28 +9672,58 @@ class LspServer:
         return {"start": start, "end": end}
 
     def _to_lsp_diagnostic(self, document, diag, source_cache):
+        """(primary URI, LSP diagnostic, source digest,
+        [(related URI, related file identity, related
+        source digest)]): the digest names the exact text
+        the diagnostic ranges into, so _analyze groups it
+        onto the open spellings holding that text and no
+        other, and the related metadata lets a copy
+        published on an identical spelling point its
+        related locations at that spelling."""
         path = diag.file
-        if path is None or (document["path"] and _path_key(path)
-                            == self._document_path_key(document)):
+        entry_origin = getattr(diag, "_lsp_entry_origin", None)
+        if entry_origin is None:
+            entry_origin = path is None or (
+                document["path"] and _path_key(path)
+                == self._document_path_key(document))
+        if entry_origin:
             uri = document["uri"]
         else:
             uri = self._uri_for_path(document, path)
-        source = self._source_for(document, path, source_cache)
+        source = self._source_for(
+            document, path, source_cache,
+            entry_origin=entry_origin)
         related_entries = []
+        related_meta = []
         for entry in diag.related or []:
             r_line, r_col, label_en, label_ar = entry[:4]
-            r_file = entry[4] if len(entry) > 4 else path
-            if r_file is None or (document["path"]
-                                  and _path_key(r_file)
-                                  == self._document_path_key(document)):
+            if len(entry) > 4:
+                r_file = entry[4]
+                # An explicit related file is that module's
+                # text; a file-less one is the entry's,
+                # exactly as for the primary diagnostic.
+                r_entry_origin = r_file is None
+            else:
+                # No file slot: the related location is in
+                # the primary diagnostic's own file and
+                # text, entry or module as it is.
+                r_file = path
+                r_entry_origin = entry_origin
+            if r_entry_origin:
                 r_uri = document["uri"]
             else:
                 r_uri = self._uri_for_path(document, r_file)
-            r_source = self._source_for(document, r_file,
-                                        source_cache)
+            r_source = self._source_for(
+                document, r_file, source_cache,
+                entry_origin=r_entry_origin)
             related_entries.append(
                 (r_uri, r_source, r_line, r_col,
                  label_en, label_ar))
+            related_meta.append((
+                r_uri,
+                _file_identity(r_file) if r_file
+                else self._document_file_identity(document),
+                r_source[5]))
         # Shared conversion cache: the same helper diagnostic
         # reached through every importer converts once.  The
         # key carries the diagnostic's full identity and the
@@ -9348,7 +9743,8 @@ class LspServer:
         )
         cached = self._diag_conversion_cache.get(cache_key)
         if cached is not None:
-            return uri, copy.deepcopy(cached)
+            return uri, copy.deepcopy(cached), source[5], \
+                related_meta
         severity = {"error": 1, "warning": 2, "note": 3,
                     "information": 3, "hint": 4}.get(diag.severity, 1)
         message = diag.message_en
@@ -9394,7 +9790,7 @@ class LspServer:
             self._diag_conversion_cache.clear()
         self._diag_conversion_cache[cache_key] = \
             copy.deepcopy(result)
-        return uri, result
+        return uri, result, source[5], related_meta
 
     # -- symbol index ----------------------------------------------------
 

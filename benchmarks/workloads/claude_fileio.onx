@@ -1,0 +1,60 @@
+# Benchmark workload: claude_fileio -- independent benchmark load
+# (ONYX-Benchmark-Report_2): 20 rounds of write, 50 appends, then
+# read and parse every line. Args: n seed path (suite: 100000 7 tmp).
+# Mirrors: claude_fileio.rs (hand-written Rust), claude_fileio.py.
+
+def run(n: int, seed: int, path: str):
+    total = 0
+    size = 0
+    r = 0
+    while r < 20:
+        lines: list[str] = []
+        i = 0
+        while i < n:
+            lines.append("k" + str(i) + "," + str((i * 31 + r + seed) % 1000))
+            i += 1
+        match write_file(path, "\n".join(lines) + "\n"):
+            case ok(w):
+                size += w
+            case err(e):
+                print(e)
+        a = 0
+        while a < 50:
+            match append_file(path, "a," + str(a * r + seed) + "\n"):
+                case ok(w2):
+                    size += w2
+                case err(e1):
+                    print(e1)
+            a += 1
+        match read_file(path):
+            case ok(text):
+                for line in text.split("\n"):
+                    if len(line) > 0:
+                        parts = line.split(",")
+                        match parse_int(parts[1]):
+                            case ok(v):
+                                total += v
+                            case err(e2):
+                                print(e2)
+            case err(e3):
+                print(e3)
+        r += 1
+    print(str(total) + " " + str(size))
+
+test "entry compiles":
+    assert 1 + 1 == 2
+
+def main():
+    match args():
+        case ok(argv):
+            match parse_int(argv[0]):
+                case ok(n):
+                    match parse_int(argv[1]):
+                        case ok(seed):
+                            run(n, seed, argv[2])
+                        case err(e2):
+                            print(e2)
+                case err(e):
+                    print(e)
+        case err(e3):
+            print(e3)

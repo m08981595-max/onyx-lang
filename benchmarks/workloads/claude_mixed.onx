@@ -1,0 +1,110 @@
+# Benchmark workload: claude_mixed -- independent benchmark load
+# (ONYX-Benchmark-Report_2): 5 rounds of CSV generate, write, read,
+# parse into structs, aggregate, sort and report.
+# Args: n seed path (suite: 200000 7 tmp).
+# Mirrors: claude_mixed.rs (hand-written Rust), claude_mixed.py.
+
+struct Item:
+    id: int
+    cat: int
+    qty: int
+    price: int
+    name: str
+
+def run(n: int, seed: int, path: str):
+    grand = 0
+    r = 0
+    while r < 5:
+        lines: list[str] = []
+        x = seed + r
+        i = 0
+        while i < n:
+            x = (x * 1103515245 + 12345) % 2147483648
+            lines.append(str(i) + "," + str(x % 8) + "," + str((x // 8) % 50) + "," + str((x // 400) % 1000) + ",sku-" + str(x % 10000) + "-a" + str(x % 13))
+            i += 1
+        match write_file(path, "\n".join(lines) + "\n"):
+            case ok(w):
+                grand += w
+            case err(e):
+                print(e)
+        items: list[Item] = []
+        match read_file(path):
+            case ok(text):
+                for line in text.split("\n"):
+                    if len(line) > 0:
+                        f = line.split(",")
+                        id = 0
+                        cat = 0
+                        qty = 0
+                        price = 0
+                        match parse_int(f[0]):
+                            case ok(v0):
+                                id = v0
+                            case err(e0):
+                                print(e0)
+                        match parse_int(f[1]):
+                            case ok(v1):
+                                cat = v1
+                            case err(e1):
+                                print(e1)
+                        match parse_int(f[2]):
+                            case ok(v2):
+                                qty = v2
+                            case err(e2):
+                                print(e2)
+                        match parse_int(f[3]):
+                            case ok(v3):
+                                price = v3
+                            case err(e3):
+                                print(e3)
+                        items.append(Item(id=id, cat=cat, qty=qty, price=price, name=f[4]))
+            case err(e4):
+                print(e4)
+        totals = [0, 0, 0, 0, 0, 0, 0, 0]
+        values: list[int] = []
+        hits = 0
+        j = 0
+        while j < len(items):
+            if items[j].qty < 5:
+                items[j].qty = items[j].qty + 20
+            value = items[j].qty * items[j].price
+            totals[items[j].cat] = totals[items[j].cat] + value
+            values.append(value)
+            if "A7" in items[j].name.upper():
+                hits += 1
+            grand += items[j].id % 7
+            j += 1
+        values.sort()
+        values.reverse()
+        out = "round " + str(r) + " hits " + str(hits)
+        c = 0
+        while c < 8:
+            out = out + " " + str(totals[c])
+            grand += totals[c] % 1000003
+            c += 1
+        t = 0
+        while t < 10:
+            if t < len(values):
+                out = out + " " + str(values[t])
+            t += 1
+        print(out)
+        r += 1
+    print(str(grand))
+
+test "entry compiles":
+    assert 1 + 1 == 2
+
+def main():
+    match args():
+        case ok(argv):
+            match parse_int(argv[0]):
+                case ok(n):
+                    match parse_int(argv[1]):
+                        case ok(seed):
+                            run(n, seed, argv[2])
+                        case err(e2):
+                            print(e2)
+                case err(e):
+                    print(e)
+        case err(e3):
+            print(e3)

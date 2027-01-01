@@ -53,7 +53,14 @@ ROOT = os.path.dirname(HERE)
 WORKLOADS_DIR = os.path.join(HERE, "workloads")
 
 # Fixed order and one-line description per workload. Adding a workload
-# means adding its three files plus one line here.
+# means adding its three files plus one line here.  An entry may carry
+# (args, python): argv for every variant ("{tmp}" expands to the suite
+# temp dir, where file workloads put their data file so it is deleted
+# with the suite), and whether the Python variant runs by default.
+# The claude_* workloads are the independent benchmark's loads at its
+# full sizes (seed 7); their Python mirrors exist for correctness
+# spot-checks but do not run by default -- at full size the Python
+# structs loop alone would dominate the suite's wall time.
 WORKLOADS = [
     ("compute", "data-dependent integer loop, 40M iterations"),
     ("strings", "join / split / upper / len over 200 words, 6000 rounds"),
@@ -61,7 +68,27 @@ WORKLOADS = [
     ("allocation", "2M short-lived list literals + built strings"),
     ("structs", "list of 2000 structs updated by index, 20000 passes "
                 "(structs_work(2000, 20000))"),
+    ("claude_structs",
+     "independent benchmark: 2000 structs, field updates with two "
+     "branches, one replacement per pass, n=100000 seed=7",
+     ["100000", "7"], False),
+    ("claude_fileio",
+     "independent benchmark: 20 rounds write + 50 appends + read/parse "
+     "100k lines, n=100000 seed=7",
+     ["100000", "7", "{tmp}/claude_fileio.csv"], False),
+    ("claude_mixed",
+     "independent benchmark: 5 rounds CSV generate/write/read/parse to "
+     "structs, aggregate, sort, report, n=200000 seed=7",
+     ["200000", "7", "{tmp}/claude_mixed.csv"], False),
 ]
+
+
+def workload_entry(entry):
+    """(name, desc, args, python) with defaults for short entries."""
+    name, desc = entry[0], entry[1]
+    args = entry[2] if len(entry) > 2 else []
+    python = entry[3] if len(entry) > 3 else True
+    return name, desc, args, python
 
 EXE_SUFFIX = ".exe" if sys.platform == "win32" else ""
 
@@ -175,7 +202,7 @@ class Variant:
         self.times = []
 
 
-def build_workload(name, tmp, rustc, include_python):
+def build_workload(name, tmp, rustc, include_python, args=()):
     """Build all variants of one workload; return (variants, stdout)."""
     onx_src = os.path.join(WORKLOADS_DIR, name + ".onx")
     rs_src = os.path.join(WORKLOADS_DIR, name + ".rs")
@@ -185,6 +212,7 @@ def build_workload(name, tmp, rustc, include_python):
             raise SystemExit(f"missing workload file: {path}")
 
     variants = []
+    argv = [a.replace("{tmp}", tmp) for a in args]
 
     # ONYX: embedded tests are mandatory and run inside the build;
     # run them explicitly first so the report can state they passed,
@@ -201,7 +229,7 @@ def build_workload(name, tmp, rustc, include_python):
         [sys.executable, os.path.join(ROOT, "onyx.py"),
          "build", onx_src, "-o", onyx_exe],
         f"{name} ONYX")
-    variants.append(Variant("ONYX (safe)", [onyx_exe],
+    variants.append(Variant("ONYX (safe)", [onyx_exe] + argv,
                             build_s, os.path.getsize(onyx_exe)))
 
     # Hand-written Rust: identical rustc flags to ONYX codegen output.
@@ -212,13 +240,14 @@ def build_workload(name, tmp, rustc, include_python):
          "-C", "debuginfo=0", "-C", "strip=symbols",
          rs_src, "-o", rust_exe],
         f"{name} Rust")
-    variants.append(Variant("Rust (hand-written)", [rust_exe],
+    variants.append(Variant("Rust (hand-written)",
+                                [rust_exe] + argv,
                             build_s, os.path.getsize(rust_exe)))
 
     if include_python:
         variants.append(Variant(
             f"Python {platform.python_version()}",
-            [sys.executable, py_src], None, None))
+            [sys.executable, py_src] + argv, None, None))
 
     # Verify identical output (CRLF-normalized) before timing
     # (also the warmup run).
@@ -279,7 +308,7 @@ def render_report(results, runs, include_python, rustc):
                  "reported, raw runs kept. Build time is a single sample "
                  "per variant; the ONYX build includes running the "
                  "embedded tests (mandatory), the Rust build is rustc only.")
-    lines.append("- One machine, five workloads. These are raw numbers for "
+    lines.append(f"- One machine, {len(results)} workloads. These are raw numbers for "
                  "tracking codegen overhead against hand-written Rust — "
                  "not a 'fastest language' claim. Fairness rules and "
                  "per-workload notes: benchmarks/README.md.")
@@ -297,7 +326,8 @@ def render_report(results, runs, include_python, rustc):
         row = (f"| {name} | {fmt_seconds(medians[0])} | "
                f"{fmt_seconds(medians[1])} | {ratio:.2f}x |")
         if include_python:
-            row += f" {fmt_seconds(medians[2])} |"
+            row += (f" {fmt_seconds(medians[2])} |"
+                    if len(medians) > 2 else " — |")
         lines.append(row)
     lines.append("")
     for name, desc, variants, out in results:
@@ -340,12 +370,12 @@ def main():
     selected = WORKLOADS
     if args.only:
         wanted = [w.strip() for w in args.only.split(",") if w.strip()]
-        known = {name for name, _ in WORKLOADS}
+        known = {entry[0] for entry in WORKLOADS}
         unknown = [w for w in wanted if w not in known]
         if unknown:
             raise SystemExit(f"unknown workload(s): {', '.join(unknown)} "
                              f"(known: {', '.join(sorted(known))})")
-        selected = [(n, d) for n, d in WORKLOADS if n in wanted]
+        selected = [e for e in WORKLOADS if e[0] in wanted]
 
     rustc = find_rustc()
     include_python = not args.skip_python
@@ -353,9 +383,11 @@ def main():
     with tempfile.TemporaryDirectory(
             prefix="onyx-bench-suite-",
             ignore_cleanup_errors=True) as tmp:
-        for name, desc in selected:
+        for entry in selected:
+            name, desc, wargs, wpython = workload_entry(entry)
             print(f"[{name}] building + verifying outputs...", flush=True)
-            variants, out = build_workload(name, tmp, rustc, include_python)
+            variants, out = build_workload(
+                name, tmp, rustc, include_python and wpython, wargs)
             print(f"[{name}] output verified: "
                   f"{out.decode('utf-8', 'replace').strip()!r}; "
                   f"timing {args.runs} runs/variant...", flush=True)
