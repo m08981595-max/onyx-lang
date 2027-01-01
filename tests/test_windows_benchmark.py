@@ -468,6 +468,15 @@ def _failure_excerpt(stdout, stderr):
     # the one line that names the cause.
     headers = []
     lines = text.splitlines()
+    # Run 102: a slice timeout's tail named no running
+    # test.  The packages watchdog prints WATCHDOG lines
+    # naming it; lift the last one into the header budget
+    # so the annotation names the hung/slow test even
+    # when the stack dump fills the tail.
+    watchdog = [line.strip() for line in lines
+                if line.startswith("WATCHDOG ")]
+    if watchdog:
+        headers.append(watchdog[-1][:240])
     for index, line in enumerate(lines):
         if not line.startswith(("FAIL: ", "ERROR: ")):
             continue
@@ -1141,6 +1150,19 @@ class SliceTestsStageTest(unittest.TestCase):
         text = _failure_excerpt(b"", err)
         for i in range(5):
             self.assertIn(f"FAIL: test_{i}", text)
+
+    def test_failure_excerpt_names_watchdog_test(self):
+        # Run 102 permanent case: the watchdog line naming
+        # the running test survives excerpting even when a
+        # long stack dump after it fills the tail budget.
+        err = (b"....s..\n"
+               b"WATCHDOG test_packages still running after "
+               b"900s; current test: "
+               b"PackageProject.test_slow_one\n"
+               + b"  File \"x.py\", line 1, in f\n" * 400)
+        text = _failure_excerpt(b"", err)
+        self.assertIn("WATCHDOG", text)
+        self.assertIn("test_slow_one", text)
 
     def test_all_pass_one_notice_annotation(self):
         rc, ran, text = self._run()
