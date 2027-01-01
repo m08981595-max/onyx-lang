@@ -8347,6 +8347,44 @@ def _pin_onx_dir(root, onx_dir):
     return root_fd, onx_fd
 
 
+def _create_unique_dir(parent, prefix):
+    """Exclusively create parent/prefix<unguessable>, bounded.
+
+    tempfile.mkdtemp is deliberately not used: on Windows
+    it retries ANY PermissionError while the parent looks
+    writable (its comment: a name collision with an
+    existing directory reports PermissionError there),
+    up to TMP_MAX candidate names, each retry re-checking
+    isdir/access on the parent.  A genuine write denial
+    therefore spins through thousands of names instead of
+    failing -- run 122's staging_create test, which
+    injects exactly that denial, was still inside mkdtemp
+    when the 1050s watchdog named it, and a real unwritable
+    .onx would hang install the same way before failing
+    with a misleading "no usable name".  Here a collision
+    (FileExistsError, or PermissionError with this
+    candidate actually present, the Windows collision
+    shape) retries a fresh 64-bit name, at most 100
+    attempts like the pinned-descriptor path; a denial
+    with no candidate present is a real write failure and
+    propagates at once for the caller to name.
+    """
+    for _attempt in range(100):
+        path = os.path.join(
+            parent, prefix + os.urandom(8).hex())
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            continue
+        except PermissionError:
+            if os.path.lexists(path):
+                continue
+            raise
+        return path
+    raise OSError(errno.EEXIST,
+                  "cannot create a unique directory")
+
+
 def _create_staging_dir(onx_dir, onx_fd):
     """(staging_path, staging_fd) created inside pinned .onx.
 
@@ -8355,13 +8393,13 @@ def _create_staging_dir(onx_dir, onx_fd):
     an unguessable name and 0700 mode (mkdtemp's
     contract, which has no dir_fd form), then pinned by
     descriptor itself; the path spelling is kept only
-    for naming and for the Windows fallback, where
-    mkdtemp under the checked .onx path is used as
-    before.
+    for naming and for the Windows fallback, where the
+    same bounded exclusive creation runs by path under
+    the checked .onx (see _create_unique_dir for why
+    mkdtemp itself is not used there).
     """
     if onx_fd is None:
-        return tempfile.mkdtemp(prefix=".staging-",
-                                 dir=onx_dir), None
+        return _create_unique_dir(onx_dir, ".staging-"), None
     for _attempt in range(100):
         name = ".staging-" + os.urandom(8).hex()
         try:
@@ -8728,22 +8766,19 @@ def _cmd_install(root, display_root=None, check_fn=None):
             if onx_entry_exists("packages"):
                 # Moving the previous tree aside is a write: a
                 # failure is a package diagnostic, never a raw
-                # OSError, and an empty .previous- directory it
-                # created is removed or named, never orphaned.
-                # With a pinned .onx the rename is relative
-                # to it under an unguessable name that was
-                # never pre-created, so no empty directory
-                # window exists at all.
+                # OSError.  The rename target is an unguessable
+                # name that is never pre-created, on Windows
+                # exactly as under a pinned .onx, so no empty
+                # directory window exists at all and nothing
+                # created here can be orphaned (the Windows
+                # path used to mkdtemp+rmdir the name first,
+                # which also inherited mkdtemp's PermissionError
+                # retry spin -- see _create_unique_dir).
                 move_detail = None
                 try:
-                    if onx_fd is not None:
-                        previous = os.path.join(
-                            onx_dir, ".previous-" +
-                            os.urandom(8).hex())
-                    else:
-                        previous = tempfile.mkdtemp(
-                            prefix=".previous-", dir=onx_dir)
-                        os.rmdir(previous)
+                    previous = os.path.join(
+                        onx_dir, ".previous-" +
+                        os.urandom(8).hex())
                     _rename_in_onx(
                         "packages",
                         os.path.basename(previous), onx_fd,
@@ -8753,33 +8788,13 @@ def _cmd_install(root, display_root=None, check_fn=None):
                     move_detail = getattr(e, "strerror", None) \
                         or type(e).__name__
                 if move_detail is not None:
-                    orphan = None
-                    if onx_fd is None and \
-                            previous is not None and \
-                            os.path.lexists(previous) and \
-                            os.path.lexists(target_base):
-                        try:
-                            os.rmdir(previous)
-                        except OSError:
-                            orphan = os.path.basename(previous)
-                    orphan_en = (
-                        f'; the empty directory '
-                        f'".onx/{orphan}" could not be removed '
-                        f"and was left in place, named here -- "
-                        f"remove it deliberately") \
-                        if orphan else ""
-                    orphan_ar = (
-                        f'؛ والمجلد الفارغ ".onx/{orphan}" ما '
-                        f"اتشالش واتساب في مكانه واتسمّى هنا — "
-                        f"شيله بقصد") if orphan else ""
                     _err("ONX-E7401",
                          f"cannot move the previous installed "
                          f"tree aside ({move_detail}); install "
-                         f"aborted, previous tree untouched"
-                         f"{orphan_en}",
+                         f"aborted, previous tree untouched",
                          f"مش قادر ينقل الشجرة المثبتة السابقة "
                          f"على جنب ({move_detail})؛ التثبيت اتوقف "
-                         f"والشجرة السابقة زي ما هي{orphan_ar}",
+                         f"والشجرة السابقة زي ما هي",
                          "fix the directory's permissions or "
                          "free disk space, then retry",
                          "صلّح صلاحيات المجلد أو فضّي مساحة قرص "
@@ -8894,15 +8909,13 @@ def _cmd_install(root, display_root=None, check_fn=None):
                 rollback_failed = False
                 try:
                     if onx_entry_exists("packages"):
-                        if onx_fd is not None:
-                            failed = os.path.join(
-                                onx_dir, ".failed-" +
-                                os.urandom(8).hex())
-                        else:
-                            failed = tempfile.mkdtemp(
-                                prefix=".failed-",
-                                dir=onx_dir)
-                            os.rmdir(failed)
+                        # Unguessable name, never pre-created,
+                        # Windows exactly as pinned (mkdtemp
+                        # here inherited its PermissionError
+                        # retry spin -- see _create_unique_dir).
+                        failed = os.path.join(
+                            onx_dir, ".failed-" +
+                            os.urandom(8).hex())
                         _rename_in_onx(
                             "packages",
                             os.path.basename(failed), onx_fd,

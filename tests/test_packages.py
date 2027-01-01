@@ -2720,8 +2720,8 @@ class PackageProject(unittest.TestCase):
         def staging_mkdir_fails(path, mode=0o777, *,
                                 dir_fd=None):
             # POSIX creates staging by relative name under
-            # the pinned .onx; Windows mkdtemp creates it
-            # by full path (run 90) -- judge the basename.
+            # the pinned .onx; Windows creates it by full
+            # path -- judge the basename.
             if os.path.basename(str(path)).startswith(
                     ".staging-"):
                 raise PermissionError(13, "Permission denied")
@@ -2736,6 +2736,63 @@ class PackageProject(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, OSError)
         self.assertIn("cannot write", str(caught.exception))
         self.assertEqual(self.installed_greeter(), before)
+        self.assertEqual(self.staging_leftovers(), [])
+
+        # Run 122 root cause, pinned directly on the
+        # Windows path branch (onx_fd=None) on any
+        # platform: tempfile.mkdtemp retries ANY
+        # PermissionError while the parent looks writable,
+        # up to TMP_MAX names, so the injected denial above
+        # spun inside mkdtemp until the 1050s watchdog on
+        # Windows.  The bounded replacement must fail a
+        # genuine denial after exactly one attempt, retry
+        # only a real collision (PermissionError with the
+        # candidate present, the Windows collision shape,
+        # or FileExistsError), and cap even collisions.
+        onx_dir = os.path.join(self.app, ".onx")
+        attempts = []
+
+        def denial(path, mode=0o777, **kwargs):
+            attempts.append(str(path))
+            raise PermissionError(13, "Permission denied")
+
+        with mock.patch("os.mkdir", denial):
+            with self.assertRaises(PermissionError):
+                packages._create_staging_dir(onx_dir, None)
+        self.assertEqual(len(attempts), 1)
+
+        attempts.clear()
+        collided = []
+
+        def collision_then_ok(path, mode=0o777, **kwargs):
+            attempts.append(str(path))
+            if len(attempts) == 1:
+                real_mkdir(path, mode)
+                collided.append(str(path))
+                raise PermissionError(
+                    13, "Permission denied")
+            return real_mkdir(path, mode)
+
+        with mock.patch("os.mkdir", collision_then_ok):
+            staging, staging_fd = \
+                packages._create_staging_dir(onx_dir, None)
+        self.assertIsNone(staging_fd)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(os.path.isdir(staging))
+        self.assertNotEqual(staging, collided[0])
+        os.rmdir(staging)
+        os.rmdir(collided[0])
+
+        attempts.clear()
+
+        def always_exists(path, mode=0o777, **kwargs):
+            attempts.append(str(path))
+            raise FileExistsError(17, "File exists")
+
+        with mock.patch("os.mkdir", always_exists):
+            with self.assertRaises(OSError):
+                packages._create_staging_dir(onx_dir, None)
+        self.assertEqual(len(attempts), 100)
         self.assertEqual(self.staging_leftovers(), [])
 
     def test_write_errors_install_staged_write(self):
