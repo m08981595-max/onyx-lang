@@ -2838,36 +2838,63 @@ class TestReview5SymlinkSnapshot(unittest.TestCase):
         """A Windows junction simulated at ``path``.
 
         A real junction's lstat reports a plain
-        directory (S_IFDIR), never S_IFLNK, and only
-        os.path.isjunction names it a link; rmdir
-        removes the link itself, never its target.
-        An empty real directory plus an isjunction
-        patched to that directory's own identity
-        (inode and times, not its path: the project
-        directory restore recreates is a different
-        entry and no junction) reproduces exactly
-        the shape restore judges, on every platform.
-        Returns the patch context; the directory is
-        created here and left for restore to remove
-        (or refuse).
+        directory (S_IFDIR), never S_IFLNK, carrying
+        the FILE_ATTRIBUTE_REPARSE_POINT bit in
+        st_file_attributes (and os.path.isjunction
+        names it a link); rmdir removes the link
+        itself, never its target.  An empty real
+        directory plus lstat/isjunction patched to
+        that directory's own identity (inode and
+        times, not its path: the project directory
+        restore recreates is a different entry and
+        no junction) reproduces exactly the shape
+        restore judges, on every platform.  Returns
+        the patch context; the directory is created
+        here and left for restore to remove (or
+        refuse).
         """
+        import contextlib
         import unittest.mock as mock
         os.mkdir(path)
         st = os.lstat(path)
         planted = (st.st_dev, st.st_ino,
                    st.st_mtime_ns, st.st_ctime_ns)
+        real_lstat = os.lstat
 
-        def fake_isjunction(candidate):
-            try:
-                current = os.lstat(candidate)
-            except OSError:
-                return False
+        def is_planted(current):
             return (current.st_dev, current.st_ino,
                     current.st_mtime_ns,
                     current.st_ctime_ns) == planted
 
-        return mock.patch("os.path.isjunction",
-                          fake_isjunction, create=True)
+        def fake_isjunction(candidate):
+            try:
+                current = real_lstat(candidate)
+            except OSError:
+                return False
+            return is_planted(current)
+
+        class ReparseStat:
+            def __init__(self, current):
+                self._st = current
+                self.st_file_attributes = \
+                    getattr(current, "st_file_attributes",
+                            0x10) | 0x400
+
+            def __getattr__(self, name):
+                return getattr(self._st, name)
+
+        def fake_lstat(candidate, *args, **kwargs):
+            current = real_lstat(candidate, *args, **kwargs)
+            return ReparseStat(current) \
+                if is_planted(current) else current
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch(
+            "os.path.isjunction", fake_isjunction,
+            create=True))
+        stack.enter_context(mock.patch.object(
+            os, "lstat", fake_lstat))
+        return stack
 
     def test_windows_planted_junction_over_project(self):
         # A junction planted where the project
