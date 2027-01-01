@@ -7947,6 +7947,101 @@ class PackageProject(unittest.TestCase):
         self.assertIn("changed during install",
                       str(caught.exception))
 
+    def test_lock_own_write_windows_change_time_move_ok(
+            self):
+        # Run 94: binding NTFS ChangeTime in the
+        # post-write root check refused every pkg lock
+        # on Windows, because creating the lock temp
+        # and replacing onx.lock inside the root moves
+        # the root's own ChangeTime -- the operation's
+        # legitimate write, exactly as POSIX ctime
+        # moves.  Simulate that move (root ChangeTime
+        # advances inside os.replace, nowhere else):
+        # first lock and re-lock both succeed.  The
+        # allowance is only for our own write: a
+        # ChangeTime move during the package check
+        # (root renamed away and back, before any
+        # write) still refuses with nothing written,
+        # and a stranger planted in the root during
+        # the write still refuses with the previous
+        # lock restored.
+        lock_path = os.path.join(self.app, "onx.lock")
+        state = {"root_change": 100}
+
+        def change_time(path=None, fd=None, follow=False):
+            if path is not None and os.path.abspath(
+                    path) == os.path.abspath(self.app):
+                return state["root_change"]
+            return 100
+
+        real_replace = os.replace
+
+        def replace_hook(action=None):
+            fired = []
+
+            def hook(src, dst, *args, **kwargs):
+                result = real_replace(src, dst, *args,
+                                      **kwargs)
+                if not fired and os.path.basename(
+                        str(dst)) == "onx.lock":
+                    fired.append(True)
+                    # The write itself moves the root's
+                    # ChangeTime on NTFS.
+                    state["root_change"] += 100
+                    if action is not None:
+                        action()
+                return result
+
+            return hook
+
+        with mock.patch.object(
+                packages, "_windows_change_time",
+                side_effect=change_time):
+            # External move before the write: refused,
+            # nothing written.
+            def flip_during_check(path, context, name):
+                state["root_change"] += 100
+                return None
+
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                packages.cmd_lock(
+                    self.app, self.app,
+                    check_fn=flip_during_check)
+            self.assertIn("refusing to write onx.lock",
+                          str(caught.exception))
+            self.assertFalse(os.path.exists(lock_path))
+            # Our own write moving ChangeTime: first
+            # lock and re-lock succeed.
+            for _ in range(2):
+                with mock.patch(
+                        "os.replace", replace_hook()):
+                    packages.cmd_lock(self.app, self.app)
+                self.assertTrue(os.path.exists(lock_path))
+            with open(lock_path, "rb") as f:
+                lock_bytes = f.read()
+            # A real external change in the write
+            # window still refuses and restores.
+            evil = os.path.join(self.app, "evil.onx")
+
+            def plant_evil():
+                write(evil, "def evil() -> int:\n"
+                            "    return 1\n")
+
+            with mock.patch(
+                    "os.replace",
+                    replace_hook(plant_evil)):
+                with self.assertRaises(
+                        packages.PackageError) as caught:
+                    packages.cmd_lock(self.app, self.app)
+            self.assertIn("changed during the lock write",
+                          str(caught.exception))
+            with open(lock_path, "rb") as f:
+                self.assertEqual(f.read(), lock_bytes)
+            os.unlink(evil)
+            packages.cmd_install(self.app, self.app)
+            packages.cmd_verify(self.app, self.app)
+
     def test_gate_snapshot_binds_every_window(self):
         # The protected snapshot used to be taken after
         # compile and after the test runner's rustc, with

@@ -2867,8 +2867,11 @@ class Review50EleventhTest(_DiagnoseMixin, unittest.TestCase):
             os.makedirs(os.path.join(
                 proj, "outdir" + disk_space, trap))
 
+            last_proc = []
+
             def run(argv):
                 proc = self.run_cli(argv, proj)
+                last_proc[:] = [proc]
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 envelope = json.loads(proc.stdout)
                 self.assertNotIn(base, proc.stdout)
@@ -2886,12 +2889,26 @@ class Review50EleventhTest(_DiagnoseMixin, unittest.TestCase):
             self.assertFalse(
                 diag["message"]["ar"].startswith("عربي"))
             # Output is a directory with the trap in its name.
+            # The human line keeps the user's spelling
+            # exactly ("outdir / ..."); the envelope slot
+            # is the deterministic display form, relative
+            # to the entry dir regardless of how the path
+            # was spelled (_display_path), so an existing
+            # directory displays by its on-disk name --
+            # which on Windows cannot carry the trailing
+            # space Win32 strips (run 94: the envelope
+            # said "outdir/ ..." and the old expectation
+            # demanded the user's spelling there too).
             diag = run(["build", "--format", "json", "main.onx",
                         "-o", "outdir /" + trap])
+            self.assertIn(
+                '"outdir / عربي كلام كثير هنا"',
+                last_proc[0].stderr)
             self.assertEqual(
                 diag["message"]["en"],
                 'output path is not a file: '
-                '"outdir / عربي كلام كثير هنا"')
+                '"outdir' + disk_space
+                + '/ عربي كلام كثير هنا"')
             self.assertFalse(
                 diag["message"]["ar"].startswith("عربي"))
             # Missing source and non-regular source.

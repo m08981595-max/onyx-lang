@@ -258,6 +258,15 @@ import sys
 import tempfile
 import unicodedata
 
+# Path fingerprints live in fingerprint.py (shared with
+# the compiler's plain source snapshots, which must not
+# load this whole module at startup); re-exported here
+# so every packages._path_fingerprint caller and test
+# keeps the one implementation.
+from fingerprint import (  # noqa: E402
+    _fingerprint_from_stat, _open_nofollow,
+    _path_fingerprint, _xattrs_of)
+
 MANIFEST_NAME = "onx.toml"
 LOCK_NAME = "onx.lock"
 INSTALL_DIR = os.path.join(".onx", "packages")
@@ -1295,23 +1304,6 @@ def parse_manifest(text, file):
             "dependencies": dependencies}
 
 
-def _open_nofollow(path):
-    """os.open that never follows a final symlink.
-
-    The lstat checks in the readers below are not enough on
-    their own: a regular file swapped for a symlink between
-    lstat and open would be followed outside.  O_NOFOLLOW
-    makes the open itself refuse the link (ELOOP) where the
-    platform offers it; O_NONBLOCK keeps a swapped-in FIFO
-    from blocking the open before fstat can refuse it.
-    """
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | \
-        getattr(os, "O_CLOEXEC", 0) | \
-        getattr(os, "O_NONBLOCK", 0) | \
-        getattr(os, "O_NOFOLLOW", 0)
-    return os.open(path, flags)
-
-
 def _refuse_hardlink(display, code, file=None, data=None):
     """A trusted file with st_nlink > 1 is refused.
 
@@ -1863,104 +1855,6 @@ def _display_changed(items, hidden=0, cap=50):
     """
     return _display_list(items, cap=cap,
                          total=len(items) + hidden)
-
-
-def _fingerprint_from_stat(path, st, raw_limit=None,
-                           listing=False):
-    """Gate fingerprint of one protected path, from lstat.
-
-    Existence, identity, type/mode, ownership, link count,
-    ctime/mtime, size, link target and captured xattrs --
-    everything a later snapshot must match before it may
-    record the path as gate truth.  atime is deliberately
-    absent: verification itself reads these files, and a
-    read moving atime is not tamper.  ``listing`` adds a
-    bounded sorted directory listing (None past the cap,
-    where the installed-tree verification's own budgets
-    refuse the content anyway); ``raw_limit`` adds the
-    bytes of a regular sole-link file up to that limit
-    (a package's own onx.lock, whose expected bytes the
-    gate -- not a later re-read -- must supply), read
-    through a no-follow descriptor whose identity is
-    re-checked against the lstat, so a swap during the
-    read yields no bytes rather than a victim's.
-    """
-    fingerprint = {
-        "exists": True,
-        "dev": st.st_dev, "ino": st.st_ino,
-        "mode": st.st_mode, "uid": st.st_uid,
-        "gid": st.st_gid, "nlink": st.st_nlink,
-        "ctime_ns": st.st_ctime_ns,
-        "mtime_ns": st.st_mtime_ns,
-        "size": st.st_size,
-        "link": None, "xattrs": _xattrs_of(path),
-        "listing": None, "listing_recorded": listing,
-        "raw": None,
-    }
-    if stat.S_ISLNK(st.st_mode):
-        try:
-            fingerprint["link"] = os.readlink(path)
-        except (OSError, ValueError):
-            fingerprint["link"] = ""
-    if listing and stat.S_ISDIR(st.st_mode):
-        names = []
-        chars = 0
-        try:
-            with os.scandir(path) as entries:
-                for entry in entries:
-                    names.append(entry.name)
-                    chars += len(entry.name)
-                    if len(names) > 4096 or chars > 262144:
-                        names = None
-                        break
-        except (OSError, ValueError):
-            names = None
-        fingerprint["listing"] = \
-            tuple(sorted(names)) if names is not None \
-            else None
-    if raw_limit is not None and \
-            stat.S_ISREG(st.st_mode) and \
-            st.st_nlink <= 1 and st.st_size <= raw_limit:
-        try:
-            fd = _open_nofollow(path)
-        except (OSError, ValueError):
-            fd = None
-        if fd is not None:
-            try:
-                opened = os.fstat(fd)
-                if (opened.st_dev, opened.st_ino) == \
-                        (st.st_dev, st.st_ino) and \
-                        stat.S_ISREG(opened.st_mode):
-                    chunks = []
-                    remaining = raw_limit + 1
-                    while remaining > 0:
-                        chunk = os.read(
-                            fd, min(65536, remaining))
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                        remaining -= len(chunk)
-                    raw = b"".join(chunks)
-                    if len(raw) <= raw_limit:
-                        fingerprint["raw"] = raw
-            except (OSError, ValueError):
-                fingerprint["raw"] = None
-            finally:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-    return fingerprint
-
-
-def _path_fingerprint(path, raw_limit=None, listing=False):
-    """_fingerprint_from_stat by path; missing is explicit."""
-    try:
-        st = os.lstat(path)
-    except (OSError, ValueError):
-        return {"exists": False}
-    return _fingerprint_from_stat(
-        path, st, raw_limit=raw_limit, listing=listing)
 
 
 def _protected_fingerprints(root, packages):
@@ -2843,7 +2737,6 @@ def _check_package_component(name, rel, component, is_dir):
              f"مرفوضة",
              "rename it to a portable name",
              "غيّر اسمه لاسم محمول", data={"package": name})
-
 
 
 def _read_package_file(root, rel, name, limit,
@@ -6940,7 +6833,26 @@ def _cmd_lock(root, display_root=None, check_fn=None):
         # Writing the lock legitimately moves the root
         # directory's ctime/mtime, so after the write
         # only identity (dev/ino, link shape) binds --
-        # a swapped root still mismatches.
+        # a swapped root still mismatches.  The NTFS
+        # ChangeTime pair (indices 9, 10) is the Windows
+        # counterpart of the ctime pair (2, 7): creating
+        # the lock temp and replacing onx.lock inside
+        # the root moves the root's own ChangeTime, so
+        # binding it here refused every pkg lock on
+        # Windows (run 94) for this operation's own
+        # write.  Excluding it is parity with the POSIX
+        # ctime allowance, not a weaker check: dev/ino
+        # and link shape still bind here, and the root
+        # state comparison below (mode, ownership,
+        # xattrs, listing with onx.lock the only added
+        # entry) plus the manifest/source/lock
+        # fingerprints still refuse a planted stranger,
+        # a chmod/setxattr or corrupted content in the
+        # write window.  ChangeTime still binds in
+        # _check_project_root_identity, where no write
+        # of ours precedes the check, so a root renamed
+        # away and back during the package check is
+        # still refused before anything is written.
         if root_snapshot is None:
             return True
         now = _project_root_identity(root)
@@ -6948,7 +6860,7 @@ def _cmd_lock(root, display_root=None, check_fn=None):
             return False
         return all(now[index] == root_snapshot[index]
                    for index in range(len(now))
-                   if index not in (2, 7))
+                   if index not in (2, 7, 9, 10))
 
     # Bound fingerprints of the state this lock leaves:
     # captured after the write (the root and lock entries
@@ -7802,49 +7714,6 @@ def _verify_locked_base(base, packages, abort, label_en,
         abort(f"the {label_en} packages tree changed "
               f"during install",
               f"شجرة {label_ar_pkgs} اتغيّرت أثناء التثبيت")
-
-
-def _xattrs_of(path, follow_symlinks=False):
-    """{name: value} extended attributes, or None.
-
-    None means "not observable here" -- the platform has
-    no listxattr (Windows), reading them failed, or they
-    exceed the declared capture bound (64 names, 64 KiB
-    of values) -- and callers compare only a captured
-    dict, never claim an unobservable attribute set was
-    verified.  Where they are observable, a setxattr
-    planted during a check is compared by name and
-    value, not merely inferred from ctime.  Declared
-    limit: on a platform without listxattr, extended
-    attributes (alternate data streams included) are
-    outside this identity, and a chmod round-trip that
-    restores the mode may also leave ctime unmoved
-    there (Windows ctime is creation time, compared
-    exactly as recorded); the mode/inode/bytes checks
-    still bind.
-    """
-    listxattr = getattr(os, "listxattr", None)
-    getxattr = getattr(os, "getxattr", None)
-    if listxattr is None or getxattr is None:
-        return None
-    try:
-        names = listxattr(
-            path, follow_symlinks=follow_symlinks)
-        if len(names) > 64:
-            return None
-        attrs = {}
-        total = 0
-        for name in names:
-            value = getxattr(
-                path, name,
-                follow_symlinks=follow_symlinks)
-            total += len(name) + len(value)
-            if total > 64 * 1024:
-                return None
-            attrs[name] = value
-        return attrs
-    except (OSError, ValueError, TypeError):
-        return None
 
 
 def _dir_mode_identity(path):

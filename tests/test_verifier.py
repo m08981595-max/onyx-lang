@@ -83,6 +83,43 @@ class TestSolver(unittest.TestCase):
         self.assertEqual(status, "sat")
         self.assertTrue(verifier.formula_eval(formula, model))
 
+    def test_integer_fm_and_fractional_atoms_stay_exact(self):
+        # Run 94: integral constraints eliminate in plain
+        # ints (only model bounds divide, as Fractions);
+        # a genuinely fractional coefficient still rides
+        # as a Fraction.  Both must decide exactly --
+        # never through float division.
+        from fractions import Fraction
+        bounds = {"x": (verifier.I64_MIN, verifier.I64_MAX),
+                  "y": (verifier.I64_MIN, verifier.I64_MAX)}
+        # x + y <= 3 and x - y <= 1 give 2x <= 4: the
+        # vertex (2, 1) is the largest x, so x >= 2 is
+        # sat and x >= 3 is unsat.
+        base = [
+            verifier.atom_le(({"x": 1, "y": 1}, 0), 3),
+            verifier.atom_le(({"x": 1, "y": -1}, 0), 1)]
+        status, model = verifier.solve(verifier.f_and(
+            base + [verifier.atom_le(({"x": -1}, 0), -2)]),
+            bounds)
+        self.assertEqual(status, "sat")
+        self.assertEqual(model["x"], 2)
+        self.assertEqual(
+            verifier.solve(verifier.f_and(
+                base + [verifier.atom_le(({"x": -1}, 0), -3)]),
+                bounds)[0], "unsat")
+        # (1/2)x <= 1 with x >= 3 is unsat; x >= 2 sat
+        # with a model that really satisfies it.
+        half = ("le", {"x": Fraction(1, 2)}, Fraction(1))
+        self.assertEqual(
+            verifier.solve(verifier.f_and([
+                half, verifier.atom_le(({"x": -1}, 0), -3)]),
+                bounds)[0], "unsat")
+        status, model = verifier.solve(verifier.f_and([
+            half, verifier.atom_le(({"x": -1}, 0), -2)]),
+            bounds)
+        self.assertEqual(status, "sat")
+        self.assertEqual(model["x"], 2)
+
 
 class TestProven(VerifierTestCase):
     def test_simple_proven_and_check_removed_from_rust(self):
