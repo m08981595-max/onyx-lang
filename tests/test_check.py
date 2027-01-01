@@ -1071,7 +1071,7 @@ class NoWriteNoRustcTest(unittest.TestCase):
             os.makedirs(tool)
             for name in ("onx", "onyx.py", "frontend.py",
                          "verifier.py", "diagnostics.py", "formatter.py",
-                         "packages.py",
+                         "packages.py", "fingerprint.py",
                          "diagnostics_registry.json"):
                 shutil.copy(os.path.join(ROOT, name),
                             os.path.join(tool, name))
@@ -1417,7 +1417,7 @@ class Review51BreaksTest(unittest.TestCase):
             os.makedirs(tool)
             for name in ("onx", "onyx.py", "frontend.py",
                          "verifier.py", "diagnostics.py", "formatter.py",
-                         "packages.py",
+                         "packages.py", "fingerprint.py",
                          "diagnostics_registry.json"):
                 shutil.copy(os.path.join(ROOT, name),
                             os.path.join(tool, name))
@@ -1743,7 +1743,7 @@ class Review51SecondBreaksTest(unittest.TestCase):
         os.makedirs(tool)
         for name in ("onx", "onyx.py", "frontend.py",
                      "verifier.py", "diagnostics.py", "formatter.py",
-                         "packages.py",
+                         "packages.py", "fingerprint.py",
                      "diagnostics_registry.json"):
             shutil.copy(os.path.join(ROOT, name),
                         os.path.join(tool, name))
@@ -2235,7 +2235,7 @@ class Review51ThirdBreaksTest(unittest.TestCase):
             os.makedirs(tool)
             for name in ("onx", "onyx.py", "frontend.py",
                          "verifier.py", "diagnostics.py", "formatter.py",
-                         "packages.py",
+                         "packages.py", "fingerprint.py",
                          "diagnostics_registry.json"):
                 shutil.copy(os.path.join(ROOT, name),
                             os.path.join(tool, name))
@@ -7238,12 +7238,31 @@ class TimingSmokeTest(unittest.TestCase):
         # Importing the compiler must not load the
         # formatter (fmt only) or compile the diagnostics
         # classification rules (first error only).
+        # Run 94 (nums p95 328ms): subprocess and secrets
+        # (build/run/test only) are lazy too, and first
+        # use still gets the real module.  The package
+        # manager is lazy as well: a plain check with no
+        # onx.toml beside the entry (stdlib/nums.onx,
+        # the timing target itself) never loads it --
+        # source fingerprints live in fingerprint.py.
         proc = subprocess.run(
             [sys.executable, "-c",
              "import sys, onyx, diagnostics;"
              "assert 'formatter' not in sys.modules;"
+             "assert 'subprocess' not in sys.modules;"
+             "assert 'secrets' not in sys.modules;"
+             "assert 'packages' not in sys.modules;"
              "assert diagnostics._COMPILED is None;"
+             "assert onyx.main(['check',"
+             " 'stdlib/nums.onx']) == 0;"
+             "assert 'packages' not in sys.modules;"
+             "assert 'subprocess' not in sys.modules;"
              "assert onyx.formatter is not None;"
+             "assert onyx.subprocess.PIPE is not None;"
+             "assert 'subprocess' in sys.modules;"
+             "assert len(onyx.secrets.token_hex(4)) == 8;"
+             "assert onyx._packages.MAX_LOCK_BYTES > 0;"
+             "assert 'packages' in sys.modules;"
              "assert diagnostics.classify("
              "'file not found: x') == 'ONX-E7001'"],
             cwd=ROOT, capture_output=True, text=True,

@@ -414,16 +414,44 @@ def _fm_rational_model(atoms, bounds, deadline=None):
     Raises _SolverLimit when the problem grows past the caps; the
     caller turns that into 'unknown' (unproven), never a guess.
     """
-    constraints = []  # (coeffs dict var->Fraction, rhs Fraction)
+    # Constraints stay in plain ints whenever the atoms
+    # and bounds are integral (the compiler's formulas
+    # always are): Fourier-Motzkin combination is
+    # multiplication and addition, so integral
+    # coefficients stay integral through every
+    # elimination, and only the model-reconstruction
+    # bound expressions below divide (as exact
+    # Fractions).  Wrapping every coefficient in a
+    # Fraction taxed each solver query -- the easy
+    # ensures of stdlib/nums.onx alone spent ~90ms of
+    # the 0.2s check budget there (run 94).  The
+    # arithmetic, caps, elimination order and results
+    # are identical; a non-integral coefficient still
+    # rides as a Fraction exactly as before.
+    def _exact(value):
+        if type(value) is int:
+            return value
+        fraction = Fraction(value)
+        return fraction.numerator \
+            if fraction.denominator == 1 else fraction
+
+    constraints = []  # (coeffs dict var->int/Fraction, rhs)
     seen_vars = set()
     for _kind, coeffs, rhs in atoms:
         seen_vars.update(coeffs)
-        constraints.append(({v: Fraction(c) for v, c in coeffs.items() if c},
-                            Fraction(rhs)))
+        constraints.append(
+            ({v: _exact(c) for v, c in coeffs.items() if c},
+             _exact(rhs)))
     for var, (lo, hi) in bounds.items():
         if var in seen_vars:
-            constraints.append(({var: Fraction(1)}, Fraction(hi)))
-            constraints.append(({var: Fraction(-1)}, Fraction(-lo)))
+            constraints.append(({var: 1}, _exact(hi)))
+            constraints.append(({var: -1}, _exact(-lo)))
+
+    def _bits(value):
+        if type(value) is int:
+            return value.bit_length()
+        return max(value.numerator.bit_length(),
+                   value.denominator.bit_length())
 
     def normalize(cons):
         out = {}
@@ -433,12 +461,10 @@ def _fm_rational_model(atoms, bounds, deadline=None):
                 if rhs < 0:
                     return None
                 continue
-            if rhs.numerator.bit_length() > _MAX_COEFF_BITS * 4 or \
-                    rhs.denominator.bit_length() > _MAX_COEFF_BITS * 4:
+            if _bits(rhs) > _MAX_COEFF_BITS * 4:
                 raise _SolverLimit()
             for c in coeffs.values():
-                if c.numerator.bit_length() > _MAX_COEFF_BITS or \
-                        c.denominator.bit_length() > _MAX_COEFF_BITS:
+                if _bits(c) > _MAX_COEFF_BITS:
                     raise _SolverLimit()
             key = frozenset(coeffs.items())
             if key not in out or rhs < out[key][1]:
@@ -473,13 +499,22 @@ def _fm_rational_model(atoms, bounds, deadline=None):
         lowers, uppers, rest = [], [], []
         pos_cons, neg_cons = [], []
         for coeffs, rhs in constraints:
-            c = coeffs.get(var, Fraction(0))
+            c = coeffs.get(var, 0)
             if c == 0:
                 rest.append((coeffs, rhs))
                 continue
             others = {v: a for v, a in coeffs.items() if v != var}
             # c*var + others <= rhs  ->  var bound (rhs - others) / c
-            bound = ({v: -a / c for v, a in others.items()}, rhs / c)
+            # Exact division: Fraction(int, int), never float.
+            if type(c) is int:
+                bound = ({v: Fraction(-a, c) if type(a) is int
+                          else -a / c
+                          for v, a in others.items()},
+                         Fraction(rhs, c)
+                         if type(rhs) is int else rhs / c)
+            else:
+                bound = ({v: -a / c for v, a in others.items()},
+                         rhs / c)
             if c > 0:
                 uppers.append(bound)
                 pos_cons.append((coeffs, rhs))
@@ -495,10 +530,10 @@ def _fm_rational_model(atoms, bounds, deadline=None):
                 coeffs = {}
                 for v, a in p_coeffs.items():
                     if v != var:
-                        coeffs[v] = coeffs.get(v, Fraction(0)) + (-cn) * a
+                        coeffs[v] = coeffs.get(v, 0) + (-cn) * a
                 for v, a in n_coeffs.items():
                     if v != var:
-                        coeffs[v] = coeffs.get(v, Fraction(0)) + cp * a
+                        coeffs[v] = coeffs.get(v, 0) + cp * a
                 combined.append((coeffs, (-cn) * p_rhs + cp * n_rhs))
                 if len(combined) > _MAX_CONSTRAINTS * 2:
                     raise _SolverLimit()

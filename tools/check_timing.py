@@ -50,7 +50,7 @@ RUNS = 20
 # break the cold run again.
 TOOL_FILES = ("onx", "onyx.py", "frontend.py", "verifier.py",
               "diagnostics.py", "formatter.py", "packages.py",
-              "diagnostics_registry.json")
+              "fingerprint.py", "diagnostics_registry.json")
 
 
 def timed(argv, cwd=ROOT, env=None):
