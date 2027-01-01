@@ -266,7 +266,7 @@ Server في سطر ختامه.
 ## الاختبارات والقياس
 
 ```bash
-python3 -m unittest discover -s tests  # اختبارات المترجم كاملة (535 اختبارًا مكتشفًا بالعدّ، 2026-12-30)
+python3 -m unittest discover -s tests  # اختبارات المترجم كاملة (1280 اختبارًا بعدّ `def test_` في tests/، 2027-01-01)
 python3 tools/differential.py          # مقارنة مع CPython: صفر فرق صامت في 250 حالة
 python3 tools/fuzz_frontend.py         # fuzz: 100 ألف مدخل مشوّه
 python3 tools/fuzz_contracts.py        # fuzz عقود بعقود واستدعاءات
