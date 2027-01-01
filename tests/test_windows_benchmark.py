@@ -72,7 +72,10 @@ explicit bridge, not a hidden side effect:
     PACKAGES_SHARDS parallel shard processes: names discovered
     from the suite's own --list-tests (the unittest loader, so
     nothing is silently left out), partitioned deterministically
-    by sorted name round-robin, every test exactly once, each
+    by known test weight (run 110: equal counts timed out with
+    five shards done and one still running; heaviest-first
+    dealing to the lightest shard balances total work), every
+    test exactly once, each
     shard under the same 1200s slice timeout with its own
     watchdog naming shard and current test.  Coverage is proven
     at runtime, not assumed: the partition must reproduce the
@@ -155,15 +158,21 @@ CHECK_TIMING_TIMEOUT_S = 900
 BENCHMARK_TIMEOUT_S = 3600
 
 # Run 106: test_packages.py as parallel shards (see the module
-# docstring).  Six processes: the suite is wait-bound
-# (subprocesses, filesystem identity work), so modest
-# oversubscription past the windows-latest runner's four
-# cores measured fastest locally (PLAN.md run-106 entry);
-# each shard keeps the full 1200s slice timeout (they run in
+# docstring).  Run 110: eight processes, weighted (see
+# _PACKAGES_TEST_WEIGHTS): six round-robin shards left five
+# finished inside 1200s on Windows and one killed at the
+# timeout, so equal counts were not equal work; weighting
+# balances the totals and eight shards cut each shard's work
+# by a quarter against the six-shard wave, for a clear margin
+# under the same 1200s -- the suite is wait-bound
+# (subprocesses, filesystem identity work), and locally the
+# weighted eight-shard wave's heaviest shard measured faster
+# than the weighted six-shard wave's (PLAN.md run-110 entry).
+# Each shard keeps the full 1200s slice timeout (they run in
 # parallel, so the stage bound does not grow) and arms the
 # suite watchdog at 600s so a slow shard names its current
 # test well before any timeout kill.
-PACKAGES_SHARDS = 6
+PACKAGES_SHARDS = 8
 PACKAGES_DISCOVERY_TIMEOUT_S = 300
 PACKAGES_WATCHDOG_S = 600
 
@@ -715,19 +724,107 @@ def _discover_package_tests(path, out=None):
     return names, 0, child_out, child_err
 
 
+# Run 110: sorted round-robin still timed out -- five
+# shards finished inside 1200s (their "Ran N" counts sum
+# to 123 of 148) while shard 1 was still on its last
+# test (test_write_errors...) at the 1050s watchdog and
+# was killed at 1200s.  Equal counts are not equal work:
+# the heavy tests (comb walks, many lock/install/verify
+# rounds, subprocess builds) cost 10-40x the median, and
+# round-robin by name dealt shard 1 several of them.
+# Weights are twice the local per-test seconds from the
+# timing run recorded in PLAN.md (run 110 entry; tests
+# under 1.5s local weigh the default), except the comb
+# walks and test_write_errors, raised for their Windows
+# evidence (identity walks are the Windows-expensive
+# shape, runs 98/102, and write_errors is the test
+# shard 1 died inside).  A stale weight only unbalances
+# a shard;
+# coverage never depends on it (the partition guard and
+# the "Ran N" sum below still prove every test ran).
+_PACKAGES_TEST_WEIGHTS = {
+    "PackageProject.test_comb_empty_dirs_refused_by_budget": 30,
+    "PackageProject.test_zero_packages_lock_only_every_command": 29,
+    "PackageProject.test_verify_extras_zero_packages_and_empty_dirs": 27,
+    "PackageProject.test_long_name_binary_comb_refused_by_char_budget": 26,
+    "PackageProject.test_package_files_checked_as_imported_modules": 26,
+    "PackageProject.test_install_preserves_unknown_previous_content": 21,
+    "PackageProject.test_lock_semantic_tamper_and_canonical_bytes": 20,
+    "PackageProject.test_validate_lock_trie_linear_deep_collisions": 19,
+    "PackageProject.test_no_traceback_malformed_inputs": 18,
+    "PackageProject.test_size_limits_enforced_before_reading": 17,
+    "PackageProject.test_submodule_named_as_package_or_dependency": 17,
+    "PackageProject.test_tampered_installed_lock_and_source_fail": 17,
+    "PackageProject.test_post_final_print_report_and_run_windows": 16,
+    "PackageProject.test_run_json_envelope_guard": 15,
+    "PackageProject.test_build_output_never_destroys_package_files": 14,
+    "PackageProject.test_manifest_strictness": 14,
+    "PackageProject.test_package_name_and_path_portability": 13,
+    "PackageProject.test_package_own_lock_and_git_file_ignored": 13,
+    "PackageProject.test_clean_reinstall_reproduces_hashes_and_output": 12,
+    "PackageProject.test_misleading_package_messages_named": 12,
+    "PackageProject.test_zero_packages_empty_onx_shapes_equivalent": 12,
+    "PackageProject.test_snapshot_comb_shares_component_prefixes": 12,
+    "PackageProject.test_write_errors_package_error_and_reserved_names": 12,
+    "PackageProject.test_check_dir_skips_nested_and_vendored_projects": 11,
+    "PackageProject.test_output_at_root_metadata_tamper_binds": 11,
+    "PackageProject.test_protected_ancestors_metadata_binds": 11,
+    "PackageProject.test_stale_lock_and_missing_install_are_explicit": 11,
+    "PackageProject.test_terminal_injection_in_errors_is_escaped": 11,
+    "PackageProject.test_bom_package_file_locks_installs_and_runs": 9,
+    "PackageProject.test_entry_package_gate_follows_real_file": 9,
+    "PackageProject.test_moved_symlink_source_not_hash_mismatch": 9,
+    "PackageProject.test_local_module_shadowing_package_is_ambiguous": 8,
+    "PackageProject.test_snapshot_path_strings_budgeted_and_shared": 7,
+    "PackageProject.test_deep_package_path_too_long_named_not_tamper": 6,
+    "PackageProject.test_ghost_dependencies_root_and_package": 6,
+    "PackageProject.test_project_without_manifest_unchanged": 6,
+    "PackageProject.test_reserved_names_unified_with_compiler": 6,
+    "PackageProject.test_restore_and_install_bind_parent_identity": 6,
+    "PackageProject.test_embedded_test_destroying_protected_fails": 5,
+    "PackageProject.test_gate_not_bypassed_by_dot_onx_component": 5,
+    "PackageProject.test_hostile_names_no_traceback_in_check": 5,
+    "PackageProject.test_install_script_package_refused_nothing_runs": 5,
+    "PackageProject.test_dependency_cycle_and_extra_installed_file": 4,
+    "PackageProject.test_hardlink_from_outside_project_refused": 4,
+    "PackageProject.test_missing_locked_version_says_where_it_searched": 4,
+    "PackageProject.test_staging_orphan_named_on_double_failure": 4,
+    "PackageProject.test_empty_root_unified_everywhere": 3,
+    "PackageProject.test_extra_files_char_budget_refused": 3,
+    "PackageProject.test_final_build_window_reverified": 3,
+    "PackageProject.test_no_network_source_and_socket_blocked_install": 3,
+}
+_PACKAGES_DEFAULT_WEIGHT = 1
+
+
+def _packages_test_weight(name):
+    return _PACKAGES_TEST_WEIGHTS.get(
+        name, _PACKAGES_DEFAULT_WEIGHT)
+
+
 def _partition_shards(names, count):
     """Deterministic partition of ``names`` into ``count``
-    shards: sorted by name, dealt round-robin, so shard
-    sizes differ by at most one and alphabetical neighbours
-    (often one theme, one cost profile) land in different
-    shards.  Pure: same set in, same shards out, whatever
-    order discovery printed."""
+    shards, balanced by known test weight (run 110):
+    heaviest first, each test dealt to the currently
+    lightest shard (ties: fewer tests, then lower index),
+    so the heaviest shard's total weight stays close to
+    the mean instead of wherever alphabetical round-robin
+    happened to stack the heavy tests.  Names inside a
+    shard run in sorted order.  Pure: same set in, same
+    shards out, whatever order discovery printed."""
     if count < 1:
         raise ValueError("shard count must be positive")
     shards = [[] for _ in range(count)]
-    for index, name in enumerate(sorted(names)):
-        shards[index % count].append(name)
-    return [shard for shard in shards if shard]
+    loads = [0] * count
+    for name in sorted(
+            names,
+            key=lambda n: (-_packages_test_weight(n), n)):
+        index = min(
+            range(count),
+            key=lambda i: (loads[i], len(shards[i]), i))
+        shards[index].append(name)
+        loads[index] += _packages_test_weight(name)
+    return [sorted(shard) for shard in shards if shard]
 
 
 def _run_packages_sharded(path, out=None):
@@ -772,7 +869,8 @@ def _run_packages_sharded(path, out=None):
     total = len(shards)
     print(f"[windows-benchmark] test_packages.py: "
           f"{len(names)} tests in {total} parallel shards "
-          f"({', '.join(str(len(s)) for s in shards)}), "
+          f"({', '.join(str(len(s)) for s in shards)} tests, "
+          f"weights {', '.join(str(sum(_packages_test_weight(n) for n in s)) for s in shards)}), "
           f"each timeout {SLICE_TIMEOUT_S}s, watchdog "
           f"{PACKAGES_WATCHDOG_S}s.", flush=True)
     results = [None] * total
@@ -1569,6 +1667,39 @@ class PackagesShardTest(unittest.TestCase):
             self.NAMES, PACKAGES_SHARDS))
         self.assertEqual(shards[0], [self.NAMES[0],
                                      self.NAMES[PACKAGES_SHARDS]])
+
+    def test_partition_balances_known_heavy_tests(self):
+        # Run 110: round-robin by name dealt shard 1
+        # several heavy tests; five shards finished in
+        # 1200s and shard 1 died on its last test.
+        # Weighted dealing must separate the known heavy
+        # tests and keep the heaviest shard's total
+        # weight near the mean, on the real suite names.
+        path = _slice_path("test_packages.py")
+        names, rc, _out, _err = _discover_package_tests(
+            path, out=io.BytesIO())
+        self.assertEqual(rc, 0)
+        shards = _partition_shards(names, PACKAGES_SHARDS)
+        loads = [sum(_packages_test_weight(n) for n in s)
+                 for s in shards]
+        mean = sum(loads) / len(loads)
+        self.assertLessEqual(max(loads), mean * 1.2, loads)
+        # The heaviest PACKAGES_SHARDS tests each start
+        # their own shard (the seventh-heaviest then
+        # joins the lightest, by design).
+        heavy = sorted(
+            names,
+            key=lambda n: (-_packages_test_weight(n), n)
+        )[:PACKAGES_SHARDS]
+        homes = [next(i for i, s in enumerate(shards)
+                      if n in s) for n in heavy]
+        self.assertEqual(len(set(homes)), len(heavy),
+                         (heavy, homes))
+        # Deterministic whatever the discovery order.
+        self.assertEqual(
+            shards,
+            _partition_shards(list(reversed(names)),
+                              PACKAGES_SHARDS))
 
     def test_discovery_matches_source_and_shards_cover_it(self):
         # The real suite: --list-tests (unittest loader)
