@@ -198,6 +198,108 @@ class NestedSplitTest(unittest.TestCase):
         self.assertEqual((rc, out), (0, "a\n"), err)
         self.assertIn("copies: none", report)
 
+    def test_snapshot_receiver_element_escapes_listed(self):
+        # Review 2027-01-02: bx.name.split(sep(bx))[0] where
+        # sep(mut b) rewrites b.name -- the receiver is a
+        # place, but the separator mutating its root makes
+        # _gen_str_operands snapshot-clone it into a temp
+        # inside the lets, so the borrowed element escaped
+        # the caller's block exactly like a fresh receiver
+        # (rustc E0597 in print/str/f-string).  The chosen
+        # part materializes, listed next to the snapshot
+        # clone; the value is the pre-mutation part, and a
+        # place receiver the separator does not mutate
+        # keeps the borrowed element with no copy.
+        prelude = (
+            'struct Box:\n'
+            '    name: str\n'
+            'def sep(mut b: Box) -> str:\n'
+            '    b.name = "CHANGED,ZZZ"\n'
+            '    return ","\n'
+            'def main():\n'
+            '    bx = Box(name="orig,second")\n')
+        for source, expected in (
+                (prelude +
+                 '    print(bx.name.split(sep(bx))[0])\n'
+                 '    print(bx.name)\n',
+                 "orig\nCHANGED,ZZZ\n"),
+                (prelude +
+                 '    print(str(bx.name.split(sep(bx))[0]))\n'
+                 '    print(bx.name)\n',
+                 "orig\nCHANGED,ZZZ\n"),
+                (prelude +
+                 '    print(f"{bx.name.split(sep(bx))[0]}!")\n'
+                 '    print(bx.name)\n',
+                 "orig!\nCHANGED,ZZZ\n"),
+                (prelude +
+                 '    print(len(str(bx.name.split(sep(bx))[0])))\n'
+                 '    print(bx.name)\n',
+                 "4\nCHANGED,ZZZ\n"),
+                (prelude +
+                 '    print(str(bx.name.split(sep(bx))[0]) + "!")\n'
+                 '    print(bx.name)\n',
+                 "orig!\nCHANGED,ZZZ\n"),
+                ('def sep(mut rows: list[str]) -> str:\n'
+                 '    rows[0] = "CHANGED,ZZZ"\n'
+                 '    return ","\n'
+                 'def main():\n'
+                 '    rows = ["orig,second"]\n'
+                 '    print(rows[0].split(sep(rows))[0])\n'
+                 '    print(rows[0])\n',
+                 "orig\nCHANGED,ZZZ\n")):
+            rc, out, err, report, _rust = run_checked(source)
+            self.assertEqual((rc, out), (0, expected), err)
+            # Snapshot clone + materialized element, both
+            # listed -- no silent copy.
+            self.assertIn("copies: 2 site(s)", report)
+            self.assertIn("list element read of str", report)
+        rc, out, err, report, _rust = run_checked(
+            prelude + '    print(bx.name.split(sep(bx))[0])\n')
+        self.assertEqual((rc, out), (0, "orig\n"), err)
+        self.assertIn("field read of str", report)
+        # Sound place receivers stay borrowed, no copy.
+        rc, out, err, report, _rust = run_checked(
+            'struct Box:\n'
+            '    name: str\n'
+            'bx = Box(name="a,b")\n'
+            'rows = ["c,d"]\n'
+            'print(bx.name.split(",")[0])\n'
+            'print(rows[0].split(",")[0])\n'
+            'print(str(bx.name.split(",")[1]))\n')
+        self.assertEqual((rc, out), (0, "a\nc\nb\n"), err)
+        self.assertIn("copies: none", report)
+
+    def test_fresh_struct_field_print_str(self):
+        # Review 2027-01-02: print(make().name) and
+        # str(make().name) -- gen_borrow borrowed the field
+        # of the owned temporary (&(make().name)) and the
+        # bound reference outlived it (rustc E0716).  The
+        # field moves out of the temporary instead, as in
+        # the owned lowering: no clone, no copy site.
+        prelude = (
+            'struct Box:\n'
+            '    name: str\n'
+            'def make() -> Box:\n'
+            '    return Box(name="hello")\n')
+        for source, expected in (
+                (prelude + 'print(make().name)\n', "hello\n"),
+                (prelude + 'print(str(make().name))\n',
+                 "hello\n"),
+                (prelude + 'print(f"{make().name}!")\n',
+                 "hello!\n"),
+                ('struct Inner:\n'
+                 '    name: str\n'
+                 'struct Outer:\n'
+                 '    inner: Inner\n'
+                 'def make() -> Outer:\n'
+                 '    return Outer(inner=Inner(name="deep"))\n'
+                 'print(make().inner.name)\n'
+                 'print(str(make().inner.name))\n',
+                 "deep\ndeep\n")):
+            rc, out, err, report, _rust = run_checked(source)
+            self.assertEqual((rc, out), (0, expected), err)
+            self.assertIn("copies: none", report)
+
     def test_transient_element_parse_len_contains(self):
         rc, out, err, report, _rust = run_checked(
             's = "abc,42,xyz"\n'

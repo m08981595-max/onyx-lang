@@ -14523,17 +14523,24 @@ class Ctx:
                 code = "{ " + " ".join(temps) + f" {code} }}"
             return code, place_t, is_ref
         if isinstance(node, ir.Attribute):
-            # Struct field of a non-place (make().name): borrow
-            # or move from the owned temporary.
+            # Struct field of a non-place (make().name): a
+            # borrowed base lends its field; an owned
+            # temporary base moves its field out.  Borrowing
+            # the field of the temporary (&(make().name))
+            # reached rustc as E0716 when the caller bound
+            # the reference (print/str() of make().name;
+            # speed-slice review, 2027-01-02) -- the move is
+            # the same lowering _gen_attribute already uses
+            # for the owned context, and generates no clone,
+            # so no copy site is listed for it.
             base_code, base_t, base_ref = self.gen_borrow(
                 node.value, depth)
             if _is_struct(base_t):
                 for fname, ftype in \
                         self.c.structs[_type_name(base_t)]["fields"]:
                     if fname == node.attr:
-                        place = f"({base_code}).{fname}" \
-                            if base_ref else f"({base_code}).{fname}"
-                        if _needs_clone(ftype):
+                        place = f"({base_code}).{fname}"
+                        if _needs_clone(ftype) and base_ref:
                             return f"&({place})", ftype, True
                         return place, ftype, False
             # Not a struct field: fall through to owned generation
@@ -14660,18 +14667,34 @@ class Ctx:
             idx = self._fresh_temp()
             lets.append(f"let {idx} = __onyx_index_usize("
                         f"{parts}.len(), {icode}, {node.lineno});")
-            if not self._is_place_chain(node.value.func.value):
+            receiver = node.value.func.value
+            # A place receiver is still snapshot-cloned into a
+            # temp inside lets when the separator may mutate
+            # its root (bx.name.split(sep(bx))[0],
+            # rows[0].split(sep(rows))[0]): _gen_str_operands
+            # clones the receiver before sep runs, so the
+            # parts borrow that temp, not the place -- the
+            # same escape as a fresh receiver, and the same
+            # split_snapshot condition the for head uses.
+            split_snapshot = (
+                split_root is not None and node.value.args
+                and split_root in self._mutated_roots(
+                    node.value.args[0]))
+            if split_snapshot \
+                    or not self._is_place_chain(receiver):
                 # Fresh receiver (make().split(...)[i],
-                # (s + ",b").split(...)[i], s.upper()...):
-                # the source temp is bound inside lets, so a
-                # &str element escaping the caller's block
-                # (print/str()/int() format it outside) reached
-                # rustc as E0597 (speed-slice review,
-                # 2027-01-02).  Materialize exactly the chosen
-                # part, listed as the element read it is; a
-                # place receiver (s, bx.name, rows[0], a loop
-                # variable) outlives the block and keeps the
-                # borrowed element with no copy.
+                # (s + ",b").split(...)[i], s.upper()...), or
+                # a snapshot-cloned place receiver: the source
+                # temp is bound inside lets, so a &str element
+                # escaping the caller's block (print/str()/
+                # f-string format it outside) reached rustc as
+                # E0597 (speed-slice review, 2027-01-02).
+                # Materialize exactly the chosen part, listed
+                # as the element read it is; a place receiver
+                # whose root the separator does not mutate
+                # (s, bx.name, rows[0], a loop variable)
+                # outlives the block and keeps the borrowed
+                # element with no copy.
                 self.c.note_copy(node, "list element read", "str")
                 lets.append(
                     f"let {temp} = {parts}[{idx}].to_string();")
