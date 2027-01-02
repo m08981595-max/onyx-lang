@@ -69,6 +69,31 @@ def write(path, text):
         f.write(text)
 
 
+def plain_link_target(target):
+    # Independent spelling of the Windows rule the
+    # production code must apply: os.readlink there
+    # returns an absolute target with the extended
+    # prefix (\\?\C:\... / \\?\UNC\server\share\...)
+    # even for a link planted with the plain spelling,
+    # so a raw readlink comparison against the planted
+    # target fails on the prefix alone (CI run 146).
+    # Canonicalizing here keeps the assertion exact --
+    # the same target, plain spelling -- never weaker.
+    if isinstance(target, str) and \
+            target.startswith("\\\\?\\"):
+        rest = target[4:]
+        if rest[:4].casefold() == "unc\\" and len(rest) > 4:
+            return "\\\\" + rest[4:]
+        if len(rest) >= 3 and rest[1] == ":" and \
+                rest[2] == "\\":
+            return rest
+    return target
+
+
+def readlink_plain(path):
+    return plain_link_target(os.readlink(path))
+
+
 def manifest(name, version, deps=()):
     lines = ["[package]", f'name = "{name}"',
              f'version = "{version}"', "edition = 1"]
@@ -12758,7 +12783,7 @@ class PackageProject(unittest.TestCase):
                           message)
             self.assertIn("other.txt", message)
             self.assertTrue(os.path.islink(lock))
-            self.assertEqual(os.readlink(lock), other)
+            self.assertEqual(readlink_plain(lock), other)
             self.assertEqual(leftovers(), [])
             os.unlink(lock)
             with open(lock, "wb") as f:
@@ -12783,7 +12808,7 @@ class PackageProject(unittest.TestCase):
                 _cmd_lock(self.app, self.app)
         self.assertIn("other.txt", str(caught.exception))
         self.assertTrue(os.path.islink(lock))
-        self.assertEqual(os.readlink(lock), other)
+        self.assertEqual(readlink_plain(lock), other)
         self.assertEqual(leftovers(), [])
         for target, text in ((victim, "victim\n"),
                              (other, "other\n")):
@@ -12869,12 +12894,12 @@ class PackageProject(unittest.TestCase):
         self.assertIn("other.txt", message)
         self.assertIn("third.txt", message)
         self.assertTrue(os.path.islink(lock))
-        self.assertEqual(os.readlink(lock), third)
+        self.assertEqual(readlink_plain(lock), third)
         backups = leftovers()
         self.assertEqual(len(backups), 1)
         self.assertIn(backups[0], message)
         self.assertEqual(
-            os.readlink(os.path.join(self.app, backups[0])),
+            readlink_plain(os.path.join(self.app, backups[0])),
             other)
         reset()
         # A regular stranger swapped in during the
@@ -12910,7 +12935,7 @@ class PackageProject(unittest.TestCase):
                 _cmd_lock(self.app, self.app)
         message = str(caught.exception)
         self.assertIn("third.txt", message)
-        self.assertEqual(os.readlink(lock), third)
+        self.assertEqual(readlink_plain(lock), third)
         backups = leftovers()
         self.assertEqual(len(backups), 1)
         self.assertIn(backups[0], message)
@@ -13013,7 +13038,7 @@ class PackageProject(unittest.TestCase):
             self.assertIn("third.txt", message)
             self.assertIn("symlink/junction to", message)
             self.assertTrue(os.path.islink(lock))
-            self.assertEqual(os.readlink(lock), third)
+            self.assertEqual(readlink_plain(lock), third)
             backups = leftovers()
             self.assertEqual(len(backups), 1)
             self.assertIn(backups[0], message)
@@ -13074,7 +13099,7 @@ class PackageProject(unittest.TestCase):
         backup = assert_third_named(message)
         self.assertIn("other.txt", message)
         self.assertEqual(
-            os.readlink(os.path.join(self.app, backup)),
+            readlink_plain(os.path.join(self.app, backup)),
             other)
         reset()
         # (2) The same after os.link restores a
@@ -13135,7 +13160,7 @@ class PackageProject(unittest.TestCase):
         backup = assert_third_named(message)
         self.assertIn("restoring it failed", message)
         self.assertEqual(
-            os.readlink(os.path.join(self.app, backup)),
+            readlink_plain(os.path.join(self.app, backup)),
             other)
         reset()
         # (3, regular spelling) os.link fails the
@@ -13444,7 +13469,7 @@ class PackageProject(unittest.TestCase):
                           "snapshot", message)
             self.assertNotIn("now at", message)
             self.assertIn("عند الفحص", message_ar)
-            self.assertEqual(os.readlink(lock), fourth)
+            self.assertEqual(readlink_plain(lock), fourth)
         # (A4) Entry planted after the occupant stat
         # found nothing: the planted entry is
         # described, not a stale "no entry now".
@@ -13457,7 +13482,7 @@ class PackageProject(unittest.TestCase):
             self.assertIn("symlink/junction to",
                           message)
             self.assertIn("when inspected", message)
-            self.assertEqual(os.readlink(lock), third)
+            self.assertEqual(readlink_plain(lock), third)
         # (A5) Readlink itself fails while the link
         # identity is stable: an unreadable target
         # is described, never "".
@@ -13481,7 +13506,7 @@ class PackageProject(unittest.TestCase):
             self.assertNotIn('symlink/junction to ""',
                              message)
             self.assertNotIn("third.txt", message)
-            self.assertEqual(os.readlink(lock), third)
+            self.assertEqual(readlink_plain(lock), third)
         # (A6) Occupant changes on every inspection:
         # the bounded loop gives up claiming a
         # description, naming the path and backup.
@@ -13495,8 +13520,9 @@ class PackageProject(unittest.TestCase):
                 if len(calls) <= 10:
                     os.unlink(lock)
                     real_symlink(
-                        fourth if target == third
-                        else third, lock)
+                        fourth
+                        if plain_link_target(target)
+                        == third else third, lock)
                 return target
 
             message, message_ar = run_case(
@@ -13514,7 +13540,7 @@ class PackageProject(unittest.TestCase):
                           message_ar)
             self.assertGreaterEqual(len(calls), 2)
             self.assertLessEqual(len(calls), 5)
-            self.assertIn(os.readlink(lock),
+            self.assertIn(readlink_plain(lock),
                           (third, fourth))
         # (B1) The occupant stat itself fails with
         # PermissionError: a full diagnostic naming
@@ -13530,7 +13556,7 @@ class PackageProject(unittest.TestCase):
             self.assertIn("onx.lock", message)
             self.assertNotIn("third.txt", message)
             self.assertIn("ما اتفحصش", message_ar)
-            self.assertEqual(os.readlink(lock), third)
+            self.assertEqual(readlink_plain(lock), third)
         # (B2) The re-check stat fails the same way
         # after a successful first inspection.
         with self.subTest(case="stat fails recheck"):
@@ -13542,7 +13568,7 @@ class PackageProject(unittest.TestCase):
             self.assertIn("Permission denied", message)
             self.assertIn("onx.lock", message)
             self.assertNotIn("third.txt", message)
-            self.assertEqual(os.readlink(lock), third)
+            self.assertEqual(readlink_plain(lock), third)
         reset()
         for target, text in ((third, "third\n"),
                              (fourth, "fourth\n")):
@@ -13631,7 +13657,7 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(len(left), 1)
         self.assertIn(left[0], message)
         self.assertEqual(
-            os.readlink(os.path.join(self.app, left[0])),
+            readlink_plain(os.path.join(self.app, left[0])),
             stranger)
         os.unlink(os.path.join(self.app, left[0]))
         # Backup name swapped for a stranger during the
@@ -13658,7 +13684,7 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(len(left), 1)
         self.assertIn(left[0], message)
         self.assertEqual(
-            os.readlink(os.path.join(self.app, left[0])),
+            readlink_plain(os.path.join(self.app, left[0])),
             stranger)
         os.unlink(os.path.join(self.app, left[0]))
         # A source corrupted during the link fails the
@@ -13692,7 +13718,7 @@ class PackageProject(unittest.TestCase):
         message = run_tampered(swap_lock)
         self.assertNotIn("previous onx.lock was restored",
                          message)
-        self.assertEqual(os.readlink(lock), stranger)
+        self.assertEqual(readlink_plain(lock), stranger)
         left = leftovers()
         self.assertEqual(len(left), 1)
         self.assertIn(left[0], message)
@@ -13729,6 +13755,254 @@ class PackageProject(unittest.TestCase):
         _cmd_lock(self.app, self.app)
         with open(lock, "rb") as f:
             self.assertEqual(f.read(), lock_bytes)
+        self.assertEqual(leftovers(), [])
+
+    def test_link_target_extended_prefix_spellings(self):
+        # The canonicalizer itself: only the two exact
+        # extended spellings change; everything else is
+        # byte-identical.
+        normalize = packages._normalize_link_target
+        self.assertEqual(
+            normalize("\\\\?\\C:\\Users\\x\\third.txt"),
+            "C:\\Users\\x\\third.txt")
+        self.assertEqual(
+            normalize(
+                "\\\\?\\UNC\\server\\share\\third.txt"),
+            "\\\\server\\share\\third.txt")
+        for unchanged in (
+                "C:\\Users\\x\\third.txt",
+                "\\\\server\\share\\third.txt",
+                "/tmp/third.txt", "../third.txt",
+                "\\\\.\\C:\\third.txt",
+                "\\\\?\\Volume{abc}\\third.txt",
+                "\\\\?\\C:relative.txt", ""):
+            self.assertEqual(normalize(unchanged),
+                             unchanged)
+        self.assertIsNone(normalize(None))
+
+    def test_lock_link_extended_prefix_normalized(self):
+        # Windows CI run 146: os.readlink there returns
+        # an absolute link target with the extended
+        # prefix (\\?\C:\... / \\?\UNC\server\share\...)
+        # even when the link was planted plain, so raw
+        # target comparisons and diagnostics broke on
+        # the prefix alone -- and a restore recreated
+        # the link under the prefixed spelling, which
+        # is why the occupant a diagnostic had to name
+        # ("third.txt") never appeared: the window the
+        # test armed on the plain target never opened.
+        # Simulated on any platform by injecting a
+        # readlink that returns the prefixed spelling:
+        # the announcement and occupant description
+        # name the plain target, comparisons succeed,
+        # a restored link is recreated plain, and no
+        # target file is ever written through.
+        _cmd_lock(self.app, self.app)
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        victim = os.path.join(self.tmp, "victim.txt")
+        write(victim, "victim\n")
+        other = os.path.join(self.tmp, "other.txt")
+        write(other, "other\n")
+        third = os.path.join(self.tmp, "third.txt")
+        write(third, "third\n")
+        real_readlink = os.readlink
+        real_rename = os.rename
+        real_symlink = os.symlink
+        prefix = "\\\\?\\"
+
+        def expected_plain(path):
+            # The plain spelling of the simulated
+            # Windows target for a real local path.
+            if len(path) >= 3 and path[1] == ":" and \
+                    path[2] == "\\":
+                return path
+            return "C:" + path.replace("/", "\\")
+
+        def prefixed_readlink(path, *args, **kwargs):
+            target = real_readlink(path, *args, **kwargs)
+            if target.startswith(prefix):
+                return target
+            if len(target) >= 3 and target[1] == ":" and \
+                    target[2] == "\\":
+                return prefix + target
+            if target.startswith("/"):
+                return prefix + "C:" + \
+                    target.replace("/", "\\")
+            return target
+
+        def leftovers():
+            return [entry for entry in os.listdir(self.app)
+                    if entry.startswith(".onx-lock-")]
+
+        def reset():
+            for entry in leftovers():
+                path = os.path.join(self.app, entry)
+                if os.path.isdir(path) and \
+                        not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.unlink(path)
+            if os.path.lexists(lock):
+                if os.path.isdir(lock) and \
+                        not os.path.islink(lock):
+                    shutil.rmtree(lock)
+                else:
+                    os.unlink(lock)
+            with open(lock, "wb") as f:
+                f.write(lock_bytes)
+
+        def plant_link(target):
+            if os.path.lexists(lock):
+                os.unlink(lock)
+            try:
+                real_symlink(target, lock)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+
+        def assert_target_untouched(path, text):
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), text)
+
+        # Announcement: a previous lock link read back
+        # prefixed is replaced itself, named plain in
+        # the warning, its target untouched, and the
+        # moved-aside backup verifies and is deleted
+        # (no leftover) -- the comparison succeeds.
+        with self.subTest(case="announcement"):
+            plant_link(victim)
+            with mock.patch.object(
+                    packages.os, "readlink",
+                    prefixed_readlink):
+                result = _cmd_lock(self.app, self.app)
+            warnings = result[4]["warnings"]
+            self.assertTrue(any(
+                f'to "{expected_plain(victim)}"'
+                in warning for warning in warnings),
+                warnings)
+            self.assertFalse(any(
+                prefix in warning
+                for warning in warnings), warnings)
+            self.assertFalse(os.path.islink(lock))
+            with open(lock, "rb") as f:
+                self.assertEqual(f.read(), lock_bytes)
+            self.assertEqual(leftovers(), [])
+            assert_target_untouched(victim, "victim\n")
+        reset()
+
+        # Restore: a link swapped in during the
+        # move-aside is restored by recreating it from
+        # the prefixed read-back -- recreated under
+        # the plain spelling, described plain, and
+        # verified against the prefixed read-back.
+        with self.subTest(case="restore recreation"):
+            swapped = []
+            recreated = []
+
+            def swapping_rename(src, dst, *args,
+                                **kwargs):
+                if not swapped and \
+                        os.path.basename(str(src)) == \
+                        "onx.lock":
+                    swapped.append(True)
+                    plant_link(other)
+                return real_rename(src, dst, *args,
+                                   **kwargs)
+
+            def recording_symlink(src, dst, *args,
+                                  **kwargs):
+                if os.path.basename(str(dst)) == \
+                        "onx.lock":
+                    recreated.append(str(src))
+                return real_symlink(src, dst, *args,
+                                    **kwargs)
+
+            with mock.patch.object(
+                    packages.os, "rename",
+                    swapping_rename), \
+                    mock.patch.object(
+                        packages.os, "readlink",
+                        prefixed_readlink), \
+                    mock.patch.object(
+                        packages.os, "symlink",
+                        recording_symlink):
+                with self.assertRaises(
+                        packages.PackageError) as caught:
+                    _cmd_lock(self.app, self.app)
+            message = str(caught.exception)
+            self.assertIn(
+                f'symlink/junction to '
+                f'"{expected_plain(other)}"', message)
+            self.assertNotIn(prefix, message)
+            self.assertEqual(
+                recreated, [expected_plain(other)])
+            self.assertTrue(os.path.islink(lock))
+            self.assertEqual(readlink_plain(lock),
+                             expected_plain(other))
+            self.assertEqual(leftovers(), [])
+            assert_target_untouched(other, "other\n")
+        reset()
+
+        # Occupant description: a third link occupying
+        # onx.lock, read back as a prefixed UNC
+        # target, is named by its plain UNC spelling
+        # while the moved-aside directory is preserved
+        # at its named backup; neither is touched.
+        with self.subTest(case="occupant UNC"):
+            swapped = []
+
+            def swapping_rename_dir(src, dst, *args,
+                                    **kwargs):
+                if not swapped and \
+                        os.path.basename(str(src)) == \
+                        "onx.lock":
+                    swapped.append(True)
+                    os.unlink(lock)
+                    write(os.path.join(lock, "keep.txt"),
+                          "keep\n")
+                    result = real_rename(
+                        src, dst, *args, **kwargs)
+                    real_symlink(third, lock)
+                    return result
+                return real_rename(src, dst, *args,
+                                   **kwargs)
+
+            def unc_readlink(path, *args, **kwargs):
+                target = real_readlink(
+                    path, *args, **kwargs)
+                if target.endswith("third.txt"):
+                    return ("\\\\?\\UNC\\server\\share"
+                            "\\third.txt")
+                return prefixed_readlink(
+                    path, *args, **kwargs)
+
+            with mock.patch.object(
+                    packages.os, "rename",
+                    swapping_rename_dir), \
+                    mock.patch.object(
+                        packages.os, "readlink",
+                        unc_readlink):
+                with self.assertRaises(
+                        packages.PackageError) as caught:
+                    _cmd_lock(self.app, self.app)
+            message = str(caught.exception)
+            self.assertIn(
+                'symlink/junction to '
+                '"\\\\server\\share\\third.txt"',
+                message)
+            self.assertNotIn(prefix, message)
+            self.assertEqual(readlink_plain(lock), third)
+            backups = leftovers()
+            self.assertEqual(len(backups), 1)
+            self.assertIn(backups[0], message)
+            with open(os.path.join(
+                    self.app, backups[0], "keep.txt"),
+                    encoding="utf-8") as f:
+                self.assertEqual(f.read(), "keep\n")
+            assert_target_untouched(third, "third\n")
+        reset()
+        _cmd_lock(self.app, self.app)
         self.assertEqual(leftovers(), [])
 
     def test_broken_link_source_verified_from_installed(self):

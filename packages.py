@@ -594,6 +594,46 @@ def _is_link(path):
         return False
 
 
+def _normalize_link_target(target):
+    r"""A link target with Windows' extended prefix removed.
+
+    ``os.readlink`` on Windows spells an absolute target
+    with the extended-length prefix -- ``\\?\C:\...``
+    for a drive path, ``\\?\UNC\server\share\...``
+    for a UNC path -- even when the link was planted with
+    the plain spelling.  Comparing that raw spelling
+    against the captured/planted plain target, naming it
+    in a diagnostic, or recreating a restored link from
+    it therefore mismatches the very target it denotes
+    (Windows CI run 146: every lock-link restore case
+    failed on the prefix alone, and a restore recreated
+    the link under the prefixed spelling, so the occupant
+    a diagnostic had to name was never even planted).
+    Only those two exact spellings are canonicalized, to
+    the plain drive/UNC spelling of the same target;
+    every other target -- relative, POSIX, a device path
+    (``\\.\...``), a volume GUID -- is returned
+    byte-identical.  This canonicalizes spelling only:
+    entry identity is still bound by the stat identity
+    (dev/ino/mode/size/times) every caller checks beside
+    the target, never by this string alone.  It is not
+    gated on ``os.name`` so the Windows spelling is
+    handled identically wherever it is read.
+    """
+    if not isinstance(target, str):
+        return target
+    if target.startswith("\\\\?\\"):
+        rest = target[4:]
+        if rest[:4].casefold() == "unc\\" and \
+                len(rest) > 4 and not rest[4:].startswith("\\"):
+            return "\\\\" + rest[4:]
+        if len(rest) >= 3 and rest[0].isascii() and \
+                rest[0].isalpha() and rest[1] == ":" and \
+                rest[2] == "\\":
+            return rest
+    return target
+
+
 # Format characters: in a path or file name these spoof the
 # displayed order or shape of the name (a dependency path or
 # lock entry that reads as one directory and names another),
@@ -2236,7 +2276,9 @@ def _project_root_state(root):
     }
     if stat.S_ISLNK(link_st.st_mode):
         try:
-            state["link_target"] = os.readlink(root)
+            state["link_target"] = \
+                _normalize_link_target(
+                    os.readlink(root))
         except (OSError, ValueError):
             state["link_target"] = ""
     try:
@@ -8331,6 +8373,17 @@ def _install_lock_entry(root, root_fd, lock_display,
     None when remove_only.
     """
     lock_path = os.path.join(root, LOCK_NAME)
+    # Captured targets may carry Windows' extended
+    # prefix (see _normalize_link_target); canonicalize
+    # once here so recreation, comparison and verified
+    # deletion all use the plain spelling of the same
+    # target.  Stat identity checks are untouched.
+    expected_link_target = _normalize_link_target(
+        expected_link_target)
+    install_link_target = _normalize_link_target(
+        install_link_target)
+    restore_link_target = _normalize_link_target(
+        restore_link_target)
 
     def stat_name(name):
         try:
@@ -8361,8 +8414,8 @@ def _install_lock_entry(root, root_fd, lock_display,
                 return ("a symlink/junction whose "
                         "target could not be read",
                         "رابط رمزي هدفه ما اتقراش")
-            shown = escape_controls(
-                _short_slot(target, 300))
+            shown = escape_controls(_short_slot(
+                _normalize_link_target(target), 300))
             return (f'a symlink/junction to "{shown}"',
                     f'رابط رمزي لـ"{shown}"')
         if stat.S_ISREG(st.st_mode):
@@ -8409,7 +8462,8 @@ def _install_lock_entry(root, root_fd, lock_display,
                         os.path.join(root, name))
             except (OSError, ValueError):
                 return False
-            if found != link_target:
+            if _normalize_link_target(found) != \
+                    _normalize_link_target(link_target):
                 return False
         if raw is not None:
             if not stat.S_ISREG(st.st_mode) or \
@@ -8798,8 +8852,10 @@ def _install_lock_entry(root, root_fd, lock_display,
                 return left(
                     "its link target could not be read",
                     "هدف رابطه ما اتقراش")
+            target = _normalize_link_target(target)
             if link_target is not None and \
-                    target != link_target:
+                    target != _normalize_link_target(
+                        link_target):
                 return left(
                     "its link target changed during "
                     "the lock write",
@@ -9512,7 +9568,8 @@ def _cmd_lock(root, display_root=None, check_fn=None,
     # described as found, never silently deleted.
     previous_is_link = False
     previous_is_junction = False
-    previous_link_target = previous_fp.get("link")
+    previous_link_target = _normalize_link_target(
+        previous_fp.get("link"))
     if previous_exists:
         try:
             previous_st = os.lstat(lock_path)
@@ -9525,8 +9582,9 @@ def _cmd_lock(root, display_root=None, check_fn=None,
                 previous_st.st_mode)
             if previous_link_target is None:
                 try:
-                    previous_link_target = os.readlink(
-                        lock_path)
+                    previous_link_target = \
+                        _normalize_link_target(
+                            os.readlink(lock_path))
                 except (OSError, ValueError):
                     previous_link_target = ""
     if previous_exists and not previous_is_link and \
@@ -10237,7 +10295,8 @@ def _cmd_lock(root, display_root=None, check_fn=None,
                 backup_consumed = True
                 restored = (
                     _is_link(lock_path) and
-                    os.readlink(lock_path) ==
+                    _normalize_link_target(
+                        os.readlink(lock_path)) ==
                     previous_link_target
                     if previous_is_link else
                     _path_fingerprint(
@@ -10345,8 +10404,9 @@ def _cmd_lock(root, display_root=None, check_fn=None,
                     expected_identity=installed_identity
                     if lock_present else None,
                     install_link_target=previous_link_target)
-                restored = _is_link(lock_path) \
-                    and os.readlink(lock_path) == \
+                restored = _is_link(lock_path) and \
+                    _normalize_link_target(
+                        os.readlink(lock_path)) == \
                     previous_link_target
             elif not previous_exists and \
                     installed_identity is not None:
@@ -10427,7 +10487,8 @@ def _cmd_lock(root, display_root=None, check_fn=None,
                     not previous_is_junction and \
                     previous_link_target and \
                     _is_link(lock_path) and \
-                    os.readlink(lock_path) == \
+                    _normalize_link_target(
+                        os.readlink(lock_path)) == \
                     previous_link_target:
                 restored = True
             elif not previous_exists and \
@@ -10506,7 +10567,8 @@ def _cmd_lock(root, display_root=None, check_fn=None,
     warnings = _source_path_warnings(packages)
     if previous_is_link:
         shown_target = escape_controls(_short_slot(
-            previous_link_target or "", 300))
+            _normalize_link_target(
+                previous_link_target or ""), 300))
         warnings.append(
             f'warning: "{lock_display}" was a '
             f"symlink/junction to \"{shown_target}\"; "
