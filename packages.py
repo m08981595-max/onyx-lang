@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Local locked packages for ONYX (milestone 5 slice 5.4 preparation).
+"""Local locked packages for ONYX (milestone 5 slice 5.4).
 
-Preparation only, built locally before 5.0-5.3 close
-VERIFIED_SUCCESS (see PLAN.md); the official 5.4 state stays
-NOT_STARTED and the owner decisions in MILESTONE5-DESIGN.md
-section 7 are NOT settled by this module.  The safe defaults
+Owner-approved 2027-01-02: Abdullah approved the ten
+recommendations and his three conditions, and 5.4 is
+officially IN_PROGRESS (see PLAN.md and
+MILESTONE5-DESIGN.md section 7).  The settled decisions
 implemented here, each declared rather than silent:
+local sources only; exact X.Y.Z pins; a SHA-256
+fingerprint of every file verified before install and
+again at verify; version conflicts and dependency
+cycles refused; an allowlist of package content with
+dangerous paths refused; declared size/count limits;
+the ``onx pkg`` commands over ``onx.toml``/``onx.lock``;
+and scripts or foreign files refused, with nothing in
+a package ever executed.  In detail:
 
 - Local path sources only.  No network code exists in this
   module at all: a dependency naming a url/git/registry source
@@ -17,7 +25,8 @@ implemented here, each declared rather than silent:
 - Exact version pins only (strict X.Y.Z) in the manifest; no
   ranges, so resolution never chooses a version silently.  A
   conflict (two requesters, two versions or two sources) is an
-  explicit error naming both requesters and both pins.
+  explicit error naming both requesters and both pins, and a
+  dependency cycle is refused by name the same way.
 - ``onx.lock`` records one resolved version per dependency, its
   local source relative to the project root, the SHA-256 of
   every file and a package digest over them.  Build/check read
@@ -25,14 +34,42 @@ implemented here, each declared rather than silent:
   is a stale-lock error, and any byte changed in a source, the
   lock, or the installed copy is a hash error before any build.
   Nothing is re-fetched or repaired silently.  Writing a
-  lock likewise refuses an existing ``onx.lock`` that is
-  not a regular sole-link file (a FIFO, directory,
-  symlink/junction, device or hard link): it is left
-  exactly as found, never silently deleted by the
-  replace, and the previous lock's identity is re-checked
-  immediately before that replace, so one swapped in
-  during the write is preserved and named instead of
-  overwritten.  The verified
+  lock replaces an existing ``onx.lock`` symlink/junction
+  itself with a regular lock file, announced in the
+  output naming the link target, and never writes
+  through the link; any other non-regular sole-link
+  occupant (a FIFO, directory, device or hard link) is
+  refused and left exactly as found, and the previous
+  lock entry is renamed aside and verified there
+  (identity, exact bytes or link target) before the
+  new lock is linked into the freed name without
+  overwriting, so one swapped in during the write is
+  preserved and described as found instead of silently
+  deleted, and the warning names the captured target
+  only when that exact link was replaced.  Restoring
+  an aside entry is likewise no-replace (``os.link``/
+  ``os.symlink``; a directory or junction is left at
+  its named aside location), never a rename back over
+  an entry planted in the restore window, and neither
+  the temp nor the previous entry is deleted before
+  the post-write verification passes: the installed
+  lock's inode and exact bytes are compared, a
+  preserved entry at cleanup is carried through that
+  verification and its recovery (the exact previous
+  entry restored from its backup name), so tampering
+  during the link never leaves a polluted lock
+  installed with the previous lock silently gone.
+  Declared limit, the one window no spelling here
+  closes: verified deletion re-verifies identity
+  (and exact bytes or link target) immediately
+  before its unlink/rmdir, but neither Linux nor
+  Windows offers an atomic compare-and-delete by
+  name, so an entry swapped in during that final
+  verify-to-unlink window cannot be distinguished
+  by the unlink itself; every wider window is
+  closed by the no-replace operations above, and
+  that last window is declared, never claimed
+  closed.  The verified
   packages' held bytes travel with the import context as
   source overrides, so build/check compile exactly the
   bytes the gate verified, never a re-read of the installed
@@ -71,7 +108,16 @@ implemented here, each declared rather than silent:
   refused, never followed outside, and a deep tree holds
   at most two descriptors at a time.
 - Every package passes the language check (the caller's
-  check_fn) at lock and at install, on the held bytes that
+  check_fn) at lock and at install.  The check is not
+  optional by omission: cmd_lock/cmd_install called
+  with no check_fn refuse
+  explicitly before anything is written, unless the
+  caller passes the declared allow_unchecked=True flag
+  (the CLI always passes its checker).  What install
+  writes is mode-capped -- directories at most 0o755,
+  files at most 0o644, the umask only ever stricter --
+  so a umask of 0 never leaves a world-writable tree.
+  The check runs on the held bytes that
   were hashed -- handed to check_fn directly and as
   context source overrides for every package file, never
   re-read by path.  The check resolves only to those held
@@ -104,6 +150,44 @@ implemented here, each declared rather than silent:
   a failing embedded test is caught mandatorily at the first
   build/run/test of a program importing the package, before
   any artifact is produced.
+- Owner closure decisions (2027-01-02), each announced
+  rather than silent: a package source whose path passes
+  through a ``.git`` or ``.venv`` directory is accepted
+  with an explicit warning naming the source path at
+  lock/install/verify; a deleted package source does not
+  stop verify/check/build when the installed copy still
+  matches the lock byte for byte (announced by name --
+  the source is required again at lock/install/update;
+  a broken link left where the source was counts as
+  deleted, its occupant name judged as the locked
+  location component by component against the declared
+  path -- existing ancestors still resolve for real, so
+  a retargeted ancestor or a tampered locked source
+  still refuses -- and an inaccessible source is an
+  explicit refusal, never treated as deleted);
+  every ``.onx`` stem is unique inside its package, a
+  repeated stem in another directory refused by name;
+  ``pkg lock``/``pkg install`` hold an exclusive
+  inter-process lock for the project (waiting is
+  announced, a bounded wait that expires is an explicit
+  failure, never two writers at once); and a staging
+  tree orphaned by a killed install is recovered --
+  removed and announced -- by the next install, only
+  when it is exactly staging-shaped (mode caps
+  included: no execute or special bit on a staged
+  file, and no extended attribute on any entry, a
+  capability included), anything else in it preserved
+  and refused by name, and the announcement rides on
+  the error when that install then fails for any other
+  reason, early failures included -- tracked by an
+  internal flag, so a failure message merely
+  containing the announcement phrase cannot suppress
+  the real announcement.  Tool directories at
+  a package root (``.git``/``__pycache__``/``.onx``/
+  ``.venv``, plus the root's own ``onx.lock`` and a
+  ``.git`` file) are formally ignored: not copied, not
+  hashed into the lock, never executed; the same names
+  nested inside the package are not ignored.
 - No ghost dependencies: the root may import only packages
   declared in the root manifest, and a package may import
   only packages declared in its own manifest (plus its own
@@ -256,6 +340,8 @@ import re
 import stat
 import sys
 import tempfile
+import threading
+import time
 import unicodedata
 
 # Path fingerprints live in fingerprint.py (shared with
@@ -847,6 +933,91 @@ def _stdlib_names():
         except OSError:
             _STDLIB_NAMES_CACHE = frozenset()
     return _STDLIB_NAMES_CACHE
+
+
+# Source-path components that earn an explicit warning
+# (owner decision 5.4-11): a package source inside a
+# version-control or virtual-environment tree is accepted
+# -- the lock hashes still bind every byte -- but never
+# silently, because .venv in particular is usually a
+# wrong path.  Only the source path itself is judged,
+# component by component, in any letter case (a
+# case-insensitive filesystem spells the same tree .GIT).
+_WARNED_SOURCE_DIRS = {".git", ".venv"}
+
+
+def _source_path_warnings(packages):
+    """Warning lines for sources inside .git/.venv trees.
+
+    One line per such package, naming the package and its
+    locked source path, in the bilingual shape every
+    package diagnostic carries.  The lines ride in the
+    operation result's bound state (``warnings``) for the
+    CLI to print; nothing here prints, so API callers see
+    exactly what the CLI announces.
+    """
+    warnings = []
+    for pkg in packages:
+        # The locked source spelling first (what the user
+        # wrote, relative to the project), then the real
+        # directory: a source reached through a link into
+        # a .venv, or a project itself inside one, passes
+        # through the warned name either way.
+        spellings = [pkg.get("source") or ""]
+        root = pkg.get("root") or ""
+        if root and not pkg.get("source_missing"):
+            spellings.append(root.replace(os.sep, "/"))
+        hit = None
+        for spelling in spellings:
+            for part in spelling.split("/"):
+                if part.casefold() in _WARNED_SOURCE_DIRS:
+                    hit = part
+                    break
+            if hit is not None:
+                break
+        if hit is None:
+            continue
+        shown = escape_controls(
+            _short_slot(pkg.get("source") or root, 300))
+        warnings.append(
+            f'warning: package "{pkg["name"]}" source '
+            f'"{shown}" passes through a "{hit}" directory; '
+            f"it is accepted and hash-locked as written -- "
+            f"if that path is a mistake, fix it in onx.toml "
+            f"and run onx pkg lock again / تحذير: مصدر "
+            f'الحزمة "{pkg["name"]}" ‏"{shown}" بيمر بمجلد '
+            f'"{hit}"؛ مقبول ومقفول بالبصمة زي ما هو مكتوب '
+            f"— لو المسار ده غلطة صلّحه في onx.toml وشغّل "
+            f"onx pkg lock تاني")
+    return warnings
+
+
+def _missing_source_warnings(packages):
+    """Warning lines for deleted sources verified installed.
+
+    Owner decision 5.4-12: the hash-verified installed
+    copy is enough for verify/check/build, announced by
+    package name and locked source -- never a silent
+    substitution, and lock/install still require the
+    source itself.
+    """
+    warnings = []
+    for pkg in packages:
+        if not pkg.get("source_missing"):
+            continue
+        shown = escape_controls(
+            _short_slot(pkg.get("source") or "", 300))
+        warnings.append(
+            f'warning: package "{pkg["name"]}" source '
+            f'"{shown}" is deleted; the installed copy '
+            f"matches {LOCK_NAME} byte for byte and is "
+            f"what verify/check/build use -- restore the "
+            f"source before onx pkg lock or install / "
+            f'تحذير: مصدر الحزمة "{pkg["name"]}" ‏"{shown}" '
+            f"محذوف؛ النسخة المثبتة مطابقة لـ{LOCK_NAME} "
+            f"بالبايت وهي اللي verify/check/build بيستعملوها "
+            f"— رجّع المصدر قبل onx pkg lock أو install")
+    return warnings
 
 
 def _check_name(name, file, what="package"):
@@ -1942,6 +2113,68 @@ def _protected_fingerprints(root, packages):
                                  *rel.split("/")),
                     listing=True)
     return fingerprints
+
+
+def _xattr_names(path=None, fd=None):
+    """Extended-attribute names on an entry, or None.
+
+    None means the platform offers no listxattr at all
+    (Windows; alternate data streams are then outside
+    this identity, as _xattrs_of declares) or the
+    filesystem does not support attributes.  Any other
+    failure answers a one-name sentinel list: an entry
+    whose attributes cannot be observed is not proven
+    attribute-free, and callers refusing attributes
+    must refuse it rather than delete it on a guess.
+    Names alone decide -- values are never read here,
+    so a capability (``security.capability``) or any
+    ``user.*`` attribute counts exactly like any other.
+    """
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is None:
+        return None
+    try:
+        if fd is not None:
+            return listxattr(fd)
+        return listxattr(path, follow_symlinks=False)
+    except OSError as e:
+        if e.errno in (getattr(errno, "ENOTSUP", None),
+                       getattr(errno, "EOPNOTSUPP", None)):
+            return None
+        return ["<unobservable>"]
+    except (ValueError, TypeError):
+        return ["<unobservable>"]
+
+
+def _has_refused_xattrs(path=None, fd=None, name=None,
+                        dir_fd=None):
+    """True when an entry carries any extended attribute.
+
+    Judged on the pinned descriptor where one is held,
+    else on a no-follow descriptor opened for the
+    entry itself, so the attributes checked are the
+    entry about to be deleted, never a swapped link's
+    target.  An entry that cannot be opened for the
+    check is not proven attribute-free and refuses.
+    """
+    if fd is not None:
+        return bool(_xattr_names(fd=fd))
+    if name is not None:
+        try:
+            entry_fd = os.open(
+                name,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=dir_fd)
+        except OSError:
+            return True
+        try:
+            return bool(_xattr_names(fd=entry_fd))
+        finally:
+            os.close(entry_fd)
+    return bool(_xattr_names(path))
 
 
 def _xattrs_match(early, current):
@@ -3270,6 +3503,13 @@ def package_files(root, name, budget=None,
     claim_root = {}     # folded component -> [spelling, is_dir, children]
     pending_claims = {}  # (id(parent walk node), name) -> children
     pending_rels = {}    # (id(parent walk node), name) -> (rel, depth)
+    # Owner decision 5.4-13: a subdirectory module is
+    # named by its stem, so the stem is unique inside the
+    # package -- entry module included.  A repeated stem
+    # in another directory would make `import <stem>`
+    # ambiguous, so it is refused by name, never resolved
+    # to whichever directory happened to be searched.
+    seen_stems = {}     # .onx stem -> first relative path
 
     def claim(parent_children, component, rel, is_dir):
         folded = unicodedata.normalize(
@@ -3512,6 +3752,27 @@ def package_files(root, name, budget=None,
                          "rename the file to a module name",
                          "غيّر اسم الملف لاسم وحدة",
                          data={"package": name})
+                if stem in seen_stems:
+                    _err("ONX-E7404",
+                         f'package "{name}" contains both '
+                         f'"{seen_stems[stem]}" and "{rel}": '
+                         f'the module stem "{stem}" is '
+                         f"repeated inside one package, so "
+                         f"import {stem} would be ambiguous; "
+                         f"a stem is unique inside its "
+                         f"package, entry module included",
+                         f'الحزمة "{name}" فيها '
+                         f'"{seen_stems[stem]}" و"{rel}" معًا: '
+                         f'جذع الوحدة "{stem}" متكرر جوه حزمة '
+                         f"واحدة، فـimport {stem} كان هيبقى "
+                         f"غامضًا؛ الجذع فريد جوه حزمته، وحدة "
+                         f"الدخول داخلة في القاعدة",
+                         "rename one module so every stem in "
+                         "the package is unique",
+                         "غيّر اسم وحدة عشان كل جذع في الحزمة "
+                         "يبقى فريدًا",
+                         data={"package": name})
+                seen_stems[stem] = rel
             try:
                 st = os.lstat(full)
             except (FileNotFoundError, NotADirectoryError):
@@ -4415,6 +4676,7 @@ def _validate_lock(document, display):
         # the entries as written; a full prefix is spelled
         # out only once, in the diagnostic that refuses it.
         claimed = {}    # folded component -> trie node
+        seen_stems = {}  # .onx stem -> first entry (5.4-13)
         for rel, digest in pkg["files"].items():
             # Length first: a hostile entry is refused from
             # its length, before splitting, slicing a stem
@@ -4448,6 +4710,24 @@ def _validate_lock(document, display):
                     f"{_short_repr(rel)} is malformed",
                     f'بند ملف الحزمة "{name}" '
                     f"{_short_repr(rel)} مشوّه")
+            if stem is not None:
+                # The same unique-stem rule package_files
+                # enforces at lock time, judged from the
+                # lock alone: a hand-written lock repeating
+                # a stem in another directory is malformed,
+                # never a tree verify blesses.
+                if stem in seen_stems:
+                    bad(f'package "{name}" file entries '
+                        f"{_short_repr(seen_stems[stem])} and "
+                        f"{_short_repr(rel)} repeat the "
+                        f'module stem "{stem}"; a stem is '
+                        f"unique inside its package",
+                        f'بندا ملفات الحزمة "{name}" '
+                        f"{_short_repr(seen_stems[stem])} و"
+                        f"{_short_repr(rel)} بيكرروا جذع "
+                        f'الوحدة "{stem}"؛ الجذع فريد جوه '
+                        f"حزمته")
+                seen_stems[stem] = rel
             children = claimed
             for depth, part in enumerate(parts, 1):
                 is_dir = depth < len(parts)
@@ -4499,7 +4779,8 @@ def _validate_lock(document, display):
                 f"(القفل اتعبث فيه)")
 
 
-def _verify_lock_full(root, display_root=None):
+def _verify_lock_full(root, display_root=None,
+                      allow_missing_source=False):
     """verify_lock, plus the gate's own expected bytes.
 
     Returns (root_manifest, root_raw, packages, lock_raw):
@@ -4512,20 +4793,740 @@ def _verify_lock_full(root, display_root=None):
     rustc, the tests, or the final rustc -- is detected
     against gate truth and restored or refused, never
     snapshotted as the new truth by a later re-read.
+    ``allow_missing_source`` is the verify/check/build
+    gate only (owner decision 5.4-12): install passes
+    False, so installing still requires every source.
     """
     root_manifest, root_raw, packages, lock_raw = \
-        _verify_lock_document(root, display_root)
+        _verify_lock_document(
+            root, display_root,
+            allow_missing_source=allow_missing_source)
     return root_manifest, root_raw, packages, lock_raw
 
 
 def verify_lock(root, display_root=None):
-    """Resolve and compare against the lock; return packages."""
+    """Compare against the lock; return packages.
+
+    A deleted package source whose installed copy still
+    matches the lock byte for byte verifies from the
+    installed copy, marked ``source_missing`` on the
+    package for the caller to announce (5.4-12); a
+    present-but-changed source is tampering exactly as
+    before.
+    """
     root_manifest, _root_raw, packages, _lock_raw = \
-        _verify_lock_document(root, display_root)
+        _verify_lock_document(
+            root, display_root, allow_missing_source=True)
     return root_manifest, packages
 
 
-def _verify_lock_document(root, display_root=None):
+def _locked_source_state(root_real, source):
+    """(missing, absolute spelling) for a locked source.
+
+    Deleted means the directory is gone: no entry at the
+    locked path, or a broken link left where it was.  A
+    present entry of any other shape -- a file, a FIFO,
+    a directory whose manifest vanished -- is not
+    "deleted"; the ordinary resolution path judges it
+    and refuses it by name.  Inaccessible is not deleted
+    either: ``os.path.lexists``/``exists`` answer False
+    for a permission error exactly as for absence, so a
+    present-but-changed source behind a chmod 000 parent
+    used to verify from the installed copy as if deleted.
+    Only ENOENT is absence; every other failure to stat
+    the locked path (or to follow a link left there) is
+    an explicit refusal naming the source, never the
+    deleted-source path.
+    """
+    path = os.path.normpath(os.path.join(
+        root_real, *source.split("/")))
+
+    def inaccessible(detail):
+        _err("ONX-E7402",
+             f'locked package source "{source}" is not '
+             f"accessible ({detail}); inaccessible is not "
+             f"deleted, so it is not verified from the "
+             f"installed copy -- restore access to the "
+             f"source, or delete it deliberately, then "
+             f"run onx pkg verify again",
+             f'مصدر الحزمة المقفول "{source}" مش قابل '
+             f"للوصول ({detail})؛ غير القابل للوصول مش "
+             f"محذوف، فمش بيتحقق منه من النسخة المثبتة — "
+             f"رجّع الوصول للمصدر أو احذفه بقصد وبعدين "
+             f"شغّل onx pkg verify تاني",
+             "restore access to the package source, or "
+             "delete it deliberately, then verify again",
+             "رجّع الوصول لمصدر الحزمة أو احذفه بقصد "
+             "وبعدين تحقق تاني",
+             data={"kind": "source_inaccessible",
+                   "source": source})
+
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return True, path
+    except (OSError, ValueError) as e:
+        inaccessible(getattr(e, "strerror", None) or
+                     type(e).__name__)
+    if _stat_is_link(st):
+        try:
+            os.stat(path)
+        except FileNotFoundError:
+            return True, path
+        except (OSError, ValueError) as e:
+            inaccessible(getattr(e, "strerror", None) or
+                         type(e).__name__)
+    return False, path
+
+
+def _located_deleted_source(requester_root, dep_path,
+                            root_real, target_source):
+    """Location a declared path names, source deleted.
+
+    ``realpath`` alone always refused the declared
+    broken-link case: a broken link left where the
+    source was resolves to its (gone) target, so the
+    located path never equalled the locked source and
+    the installed copy was never reached, although a
+    broken link there is documented as deleted.  This
+    walks the declared path component by component
+    from the requester's root (the locked lexical
+    location itself when the requester is the deleted
+    one): an existing link component is followed to
+    its real target, exactly as resolution followed
+    it at lock time, so a retargeted ancestor still
+    locates elsewhere and refuses; a missing
+    component, and a broken link occupying the final
+    component or a component on the lexical way to
+    the locked location, is a placeholder for the
+    deleted directory that was there -- its occupant
+    name is the location, never its gone target.
+    The result is judged against the locked source
+    exactly as a present source's realpath is, so a
+    tampered locked ``source`` still refuses: the
+    declared path, bound by the manifest hash, must
+    name that location component by component.
+    """
+    target_abs = os.path.normpath(os.path.join(
+        root_real, *target_source.split("/")))
+    components = dep_path.split("/")
+    current = requester_root
+    index = 0
+    hops = 0
+    while index < len(components):
+        component = components[index]
+        if component in ("", "."):
+            index += 1
+            continue
+        if component == "..":
+            current = os.path.dirname(current)
+            index += 1
+            continue
+        candidate = os.path.join(current, component)
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            # Deleted tail: spelled lexically from here,
+            # ``..`` popping placeholder components the
+            # same way it popped the real directories.
+            current = candidate
+            index += 1
+            continue
+        except (OSError, ValueError):
+            break
+        if _stat_is_link(st):
+            try:
+                os.stat(candidate)
+            except FileNotFoundError:
+                lexical_final = os.path.normpath(
+                    os.path.join(
+                        candidate,
+                        *components[index + 1:]))
+                if index == len(components) - 1 or \
+                        lexical_final == target_abs:
+                    current = candidate
+                    index += 1
+                    continue
+                break
+            except (OSError, ValueError):
+                break
+            hops += 1
+            if hops > 40:
+                break
+            current = os.path.realpath(candidate)
+            index += 1
+            continue
+        current = candidate
+        index += 1
+    else:
+        return os.path.relpath(
+            current, root_real).replace(os.sep, "/")
+    # A component that could not be judged as a
+    # deleted occupant locates by plain realpath,
+    # which refuses against the locked source below.
+    return os.path.relpath(
+        os.path.realpath(os.path.join(
+            requester_root, dep_path)),
+        root_real).replace(os.sep, "/")
+
+
+def _verify_lock_missing_sources(root, display_root,
+                                 root_snapshot, document,
+                                 raw, missing):
+    """Lock verification when some sources are deleted.
+
+    Owner decision 5.4-12: the installed copy, hash-
+    verified against the lock byte for byte, is enough
+    for verify/check/build.  Present sources are still
+    resolved and compared exactly as the ordinary path
+    compares them -- a present-but-changed source is
+    tampering, never papered over by the installed copy.
+    The dependency graph is judged from the manifests
+    the lock itself binds (the root manifest by its
+    locked hash, each package manifest inside its locked
+    file hashes, read from the source when present and
+    from the verified installed copy when deleted), so a
+    declared dependency missing from the lock, a locked
+    package nothing declares, a version disagreement and
+    a cycle are all explicit, exactly as resolution
+    refuses them.  A deleted package's held bytes are
+    its verified installed bytes and its ``root`` is the
+    installed root, so every downstream fingerprint and
+    snapshot binds the tree actually being compiled;
+    ``source_missing`` marks it for announcement.
+    """
+    display = os.path.join(display_root, LOCK_NAME)
+    root_manifest, root_raw = load_manifest(
+        root, display_root)
+    locked_root = document["root"]
+    if locked_root.get("manifest_sha256") != \
+            _sha256(root_raw) or \
+            locked_root.get("name") != \
+            root_manifest["name"] or \
+            locked_root.get("version") != \
+            root_manifest["version"]:
+        _err("ONX-E7401",
+             f"{MANIFEST_NAME} changed since {LOCK_NAME} was "
+             f"written (stale lock); run onx pkg lock to "
+             f"update it deliberately -- builds never "
+             f"re-resolve silently",
+             f"{MANIFEST_NAME} اتغيّر من ساعة ما {LOCK_NAME} "
+             f"اتكتب (قفل قديم)؛ شغّل onx pkg lock لتحديثه "
+             f"بقصد — البناء مش بيحلّ من جديد بصمت",
+             "run onx pkg lock",
+             "شغّل onx pkg lock", file=display)
+    if locked_root.get("edition") != \
+            root_manifest["edition"] or \
+            [pkg["name"] for pkg in document["packages"]] != \
+            sorted(pkg["name"]
+                   for pkg in document["packages"]) or \
+            raw != _lock_bytes(document):
+        _err("ONX-E7402",
+             f"{LOCK_NAME} is not the canonical form onx "
+             f"pkg lock writes (its root entry, package "
+             f"order or formatting differs); nothing is "
+             f"repaired silently -- restore the deleted "
+             f"source and run onx pkg lock deliberately",
+             f"{LOCK_NAME} مش بالصيغة القياسية اللي onx pkg "
+             f"lock بيكتبها (بند الجذر أو ترتيب الحزم أو "
+             f"التنسيق مختلف)؛ مفيش إصلاح صامت — رجّع "
+             f"المصدر المحذوف وشغّل onx pkg lock بقصد",
+             "restore the source, then run onx pkg lock "
+             "deliberately",
+             "رجّع المصدر وبعدين شغّل onx pkg lock بقصد",
+             file=display)
+    root_real = os.path.realpath(root)
+    budget = {"files": 0, "bytes": 0, "components": 0}
+    packages = []
+    bound_trees = []  # (path, fingerprint, listing, raw_limit)
+    for entry in document["packages"]:
+        name = entry["name"]
+        if name not in missing:
+            _gone, source_abs = _locked_source_state(
+                root_real, entry["source"])
+            source_root = os.path.realpath(source_abs)
+            if os.path.relpath(
+                    source_root, root_real).replace(
+                        os.sep, "/") != entry["source"]:
+                _err("ONX-E7402",
+                     f'package "{name}" source location '
+                     f'changed since {LOCK_NAME} was '
+                     f'written: locked source '
+                     f'"{entry["source"]}" now resolves '
+                     f"elsewhere; nothing is repaired "
+                     f"silently, run onx pkg lock "
+                     f"deliberately if the move was "
+                     f"intended",
+                     f'مكان مصدر الحزمة "{name}" اتغيّر من '
+                     f'ساعة ما {LOCK_NAME} اتكتب: المصدر '
+                     f'المقفول "{entry["source"]}" بقى بيتحل '
+                     f"لمكان تاني؛ مفيش إصلاح صامت، شغّل "
+                     f"onx pkg lock بقصد لو النقل كان "
+                     f"مقصودًا",
+                     "run onx pkg lock deliberately if "
+                     "the move was intended",
+                     "شغّل onx pkg lock بقصد لو النقل كان "
+                     "مقصودًا",
+                     file=display, data={"package": name})
+            source_fingerprints = {
+                "": _path_fingerprint(
+                    source_root, listing=True),
+                LOCK_NAME: _path_fingerprint(
+                    os.path.join(source_root, LOCK_NAME),
+                    raw_limit=MAX_LOCK_BYTES),
+                MANIFEST_NAME: _path_fingerprint(
+                    os.path.join(source_root,
+                                 MANIFEST_NAME)),
+            }
+            manifest, manifest_raw = load_manifest(
+                source_root, entry["source"])
+            inventory_fingerprints = {}
+            files = package_files(
+                source_root, name, budget=budget,
+                fingerprints=inventory_fingerprints,
+                root_real=source_root)
+            source_fingerprints.update(
+                inventory_fingerprints)
+            file_hashes = {rel: _sha256(data)
+                           for rel, data in
+                           sorted(files.items())}
+            if manifest["name"] != name or \
+                    manifest["version"] != \
+                    entry["version"] or \
+                    files.get(MANIFEST_NAME) != \
+                    manifest_raw or \
+                    file_hashes != entry["files"]:
+                _err("ONX-E7402",
+                     f'package "{name}" does not match '
+                     f"{LOCK_NAME}: a source file or the "
+                     f"lock itself changed after locking "
+                     f"(hash mismatch); nothing is "
+                     f"re-fetched or repaired silently -- "
+                     f"restore the bytes or run onx pkg "
+                     f"lock deliberately",
+                     f'الحزمة "{name}" مش مطابقة لـ'
+                     f"{LOCK_NAME}: ملف مصدر أو القفل نفسه "
+                     f"اتغيّر بعد القفل (بصمة مش مطابقة)؛ "
+                     f"مفيش إعادة جلب ولا إصلاح صامت — "
+                     f"رجّع البايتات أو شغّل onx pkg lock "
+                     f"بقصد",
+                     "restore the original bytes, or run "
+                     "onx pkg lock deliberately",
+                     "رجّع البايتات الأصلية أو شغّل onx pkg "
+                     "lock بقصد",
+                     file=display, data={"package": name})
+            for rel, fingerprint in \
+                    source_fingerprints.items():
+                bound_trees.append((
+                    source_root if rel == "" else
+                    os.path.join(
+                        source_root,
+                        *rel.rstrip("/").split("/")),
+                    fingerprint,
+                    rel == "" or rel.endswith("/"),
+                    MAX_LOCK_BYTES
+                    if rel == LOCK_NAME else None))
+            packages.append({
+                "name": name,
+                "version": entry["version"],
+                "source": entry["source"],
+                "root": source_root,
+                "manifest": manifest,
+                "files": files,
+                "file_hashes": file_hashes,
+                "digest": entry["sha256"],
+                "source_fingerprints":
+                    source_fingerprints,
+            })
+            continue
+        installed_root = os.path.join(
+            root, INSTALL_DIR, name)
+        if _is_link(installed_root) or \
+                not os.path.isdir(installed_root):
+            _err("ONX-E7402",
+                 f'package "{name}" source '
+                 f'"{entry["source"]}" is deleted and '
+                 f"its installed copy is missing or not "
+                 f"a real directory, so nothing verified "
+                 f"remains to build against; restore the "
+                 f"source, then run onx pkg lock and "
+                 f"onx pkg install",
+                 f'مصدر الحزمة "{name}" ‏'
+                 f'"{entry["source"]}" محذوف ونسختها '
+                 f"المثبتة مفقودة أو مش مجلد حقيقي، فمفيش "
+                 f"حاجة متحقق منها للبناء ضدها؛ رجّع "
+                 f"المصدر وبعدين شغّل onx pkg lock و"
+                 f"onx pkg install",
+                 "restore the package source, then run "
+                 "onx pkg lock and onx pkg install",
+                 "رجّع مصدر الحزمة وبعدين شغّل onx pkg "
+                 "lock وonx pkg install",
+                 file=display, data={"package": name})
+        installed_real = os.path.realpath(installed_root)
+        bound_trees.append((
+            installed_real,
+            _path_fingerprint(installed_real,
+                              listing=True),
+            True, None))
+        bound_trees.append((
+            os.path.join(installed_real, LOCK_NAME),
+            _path_fingerprint(
+                os.path.join(installed_real, LOCK_NAME),
+                raw_limit=MAX_LOCK_BYTES),
+            False, MAX_LOCK_BYTES))
+        files = {}
+        package_bytes = 0
+        for rel in sorted(entry["files"]):
+            limit = MAX_MANIFEST_BYTES \
+                if rel == MANIFEST_NAME else MAX_FILE_BYTES
+            bound_trees.append((
+                os.path.join(installed_real,
+                             *rel.split("/")),
+                _path_fingerprint(os.path.join(
+                    installed_real, *rel.split("/"))),
+                False, None))
+            data = _read_package_file(
+                installed_root, rel, name, limit,
+                root_real=installed_real)
+            if data is None or \
+                    _sha256(data) != entry["files"][rel]:
+                _err("ONX-E7402",
+                     f'package "{name}" source '
+                     f'"{entry["source"]}" is deleted '
+                     f"and its installed file \"{rel}\" "
+                     f"is missing or does not match "
+                     f"{LOCK_NAME} (hash mismatch); "
+                     f"nothing verified remains to build "
+                     f"against -- restore the source, "
+                     f"then run onx pkg lock and onx pkg "
+                     f"install",
+                     f'مصدر الحزمة "{name}" ‏'
+                     f'"{entry["source"]}" محذوف وملفها '
+                     f'المثبت "{rel}" مفقود أو مش مطابق '
+                     f"لـ{LOCK_NAME} (بصمة مش مطابقة)؛ "
+                     f"مفيش حاجة متحقق منها للبناء ضدها — "
+                     f"رجّع المصدر وبعدين شغّل onx pkg "
+                     f"lock وonx pkg install",
+                     "restore the package source, then "
+                     "run onx pkg lock and onx pkg "
+                     "install",
+                     "رجّع مصدر الحزمة وبعدين شغّل onx "
+                     "pkg lock وonx pkg install",
+                     file=display, data={"package": name})
+            package_bytes += len(data)
+            budget["bytes"] += len(data)
+            budget["files"] += 1
+            if package_bytes > MAX_PACKAGE_BYTES or \
+                    budget["bytes"] > \
+                    MAX_TOTAL_PACKAGE_BYTES or \
+                    budget["files"] > \
+                    MAX_TOTAL_PACKAGE_FILES:
+                _err("ONX-E7401",
+                     f'installed package "{name}" '
+                     f"exceeds the declared package "
+                     f"limits ({MAX_PACKAGE_BYTES} bytes "
+                     f"per package, "
+                     f"{MAX_TOTAL_PACKAGE_BYTES} bytes "
+                     f"and {MAX_TOTAL_PACKAGE_FILES} "
+                     f"files total across all packages)",
+                     f'الحزمة المثبتة "{name}" عدّت حدود '
+                     f"الحزم المعلنة "
+                     f"({MAX_PACKAGE_BYTES} بايت لكل "
+                     f"حزمة، {MAX_TOTAL_PACKAGE_BYTES} "
+                     f"بايت و{MAX_TOTAL_PACKAGE_FILES} "
+                     f"ملف إجمالًا عبر كل الحزم)",
+                     "restore the source and split the "
+                     "package",
+                     "رجّع المصدر وقسّم الحزمة",
+                     data={"package": name})
+            files[rel] = data
+        try:
+            manifest_text = files[MANIFEST_NAME].decode(
+                "utf-8")
+        except UnicodeDecodeError:
+            _manifest_err(
+                f'installed package "{name}" '
+                f"{MANIFEST_NAME} is not valid UTF-8",
+                f"{MANIFEST_NAME} الحزمة المثبتة "
+                f'"{name}" مش UTF-8 صالحًا',
+                os.path.join(installed_root,
+                             MANIFEST_NAME))
+        if manifest_text.startswith("\ufeff"):
+            manifest_text = manifest_text[1:]
+        manifest = parse_manifest(
+            manifest_text,
+            os.path.join(display_root, INSTALL_DIR,
+                         name, MANIFEST_NAME))
+        if manifest["name"] != name or \
+                manifest["version"] != entry["version"]:
+            _err("ONX-E7402",
+                 f'installed package "{name}" manifest '
+                 f"does not match {LOCK_NAME}; nothing "
+                 f"is repaired silently -- restore the "
+                 f"source and run onx pkg lock",
+                 f'بيان الحزمة المثبتة "{name}" مش مطابق '
+                 f"لـ{LOCK_NAME}؛ مفيش إصلاح صامت — رجّع "
+                 f"المصدر وشغّل onx pkg lock",
+                 "restore the source, then run onx pkg "
+                 "lock",
+                 "رجّع المصدر وبعدين شغّل onx pkg lock",
+                 file=display, data={"package": name})
+        packages.append({
+            "name": name,
+            "version": entry["version"],
+            "source": entry["source"],
+            "root": installed_real,
+            "manifest": manifest,
+            "files": files,
+            "file_hashes": dict(entry["files"]),
+            "digest": entry["sha256"],
+            "source_fingerprints": {},
+            "source_missing": True,
+        })
+    # The graph the locked manifests declare must be
+    # exactly the locked set: every declared dependency
+    # locked at the declared version, every locked
+    # package reachable from the root, no cycle.  Every
+    # target's location is judged against its locked
+    # source, deleted ones included: the declaring
+    # manifest's locked hash binds the declared path, so
+    # the location that path names -- resolved through
+    # the ancestors that still exist, the deleted tail
+    # spelled lexically -- must be exactly the locked
+    # ``source``.  Skipping deleted targets let a
+    # tampered canonical ``source`` (``../../etc``)
+    # verify from the installed copy once the real
+    # source was gone.
+    by_name = {pkg["name"]: pkg for pkg in packages}
+    requesters = [(root_manifest["name"], root_real,
+                   root_manifest["dependencies"])]
+    for pkg in packages:
+        if pkg.get("source_missing"):
+            _gone, requester_root = _locked_source_state(
+                root_real, pkg["source"])
+        else:
+            requester_root = pkg["root"]
+        requesters.append(
+            (pkg["name"], requester_root,
+             pkg["manifest"]["dependencies"]))
+    graph = {}
+    for requester, requester_root, deps in requesters:
+        graph.setdefault(requester, [])
+        for dep in deps:
+            target = by_name.get(dep["name"])
+            if target is None or \
+                    target["version"] != dep["version"]:
+                _err("ONX-E7402",
+                     f'"{requester}" declares dependency '
+                     f'"{dep["name"]}" {dep["version"]} '
+                     f"which {LOCK_NAME} does not lock "
+                     f"at that version; the lock is stale "
+                     f"or tampered and nothing is "
+                     f"re-resolved silently -- restore "
+                     f"any deleted source and run onx "
+                     f"pkg lock deliberately",
+                     f'"{requester}" معلن اعتماد '
+                     f'"{dep["name"]}" {dep["version"]} '
+                     f"و{LOCK_NAME} مش قافله بالإصدار ده؛ "
+                     f"القفل قديم أو متعبث فيه ومفيش حلّ "
+                     f"صامت — رجّع أي مصدر محذوف وشغّل "
+                     f"onx pkg lock بقصد",
+                     "restore any deleted source, then "
+                     "run onx pkg lock deliberately",
+                     "رجّع أي مصدر محذوف وبعدين شغّل onx "
+                     "pkg lock بقصد",
+                     file=display,
+                     data={"package": dep["name"]})
+            graph[requester].append(dep["name"])
+            # Present or deleted, the declared path must
+            # name the locked source.  A present target
+            # locates by realpath; a deleted one by the
+            # component walk in _located_deleted_source,
+            # where existing ancestors keep their real
+            # meaning and a broken link left where the
+            # source was occupies its locked location
+            # instead of resolving to its gone target.
+            if target.get("source_missing"):
+                located = _located_deleted_source(
+                    requester_root, dep["path"],
+                    root_real, target["source"])
+            else:
+                located = os.path.relpath(
+                    os.path.realpath(os.path.join(
+                        requester_root, dep["path"])),
+                    root_real).replace(os.sep, "/")
+            if located != target["source"] and not (
+                    os.name == "nt" and
+                    located.casefold() ==
+                    target["source"].casefold()):
+                _err("ONX-E7402",
+                     f'package "{dep["name"]}" '
+                     f"source location changed since "
+                     f"{LOCK_NAME} was written: "
+                     f'locked source '
+                     f'"{target["source"]}" but '
+                     f'"{requester}" declares path '
+                     f'"{dep["path"]}", which '
+                     f'resolves to "{located}"'
+                     + (" (the source is deleted, so "
+                        "its location is judged "
+                        "lexically against the "
+                        "declared path)"
+                        if target.get("source_missing")
+                        else "")
+                     + "; nothing is repaired silently",
+                     f'مكان مصدر الحزمة '
+                     f'"{dep["name"]}" اتغيّر من ساعة '
+                     f"ما {LOCK_NAME} اتكتب: المصدر "
+                     f'المقفول "{target["source"]}" بس '
+                     f'"{requester}" معلن مسار '
+                     f'"{dep["path"]}" وبيتحل '
+                     f'لـ"{located}"'
+                     + (" (المصدر محذوف، فمكانه بيتحكم "
+                        "معجميًا ضد المسار المعلن)"
+                        if target.get("source_missing")
+                        else "")
+                     + "؛ مفيش إصلاح صامت",
+                     "restore the source, then run "
+                     "onx pkg lock deliberately if "
+                     "the move was intended",
+                     "رجّع المصدر وبعدين شغّل onx pkg "
+                     "lock بقصد لو النقل كان مقصودًا",
+                     file=display,
+                     data={"package": dep["name"]})
+    reachable = set()
+    queue = collections.deque(
+        dep["name"]
+        for dep in root_manifest["dependencies"])
+    while queue:
+        name = queue.popleft()
+        if name in reachable:
+            continue
+        reachable.add(name)
+        queue.extend(graph.get(name, []))
+    if reachable != set(by_name):
+        extra = sorted(set(by_name) - reachable)
+        _err("ONX-E7402",
+             f"{LOCK_NAME} locks package(s) "
+             f"{_display_list(extra)} that no manifest "
+             f"declares; the lock is stale or tampered "
+             f"and nothing is repaired silently -- "
+             f"restore any deleted source and run onx "
+             f"pkg lock deliberately",
+             f"{LOCK_NAME} قافل حزم "
+             f"{_display_list(extra)} مفيش بيان معلنها؛ "
+             f"القفل قديم أو متعبث فيه ومفيش إصلاح صامت "
+             f"— رجّع أي مصدر محذوف وشغّل onx pkg lock "
+             f"بقصد",
+             "restore any deleted source, then run "
+             "onx pkg lock deliberately",
+             "رجّع أي مصدر محذوف وبعدين شغّل onx pkg "
+             "lock بقصد", file=display)
+    state = {}
+    for start_node in sorted(graph):
+        if state.get(start_node, 0) != 0:
+            continue
+        stack = [(start_node,
+                  iter(graph.get(start_node, [])))]
+        state[start_node] = 1
+        path = [start_node]
+        while stack:
+            node, edges = stack[-1]
+            advanced = False
+            for nxt in edges:
+                if nxt not in graph:
+                    continue
+                if state.get(nxt) == 1:
+                    cycle = path[path.index(nxt):] + [nxt]
+                    _err("ONX-E7403",
+                         "package dependency cycle: "
+                         + " -> ".join(cycle)
+                         + "; packages must form a DAG",
+                         "دورة اعتماديات حزم: "
+                         + " -> ".join(cycle)
+                         + "؛ الحزم لازم تبقى بلا دورات",
+                         "break the cycle by moving the "
+                         "shared code into its own package",
+                         "اكسر الدورة بنقل الكود المشترك "
+                         "لحزمة لوحده",
+                         data={"package": nxt})
+                if state.get(nxt, 0) == 0:
+                    state[nxt] = 1
+                    path.append(nxt)
+                    stack.append(
+                        (nxt, iter(graph.get(nxt, []))))
+                    advanced = True
+                    break
+            if not advanced:
+                stack.pop()
+                path.pop()
+                state[node] = 2
+    # Final confirmation, twice, bound bytes last in
+    # each cycle like the ordinary path: a source
+    # reappearing, a present source or installed file
+    # moving, or the root/manifest/lock changing during
+    # the check refuses instead of blessing a tree that
+    # moved while it was verified.
+    for _cycle in range(2):
+        _check_project_root_identity(
+            root, root_snapshot, display_root)
+        for pkg in packages:
+            if pkg.get("source_missing"):
+                gone, _path = _locked_source_state(
+                    root_real, pkg["source"])
+                if not gone:
+                    _err("ONX-E7402",
+                         f'package "{pkg["name"]}" source '
+                         f"reappeared during package "
+                         f"verification; refusing to "
+                         f"bless a tree that moved while "
+                         f"it was being verified -- run "
+                         f"onx pkg verify again",
+                         f'مصدر الحزمة "{pkg["name"]}" ظهر '
+                         f"تاني أثناء التحقق من الحزم؛ رفض "
+                         f"اعتماد شجرة اتحرّكت أثناء التحقق "
+                         f"منها — شغّل onx pkg verify تاني",
+                         "run onx pkg verify again",
+                         "شغّل onx pkg verify تاني",
+                         file=display,
+                         data={"package": pkg["name"]})
+        for path, fingerprint, listing, raw_limit in \
+                bound_trees:
+            if _path_fingerprint(
+                    path, listing=listing,
+                    raw_limit=raw_limit) != fingerprint:
+                _err("ONX-E7402",
+                     "protected package content changed "
+                     "during package verification; "
+                     "refusing to bless a tree that "
+                     "moved while it was being verified "
+                     "-- run onx pkg verify again",
+                     "محتوى حزم محمي اتغيّر أثناء التحقق "
+                     "من الحزم؛ رفض اعتماد شجرة اتحرّكت "
+                     "أثناء التحقق منها — شغّل onx pkg "
+                     "verify تاني",
+                     "run onx pkg verify again",
+                     "شغّل onx pkg verify تاني",
+                     file=display)
+        if not _bound_raw_intact(root, root_raw, raw):
+            _err("ONX-E7402",
+                 f"{MANIFEST_NAME}/{LOCK_NAME} changed "
+                 f"during package verification; "
+                 f"refusing to bless a tree that moved "
+                 f"while it was being verified -- run "
+                 f"onx pkg verify again",
+                 f"{MANIFEST_NAME}/{LOCK_NAME} اتغيّر "
+                 f"أثناء التحقق من الحزم؛ رفض اعتماد "
+                 f"شجرة اتحرّكت أثناء التحقق منها — "
+                 f"شغّل onx pkg verify تاني",
+                 "run onx pkg verify again",
+                 "شغّل onx pkg verify تاني",
+                 file=display)
+    return root_manifest, root_raw, packages, raw
+
+
+def _verify_lock_document(root, display_root=None,
+                          allow_missing_source=False):
     """Resolve and compare against the lock; return packages.
 
     A changed manifest is a stale lock (E7401, run pkg lock);
@@ -4535,10 +5536,43 @@ def _verify_lock_document(root, display_root=None):
     around the whole check, so a root swapped for an
     identical copy during resolution / the lock read (and
     swapped back) is refused instead of blessing one tree
-    while the caller goes on to read another.
+    while the caller goes on to read another.  With
+    ``allow_missing_source`` (verify/check/build only), a
+    deleted source whose installed copy matches the lock
+    verifies from that copy instead (5.4-12); the peek
+    that detects deletion swallows its own failures and
+    falls through to the ordinary path, so every other
+    diagnostic keeps its existing shape and precedence.
     """
     root, display_root = _normalize_roots(root, display_root)
     root_snapshot = _project_root_identity(root)
+    if allow_missing_source:
+        peek = None
+        try:
+            document, raw = read_lock(root, display_root)
+            root_real = os.path.realpath(root)
+            missing = {
+                entry["name"]
+                for entry in document["packages"]
+                if _locked_source_state(
+                    root_real, entry["source"])[0]}
+            if missing:
+                peek = (document, raw, missing)
+        except PackageError as e:
+            # An inaccessible locked source is an explicit
+            # refusal, not a peek failure to fall through
+            # from: the ordinary path would misname it
+            # (or, behind permissions, never see the
+            # change it hides).
+            if (e.data or {}).get("kind") == \
+                    "source_inaccessible":
+                raise
+            peek = None
+        if peek is not None:
+            document, raw, missing = peek
+            return _verify_lock_missing_sources(
+                root, display_root, root_snapshot,
+                document, raw, missing)
     root_manifest, root_raw, packages = resolve(root, display_root)
     document, raw = read_lock(root, display_root)
     expected = lock_document(root_manifest, root_raw, packages)
@@ -4756,7 +5790,12 @@ def _write_tree(staging, packages, created=None,
     same exclusive creation is done by path with a link
     (symlink or junction) and inode check on every
     component before descending; O_CREAT|O_EXCL still
-    refuses every pre-existing file there.
+    refuses every pre-existing file there.  Creation
+    modes are capped (directories 0o755, files 0o644,
+    the umask only ever stricter): requesting the
+    usual 0o777/0o666 left a world-writable installed
+    tree under a umask of 0.  The mode argument is
+    ignored on Windows, so the cap costs nothing there.
 
     ``created`` collects (rel, kind, size, mtime, inode,
     ctime, mode, nlink) for exactly the directories and
@@ -4867,7 +5906,7 @@ def _write_tree(staging, packages, created=None,
                     "writing it")
             return child
         if use_fd:
-            os.mkdir(component, 0o777, dir_fd=parent)
+            os.mkdir(component, 0o755, dir_fd=parent)
             child = os.open(
                 component,
                 os.O_RDONLY | os.O_NOFOLLOW |
@@ -4881,7 +5920,7 @@ def _write_tree(staging, packages, created=None,
                 raise
         else:
             child = os.path.join(parent, component)
-            os.mkdir(child)
+            os.mkdir(child, 0o755)
             if _is_link(child):
                 raise OSError(
                     errno.ELOOP,
@@ -4903,11 +5942,11 @@ def _write_tree(staging, packages, created=None,
             getattr(os, "O_CLOEXEC", 0) | \
             getattr(os, "O_NOFOLLOW", 0)
         if use_fd:
-            fd = os.open(component, flags, 0o666,
+            fd = os.open(component, flags, 0o644,
                          dir_fd=parent)
         else:
             fd = os.open(os.path.join(parent, component),
-                         flags, 0o666)
+                         flags, 0o644)
         try:
             # Recorded before the bytes are written, so a
             # write that fails halfway still leaves cleanup
@@ -5046,7 +6085,8 @@ def _write_tree(staging, packages, created=None,
 
 
 def _remove_bare_tree_by_path(tree, entries,
-                             exact_files=False):
+                             exact_files=False,
+                             refuse_xattrs=False):
     """Delete exactly ``entries`` under ``tree``, item by item.
 
     No recursive delete and no enumeration-driven delete:
@@ -5107,6 +6147,8 @@ def _remove_bare_tree_by_path(tree, entries,
     try:
         root_ino = os.lstat(tree).st_ino
     except (OSError, ValueError):
+        return False
+    if refuse_xattrs and _has_refused_xattrs(tree):
         return False
 
     def open_root():
@@ -5228,9 +6270,19 @@ def _remove_bare_tree_by_path(tree, entries,
             return not exact_files
         except (OSError, ValueError):
             return False
+        try:
+            if not matches(entry, st):
+                return False
+            if refuse_xattrs:
+                if use_fd:
+                    return not _has_refused_xattrs(
+                        name=components[-1],
+                        dir_fd=handle)
+                return not _has_refused_xattrs(
+                    os.path.join(handle, components[-1]))
+            return True
         finally:
             close_handle(handle)
-        return matches(entry, st)
 
     # Verify everything before deleting anything: one
     # changed or added-under entry preserves the tree.
@@ -5245,6 +6297,14 @@ def _remove_bare_tree_by_path(tree, entries,
             handle = parent_handle(components)
             st = entry_stat(handle, components[-1])
             if not matches(entry, st):
+                return False
+            if refuse_xattrs and (
+                    _has_refused_xattrs(
+                        name=components[-1],
+                        dir_fd=handle)
+                    if use_fd else _has_refused_xattrs(
+                        os.path.join(
+                            handle, components[-1]))):
                 return False
             if use_fd:
                 if entry[1] == "dir":
@@ -5290,12 +6350,19 @@ def _remove_bare_tree_by_path(tree, entries,
                 if not stat.S_ISDIR(st.st_mode) or \
                         st.st_ino != root_ino:
                     return False
+                if refuse_xattrs and \
+                        _has_refused_xattrs(
+                            name=name, dir_fd=fd):
+                    return False
                 os.rmdir(name, dir_fd=fd)
             finally:
                 os.close(fd)
         else:
             if _is_link(tree) or \
                     os.lstat(tree).st_ino != root_ino:
+                return False
+            if refuse_xattrs and \
+                    _has_refused_xattrs(tree):
                 return False
             os.rmdir(tree)
     except (OSError, ValueError):
@@ -5304,7 +6371,7 @@ def _remove_bare_tree_by_path(tree, entries,
 
 
 def _remove_bare_tree(tree, entries, exact_files=False,
-                      parent_fd=None):
+                      parent_fd=None, refuse_xattrs=False):
     """Delete exactly ``entries`` under ``tree``, item by item.
 
     The descriptor traversal visits each trie node once
@@ -5331,14 +6398,19 @@ def _remove_bare_tree(tree, entries, exact_files=False,
     resolves by cleanup time.  An entry with rel ``.``
     fingerprints the tree root itself (the possibly
     empty packages base) and is verified, never unlinked
-    as a child.
+    as a child.  With ``refuse_xattrs`` (orphan staging
+    recovery) any extended attribute on the root or an
+    entry -- checked at inventory, again in the verify
+    pass, and again immediately before each unlink --
+    preserves the tree instead of deleting an entry
+    this tool never wrote.
     """
     if not _supports_dir_fd():
         return _remove_bare_tree_by_path(
             tree,
             [entry for entry in entries
              if entry[0] not in ("", ".")],
-            exact_files)
+            exact_files, refuse_xattrs=refuse_xattrs)
     unique = {}
     for entry in entries:
         unique.setdefault(entry[0], entry)
@@ -5426,6 +6498,9 @@ def _remove_bare_tree(tree, entries, exact_files=False,
             if root_entry is not None and \
                     not matches(root_entry, root_st):
                 return False
+            if refuse_xattrs and \
+                    _has_refused_xattrs(fd=fd):
+                return False
             stack = [(root_node, iter(sorted(
                 root_node["children"].values(),
                 key=lambda node: node["name"])))]
@@ -5469,6 +6544,11 @@ def _remove_bare_tree(tree, entries, exact_files=False,
                             return False
                         if not matches(node["entry"], st):
                             return False
+                        if refuse_xattrs and \
+                                _has_refused_xattrs(
+                                    name=node["name"],
+                                    dir_fd=fd):
+                            return False
                         try:
                             os.rmdir(node["name"],
                                      dir_fd=fd)
@@ -5490,6 +6570,10 @@ def _remove_bare_tree(tree, entries, exact_files=False,
                     return False
                 if child["entry"] is not None and \
                         not matches(child["entry"], st):
+                    return False
+                if refuse_xattrs and \
+                        _has_refused_xattrs(
+                            name=child["name"], dir_fd=fd):
                     return False
                 child["ino"] = st.st_ino
                 if child["children"]:
@@ -5550,6 +6634,9 @@ def _remove_bare_tree(tree, entries, exact_files=False,
             if not stat.S_ISDIR(st.st_mode) or \
                     st.st_ino != root_ino:
                 return False
+            if refuse_xattrs and _has_refused_xattrs(
+                    name=name, dir_fd=parent_fd):
+                return False
             os.rmdir(name, dir_fd=parent_fd)
             try:
                 os.stat(name, dir_fd=parent_fd,
@@ -5568,6 +6655,9 @@ def _remove_bare_tree(tree, entries, exact_files=False,
                          follow_symlinks=False)
             if not stat.S_ISDIR(st.st_mode) or \
                     st.st_ino != root_ino:
+                return False
+            if refuse_xattrs and _has_refused_xattrs(
+                    name=name, dir_fd=fd):
                 return False
             os.rmdir(name, dir_fd=fd)
         finally:
@@ -6196,25 +7286,155 @@ def _held_sources(packages, pkg_root):
     return overrides, held
 
 
+def _module_scope(pairs):
+    """(modules, ambiguous) from (stem, path) pairs.
+
+    Owner decision 5.4-13: a module inside a package is
+    named by its unique stem, wherever in the package tree
+    it sits, so the import context carries that scope per
+    importing tree -- one package's ``helper`` is never
+    another package's, and a stem no tree owns is not
+    importable from outside it.  A repeated stem (refused
+    whole by package_files and lock validation before a
+    real context is built; reachable here only from a
+    hand-built package dict or a library root inventoried
+    below) is carried as ambiguous, never resolved to
+    whichever path happened to be seen first.
+    """
+    modules = {}
+    ambiguous = {}
+    for stem, path in pairs:
+        if stem in ambiguous:
+            ambiguous[stem].append(path)
+        elif stem in modules:
+            ambiguous[stem] = [modules.pop(stem), path]
+        else:
+            modules[stem] = path
+    return modules, ambiguous
+
+
+def _root_library_modules(root_dir, root_manifest):
+    """Module scope of a library-shaped root project.
+
+    The root project is normally an application (main.onx
+    beside onx.toml): its local modules resolve next to
+    the importer exactly as before, and no tree walk is
+    paid for it.  A root that is itself a package being
+    authored -- ``<name>.onx`` at the root and no main
+    entry -- gets the same unique-stem scope its files
+    will have as a locked dependency, so checking the
+    package source judges the same imports the lock check
+    and a consuming build judge, instead of the entry
+    module failing to find its own ``sub/helper.onx``
+    only when checked directly.  The inventory is a
+    bounded name walk (no bytes read, no link followed,
+    hidden/tool directories and nested projects skipped,
+    only importable .onx stems collected); past the
+    declared tree-entry bound the scope is empty and a
+    cross-directory import fails loudly as not found,
+    while sibling, stdlib and declared-dependency
+    resolution is unchanged.  Depth is judged by the
+    same declared package path limit lock/install use
+    (MAX_PACKAGE_PATH_DEPTH components): a silent
+    64-directory cap here used to make a stem nested
+    65 directories deep lock and install cleanly, then
+    fail only when the package source was checked
+    directly.
+    """
+    name = root_manifest.get("name") or ""
+    if len(name) > 64 or not _NAME_RE.match(name):
+        return {}, {}
+    root_real = os.path.realpath(root_dir)
+    entry = os.path.join(root_real, name + ".onx")
+    if not os.path.isfile(entry) or _is_link(entry):
+        return {}, {}
+    for main_name in ("main.onx", "main.onyx"):
+        if os.path.lexists(os.path.join(root_real, main_name)):
+            return {}, {}
+    pairs = []
+    seen_entries = 0
+    stack = [(root_real, "")]
+    while stack:
+        dirpath, dir_rel = stack.pop()
+        try:
+            with os.scandir(dirpath) as scan:
+                entries = sorted(scan, key=lambda e: e.name)
+        except OSError:
+            continue
+        seen_entries += len(entries)
+        if seen_entries > MAX_TREE_ENTRIES:
+            return {}, {}
+        if dir_rel and any(e.name == MANIFEST_NAME
+                           for e in entries):
+            # A nested project: its modules are its own,
+            # never the root package's scope.
+            continue
+        dir_depth = dir_rel.count("/") + 1 if dir_rel \
+            else 0
+        for entry_item in entries:
+            rel = (dir_rel + "/" + entry_item.name
+                   if dir_rel else entry_item.name)
+            if len(rel) > MAX_PORTABLE_PATH_CHARS:
+                continue
+            try:
+                if _is_link(entry_item.path):
+                    # Symlink or Windows junction: following
+                    # either would import modules from
+                    # outside the package tree.
+                    continue
+                if entry_item.is_dir(follow_symlinks=False):
+                    if entry_item.name.startswith(".") or \
+                            entry_item.name in IGNORED_DIRS or \
+                            dir_depth + 1 >= \
+                            MAX_PACKAGE_PATH_DEPTH:
+                        # A file below this directory
+                        # would sit past the declared
+                        # package path-depth limit, the
+                        # same refusal lock/install give
+                        # it; nothing at a legal depth is
+                        # skipped.
+                        continue
+                    stack.append((entry_item.path, rel))
+                elif entry_item.name.endswith(".onx") and \
+                        entry_item.is_file(
+                            follow_symlinks=False):
+                    stem = entry_item.name[:-4]
+                    if stem == "main" or len(stem) > 64 or \
+                            not _NAME_RE.match(stem) or \
+                            stem in _RESERVED_NAMES:
+                        continue
+                    pairs.append((stem, os.path.join(
+                        root_real, *rel.split("/"))))
+            except OSError:
+                continue
+    pairs.sort(key=lambda pair: pair[1])
+    return _module_scope(pairs)
+
+
 def import_context(root_manifest, packages, root_dir=None,
                    base=None, entry_of=None):
     """Who may import what, for the compiler's ghost check.
 
     ``entries`` maps each locked package to its entry module.
-    ``importers`` lists, per importing tree, the manifest name
-    and the exact set of packages that tree's manifest
-    declares: the root project (when ``root_dir`` is given)
-    and every package at its source/staged/installed root.
-    The compiler refuses an import of a locked package the
+    ``importers`` lists, per importing tree, the manifest name,
+    the exact set of packages that tree's manifest declares,
+    and the tree's own module scope (``modules`` /
+    ``ambiguous_modules``: stem -> path, 5.4-13): the root
+    project (when ``root_dir`` is given; a scope only for a
+    library-shaped root, see _root_library_modules) and
+    every package at its source/staged/installed root.  The
+    compiler refuses an import of a locked package the
     importer's own manifest does not declare, so a transitive
     dependency cannot be used by a tree that never declared
-    it.  Internal modules of the same package and stdlib
-    modules stay importable (stdlib shadowing is refused in
-    package_files and again in the compiler).  The context
-    also carries ``source_overrides`` / ``held_sources``
-    for every package file (see _held_sources): build and
-    check compile the verified held bytes, not a re-read
-    of the installed tree by path.
+    it; a module of the importer's own package resolves by
+    its unique stem across that package's directories and
+    from nowhere else.  Stdlib modules stay importable
+    (stdlib shadowing is refused in package_files and again
+    in the compiler).  The context also carries
+    ``source_overrides`` / ``held_sources`` for every
+    package file (see _held_sources): build and check
+    compile the verified held bytes, not a re-read of the
+    installed tree by path.
     """
     if root_dir is not None:
         root_dir = _normalize_root(root_dir)
@@ -6245,20 +7465,32 @@ def import_context(root_manifest, packages, root_dir=None,
 
     importers = []
     if root_dir is not None:
+        root_modules, root_ambiguous = \
+            _root_library_modules(root_dir, root_manifest)
         importers.append({
             "name": root_manifest["name"],
             "root": cached_realpath(root_dir),
             "allowed": {dep["name"] for dep in
                         root_manifest["dependencies"]},
             "is_package": False,
+            "modules": root_modules,
+            "ambiguous_modules": root_ambiguous,
         })
     for pkg in packages:
+        root = pkg_root[pkg["name"]]
+        modules, ambiguous = _module_scope(
+            (rel.rsplit("/", 1)[-1][:-4],
+             os.path.join(root, *rel.split("/")))
+            for rel in sorted(pkg["files"])
+            if rel.endswith(".onx"))
         importers.append({
             "name": pkg["name"],
-            "root": cached_realpath(pkg_root[pkg["name"]]),
+            "root": cached_realpath(root),
             "allowed": {dep["name"] for dep in
                         pkg["manifest"]["dependencies"]},
             "is_package": True,
+            "modules": modules,
+            "ambiguous_modules": ambiguous,
         })
     overrides, held = _held_sources(packages, pkg_root)
     return {"entries": entries, "importers": importers,
@@ -6378,8 +7610,14 @@ def _verify_installed(root, display_root=None):
         _protected_fingerprints(root, []).items()}
     malformed = None
     try:
+        # The check/build gate: a deleted source with a
+        # hash-verified installed copy proceeds from that
+        # copy, announced through the context warnings
+        # (5.4-12).  Install never takes this path.
         root_manifest, root_raw, packages, lock_raw = \
-            _verify_lock_full(root, display_root)
+            _verify_lock_full(
+                root, display_root,
+                allow_missing_source=True)
         _refuse_path_too_long(root, packages)
         fingerprints_before = _protected_fingerprints(
             root, packages)
@@ -6494,6 +7732,11 @@ def _verify_installed(root, display_root=None):
             "lock_raw": lock_raw}
         context["protected_fingerprints"] = \
             fingerprints_final
+        # Deleted sources verified from the installed
+        # copy are announced, never silent (5.4-12);
+        # the CLI prints these beside check/build.
+        context["warnings"] = \
+            _missing_source_warnings(packages)
     except PackageError:
         raise
     except (ValueError, UnicodeError) as e:
@@ -6699,7 +7942,1427 @@ def _check_packages(packages, entry_of, check_fn,
     return totals
 
 
-def _cmd_lock(root, display_root=None, check_fn=None):
+def _require_check_fn(check_fn, allow_unchecked,
+                      what_en, what_ar):
+    """Refuse lock/install with no language checker.
+
+    check_fn=None used to mean "skip the language check"
+    silently, so an API caller who simply omitted the
+    checker locked and installed a broken package with
+    no check at all (the CLI always passes its checker).
+    Omitting it is now an explicit refusal, raised
+    before anything is resolved or written; skipping
+    the check takes the declared allow_unchecked=True
+    flag, so an unchecked lock/install is always a
+    stated choice, never an omission.
+    """
+    if check_fn is None and not allow_unchecked:
+        _err("ONX-E7404",
+             f"refusing to {what_en} packages with no "
+             f"language check: check_fn is None and "
+             f"allow_unchecked was not passed, so no "
+             f"package would be checked; nothing was "
+             f"written",
+             f"رفض {what_ar} الحزم بلا فحص لغة: check_fn "
+             f"بـNone وallow_unchecked ما اتمررتش، فمفيش "
+             f"حزمة هتتفحص؛ ما اتكتبش حاجة",
+             "pass a check_fn, or pass "
+             "allow_unchecked=True to skip the language "
+             "check deliberately",
+             "مرّر check_fn، أو مرّر "
+             "allow_unchecked=True لتخطي فحص اللغة بقصد")
+
+
+# Declared bound on waiting for another pkg lock/install
+# on the same project (owner closure decision on
+# concurrency): waiting is announced through on_wait and
+# a wait past this bound is an explicit failure naming
+# the concurrent operation -- never two writers at once
+# and never a silent corruption.  A test may patch this
+# constant to exercise the timeout without waiting it.
+_PKG_LOCK_TIMEOUT_SECONDS = 300.0
+_pkg_lock_local = threading.local()
+
+
+@contextlib.contextmanager
+def _project_operation_lock(root, display_root,
+                            operation_en, operation_ar,
+                            on_wait=None):
+    """Exclusive inter-process lock for one project.
+
+    ``pkg lock`` and ``pkg install`` are the two mutating
+    package operations; both hold this lock for their
+    whole run, so two of them on one project -- in any
+    combination -- never write at once.  POSIX locks the
+    project directory itself with flock (released by the
+    kernel when a holder is killed, so a dead holder
+    never wedges the project); Windows takes a named
+    mutex keyed by the project's canonical path (an
+    abandoned mutex -- holder killed -- is acquired and
+    announced as recovered).  No lock file is created in
+    the project, so the lock leaves no trace in the tree
+    it protects.  A root that is not a directory cannot
+    be mutated by either operation (both fail on the
+    missing manifest/lock before writing), so it is
+    passed through unlocked to earn that diagnostic; a
+    directory that cannot be locked fails closed,
+    explicitly, before anything is written.  Re-entering
+    for the same project in one thread is refused by
+    name instead of deadlocking against itself.
+    """
+    root, display_root = _normalize_roots(
+        root, display_root)
+    key = os.path.normcase(os.path.realpath(root))
+    held = getattr(_pkg_lock_local, "held", None)
+    if held is None:
+        held = _pkg_lock_local.held = set()
+    if key in held:
+        _err("ONX-E7401",
+             f"refusing to {operation_en} packages in "
+             f'"{display_root}" from inside another pkg '
+             f"lock/install on the same project; the "
+             f"outer operation already holds the project "
+             f"lock and nothing was written by the inner "
+             f"one",
+             f"رفض {operation_ar} الحزم في "
+             f'"{display_root}" من جوه pkg lock/install '
+             f"تاني على نفس المشروع؛ العملية الخارجية "
+             f"ماسكة قفل المشروع أصلًا والداخلية ما كتبتش "
+             f"حاجة",
+             "let the outer pkg operation finish first",
+             "سيب عملية pkg الخارجية تخلص الأول",
+             data={"kind": "concurrent"})
+    deadline = time.monotonic() + \
+        _PKG_LOCK_TIMEOUT_SECONDS
+    announced = []
+
+    def announce(detail_en, detail_ar):
+        if announced or on_wait is None:
+            return
+        announced.append(True)
+        on_wait(
+            f"waiting: another pkg lock/install is "
+            f"running on \"{display_root}\"; this "
+            f"{operation_en} waits for it (up to "
+            f"{_PKG_LOCK_TIMEOUT_SECONDS:g} seconds) "
+            f"rather than writing at the same time"
+            f"{detail_en} / انتظار: فيه pkg lock/install "
+            f'تاني شغال على "{display_root}"؛ عملية '
+            f"{operation_ar} دي مستنياه (لحد "
+            f"{_PKG_LOCK_TIMEOUT_SECONDS:g} ثانية) بدل "
+            f"الكتابة في نفس الوقت{detail_ar}")
+
+    def timed_out():
+        _err("ONX-E7401",
+             f"another pkg lock/install on "
+             f'"{display_root}" is still running after '
+             f"{_PKG_LOCK_TIMEOUT_SECONDS:g} seconds; "
+             f"this {operation_en} wrote nothing -- "
+             f"wait for it to finish, then retry",
+             f"فيه pkg lock/install تاني على "
+             f'"{display_root}" لسه شغال بعد '
+             f"{_PKG_LOCK_TIMEOUT_SECONDS:g} ثانية؛ عملية "
+             f"{operation_ar} دي ما كتبتش حاجة — استناه "
+             f"يخلص وبعدين حاول تاني",
+             "wait for the other pkg operation, then "
+             "retry",
+             "استنى عملية pkg التانية وبعدين حاول تاني",
+             data={"kind": "concurrent"})
+
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CreateMutexW.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_wchar_p]
+        kernel32.WaitForSingleObject.restype = \
+            ctypes.c_uint32
+        kernel32.WaitForSingleObject.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        name = "Local\\onx-pkg-" + hashlib.sha256(
+            key.encode("utf-8", "surrogateescape")
+        ).hexdigest()
+        handle = kernel32.CreateMutexW(None, False, name)
+        if not handle:
+            _err("ONX-E7401",
+                 f"cannot take the project lock for "
+                 f'"{display_root}"; refusing to '
+                 f"{operation_en} packages without it, "
+                 f"so nothing was written",
+                 f"مش قادر ياخد قفل المشروع لـ"
+                 f'"{display_root}"؛ رفض {operation_ar} '
+                 f"الحزم من غيره، فما اتكتبش حاجة",
+                 "retry deliberately",
+                 "حاول تاني بقصد",
+                 data={"kind": "concurrent"})
+        try:
+            while True:
+                result = kernel32.WaitForSingleObject(
+                    handle, 0)
+                if result == 0:  # WAIT_OBJECT_0
+                    break
+                if result == 0x80:  # WAIT_ABANDONED
+                    if on_wait is not None:
+                        on_wait(
+                            f"recovered: the previous pkg "
+                            f"operation on "
+                            f'"{display_root}" was killed '
+                            f"while holding the project "
+                            f"lock; this {operation_en} "
+                            f"takes it over / استرداد: "
+                            f"عملية pkg السابقة على "
+                            f'"{display_root}" اتقتلت وهي '
+                            f"ماسكة قفل المشروع؛ عملية "
+                            f"{operation_ar} دي بتاخده "
+                            f"مكانها")
+                    break
+                if result != 0x102:  # not WAIT_TIMEOUT
+                    _err("ONX-E7401",
+                         f"cannot take the project lock "
+                         f'for "{display_root}"; refusing '
+                         f"to {operation_en} packages "
+                         f"without it, so nothing was "
+                         f"written",
+                         f"مش قادر ياخد قفل المشروع لـ"
+                         f'"{display_root}"؛ رفض '
+                         f"{operation_ar} الحزم من غيره، "
+                         f"فما اتكتبش حاجة",
+                         "retry deliberately",
+                         "حاول تاني بقصد",
+                         data={"kind": "concurrent"})
+                announce("", "")
+                if time.monotonic() >= deadline:
+                    timed_out()
+                time.sleep(0.05)
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
+                kernel32.ReleaseMutex(handle)
+        finally:
+            kernel32.CloseHandle(handle)
+        return
+    try:
+        import fcntl
+    except ImportError:
+        _err("ONX-E7401",
+             f"this platform offers no inter-process "
+             f"file lock; refusing to {operation_en} "
+             f'packages in "{display_root}" without one, '
+             f"so nothing was written",
+             f"المنصة دي مفيهاش قفل ملفات بين العمليات؛ "
+             f"رفض {operation_ar} الحزم في "
+             f'"{display_root}" من غيره، فما اتكتبش حاجة',
+             "run pkg lock/install on a platform with "
+             "flock",
+             "شغّل pkg lock/install على منصة فيها flock",
+             data={"kind": "concurrent"})
+    while True:
+        try:
+            fd = os.open(
+                root, os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_CLOEXEC", 0))
+        except (OSError, ValueError):
+            if not os.path.isdir(root):
+                # Not a project directory: the operation
+                # itself fails on the missing manifest or
+                # lock before writing anything.
+                yield
+                return
+            _err("ONX-E7401",
+                 f"cannot open \"{display_root}\" to "
+                 f"take the project lock; refusing to "
+                 f"{operation_en} packages without it, "
+                 f"so nothing was written",
+                 f'مش قادر يفتح "{display_root}" عشان '
+                 f"ياخد قفل المشروع؛ رفض {operation_ar} "
+                 f"الحزم من غيره، فما اتكتبش حاجة",
+                 "fix the directory's permissions, then "
+                 "retry",
+                 "صلّح صلاحيات المجلد وبعدين حاول تاني",
+                 data={"kind": "concurrent"})
+        try:
+            while True:
+                try:
+                    fcntl.flock(
+                        fd, fcntl.LOCK_EX
+                        | fcntl.LOCK_NB)
+                    break
+                except (BlockingIOError,
+                        InterruptedError):
+                    announce("", "")
+                    if time.monotonic() >= deadline:
+                        timed_out()
+                    time.sleep(0.05)
+                except OSError:
+                    _err("ONX-E7401",
+                         f"cannot take the project lock "
+                         f'for "{display_root}"; '
+                         f"refusing to {operation_en} "
+                         f"packages without it, so "
+                         f"nothing was written",
+                         f"مش قادر ياخد قفل المشروع لـ"
+                         f'"{display_root}"؛ رفض '
+                         f"{operation_ar} الحزم من غيره، "
+                         f"فما اتكتبش حاجة",
+                         "retry deliberately",
+                         "حاول تاني بقصد",
+                         data={"kind": "concurrent"})
+            # The directory locked must still be the
+            # directory the path names: a root replaced
+            # while waiting would otherwise leave this
+            # operation writing into the new tree under
+            # the old tree's lock, beside a concurrent
+            # operation holding the new tree's.
+            try:
+                path_st = os.stat(root)
+            except (OSError, ValueError):
+                path_st = None
+            fd_st = os.fstat(fd)
+            if path_st is None or \
+                    (path_st.st_dev, path_st.st_ino) != \
+                    (fd_st.st_dev, fd_st.st_ino):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+                fd = None
+                if time.monotonic() >= deadline:
+                    timed_out()
+                continue
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
+            return
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(fd)
+
+
+def _lock_entry_identity(st):
+    """Identity tuple for a lock entry, ctime aside.
+
+    Renaming an entry aside legitimately moves its
+    ctime, so the moved-aside entry is bound by every
+    other identity field plus, where known, its exact
+    bytes or link target (see _install_lock_entry).
+    """
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_uid,
+            st.st_gid, st.st_nlink, st.st_size,
+            st.st_mtime_ns)
+
+
+def _install_lock_entry(root, root_fd, lock_display,
+                        tmp_name=None, tmp_path=None,
+                        tmp_identity=None, tmp_raw=None,
+                        expected_exists=False,
+                        expected_identity=None,
+                        expected_raw=None,
+                        expected_link_target=None,
+                        install_link_target=None,
+                        remove_only=False,
+                        defer_cleanup=False,
+                        restore_backup_name=None,
+                        restore_identity=None,
+                        restore_raw=None,
+                        restore_link_target=None):
+    """Install/remove onx.lock without overwriting anyone.
+
+    The old spelling re-checked the previous lock entry
+    and then ``os.replace``d the temp over it: an entry
+    swapped into that window -- a symlink to somewhere
+    else planted where the captured link (or regular
+    lock, or nothing) was -- was deleted silently by
+    the replace, and the warning still named the
+    captured target.  This closes the window instead:
+    the previous entry is renamed aside to an
+    unguessable name and verified there (identity, and
+    its exact bytes or link target where known); a
+    mismatch is a swapped entry, preserved -- restored
+    to the lock name with a no-replace operation
+    (``os.link`` for a regular entry, ``os.symlink``
+    for a symlink; a directory, junction or other
+    non-regular entry is left at the named aside
+    location rather than renamed back over whatever
+    was planted in the restore window) -- and refused
+    with the swapped entry described as found.  The
+    new lock is likewise created with a no-replace
+    operation (``os.link`` of the verified temp, or
+    ``os.symlink`` when restoring a link), so an entry
+    planted after the move-aside is preserved in place
+    and named, never overwritten, and the installed
+    entry's inode and exact bytes/link target are
+    compared against what this operation meant to
+    install, so tampering with the temp or the
+    installed lock during the link itself is detected
+    here, not blessed.  The temp and the moved-aside
+    previous entry are deleted only after identity
+    re-verification at their names; a swapped or
+    undeletable entry there is preserved and named in
+    the error, never silently unlinked.
+
+    With ``defer_cleanup`` nothing is deleted here:
+    the returned state carries the installed identity,
+    any installed-entry mismatch, and a cleanup
+    callable deleting exactly the named owned entries
+    (``"tmp"``/``"backup"``) with the same verified
+    deletion, returning preserved entries instead of
+    raising.  The caller runs its post-write
+    verification and recovery with the previous entry
+    still preserved at its backup name -- deleting it
+    here, before that verification, let a preserved
+    temp error bypass recovery entirely, leaving a
+    polluted lock installed and the previous lock
+    deleted under a misleading message.  With
+    ``restore_backup_name`` the entry at that backup
+    name (verified against ``restore_identity`` and
+    its exact bytes/link target) is the one installed,
+    so recovery restores the exact previous entry.
+    Otherwise returns the installed (dev, ino), or
+    None when remove_only.
+    """
+    lock_path = os.path.join(root, LOCK_NAME)
+
+    def stat_name(name):
+        try:
+            if root_fd is not None:
+                return os.stat(name, dir_fd=root_fd,
+                               follow_symlinks=False)
+            return os.lstat(os.path.join(root, name))
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    def describe(name, st):
+        if st is None:
+            return "nothing", "لا شيء"
+        if _stat_is_link(st):
+            try:
+                if root_fd is not None:
+                    target = os.readlink(name,
+                                         dir_fd=root_fd)
+                else:
+                    target = os.readlink(
+                        os.path.join(root, name))
+            except (OSError, ValueError):
+                # Never invent an empty target: the
+                # entry may have been swapped or
+                # removed after the stat that judged
+                # it a link, or its target may simply
+                # be unreadable.
+                return ("a symlink/junction whose "
+                        "target could not be read",
+                        "رابط رمزي هدفه ما اتقراش")
+            shown = escape_controls(
+                _short_slot(target, 300))
+            return (f'a symlink/junction to "{shown}"',
+                    f'رابط رمزي لـ"{shown}"')
+        if stat.S_ISREG(st.st_mode):
+            return "a regular file", "ملف عادي"
+        if stat.S_ISDIR(st.st_mode):
+            return "a directory", "مجلد"
+        return "a non-regular entry", "بند غير عادي"
+
+    def matches(name, st, identity, raw, link_target,
+                deletion=False):
+        if st is None or identity is None:
+            return False
+        if deletion:
+            # Deleting an entry this operation owns or
+            # captured: inode plus exact bytes/link
+            # target prove it is that entry.  Metadata
+            # moved on the same inode (a chmod/utime of
+            # the new lock, which is the temp's inode,
+            # inside the install window) is tampering
+            # for the post-write verification to refuse
+            # and restore from, not a reason to preserve
+            # the temp and skip that verification.
+            if (st.st_dev, st.st_ino) != identity[:2]:
+                return False
+        elif len(identity) == 2:
+            # Inode-only expectation (restoring over the
+            # lock this operation installed): the same
+            # inode corrupted or chmodded in the window
+            # is still ours to replace, while a swapped
+            # entry -- a different inode -- is preserved.
+            if (st.st_dev, st.st_ino) != identity:
+                return False
+        elif _lock_entry_identity(st) != identity:
+            return False
+        if link_target is not None:
+            if not _stat_is_link(st):
+                return False
+            try:
+                if root_fd is not None:
+                    found = os.readlink(name,
+                                        dir_fd=root_fd)
+                else:
+                    found = os.readlink(
+                        os.path.join(root, name))
+            except (OSError, ValueError):
+                return False
+            if found != link_target:
+                return False
+        if raw is not None:
+            if not stat.S_ISREG(st.st_mode) or \
+                    st.st_size != len(raw):
+                return False
+            try:
+                if root_fd is not None:
+                    fd = os.open(
+                        name,
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0)
+                        | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=root_fd)
+                else:
+                    fd = os.open(
+                        os.path.join(root, name),
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0)
+                        | getattr(os, "O_CLOEXEC", 0))
+            except OSError:
+                return False
+            try:
+                info = os.fstat(fd)
+                if (info.st_dev, info.st_ino) != \
+                        (st.st_dev, st.st_ino):
+                    return False
+                chunks = []
+                remaining = len(raw) + 1
+                while remaining > 0:
+                    chunk = os.read(fd, remaining)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                return b"".join(chunks) == raw
+            except OSError:
+                return False
+            finally:
+                os.close(fd)
+        return True
+
+    def rename_name(src, dst):
+        if root_fd is not None:
+            os.rename(src, dst, src_dir_fd=root_fd,
+                      dst_dir_fd=root_fd)
+        else:
+            os.rename(os.path.join(root, src),
+                      os.path.join(root, dst))
+
+    def changed(detail_en, detail_ar, data=None):
+        _err("ONX-E7402",
+             f"{LOCK_NAME} changed during the lock "
+             f"write ({detail_en}); refusing to "
+             f"overwrite it -- run onx pkg lock again "
+             f"deliberately",
+             f"{LOCK_NAME} اتغيّر أثناء كتابة القفل "
+             f"({detail_ar})؛ رفض الكتابة فوقه — شغّل "
+             f"onx pkg lock تاني بقصد",
+             "run onx pkg lock again deliberately",
+             "شغّل onx pkg lock تاني بقصد",
+             file=lock_display,
+             data=data or {"kind": "changed"})
+
+    def read_raw(name, st):
+        """Exact bytes of a bounded regular entry, or None."""
+        if st is None or not stat.S_ISREG(st.st_mode) or \
+                st.st_size > MAX_LOCK_BYTES:
+            return None
+        try:
+            if root_fd is not None:
+                fd = os.open(
+                    name,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=root_fd)
+            else:
+                fd = os.open(
+                    os.path.join(root, name),
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            return None
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != \
+                    (st.st_dev, st.st_ino) or \
+                    info.st_size != st.st_size:
+                return None
+            chunks = []
+            remaining = st.st_size + 1
+            while remaining > 0:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+            return raw if len(raw) == st.st_size else None
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    def delete_verified(name, identity, raw, link_target,
+                        what):
+        """Delete exactly one owned entry; preserved tuple.
+
+        Identity (and exact bytes/link target where
+        known) is re-verified at the name immediately
+        before the unlink/rmdir; anything swapped
+        there by that check, vanished, or undeletable
+        is preserved and returned as (name, detail_en,
+        detail_ar) for the caller to name.  Declared
+        limit: neither Linux nor Windows offers an
+        atomic compare-and-delete by name, so the
+        final verify-to-unlink window itself cannot
+        be closed by this spelling -- an entry
+        swapped in inside it cannot be distinguished
+        by the unlink.  None means the entry is gone.
+        """
+        st = stat_name(name)
+        if st is None:
+            return (name,
+                    f"the {what} \"{name}\" vanished "
+                    f"during the lock write",
+                    f'"{name}" اختفى أثناء كتابة القفل')
+        if identity is not None and not matches(
+                name, st, identity, raw, link_target,
+                deletion=True):
+            found_en, found_ar = describe(name, st)
+            return (name,
+                    f"the {what} \"{name}\" is now "
+                    f"{found_en}, not the entry this "
+                    f"operation wrote or captured; it was "
+                    f"left exactly as found",
+                    f'"{name}" بقى {found_ar}، مش البند '
+                    f"اللي العملية كتبته أو لقطته؛ اتساب "
+                    f"زي ما اتلقى بالضبط")
+        try:
+            if (_stat_is_link(st)
+                    and not stat.S_ISLNK(st.st_mode)) or \
+                    stat.S_ISDIR(st.st_mode):
+                if root_fd is not None:
+                    os.rmdir(name, dir_fd=root_fd)
+                else:
+                    os.rmdir(os.path.join(root, name))
+            elif root_fd is not None:
+                os.unlink(name, dir_fd=root_fd)
+            else:
+                os.unlink(os.path.join(root, name))
+        except OSError as e:
+            detail = getattr(e, "strerror", None) or \
+                type(e).__name__
+            return (name,
+                    f"the {what} \"{name}\" could not be "
+                    f"removed ({detail}); it was left in "
+                    f"place",
+                    f'"{name}" ما اتشالش ({detail})؛ '
+                    f"اتساب في مكانه")
+        return None
+
+    def rename_noreplace(src, dst):
+        """Rename src to dst refusing an occupied dst.
+
+        Fallback for restore when linking/recreating
+        fails (a permission error on os.link must not
+        strand the previous lock at its backup name
+        when an atomic no-replace rename can put the
+        exact entry back): renameat2 with
+        RENAME_NOREPLACE where the kernel offers it,
+        MoveFileEx without REPLACE_EXISTING on
+        Windows.  Raises OSError where neither exists
+        or the destination is occupied -- the caller
+        then leaves the entry at its named backup,
+        never renaming over a planted entry.
+        """
+        if os.name == "nt":
+            import ctypes
+            kernel32 = ctypes.WinDLL(
+                "kernel32", use_last_error=True)
+            kernel32.MoveFileExW.argtypes = [
+                ctypes.c_wchar_p, ctypes.c_wchar_p,
+                ctypes.c_uint32]
+            kernel32.MoveFileExW.restype = ctypes.c_int
+            if not kernel32.MoveFileExW(
+                    os.path.join(root, src),
+                    os.path.join(root, dst), 0):
+                raise OSError(
+                    ctypes.get_last_error(),
+                    "MoveFileExW failed")
+            return
+        import ctypes
+        numbers = {"x86_64": 316, "amd64": 316,
+                   "aarch64": 276, "arm64": 276,
+                   "armv7l": 382, "i386": 353, "i686": 353}
+        number = numbers.get(os.uname().machine)
+        if number is None:
+            raise OSError(errno.ENOSYS,
+                          "renameat2 unavailable")
+        libc = ctypes.CDLL(None, use_errno=True)
+        dir_fd = root_fd if root_fd is not None else -100
+        src_arg = src if root_fd is not None else \
+            os.path.join(root, src)
+        dst_arg = dst if root_fd is not None else \
+            os.path.join(root, dst)
+        result = libc.syscall(
+            number, dir_fd, os.fsencode(src_arg),
+            dir_fd, os.fsencode(dst_arg), 1)
+        if result != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+
+    def restore_no_overwrite(name, identity=None, raw=None,
+                             link_target=None):
+        """Put the aside entry back at LOCK_NAME, safely.
+
+        Returns (restored, preserved, detail_en,
+        detail_ar).  The old spelling checked the lock
+        name was absent and then renamed the aside
+        entry back: a third entry planted between the
+        check and the rename was overwritten and
+        silently deleted by that rename.  A regular
+        entry is restored with ``os.link`` and a
+        symlink with ``os.symlink`` -- both refuse an
+        occupied name, so a planted entry and the
+        aside entry are both preserved -- and the
+        aside duplicate is then deleted only after
+        identity/bytes/target re-verification.  A
+        directory, junction or other non-regular entry
+        has no no-replace recreation spelling, so it
+        is left at its named aside location instead of
+        renamed over whatever occupies the lock name
+        by then.
+        """
+        st = stat_name(name)
+        if st is None:
+            detail_en = (
+                f"the entry that should have been "
+                f"restored from \"{name}\" vanished "
+                f"during the lock write")
+            detail_ar = (
+                f'البند اللي كان لازم يترجّع من "{name}" '
+                f"اختفى أثناء كتابة القفل")
+            return False, (name, detail_en, detail_ar), \
+                detail_en, detail_ar
+
+        def left(reason_en, reason_ar):
+            # Every left() path names and describes
+            # whatever occupies the lock
+            # name, not only the FileExistsError
+            # branches: a third entry swapped in
+            # after a successful restore link/symlink
+            # but before its verification, planted
+            # before the no-replace rename fallback
+            # after a permission failure, or present
+            # while a moved-aside directory is judged
+            # was preserved but went unnamed, so the
+            # diagnostic described the aside entry
+            # while the entry actually sitting at
+            # onx.lock stayed invisible.  The
+            # description is a bounded snapshot, not
+            # a single stat -> describe under "now"
+            # wording: stat, describe, then re-stat
+            # and compare identity, re-describing
+            # when the occupant changed inside that
+            # window (a link swapped for a directory
+            # or removed was invented as a symlink
+            # to "", a third link swapped for a
+            # fourth or an entry planted after an
+            # absent stat was described stale).
+            # Three attempts bound the loop; an
+            # occupant that keeps changing, or one
+            # whose inspection stat fails, gets no
+            # claimed description -- the lock path
+            # here and the backup name below still
+            # name both entries instead of a raw
+            # OSError escaping into a generic write
+            # error hiding them.  A stable
+            # description is declared as the last
+            # stable inspection snapshot: it may
+            # have changed since, and the wording
+            # says so.
+            def identity(st):
+                return None if st is None else \
+                    _lock_entry_identity(st)
+
+            clause_en = None
+            clause_ar = None
+            for _attempt in range(3):
+                try:
+                    occupant_st = stat_name(LOCK_NAME)
+                    occupant_en, occupant_ar = describe(
+                        LOCK_NAME, occupant_st)
+                    recheck_st = stat_name(LOCK_NAME)
+                except OSError as e:
+                    detail = getattr(
+                        e, "strerror", None) or \
+                        type(e).__name__
+                    clause_en = (
+                        f"the entry at "
+                        f"\"{lock_display}\" could not "
+                        f"be inspected ({detail}), so "
+                        f"no occupant description is "
+                        f"claimed and this operation "
+                        f"left the lock name untouched")
+                    clause_ar = (
+                        f'البند اللي في '
+                        f'"{lock_display}" ما اتفحصش '
+                        f"({detail})، فمش بندّعي وصف "
+                        f"للشاغل والعملية دي ما لمستش "
+                        f"اسم القفل")
+                    break
+                if identity(occupant_st) != \
+                        identity(recheck_st):
+                    continue
+                if occupant_st is not None:
+                    clause_en = (
+                        f"the entry at "
+                        f"\"{lock_display}\" when "
+                        f"inspected was {occupant_en} "
+                        f"and was left exactly as "
+                        f"found (the last stable "
+                        f"inspection snapshot; it may "
+                        f"have changed since)")
+                    clause_ar = (
+                        f'البند اللي في '
+                        f'"{lock_display}" عند الفحص '
+                        f"كان {occupant_ar} واتساب زي "
+                        f"ما اتلقى بالضبط (دي آخر لقطة "
+                        f"فحص ثابتة، وممكن يكون اتغيّر "
+                        f"بعدها)")
+                else:
+                    clause_en = (
+                        f"no entry was at "
+                        f"\"{lock_display}\" when "
+                        f"inspected (the last stable "
+                        f"inspection snapshot; one may "
+                        f"have been planted since)")
+                    clause_ar = (
+                        f'مكنش فيه بند في '
+                        f'"{lock_display}" عند الفحص '
+                        f"(دي آخر لقطة فحص ثابتة، "
+                        f"وممكن يكون اتزرع بند بعدها)")
+                break
+            if clause_en is None:
+                clause_en = (
+                    f"the entry at \"{lock_display}\" "
+                    f"kept changing while it was "
+                    f"being inspected and could not "
+                    f"be described stably, so no "
+                    f"occupant description is claimed "
+                    f"and this operation left the "
+                    f"lock name untouched")
+                clause_ar = (
+                    f'البند اللي في "{lock_display}" '
+                    f"اتغيّر أثناء الفحص وما اتوصفش "
+                    f"بثبات، فمش بندّعي وصف للشاغل "
+                    f"والعملية دي ما لمستش اسم القفل")
+            reason_en = f"{reason_en}; {clause_en}"
+            reason_ar = f"{reason_ar}؛ {clause_ar}"
+            detail_en = (
+                f"it was left at \"{name}\" in the "
+                f"project root, named here rather than "
+                f"deleted ({reason_en})")
+            detail_ar = (
+                f'اتساب في "{name}" في جذر المشروع، '
+                f"واتسمّى هنا بدل ما يتحذف ({reason_ar})")
+            return False, (name, detail_en, detail_ar), \
+                detail_en, detail_ar
+
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                if root_fd is not None:
+                    target = os.readlink(
+                        name, dir_fd=root_fd)
+                else:
+                    target = os.readlink(
+                        os.path.join(root, name))
+            except (OSError, ValueError):
+                return left(
+                    "its link target could not be read",
+                    "هدف رابطه ما اتقراش")
+            if link_target is not None and \
+                    target != link_target:
+                return left(
+                    "its link target changed during "
+                    "the lock write",
+                    "هدف رابطه اتغيّر أثناء كتابة القفل")
+            renamed = False
+            try:
+                if root_fd is not None:
+                    os.symlink(target, LOCK_NAME,
+                               dir_fd=root_fd)
+                else:
+                    os.symlink(target, lock_path)
+            except FileExistsError:
+                # left() describes the occupant.
+                return left(
+                    f"an entry was planted at "
+                    f"\"{lock_display}\" in the restore "
+                    f"window",
+                    f'بند اتزرع في "{lock_display}" في '
+                    f"نافذة الاسترداد")
+            except OSError as e:
+                try:
+                    rename_noreplace(name, LOCK_NAME)
+                    renamed = True
+                except OSError:
+                    detail = getattr(e, "strerror", None) \
+                        or type(e).__name__
+                    return left(
+                        f"restoring it failed ({detail})",
+                        f"استرداده فشل ({detail})")
+            lock_st = stat_name(LOCK_NAME)
+            expected = identity or _lock_entry_identity(st)
+            # A recreated symlink is a new inode by
+            # construction; its target is the binding.
+            if lock_st is None or \
+                    not stat.S_ISLNK(lock_st.st_mode) or \
+                    not matches(LOCK_NAME, lock_st,
+                                (lock_st.st_dev,
+                                 lock_st.st_ino),
+                                None, target):
+                return left(
+                    f"the entry at \"{lock_display}\" "
+                    f"when verified was not the link "
+                    f"that was restored, so it must "
+                    f"not be trusted",
+                    f'البند اللي في "{lock_display}" '
+                    f"عند التحقق كان "
+                    f"مش الرابط اللي اترجّع، فمينفعش "
+                    f"الاعتماد عليه")
+            preserved = None if renamed else \
+                delete_verified(
+                    name, expected, None, target,
+                    "previous lock entry")
+            detail_en = (
+                f"it was restored to \"{lock_display}\" "
+                f"exactly as found")
+            detail_ar = (
+                f'اترجّع لـ"{lock_display}" زي ما اتلقى '
+                f"بالضبط")
+            if preserved is not None:
+                detail_en += f"; {preserved[1]}"
+                detail_ar += f"؛ {preserved[2]}"
+            return True, preserved, detail_en, detail_ar
+        if stat.S_ISREG(st.st_mode):
+            if raw is None:
+                raw = read_raw(name, st)
+                if raw is None:
+                    return left(
+                        "its exact bytes could not be "
+                        "verified within the declared "
+                        "lock size bound",
+                        "بايتاته بالضبط ما اتحققش منها "
+                        "جوه حد حجم القفل المعلن")
+            elif identity is not None and not matches(
+                    name, st, identity, raw, None):
+                return left(
+                    "its bytes changed during the lock "
+                    "write",
+                    "بايتاته اتغيّرت أثناء كتابة القفل")
+            renamed = False
+            try:
+                if root_fd is not None:
+                    os.link(name, LOCK_NAME,
+                            src_dir_fd=root_fd,
+                            dst_dir_fd=root_fd)
+                else:
+                    os.link(os.path.join(root, name),
+                            lock_path)
+            except FileExistsError:
+                # left() describes the occupant.
+                return left(
+                    f"an entry was planted at "
+                    f"\"{lock_display}\" in the restore "
+                    f"window",
+                    f'بند اتزرع في "{lock_display}" في '
+                    f"نافذة الاسترداد")
+            except OSError as e:
+                try:
+                    rename_noreplace(name, LOCK_NAME)
+                    renamed = True
+                except OSError:
+                    detail = getattr(e, "strerror", None) \
+                        or type(e).__name__
+                    return left(
+                        f"restoring it failed ({detail})",
+                        f"استرداده فشل ({detail})")
+            expected = identity or _lock_entry_identity(st)
+            linked = expected if renamed else \
+                expected[:5] + (expected[5] + 1,) + \
+                expected[6:]
+            if not matches(LOCK_NAME,
+                           stat_name(LOCK_NAME), linked,
+                           raw, None):
+                return left(
+                    f"the entry at \"{lock_display}\" "
+                    f"when verified was not the exact "
+                    f"entry that was restored, so it "
+                    f"must not be trusted",
+                    f'البند اللي في "{lock_display}" '
+                    f"عند التحقق كان "
+                    f"مش البند بالضبط اللي اترجّع، فمينفعش "
+                    f"الاعتماد عليه")
+            preserved = None if renamed else \
+                delete_verified(
+                    name, linked, raw, None,
+                    "previous lock entry")
+            detail_en = (
+                f"it was restored to \"{lock_display}\" "
+                f"exactly as found")
+            detail_ar = (
+                f'اترجّع لـ"{lock_display}" زي ما اتلقى '
+                f"بالضبط")
+            if preserved is not None:
+                detail_en += f"; {preserved[1]}"
+                detail_ar += f"؛ {preserved[2]}"
+            return True, preserved, detail_en, detail_ar
+        what_en, what_ar = describe(name, st)
+        return left(
+            f"it is {what_en}, which has no "
+            f"no-replace restore spelling, so it was "
+            f"not renamed back over the lock name",
+            f"هو {what_ar}، وملوش صيغة استرداد بلا "
+            f"كتابة فوق، فما اتنقلش تاني فوق اسم القفل")
+
+    # The temp this install links into place is verified
+    # before anything moves: a temp swapped during the
+    # write is preserved at its name and refused, with
+    # the previous lock untouched.
+    if tmp_name is not None and tmp_identity is not None:
+        tmp_st = stat_name(tmp_name)
+        if not matches(tmp_name, tmp_st, tmp_identity,
+                       tmp_raw, None):
+            what_en, what_ar = describe(tmp_name, tmp_st)
+            changed(
+                f"the temporary lock file \"{tmp_name}\" "
+                f"is now {what_en}, not the file this "
+                f"operation wrote; it was left exactly "
+                f"as found and the previous {LOCK_NAME} "
+                f"was not touched",
+                f'ملف القفل المؤقت "{tmp_name}" بقى '
+                f"{what_ar}، مش الملف اللي العملية "
+                f"كتبته؛ اتساب زي ما اتلقى بالضبط "
+                f"و{LOCK_NAME} السابق ما اتلمسش")
+    # An exact previous entry held at a backup name for
+    # recovery is verified before anything moves: a
+    # swapped backup is preserved and refused with the
+    # current lock untouched, never installed.
+    if restore_backup_name is not None:
+        restore_st = stat_name(restore_backup_name)
+        if restore_st is None or not (
+                stat.S_ISREG(restore_st.st_mode)
+                or stat.S_ISLNK(restore_st.st_mode)) or \
+                not matches(restore_backup_name,
+                            restore_st, restore_identity,
+                            restore_raw,
+                            restore_link_target):
+            what_en, what_ar = describe(
+                restore_backup_name, restore_st)
+            changed(
+                f"the previous {LOCK_NAME} entry held "
+                f"at \"{restore_backup_name}\" is now "
+                f"{what_en}, not the entry captured "
+                f"before the write; it was left exactly "
+                f"as found and the current {LOCK_NAME} "
+                f"was not touched",
+                f'بند {LOCK_NAME} السابق المحفوظ في '
+                f'"{restore_backup_name}" بقى {what_ar}، '
+                f"مش البند اللي اتلقط قبل الكتابة؛ اتساب "
+                f"زي ما اتلقى بالضبط و{LOCK_NAME} الحالي "
+                f"ما اتلمسش",
+                data={"kind": "changed",
+                      "preserved": restore_backup_name})
+    backup_name = None
+    if expected_exists:
+        backup_name = ".onx-lock-prev-" + \
+            os.urandom(8).hex()
+        try:
+            rename_name(LOCK_NAME, backup_name)
+        except FileNotFoundError:
+            changed(
+                f"the previous {LOCK_NAME} entry "
+                f"vanished before it could be replaced; "
+                f"nothing was overwritten",
+                f"بند {LOCK_NAME} السابق اختفى قبل ما "
+                f"يتبدّل؛ مفيش حاجة اتكتب فوقها")
+        backup_st = stat_name(backup_name)
+        if not matches(backup_name, backup_st,
+                       expected_identity, expected_raw,
+                       expected_link_target):
+            what_en, what_ar = describe(backup_name,
+                                        backup_st)
+            # No-replace restore only: checking the
+            # lock name absent and renaming back used
+            # to overwrite a third entry planted in
+            # that window, deleting it silently.
+            restored, preserved, where_en, where_ar = \
+                restore_no_overwrite(backup_name)
+            changed(
+                f"the previous {LOCK_NAME} entry was "
+                f"replaced while the new lock was being "
+                f"written: the entry moved aside is "
+                f"{what_en}, not the entry captured "
+                f"before the write; {where_en}",
+                f"بند {LOCK_NAME} السابق اتبدّل أثناء "
+                f"كتابة القفل الجديد: البند اللي اتنقل "
+                f"على جنب هو {what_ar}، مش البند اللي "
+                f"اتلقط قبل الكتابة؛ {where_ar}",
+                data={"kind": "changed",
+                      "preserved": preserved[0]
+                      if preserved else LOCK_NAME})
+    installed_identity = None
+    try:
+        if remove_only:
+            pass
+        elif restore_backup_name is not None:
+            restore_st = stat_name(restore_backup_name)
+            if restore_st is not None and \
+                    stat.S_ISLNK(restore_st.st_mode):
+                if root_fd is not None:
+                    os.symlink(restore_link_target,
+                               LOCK_NAME, dir_fd=root_fd)
+                else:
+                    os.symlink(restore_link_target,
+                               lock_path)
+            elif root_fd is not None:
+                os.link(restore_backup_name, LOCK_NAME,
+                        src_dir_fd=root_fd,
+                        dst_dir_fd=root_fd)
+            else:
+                os.link(os.path.join(
+                    root, restore_backup_name), lock_path)
+        elif install_link_target is not None:
+            if root_fd is not None:
+                os.symlink(install_link_target, LOCK_NAME,
+                           dir_fd=root_fd)
+            else:
+                os.symlink(install_link_target, lock_path)
+        elif root_fd is not None:
+            os.link(tmp_name, LOCK_NAME,
+                    src_dir_fd=root_fd,
+                    dst_dir_fd=root_fd)
+        else:
+            os.link(tmp_path, lock_path)
+    except FileExistsError:
+        planted_st = stat_name(LOCK_NAME)
+        what_en, what_ar = describe(LOCK_NAME, planted_st)
+        preserved_names = [
+            name for name in (backup_name,
+                              restore_backup_name)
+            if name]
+        previous_en = (
+            "; the entry moved aside was preserved at "
+            + ", ".join(f'"{name}"'
+                        for name in preserved_names)
+            + " in the project root and named here "
+              "rather than deleted"
+            if preserved_names else
+            f"; no previous {LOCK_NAME} existed")
+        previous_ar = (
+            "؛ والبند اللي اتنقل على جنب اتحفظ في "
+            + "، ".join(f'"{name}"'
+                        for name in preserved_names)
+            + " في جذر المشروع واتسمّى هنا بدل ما يتحذف"
+            if preserved_names else
+            f"؛ ومكنش فيه {LOCK_NAME} سابق")
+        changed(
+            f"an entry was planted at \"{lock_display}\" "
+            f"while the new lock was being written: it "
+            f"is {what_en} and was left exactly as "
+            f"found{previous_en}",
+            f'بند اتزرع في "{lock_display}" أثناء '
+            f"كتابة القفل الجديد: هو {what_ar} واتساب "
+            f"زي ما اتلقى بالضبط{previous_ar}",
+            data={"kind": "changed",
+                  "preserved": preserved_names[0]
+                  if preserved_names else LOCK_NAME})
+    except OSError:
+        if backup_name is not None and \
+                stat_name(LOCK_NAME) is None:
+            # No-replace restore of the moved-aside
+            # entry, exactly as in the mismatch path:
+            # renaming it back overwrote a third entry
+            # planted in the restore window.
+            restored, preserved, where_en, where_ar = \
+                restore_no_overwrite(
+                    backup_name, expected_identity,
+                    expected_raw, expected_link_target)
+            if not restored or preserved:
+                _err("ONX-E7401",
+                     f"cannot write \"{lock_display}\" "
+                     f"and the previous {LOCK_NAME} "
+                     f"could not be restored cleanly; "
+                     f"{where_en} -- restore it "
+                     f"deliberately",
+                     f'مش قادر يكتب "{lock_display}" '
+                     f"و{LOCK_NAME} السابق ما اترجعش "
+                     f"بنضافة؛ {where_ar} — رجّعه بقصد",
+                     "restore the named previous lock "
+                     "deliberately",
+                     "رجّع القفل السابق المسمى بقصد",
+                     file=lock_display,
+                     data={"kind": "changed",
+                           "preserved": preserved[0]
+                           if preserved else backup_name})
+        raise
+    # Compare the installed entry against what this
+    # operation meant to install -- inode and exact
+    # bytes/link target, not merely whatever now sits
+    # at the lock name.  Tampering with the temp or
+    # the installed lock during the link itself (the
+    # same inode, so either spelling pollutes both),
+    # or swapping the lock name for a stranger in
+    # that window, used to surface only as a
+    # preserved-temp error after the previous entry
+    # was already deleted, leaving the polluted lock
+    # installed under a misleading message.  Now the
+    # mismatch is recorded here and, with deferred
+    # cleanup, handed to the caller's post-write
+    # verification and recovery with the previous
+    # entry still preserved at its backup name.
+    installed_detail = None
+    info = stat_name(LOCK_NAME)
+    if remove_only:
+        if info is not None:
+            what_en, what_ar = describe(LOCK_NAME, info)
+            installed_detail = (
+                LOCK_NAME,
+                f"an entry was planted at "
+                f'"{lock_display}" while the previous '
+                f"{LOCK_NAME} was being removed: it is "
+                f"{what_en} and was left exactly as "
+                f"found",
+                f'بند اتزرع في "{lock_display}" أثناء '
+                f"إزالة {LOCK_NAME} السابق: هو {what_ar} "
+                f"واتساب زي ما اتلقى بالضبط")
+    elif restore_backup_name is not None:
+        installed_identity = restore_identity[:2] \
+            if restore_identity else None
+        restore_st = stat_name(restore_backup_name)
+        if restore_st is not None and \
+                stat.S_ISLNK(restore_st.st_mode):
+            ok = info is not None and \
+                stat.S_ISLNK(info.st_mode) and \
+                matches(LOCK_NAME, info,
+                        (info.st_dev, info.st_ino), None,
+                        restore_link_target)
+            if ok:
+                installed_identity = (info.st_dev,
+                                      info.st_ino)
+        else:
+            linked = restore_identity[:5] + \
+                (restore_identity[5] + 1,) + \
+                restore_identity[6:] \
+                if restore_identity else None
+            ok = matches(LOCK_NAME, info, linked,
+                         restore_raw, None)
+        if not ok:
+            what_en, what_ar = describe(LOCK_NAME, info)
+            installed_detail = (
+                LOCK_NAME,
+                f"the entry installed at "
+                f'"{lock_display}" from the preserved '
+                f"previous {LOCK_NAME} is now "
+                f"{what_en}, not the exact previous "
+                f"entry; it must not be trusted",
+                f'البند اللي اتثبّت في "{lock_display}" '
+                f"من {LOCK_NAME} السابق المحفوظ بقى "
+                f"{what_ar}، مش البند السابق بالضبط؛ "
+                f"مينفعش الاعتماد عليه")
+    elif install_link_target is not None:
+        ok = info is not None and \
+            stat.S_ISLNK(info.st_mode) and \
+            matches(LOCK_NAME, info,
+                    (info.st_dev, info.st_ino), None,
+                    install_link_target)
+        if ok:
+            installed_identity = (info.st_dev, info.st_ino)
+        else:
+            what_en, what_ar = describe(LOCK_NAME, info)
+            installed_detail = (
+                LOCK_NAME,
+                f"the link installed at "
+                f'"{lock_display}" is now {what_en}, '
+                f"not the captured previous link; it "
+                f"must not be trusted",
+                f'الرابط اللي اتثبّت في "{lock_display}" '
+                f"بقى {what_ar}، مش الرابط السابق "
+                f"الملتقط؛ مينفعش الاعتماد عليه")
+    elif tmp_identity is not None:
+        # Linking the temp into place raised its link
+        # count by one; that is the only identity
+        # field the install itself moves.
+        linked = tmp_identity[:5] + \
+            (tmp_identity[5] + 1,) + tmp_identity[6:]
+        installed_identity = tmp_identity[:2]
+        if not matches(LOCK_NAME, info, linked,
+                       tmp_raw, None):
+            what_en, what_ar = describe(LOCK_NAME, info)
+            installed_detail = (
+                LOCK_NAME,
+                f"the lock installed at "
+                f'"{lock_display}" is now {what_en} '
+                f"and does not match the temporary "
+                f"file this operation wrote (inode and "
+                f"exact bytes compared); it was "
+                f"tampered with during the link and "
+                f"must not be trusted",
+                f'القفل اللي اتثبّت في "{lock_display}" '
+                f"بقى {what_ar} ومش مطابق للملف المؤقت "
+                f"اللي العملية كتبته (اتقارن الـinode "
+                f"والبايتات بالضبط)؛ اتعبث فيه أثناء "
+                f"الربط ومينفعش الاعتماد عليه")
+    elif info is not None:
+        installed_identity = (info.st_dev, info.st_ino)
+
+    # Delete exactly the entries this operation owns:
+    # its temp, the verified previous entry, and the
+    # restore duplicate, each identity-checked at its
+    # name first (see delete_verified).  Anything
+    # swapped there, or undeletable, is preserved and
+    # named.  With defer_cleanup the caller decides
+    # when each entry is deleted -- the backup only
+    # after its post-write verification passes -- and
+    # preserved entries come back as data for its
+    # recovery logic instead of raising past it.
+    tmp_delete_identity = tmp_identity
+    if tmp_identity is not None and not remove_only and \
+            install_link_target is None and \
+            restore_backup_name is None:
+        tmp_delete_identity = (
+            tmp_identity[:5] + (tmp_identity[5] + 1,)
+            + tmp_identity[6:])
+    restore_delete_identity = restore_identity
+    if restore_identity is not None and \
+            restore_link_target is None:
+        restore_delete_identity = (
+            restore_identity[:5]
+            + (restore_identity[5] + 1,)
+            + restore_identity[6:])
+    owned = {
+        "tmp": (tmp_name, tmp_delete_identity, tmp_raw,
+                None, "temporary lock file"),
+        "backup": (backup_name, expected_identity,
+                   expected_raw, expected_link_target,
+                   "previous lock entry"),
+        "restore": (restore_backup_name,
+                    restore_delete_identity, restore_raw,
+                    restore_link_target,
+                    "previous lock entry"),
+    }
+    cleaned = set()
+
+    def cleanup_owned(names):
+        preserved = []
+        for key in names:
+            if key in cleaned:
+                continue
+            cleaned.add(key)
+            name, identity, raw, link_target, what = \
+                owned[key]
+            if name is None:
+                continue
+            item = delete_verified(
+                name, identity, raw, link_target, what)
+            if item is not None:
+                preserved.append(item)
+        return preserved
+
+    if defer_cleanup:
+        return {
+            "installed_identity": installed_identity,
+            "installed_detail": installed_detail,
+            "tmp_name": tmp_name,
+            "backup_name": backup_name,
+            "cleanup": cleanup_owned,
+            "tmp_cleaned": lambda: "tmp" in cleaned,
+            "backup_cleaned": lambda: "backup" in cleaned,
+            "backup_st": lambda: stat_name(backup_name)
+                if backup_name else None,
+            "verify_backup": lambda: bool(
+                backup_name) and matches(
+                    backup_name, stat_name(backup_name),
+                    expected_identity, expected_raw,
+                    expected_link_target),
+        }
+    if installed_detail is not None:
+        # Nothing owned is deleted past a tampered
+        # install: the temp, the moved-aside entry and
+        # any restore duplicate stay preserved and
+        # named for deliberate recovery.
+        left = [name for name in
+                (tmp_name, backup_name,
+                 restore_backup_name)
+                if name and stat_name(name) is not None]
+        left_en = (
+            "; the entries this operation owned were "
+            "preserved at "
+            + ", ".join(f'"{name}"' for name in left)
+            + " in the project root and named here "
+              "rather than deleted" if left else "")
+        left_ar = (
+            "؛ والبنود اللي العملية تملكها اتحفظت في "
+            + "، ".join(f'"{name}"' for name in left)
+            + " في جذر المشروع واتسمّت هنا بدل ما تتحذف"
+            if left else "")
+        changed(
+            installed_detail[1] + left_en,
+            installed_detail[2] + left_ar,
+            data={"kind": "changed",
+                  "preserved": left[0] if left
+                  else LOCK_NAME})
+    preserved = cleanup_owned(("tmp", "backup", "restore"))
+    if preserved:
+        if remove_only:
+            state_en = f"the previous {LOCK_NAME} was removed"
+            state_ar = f"{LOCK_NAME} السابق اتشال"
+        elif restore_backup_name is not None or \
+                install_link_target is not None:
+            state_en = f"the previous {LOCK_NAME} was restored"
+            state_ar = f"{LOCK_NAME} السابق اترجّع"
+        else:
+            state_en = f"the new {LOCK_NAME} is installed"
+            state_ar = f"{LOCK_NAME} الجديد اتثبّت"
+        _err("ONX-E7401",
+             f"{state_en}, but "
+             + "; ".join(item[1] for item in preserved)
+             + " -- remove the named entry deliberately "
+               "and run onx pkg lock again",
+             f"{state_ar}، بس "
+             + "؛ ".join(item[2] for item in preserved)
+             + " — شيل البند المسمى بقصد وشغّل onx pkg "
+               "lock تاني",
+             "remove the named entry deliberately, then "
+             "run onx pkg lock again",
+             "شيل البند المسمى بقصد وبعدين شغّل onx "
+             "pkg lock تاني",
+             file=lock_display,
+             data={"kind": "changed",
+                   "preserved": preserved[0][0]})
+    return installed_identity
+
+
+def _cmd_lock(root, display_root=None, check_fn=None,
+              allow_unchecked=False):
     """Resolve, check every package, write onx.lock atomically.
 
     The check is a long window: sources are re-resolved and
@@ -6712,6 +9375,8 @@ def _cmd_lock(root, display_root=None, check_fn=None):
     a root swapped during the check (and swapped back)
     aborts instead of writing the lock into a moved tree.
     """
+    _require_check_fn(check_fn, allow_unchecked,
+                      "lock", "قفل")
     root, display_root = _normalize_roots(root, display_root)
     root_snapshot = _project_root_identity(root)
     root_manifest, root_raw, packages = resolve(root, display_root)
@@ -6829,26 +9494,51 @@ def _cmd_lock(root, display_root=None, check_fn=None):
         os.path.join(root, MANIFEST_NAME))
     previous_raw = previous_fp.get("raw")
     previous_exists = bool(previous_fp.get("exists"))
-    # A deliberate re-lock rewrites lock BYTES; it does not
-    # delete whatever else occupies the lock path.  An
-    # existing onx.lock that is not a regular sole-link
-    # file -- FIFO, directory, symlink/junction, device,
-    # socket or hard link -- is unknown content, refused
-    # and left exactly as found (the replace below used
-    # to unlink a FIFO/symlink lock silently and succeed,
-    # and to report a directory lock as a permissions or
-    # disk-space write failure).
-    if previous_exists and (
-            previous_fp.get("link") is not None or
-            not stat.S_ISREG(previous_fp["mode"])):
+    # Owner decision 5.4-14: an existing onx.lock symlink
+    # or junction is replaced itself -- the link, never
+    # its target -- by the regular lock file below, and
+    # the replacement is announced in the result warnings
+    # naming the target.  The install never writes
+    # through a link and never overwrites an entry:
+    # the previous entry is renamed aside, verified
+    # there, and only then deleted (a junction as a
+    # junction -- rmdir removes the reparse point, not
+    # the target tree), while the new lock is linked
+    # into the freed name (see _install_lock_entry).
+    # Every other non-regular occupant -- FIFO, directory,
+    # device, socket or hard link -- is still unknown
+    # content, refused and left exactly as found, and a
+    # link swapped in during the write is preserved and
+    # described as found, never silently deleted.
+    previous_is_link = False
+    previous_is_junction = False
+    previous_link_target = previous_fp.get("link")
+    if previous_exists:
+        try:
+            previous_st = os.lstat(lock_path)
+        except (OSError, ValueError):
+            previous_st = None
+        if previous_st is not None and \
+                _stat_is_link(previous_st):
+            previous_is_link = True
+            previous_is_junction = not stat.S_ISLNK(
+                previous_st.st_mode)
+            if previous_link_target is None:
+                try:
+                    previous_link_target = os.readlink(
+                        lock_path)
+                except (OSError, ValueError):
+                    previous_link_target = ""
+    if previous_exists and not previous_is_link and \
+            not stat.S_ISREG(previous_fp["mode"]):
         _err("ONX-E7402",
              f'"{lock_display}" is not a regular file (a '
-             f"symlink, junction, directory, FIFO or device "
-             f"cannot be a manifest, lock or package file); "
-             f"refusing to write {LOCK_NAME} over it, so it "
-             f"was left exactly as found",
-             f'"{lock_display}" مش ملفًا عاديًا (رابط رمزي أو '
-             f"مجلد أو FIFO أو جهاز ما ينفعش بيانًا أو قفلًا أو "
+             f"directory, FIFO or device cannot be a "
+             f"manifest, lock or package file); refusing "
+             f"to write {LOCK_NAME} over it, so it was "
+             f"left exactly as found",
+             f'"{lock_display}" مش ملفًا عاديًا (مجلد أو '
+             f"FIFO أو جهاز ما ينفعش بيانًا أو قفلًا أو "
              f"ملف حزمة)؛ رفض كتابة {LOCK_NAME} فوقه، فاتساب "
              f"زي ما اتلقى بالضبط",
              "replace it with a regular file deliberately, "
@@ -6856,7 +9546,8 @@ def _cmd_lock(root, display_root=None, check_fn=None):
              "استبدله بملف عادي بقصد وبعدين شغّل onx pkg lock "
              "تاني", file=lock_display,
              data={"kind": "not_regular"})
-    if previous_exists and previous_fp["nlink"] > 1:
+    if previous_exists and not previous_is_link and \
+            previous_fp["nlink"] > 1:
         _refuse_hardlink(lock_display, "ONX-E7402")
     # Pin the project root by descriptor and bind the
     # temp creation and the replace to it: writing by
@@ -6921,9 +9612,23 @@ def _cmd_lock(root, display_root=None, check_fn=None):
         _write_err(f'"{lock_display}"', f'"{lock_display}"',
                    write_detail, file=lock_display)
     tmp_name = os.path.basename(tmp)
+    # The temp's own identity from its descriptor, so
+    # cleanup deletes exactly that inode and preserves
+    # (naming) anything swapped onto the temp name.
+    tmp_created = os.fstat(fd)
+    tmp_created_identity = (tmp_created.st_dev,
+                            tmp_created.st_ino)
     pending = None
     orphan_tmp = False
     installed_identity = None
+    # Deferred lock-install state (see
+    # _install_lock_entry): the temp and the previous
+    # entry stay preserved at their names until the
+    # post-write verification below passes, and any
+    # preserved entry rides through that verification
+    # and recovery as data instead of raising past it.
+    lock_state = None
+    lock_preserved = []
     # Independent expectation for the lock this write
     # installs, fixed before the replace: the bound
     # capture is taken after the replace, so metadata
@@ -7024,16 +9729,50 @@ def _cmd_lock(root, display_root=None, check_fn=None):
                  "شغّل onx pkg lock تاني بقصد",
                  file=lock_display,
                  data={"kind": "changed"})
-        if root_fd is not None:
-            os.replace(tmp_name, LOCK_NAME,
-                       src_dir_fd=root_fd,
-                       dst_dir_fd=root_fd)
-            info = os.stat(LOCK_NAME, dir_fd=root_fd,
-                           follow_symlinks=False)
-        else:
-            os.replace(tmp, lock_path)
-            info = os.lstat(lock_path)
-        installed_identity = (info.st_dev, info.st_ino)
+        # Install without overwriting anyone: the
+        # previous entry (regular file, symlink or
+        # junction alike) is renamed aside and verified
+        # there, and the new lock is linked into the
+        # freed name.  Cleanup is deferred: neither the
+        # temp nor the previous entry is deleted until
+        # the post-write verification below passes, so
+        # tampering with the temp or the installed lock
+        # during the link, or a preserved entry at
+        # cleanup, goes through that verification and
+        # its recovery instead of bypassing both --
+        # the polluted lock is never left installed
+        # with the previous lock already deleted.  An
+        # entry swapped in after the re-check above is
+        # preserved and described as found, never
+        # silently deleted by a replace, and the
+        # replaced-link warning below names the
+        # captured target only when that exact link is
+        # the one verified aside and removed.
+        lock_state = _install_lock_entry(
+            root, root_fd, lock_display,
+            tmp_name=tmp_name, tmp_path=tmp,
+            tmp_identity=_lock_entry_identity(
+                expected_lock_stat),
+            tmp_raw=payload,
+            expected_exists=previous_exists,
+            expected_identity=(
+                previous_fp["dev"], previous_fp["ino"],
+                previous_fp["mode"], previous_fp["uid"],
+                previous_fp["gid"], previous_fp["nlink"],
+                previous_fp["size"],
+                previous_fp["mtime_ns"])
+            if previous_exists else None,
+            expected_raw=previous_raw
+            if previous_exists and not previous_is_link
+            else None,
+            expected_link_target=previous_link_target
+            if previous_is_link else None,
+            defer_cleanup=True)
+        installed_identity = \
+            lock_state["installed_identity"]
+        if lock_state["installed_detail"] is not None:
+            lock_preserved.append(
+                lock_state["installed_detail"])
     except BaseException as e:
         pending = e
         if fd is not None:
@@ -7041,18 +9780,66 @@ def _cmd_lock(root, display_root=None, check_fn=None):
                 os.close(fd)
             except OSError:
                 pass
+        # Delete the temp only while it is still the
+        # inode mkstemp created: an entry swapped onto
+        # the temp name is preserved and named below,
+        # never silently unlinked by cleanup.
         try:
             if root_fd is not None:
-                os.unlink(tmp_name, dir_fd=root_fd)
+                tmp_now = os.stat(
+                    tmp_name, dir_fd=root_fd,
+                    follow_symlinks=False)
             else:
-                os.unlink(tmp)
+                tmp_now = os.lstat(tmp)
+        except (FileNotFoundError, NotADirectoryError):
+            tmp_now = None
         except OSError:
+            tmp_now = None
             orphan_tmp = os.path.lexists(tmp)
-    if orphan_tmp:
+        if tmp_now is not None:
+            if (tmp_now.st_dev, tmp_now.st_ino) == \
+                    tmp_created_identity:
+                try:
+                    if root_fd is not None:
+                        os.unlink(tmp_name,
+                                  dir_fd=root_fd)
+                    else:
+                        os.unlink(tmp)
+                except OSError:
+                    orphan_tmp = os.path.lexists(tmp)
+            else:
+                orphan_tmp = True
+    if orphan_tmp and not (
+            isinstance(pending, PackageError) and
+            tmp_name in pending.message_en):
         if root_fd is not None:
             os.close(root_fd)
-        # Raised outside the except block, unchained, so
-        # the diagnostic retains no traceback but its own.
+        # The preserved temp is named without swallowing
+        # the original failure: that failure may itself
+        # name a preserved previous lock at its backup
+        # name, and losing it here would orphan that
+        # entry silently.  Raised outside the except
+        # block, unchained, from extracted fields only.
+        if isinstance(pending, PackageError):
+            fields = (pending.code, pending.message_en,
+                      pending.message_ar, pending.fix_en,
+                      pending.fix_ar, pending.file,
+                      dict(pending.data))
+            del pending
+            code, detail_en, detail_ar, fix_en, fix_ar, \
+                file, data = fields
+            raise PackageError(
+                code,
+                f"{detail_en}; also its temporary file "
+                f'"{tmp_name}" could not be removed and '
+                f"was left in place rather than hidden "
+                f"-- remove the named entries "
+                f"deliberately",
+                f"{detail_ar}؛ وكمان ملفه المؤقت "
+                f'"{tmp_name}" ما اتشالش واتساب في مكانه '
+                f"بدل ما يستخبى — شيل البنود المسماة بقصد",
+                fix_en, fix_ar, file=file,
+                data=data) from None
         del pending
         raise PackageError(
             "ONX-E7401",
@@ -7134,15 +9921,85 @@ def _cmd_lock(root, display_root=None, check_fn=None):
     # instead of re-verifying a coherent replacement.
     bound_fingerprints = _protected_fingerprints(
         root, packages)
+    # Cleanup phase for the passes below: while the
+    # temp and the previous entry are still preserved
+    # at their deferred names, exactly those names may
+    # be added to the root listing, and the installed
+    # lock legitimately carries one extra link (the
+    # temp name) while that name still points at its
+    # inode.  Each cleanup stage below narrows the
+    # allowance and re-captures the bound state, so
+    # the final passes judge the exact state success
+    # would leave.
+    lock_phase = {
+        "added": tuple(
+            name for name in
+            (tmp_name,
+             lock_state["backup_name"] if lock_state
+             else None)
+            if name),
+        "deferred": True,
+    }
 
-    # Two passes, lock last in each: the sequential
+    # Passes, lock last in each: the sequential
     # root -> lock -> manifest/source order used to
     # bless a lock corrupted during the final source
     # check, success beside junk with no restore of
     # the previous lock.  Corruption during any step
     # of a pass is caught by a later step of the same
-    # or the next pass, and any failure below puts
-    # the previous lock back.
+    # pass, a later cleanup phase, or the next pass,
+    # and any failure below puts the previous lock
+    # back.
+    def lock_bytes_intact():
+        """Installed lock bytes are exactly the payload.
+
+        Read through a no-follow descriptor bound to
+        the installed inode: while cleanup is deferred
+        the lock legitimately has two names (its own
+        and the temp's), so the fingerprint raw capture
+        -- sole-link only, by design -- cannot supply
+        the bytes for this comparison.
+        """
+        try:
+            if root_fd is not None:
+                fd = os.open(
+                    LOCK_NAME,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=root_fd)
+            else:
+                fd = os.open(
+                    lock_path,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            return False
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or \
+                    info.st_size != len(payload) or \
+                    (installed_identity is not None and
+                     (info.st_dev, info.st_ino) !=
+                     installed_identity):
+                return False
+            chunks = []
+            remaining = len(payload) + 1
+            while remaining > 0:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks) == payload
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+
     def post_check_pass():
         if not root_identity_intact():
             return ("the project root changed during "
@@ -7174,7 +10031,8 @@ def _cmd_lock(root, display_root=None, check_fn=None):
         # The two entries excluded above bind against
         # independent expectation instead, in every
         # pass: the root against its pre-check state
-        # (times aside, the lock itself the only entry
+        # (times aside, the lock itself and the
+        # deferred temp/backup names the only entries
         # the write may add -- a chmod, setxattr or
         # planted stranger in the root during the write
         # refuses here), and the new lock against the
@@ -7184,13 +10042,31 @@ def _cmd_lock(root, display_root=None, check_fn=None):
         if not _project_root_state_matches(
                 early_root_state,
                 _project_root_state(root),
-                added=(LOCK_NAME,),
+                added=(LOCK_NAME,) + lock_phase["added"],
                 size_may_grow=True):
             return ("the project root changed during "
                     "the lock write")
+        expected_nlink = expected_lock_stat.st_nlink \
+            if expected_lock_stat is not None else None
+        if lock_phase["deferred"] and \
+                expected_nlink is not None:
+            try:
+                if root_fd is not None:
+                    tmp_now = os.stat(
+                        tmp_name, dir_fd=root_fd,
+                        follow_symlinks=False)
+                else:
+                    tmp_now = os.lstat(tmp)
+            except OSError:
+                tmp_now = None
+            if tmp_now is not None and \
+                    installed_identity is not None and \
+                    (tmp_now.st_dev, tmp_now.st_ino) == \
+                    installed_identity:
+                expected_nlink += 1
         lock_now = _path_fingerprint(
             lock_path, raw_limit=MAX_LOCK_BYTES)
-        if lock_now.get("raw") != payload or (
+        if not lock_bytes_intact() or (
                 installed_identity is not None and
                 (lock_now.get("dev"), lock_now.get("ino"))
                 != installed_identity) or \
@@ -7205,7 +10081,7 @@ def _cmd_lock(root, display_root=None, check_fn=None):
                 lock_now.get("gid") != \
                 expected_lock_stat.st_gid or \
                 lock_now.get("nlink") != \
-                expected_lock_stat.st_nlink or \
+                expected_nlink or \
                 lock_now.get("size") != len(payload) or \
                 lock_now.get("mtime_ns") != \
                 expected_lock_stat.st_mtime_ns or \
@@ -7220,21 +10096,72 @@ def _cmd_lock(root, display_root=None, check_fn=None):
         # a manifest corrupted between resolve and
         # that capture would match its own junk
         # fingerprint; the resolved bytes are truth.
-        if not _bound_raw_intact(root, root_raw, payload):
+        if not _bound_raw_intact(root, root_raw, None) \
+                or not lock_bytes_intact():
             return ("package sources changed during "
                     "the lock write")
         return None
 
-    post_detail = None
-    try:
-        for _pass in range(2):
-            post_detail = post_check_pass()
-            if post_detail is not None:
-                break
-    except PackageError as e:
-        post_detail = e.message_en
+    def run_post_passes(count):
+        try:
+            for _pass in range(count):
+                detail = post_check_pass()
+                if detail is not None:
+                    return detail
+        except PackageError as e:
+            return e.message_en
+        return None
+
+    # Verify with the temp and previous entry still
+    # preserved, then delete the temp, verify again,
+    # delete the previous entry, and verify the exact
+    # final state twice.  The backup is never deleted
+    # before a verification pass has judged the
+    # installed lock, and a preserved entry at any
+    # cleanup stage becomes a verification failure
+    # carried into the recovery below -- with the
+    # preserved detail named there -- instead of an
+    # error raised past recovery with a polluted lock
+    # installed and the previous lock gone.
+    post_detail = run_post_passes(1)
+    if post_detail is None and lock_preserved:
+        post_detail = (
+            f"{LOCK_NAME} changed during the lock write")
+    if post_detail is None:
+        preserved = lock_state["cleanup"](("tmp",))
+        if preserved:
+            lock_preserved.extend(preserved)
+            post_detail = (
+                "a lock entry this operation owned "
+                "could not be removed exactly as "
+                "verified during the lock write")
+    if post_detail is None:
+        bound_fingerprints = _protected_fingerprints(
+            root, packages)
+        lock_phase["added"] = tuple(
+            name for name in
+            (lock_state["backup_name"],) if name)
+        lock_phase["deferred"] = False
+        post_detail = run_post_passes(1)
+    if post_detail is None:
+        preserved = lock_state["cleanup"](("backup",))
+        if preserved:
+            lock_preserved.extend(preserved)
+            post_detail = (
+                "a lock entry this operation owned "
+                "could not be removed exactly as "
+                "verified during the lock write")
+    if post_detail is None:
+        bound_fingerprints = _protected_fingerprints(
+            root, packages)
+        lock_phase["added"] = ()
+        post_detail = run_post_passes(2)
     if post_detail is not None:
         restored = False
+        restore_detail = None
+        recovery_note_en = None
+        recovery_note_ar = None
+        backup_consumed = False
         try:
             if not root_identity_intact():
                 raise PackageError(
@@ -7244,13 +10171,110 @@ def _cmd_lock(root, display_root=None, check_fn=None):
                     "جذر المشروع اتغيّر أثناء كتابة القفل",
                     "retry deliberately",
                     "حاول تاني بقصد")
-            if previous_exists and previous_raw is not None:
+            # Restoring goes through the same
+            # no-overwrite install as the write itself:
+            # the current lock entry is moved aside and
+            # verified as the inode this operation
+            # installed before anything replaces or
+            # removes it, so an entry swapped in during
+            # the post-write window is preserved and
+            # named instead of silently overwritten by
+            # the restore.  While the exact previous
+            # entry is still preserved at its deferred
+            # backup name and verifies there, it is the
+            # entry restored -- inode, bytes and
+            # metadata -- not a recreation; a junction
+            # has no no-replace recreation spelling, so
+            # the installed lock is removed and the
+            # junction stays preserved at its named
+            # backup for deliberate restoration.  Only
+            # when the backup is already cleaned up,
+            # swapped or vanished does recovery fall
+            # back to recreating the previous bytes/link
+            # from the captured state, with the backup
+            # entry itself named below either way.
+            backup_name = lock_state["backup_name"] \
+                if lock_state else None
+            backup_st = lock_state["backup_st"]() \
+                if lock_state else None
+            backup_verified = bool(
+                lock_state and backup_name
+                and not lock_state["backup_cleaned"]()
+                and lock_state["verify_backup"]())
+            if backup_verified and backup_st is not None \
+                    and (stat.S_ISREG(backup_st.st_mode)
+                         or stat.S_ISLNK(
+                             backup_st.st_mode)):
+                # The installed lock may itself have
+                # been deleted in the tamper window;
+                # then the exact previous entry installs
+                # into the absent name directly, still
+                # no-replace against a fresh plant.
+                lock_present = os.path.lexists(lock_path)
+                _install_lock_entry(
+                    root, root_fd, lock_display,
+                    expected_exists=lock_present,
+                    expected_identity=installed_identity
+                    if lock_present else None,
+                    restore_backup_name=backup_name,
+                    restore_identity=(
+                        previous_fp["dev"],
+                        previous_fp["ino"],
+                        previous_fp["mode"],
+                        previous_fp["uid"],
+                        previous_fp["gid"],
+                        previous_fp["nlink"],
+                        previous_fp["size"],
+                        previous_fp["mtime_ns"]),
+                    restore_raw=previous_raw
+                    if not previous_is_link else None,
+                    restore_link_target=
+                    previous_link_target
+                    if previous_is_link else None)
+                # The exact restore deleted its backup
+                # duplicate itself; its absence below is
+                # consumption, not a vanished previous.
+                backup_consumed = True
+                restored = (
+                    _is_link(lock_path) and
+                    os.readlink(lock_path) ==
+                    previous_link_target
+                    if previous_is_link else
+                    _path_fingerprint(
+                        lock_path,
+                        raw_limit=MAX_LOCK_BYTES).get(
+                            "raw") == previous_raw)
+            elif backup_verified and previous_is_link:
+                if os.path.lexists(lock_path):
+                    _install_lock_entry(
+                        root, root_fd, lock_display,
+                        expected_exists=True,
+                        expected_identity=installed_identity,
+                        remove_only=True)
+                recovery_note_en = (
+                    f"the new {LOCK_NAME} was removed "
+                    f"and the previous {LOCK_NAME} link "
+                    f"was preserved at \"{backup_name}\" "
+                    f"in the project root, named here "
+                    f"for deliberate restoration rather "
+                    f"than deleted")
+                recovery_note_ar = (
+                    f"{LOCK_NAME} الجديد اتشال ورابط "
+                    f"{LOCK_NAME} السابق اتحفظ في "
+                    f'"{backup_name}" في جذر المشروع، '
+                    f"واتسمّى هنا للاسترداد بقصد بدل ما "
+                    f"يتحذف")
+            elif previous_exists and \
+                    previous_raw is not None:
                 tmp_dir = root
                 if root_fd is not None and os.path.isdir(
                         "/proc/self/fd"):
                     tmp_dir = f"/proc/self/fd/{root_fd}"
                 rfd, rtmp = tempfile.mkstemp(
                     prefix=".onx-lock-", dir=tmp_dir)
+                rtmp_created = os.fstat(rfd)
+                rtmp_identity = (rtmp_created.st_dev,
+                                 rtmp_created.st_ino)
                 try:
                     if hasattr(os, "fchmod"):
                         os.fchmod(
@@ -7259,14 +10283,19 @@ def _cmd_lock(root, display_root=None, check_fn=None):
                     with os.fdopen(rfd, "wb") as f:
                         rfd = None
                         f.write(previous_raw)
-                    if root_fd is not None:
-                        os.replace(
-                            os.path.basename(rtmp),
-                            LOCK_NAME,
-                            src_dir_fd=root_fd,
-                            dst_dir_fd=root_fd)
-                    else:
-                        os.replace(rtmp, lock_path)
+                    rtmp_stat = os.stat(rtmp)
+                    lock_present = os.path.lexists(
+                        lock_path)
+                    _install_lock_entry(
+                        root, root_fd, lock_display,
+                        tmp_name=os.path.basename(rtmp),
+                        tmp_path=rtmp,
+                        tmp_identity=_lock_entry_identity(
+                            rtmp_stat),
+                        tmp_raw=previous_raw,
+                        expected_exists=lock_present,
+                        expected_identity=installed_identity
+                        if lock_present else None)
                 except BaseException:
                     if rfd is not None:
                         try:
@@ -7274,66 +10303,197 @@ def _cmd_lock(root, display_root=None, check_fn=None):
                         except OSError:
                             pass
                     try:
-                        if root_fd is not None:
-                            os.unlink(
-                                os.path.basename(rtmp),
-                                dir_fd=root_fd)
-                        else:
-                            os.unlink(rtmp)
+                        rtmp_now = os.lstat(rtmp)
                     except OSError:
-                        pass
+                        rtmp_now = None
+                    if rtmp_now is not None and \
+                            (rtmp_now.st_dev,
+                             rtmp_now.st_ino) == \
+                            rtmp_identity:
+                        try:
+                            if root_fd is not None:
+                                os.unlink(
+                                    os.path.basename(
+                                        rtmp),
+                                    dir_fd=root_fd)
+                            else:
+                                os.unlink(rtmp)
+                        except OSError:
+                            pass
                     raise
                 restored = _path_fingerprint(
                     lock_path,
                     raw_limit=MAX_LOCK_BYTES).get(
                         "raw") == previous_raw
-            elif not previous_exists:
-                if root_fd is not None:
-                    info = os.stat(
-                        LOCK_NAME, dir_fd=root_fd,
-                        follow_symlinks=False)
-                else:
-                    info = os.lstat(lock_path)
-                if installed_identity is not None and \
-                        (info.st_dev, info.st_ino) == \
-                        installed_identity:
-                    if root_fd is not None:
-                        os.unlink(LOCK_NAME,
-                                  dir_fd=root_fd)
-                    else:
-                        os.unlink(lock_path)
-                    restored = not os.path.lexists(
-                        lock_path)
-        except (OSError, PackageError):
+            elif previous_is_link and \
+                    not previous_is_junction and \
+                    previous_link_target and \
+                    installed_identity is not None:
+                # Put the replaced symlink itself back:
+                # move only the lock inode this write
+                # installed aside (verified), then
+                # recreate the link with its captured
+                # target (the target was never written
+                # either way).  A junction has no
+                # portable recreation spelling, so it
+                # falls through unrestored and is named
+                # as such below.
+                lock_present = os.path.lexists(lock_path)
+                _install_lock_entry(
+                    root, root_fd, lock_display,
+                    expected_exists=lock_present,
+                    expected_identity=installed_identity
+                    if lock_present else None,
+                    install_link_target=previous_link_target)
+                restored = _is_link(lock_path) \
+                    and os.readlink(lock_path) == \
+                    previous_link_target
+            elif not previous_exists and \
+                    installed_identity is not None:
+                if os.path.lexists(lock_path):
+                    _install_lock_entry(
+                        root, root_fd, lock_display,
+                        expected_exists=True,
+                        expected_identity=installed_identity,
+                        remove_only=True)
+                restored = not os.path.lexists(
+                    lock_path)
+        except PackageError as e:
             restored = False
+            restore_detail = e.message_en
+        except OSError as e:
+            restored = False
+            restore_detail = getattr(
+                e, "strerror", None) or type(e).__name__
+        # Preserved entries ride into the final error
+        # by name: a temp not yet cleaned up is deleted
+        # only while it still verifies, anything else
+        # preserved; a backup entry still sitting at
+        # its name (or vanished from it) is named, so
+        # no previous lock is ever lost silently behind
+        # a restored/removed claim.
+        if lock_state is not None and \
+                not lock_state["tmp_cleaned"]():
+            lock_preserved.extend(
+                lock_state["cleanup"](("tmp",)))
+        backup_name = lock_state["backup_name"] \
+            if lock_state else None
+        if backup_name and lock_state is not None and \
+                not lock_state["backup_cleaned"]():
+            preserved_names = [item[0]
+                               for item in lock_preserved]
+            if lock_state["backup_st"]() is not None:
+                if backup_name not in preserved_names \
+                        and backup_name not in \
+                        (restore_detail or "") \
+                        and backup_name not in \
+                        (recovery_note_en or ""):
+                    lock_preserved.append((
+                        backup_name,
+                        f"the previous {LOCK_NAME} entry "
+                        f"was preserved at "
+                        f'"{backup_name}" in the project '
+                        f"root and named here rather "
+                        f"than deleted",
+                        f'بند {LOCK_NAME} السابق اتحفظ في '
+                        f'"{backup_name}" في جذر المشروع '
+                        f"واتسمّى هنا بدل ما يتحذف"))
+            elif previous_exists and \
+                    not backup_consumed and \
+                    backup_name not in preserved_names \
+                    and backup_name not in \
+                    (restore_detail or ""):
+                lock_preserved.append((
+                    backup_name,
+                    f"the previous {LOCK_NAME} entry "
+                    f'preserved at "{backup_name}" '
+                    f"vanished during the lock write",
+                    f'بند {LOCK_NAME} السابق المحفوظ في '
+                    f'"{backup_name}" اختفى أثناء كتابة '
+                    f"القفل"))
+        if not restored:
+            # A recovery that preserved a duplicate at
+            # its backup name still restored the lock
+            # name itself; judge that by the disk, not
+            # by whether every cleanup step was clean.
+            if previous_exists and \
+                    previous_raw is not None and \
+                    _path_fingerprint(
+                        lock_path,
+                        raw_limit=MAX_LOCK_BYTES).get(
+                            "raw") == previous_raw:
+                restored = True
+            elif previous_is_link and \
+                    not previous_is_junction and \
+                    previous_link_target and \
+                    _is_link(lock_path) and \
+                    os.readlink(lock_path) == \
+                    previous_link_target:
+                restored = True
+            elif not previous_exists and \
+                    not os.path.lexists(lock_path):
+                restored = True
+        if recovery_note_en is not None and \
+                os.path.lexists(lock_path):
+            recovery_note_en = None
+            recovery_note_ar = None
         if root_fd is not None:
             os.close(root_fd)
         restored_en = (
+            recovery_note_en
+            if recovery_note_en is not None else
             f"the previous {LOCK_NAME} was restored"
             if restored and previous_exists else
             f"the new {LOCK_NAME} was removed"
             if restored else
+            f"the previous {LOCK_NAME} link was replaced "
+            f"and could not be restored, and the new "
+            f"{LOCK_NAME} was left in place and must not "
+            f"be trusted"
+            if previous_is_link else
             f"the new {LOCK_NAME} was left in place and "
             f"must not be trusted")
+        if restore_detail:
+            restored_en += f" ({restore_detail})"
         restored_ar = (
+            recovery_note_ar
+            if recovery_note_ar is not None else
             f"{LOCK_NAME} السابق اترجّع"
             if restored and previous_exists else
             f"{LOCK_NAME} الجديد اتشال"
             if restored else
+            f"رابط {LOCK_NAME} السابق اتستبدل وما اترجعش، "
+            f"و{LOCK_NAME} الجديد اتساب في مكانه ومينفعش "
+            f"الاعتماد عليه"
+            if previous_is_link else
             f"{LOCK_NAME} الجديد اتساب في مكانه ومينفعش "
             f"الاعتماد عليه")
+        preserved_en = "; ".join(
+            item[1] for item in lock_preserved)
+        preserved_ar = "؛ ".join(
+            item[2] for item in lock_preserved)
+        lock_state = None
         _err("ONX-E7402",
              f"package sources or {LOCK_NAME} changed "
-             f"during the lock write ({post_detail}); "
-             f"{restored_en} -- run onx pkg lock again "
-             f"so the checked bytes are the locked bytes",
+             f"during the lock write ({post_detail}"
+             + (f"; {preserved_en}" if preserved_en
+                else "")
+             + f"); {restored_en} -- run onx pkg lock "
+               f"again so the checked bytes are the "
+               f"locked bytes",
              f"مصادر الحزم أو {LOCK_NAME} اتغيّرت أثناء "
-             f"كتابة القفل؛ {restored_ar} — شغّل "
-             f"onx pkg lock تاني عشان البايتات المفحوصة "
-             f"تبقى المقفولة",
+             f"كتابة القفل"
+             + (f" ({preserved_ar})" if preserved_ar
+                else "")
+             + f"؛ {restored_ar} — شغّل onx pkg lock "
+               f"تاني عشان البايتات المفحوصة تبقى "
+               f"المقفولة",
              "run onx pkg lock again",
              "شغّل onx pkg lock تاني",
-             file=lock_display)
+             file=lock_display,
+             data={"kind": "changed",
+                   "preserved": lock_preserved[0][0]}
+             if lock_preserved else None)
     if root_fd is not None:
         os.close(root_fd)
     # Bound bytes and fingerprints ride in the result:
@@ -7343,21 +10503,50 @@ def _cmd_lock(root, display_root=None, check_fn=None):
     # fingerprints it proved, never against a state
     # captured after this return (corruption in that
     # capture window used to become the guard's truth).
+    warnings = _source_path_warnings(packages)
+    if previous_is_link:
+        shown_target = escape_controls(_short_slot(
+            previous_link_target or "", 300))
+        warnings.append(
+            f'warning: "{lock_display}" was a '
+            f"symlink/junction to \"{shown_target}\"; "
+            f"pkg lock replaced the link itself with a "
+            f"regular {LOCK_NAME} file and did not write "
+            f"through it -- the target was not touched / "
+            f'تحذير: "{lock_display}" كان رابطًا رمزيًا '
+            f'لـ"{shown_target}"؛ pkg lock استبدل الرابط '
+            f"نفسه بملف {LOCK_NAME} عادي وما كتبش من "
+            f"خلاله — الهدف ما اتلمسش")
     return root_manifest, packages, totals, [], {
         "manifest_raw": root_raw, "lock_raw": payload,
-        "protected_fingerprints": bound_fingerprints}
+        "protected_fingerprints": bound_fingerprints,
+        "warnings": warnings}
 
-def cmd_lock(root, display_root=None, check_fn=None):
-    """_cmd_lock, freeing package bytes on every error.
+def cmd_lock(root, display_root=None, check_fn=None, *,
+             allow_unchecked=False, on_wait=None):
+    """_cmd_lock under the project lock, freeing bytes.
 
     A resolve failure, a check_fn failure, a changed-source
     wrap and a lock-write failure alike leave with their
     traceback frames cleared (see _free_error_frames), so
     the diagnostic the caller holds retains no package
     bytes.  Success returns the packages deliberately.
+    With no check_fn this refuses before writing anything
+    (see _require_check_fn) unless allow_unchecked=True
+    declares the skip.  The whole operation holds the
+    exclusive inter-process project lock (see
+    _project_operation_lock); ``on_wait`` announces a
+    wait for a concurrent pkg lock/install.
     """
+    _require_check_fn(check_fn, allow_unchecked,
+                      "lock", "قفل")
     try:
-        return _cmd_lock(root, display_root, check_fn)
+        with _project_operation_lock(
+                root, display_root, "lock", "قفل",
+                on_wait=on_wait):
+            return _cmd_lock(
+                root, display_root, check_fn,
+                allow_unchecked=allow_unchecked)
     except BaseException as e:
         _free_error_frames(e)
         raise
@@ -7575,6 +10764,7 @@ def _inventory_packages_base(base, display_prefix):
             fingerprint_entry(pkg_root, entry, "dir"))
         pending_rels = {}
         claims = {}
+        seen_stems = {}
         pkg_files = 0
         pkg_bytes = 0
         entry_kinds = {}
@@ -7647,6 +10837,23 @@ def _inventory_packages_base(base, display_prefix):
                             stem in stdlib or stem == "main")):
                     refuse(f'"{display_prefix}/{rel}"',
                            f'"{display_prefix}/{rel}"')
+                if stem is not None:
+                    # Unique stem inside the package
+                    # (5.4-13): no install writes a tree
+                    # repeating one, so it is not ours to
+                    # delete either.
+                    if stem in seen_stems:
+                        refuse(
+                            f'"{display_prefix}/{rel}", which '
+                            f'repeats the module stem '
+                            f'"{stem}" of '
+                            f'"{display_prefix}/'
+                            f'{seen_stems[stem]}"',
+                            f'"{display_prefix}/{rel}" وبيكرر '
+                            f'جذع الوحدة "{stem}" بتاع '
+                            f'"{display_prefix}/'
+                            f'{seen_stems[stem]}"')
+                    seen_stems[stem] = rel
                 pkg_files += 1
                 total_files += 1
                 if pkg_files > MAX_PACKAGE_FILES or \
@@ -8320,7 +11527,7 @@ def _pin_onx_dir(root, onx_dir):
                 ".onx", flags | os.O_NOFOLLOW,
                 dir_fd=root_fd)
         except FileNotFoundError:
-            os.mkdir(".onx", 0o777, dir_fd=root_fd)
+            os.mkdir(".onx", 0o755, dir_fd=root_fd)
             onx_fd = os.open(
                 ".onx", flags | os.O_NOFOLLOW,
                 dir_fd=root_fd)
@@ -8443,7 +11650,419 @@ def _rename_in_onx(src_name, dst_name, onx_fd,
         os.replace(src_path, dst_path)
 
 
-def _cmd_install(root, display_root=None, check_fn=None):
+# A staging tree's own name shape, and the declared cap
+# on orphans one install recovers: a killed install
+# leaves at most one, so a crowd of them is somebody's
+# content to remove deliberately, not a cleanup job.
+_STAGING_ORPHAN_RE = re.compile(
+    r"^\.staging-[0-9a-f]{16}\Z")
+_MAX_STAGING_ORPHANS = 64
+
+
+def _orphan_staging_entries(staging, display):
+    """Bare-deletion entries for an orphan staging tree.
+
+    Exactly the shape a killed install can leave: a
+    private real directory holding nothing, or a
+    ``packages`` tree of package-shaped directories --
+    possibly partial (empty directories, a missing
+    manifest or entry, a half-written file), because the
+    kill can land anywhere in the staging write, but
+    never a script or foreign file, a hidden or linked
+    directory, a symlink/junction, a hard link, a
+    repeated stem, a case collision, an extended
+    attribute on any entry (a capability included), or
+    content past the declared package limits.
+    Anything else is not
+    provably ours: refused by name and left exactly as
+    found.  The entries carry full fingerprints for
+    _remove_bare_tree's exact, item-by-item deletion, so
+    content swapped or added after this inventory is
+    preserved and named, never deleted through a link.
+    """
+    def refuse(what_en, what_ar):
+        _err("ONX-E7404",
+             f"refusing to install over {what_en}; it "
+             f"is not a staging tree this tool can prove "
+             f"is its own, so it was left exactly as "
+             f"found -- remove it deliberately and run "
+             f"onx pkg install again",
+             f"رفض التثبيت فوق {what_ar}؛ دي مش شجرة "
+             f"مرحلة الأداة تقدر تثبت إنها بتاعتها، "
+             f"فاتسابت زي ما اتلقت بالضبط — شيلها بقصد "
+             f"وشغّل onx pkg install تاني",
+             "remove the named content deliberately, "
+             "then run onx pkg install",
+             "شيل المحتوى المسمى بقصد وبعدين شغّل "
+             "onx pkg install")
+
+    def fingerprint(full, rel, kind):
+        try:
+            st = os.lstat(full)
+        except (OSError, ValueError) as e:
+            refuse(
+                f'"{display}/{rel}", which cannot be '
+                f"read "
+                f"({getattr(e, 'strerror', None) or type(e).__name__})",
+                f'"{display}/{rel}" ومش قادر يتقرأ '
+                f"({getattr(e, 'strerror', None) or type(e).__name__})")
+        if _stat_is_link(st):
+            refuse(f'"{display}/{rel}", which is a '
+                   f"symlink/junction",
+                   f'"{display}/{rel}" وهو رابط رمزي')
+        if os.name != "nt" and \
+                stat.S_IMODE(st.st_mode) & 0o022:
+            # Staging is written mode-capped (dirs at
+            # most 0755, files at most 0644, the staging
+            # root private): a group/world-writable entry
+            # is not a tree this tool wrote.
+            refuse(f'"{display}/{rel}", which is '
+                   f"group/world-writable",
+                   f'"{display}/{rel}" وهو قابل للكتابة '
+                   f"للمجموعة/الكل")
+        if os.name != "nt":
+            # The whole mode cap, not writability alone:
+            # a staged file is at most 0644, so any
+            # execute or special (setuid/setgid/sticky)
+            # bit -- 4755, 755, 711 -- is content this
+            # tool never wrote, preserved and refused
+            # rather than deleted as a proven orphan; a
+            # staged directory is at most 0755 the same
+            # way.
+            mode = stat.S_IMODE(st.st_mode)
+            cap = 0o644 if kind == "file" else 0o755
+            if mode & ~cap:
+                refuse(
+                    f'"{display}/{rel}", whose mode '
+                    f"{mode:04o} is past the staging "
+                    f"cap {cap:04o} (an execute or "
+                    f"special bit this tool never "
+                    f"writes)",
+                    f'"{display}/{rel}" وصلاحياته '
+                    f"{mode:04o} فوق سقف المرحلة "
+                    f"{cap:04o} (بت تنفيذ أو خاص "
+                    f"الأداة ما بتكتبهوش أبدًا)")
+        # Staging this tool writes carries no extended
+        # attributes: any xattr on an orphan entry --
+        # a user.* attribute, a security.capability,
+        # anything -- is content this tool never
+        # wrote, preserved and refused by name rather
+        # than deleted as a proven orphan.
+        xattr_names = _xattr_names(full)
+        if xattr_names:
+            shown = escape_controls(_short_slot(
+                ", ".join(sorted(xattr_names)), 300))
+            refuse(
+                f'"{display}/{rel}", which carries '
+                f"extended attribute(s) {shown} this "
+                f"tool never writes",
+                f'"{display}/{rel}" وشايل سمة/سمات '
+                f"ممتدة {shown} الأداة ما بتكتبهاش أبدًا")
+        return (rel, kind, st.st_size, st.st_mtime_ns,
+                st.st_ino, st.st_ctime_ns,
+                stat.S_IMODE(st.st_mode), st.st_nlink)
+
+    try:
+        root_st = os.lstat(staging)
+    except (OSError, ValueError):
+        refuse(f'"{display}", which cannot be read',
+               f'"{display}" ومش قادر يتقرأ')
+    if _stat_is_link(root_st) or \
+            not stat.S_ISDIR(root_st.st_mode):
+        refuse(f'"{display}", which is a '
+               f"symlink/junction or not a directory",
+               f'"{display}" وهو رابط رمزي أو مش مجلد')
+    if os.name != "nt" and \
+            stat.S_IMODE(root_st.st_mode) & ~0o700:
+        refuse(f'"{display}", which is not a private '
+               f"staging directory",
+               f'"{display}" وهو مش مجلد مرحلة خاص')
+    root_xattrs = _xattr_names(staging)
+    if root_xattrs:
+        shown = escape_controls(_short_slot(
+            ", ".join(sorted(root_xattrs)), 300))
+        refuse(f'"{display}", which carries extended '
+               f"attribute(s) {shown} this tool never "
+               f"writes",
+               f'"{display}" وشايل سمة/سمات ممتدة '
+               f"{shown} الأداة ما بتكتبهاش أبدًا")
+    entries = [(".", "dir", root_st.st_size,
+                root_st.st_mtime_ns, root_st.st_ino,
+                root_st.st_ctime_ns,
+                stat.S_IMODE(root_st.st_mode),
+                root_st.st_nlink)]
+    names = _listdir_bounded(
+        staging, "ONX-E7404", f'"{display}"',
+        f'"{display}"')
+    if not names:
+        return entries
+    if names != ["packages"]:
+        refuse(f'"{display}", which contains '
+               f"{_display_list(names)} instead of "
+               f"exactly a staged packages tree",
+               f'"{display}" وفيه '
+               f"{_display_list(names)} بدل شجرة حزم "
+               f"مرحلية بس")
+    base = os.path.join(staging, "packages")
+    base_entry = fingerprint(base, "packages", "dir")
+    if not stat.S_ISDIR(os.lstat(base).st_mode):
+        refuse(f'"{display}/packages", which is not a '
+               f"directory",
+               f'"{display}/packages" وهو مش مجلد')
+    entries.append(base_entry)
+    stdlib = _stdlib_names()
+    pkg_names = _listdir_bounded(
+        base, "ONX-E7404", f'"{display}/packages"',
+        f'"{display}/packages"')
+    if len(pkg_names) > MAX_PACKAGES:
+        refuse(f'"{display}/packages", which holds '
+               f"more than the declared {MAX_PACKAGES}-"
+               f"package limit",
+               f'"{display}/packages" وفيه أكتر من حد '
+               f"الحزم المعلن {MAX_PACKAGES}")
+    walk_budget = {"entries": 0}
+    total_files = 0
+    total_bytes = 0
+    for entry in pkg_names:
+        pkg_root = os.path.join(base, entry)
+        if len(entry) > 64 or \
+                not _NAME_RE.match(entry) or \
+                entry in _RESERVED_NAMES or \
+                entry in stdlib or \
+                _is_link(pkg_root) or \
+                not os.path.isdir(pkg_root):
+            refuse(f'unexpected '
+                   f'"{display}/packages/{entry}"',
+                   f'"{display}/packages/{entry}" غير '
+                   f"المتوقع")
+        entries.append(fingerprint(
+            pkg_root, f"packages/{entry}", "dir"))
+        pending_rels = {}
+        claims = {}
+        seen_stems = {}
+        pkg_files = 0
+        pkg_bytes = 0
+
+        def claim(parts, is_dir, rel):
+            children = claims
+            for depth, part in enumerate(parts, 1):
+                dir_here = depth < len(parts) or is_dir
+                key = unicodedata.normalize(
+                    "NFC", part).casefold()
+                node = children.get(key)
+                if node is None:
+                    node = [part, dir_here, {}]
+                    children[key] = node
+                elif node[1] != dir_here or \
+                        node[0] != part:
+                    refuse(
+                        f'"{display}/packages/{rel}", '
+                        f"which collides with another "
+                        f"staged path in letter case or "
+                        f"Unicode normalization",
+                        f'"{display}/packages/{rel}" '
+                        f"وبيتصادم مع مسار مرحلي تاني في "
+                        f"حالة الأحرف أو تطبيع يونيكود")
+                children = node[2]
+
+        for dirpath, dirnames, filenames, walk_node in \
+                _walk_bounded(
+                    pkg_root, "ONX-E7404",
+                    f'orphan staged package "{entry}"',
+                    f'الحزمة المرحلية اليتيمة "{entry}"',
+                    budget=walk_budget):
+            if walk_node[0] is None:
+                dir_rel, dir_depth = entry, 0
+            else:
+                dir_rel, dir_depth = _walk_dir_rel(
+                    pending_rels, walk_node, (entry, 0))
+                entries.append(fingerprint(
+                    dirpath, f"packages/{dir_rel}",
+                    "dir"))
+            for dirname in dirnames:
+                if _charge_dir_components(
+                        walk_budget, dir_depth + 3,
+                        _child_rel_len(
+                            f"packages/{dir_rel}",
+                            dirname)):
+                    refuse(
+                        f'"{display}", whose directory '
+                        f"paths exceed the declared "
+                        f"path budgets",
+                        f'"{display}" ومسارات مجلداته '
+                        f"عدّت حدود المسار المعلنة")
+                full = os.path.join(dirpath, dirname)
+                rel = _child_rel(dir_rel, dirname)
+                if _is_link(full) or \
+                        dirname.startswith(".") or \
+                        not _is_portable_component(
+                            dirname):
+                    refuse(
+                        f'"{display}/packages/{rel}"',
+                        f'"{display}/packages/{rel}"')
+                claim(rel.split("/")[1:], True, rel)
+                pending_rels[(id(walk_node), dirname)] = \
+                    (rel, dir_depth + 1)
+            for filename in filenames:
+                full = os.path.join(dirpath, filename)
+                rel = _child_rel(dir_rel, filename)
+                if len(rel) > MAX_PORTABLE_PATH_CHARS or \
+                        rel.count("/") > \
+                        MAX_PACKAGE_PATH_DEPTH:
+                    refuse(
+                        f'"{display}/packages/{rel}", '
+                        f"whose path exceeds the "
+                        f"declared path-shape limits",
+                        f'"{display}/packages/{rel}" '
+                        f"ومساره عدّى حدود شكل المسار "
+                        f"المعلنة")
+                stem = filename[:-4] \
+                    if filename.endswith(".onx") else None
+                if _is_link(full) or \
+                        not os.path.isfile(full) or \
+                        not _is_portable_component(
+                            filename) or \
+                        (filename == MANIFEST_NAME and
+                         dirpath != pkg_root) or \
+                        (filename != MANIFEST_NAME and (
+                            stem is None
+                            or len(stem) > 64
+                            or not _NAME_RE.match(stem)
+                            or stem in _RESERVED_NAMES
+                            or stem in stdlib
+                            or stem == "main")):
+                    refuse(
+                        f'"{display}/packages/{rel}"',
+                        f'"{display}/packages/{rel}"')
+                if stem is not None:
+                    if stem in seen_stems:
+                        refuse(
+                            f'"{display}/packages/'
+                            f'{rel}", which repeats the '
+                            f'module stem "{stem}"',
+                            f'"{display}/packages/{rel}" '
+                            f"وبيكرر جذع الوحدة "
+                            f'"{stem}"')
+                    seen_stems[stem] = rel
+                claim(rel.split("/")[1:], False, rel)
+                entry_fp = fingerprint(
+                    full, f"packages/{rel}", "file")
+                if entry_fp[-1] > 1:
+                    refuse(
+                        f'"{display}/packages/{rel}", '
+                        f"which is a hard link",
+                        f'"{display}/packages/{rel}" '
+                        f"وهو رابط صلب")
+                size_limit = MAX_MANIFEST_BYTES \
+                    if filename == MANIFEST_NAME \
+                    else MAX_FILE_BYTES
+                pkg_files += 1
+                total_files += 1
+                pkg_bytes += entry_fp[2]
+                total_bytes += entry_fp[2]
+                if entry_fp[2] > size_limit or \
+                        pkg_files > MAX_PACKAGE_FILES or \
+                        pkg_bytes > MAX_PACKAGE_BYTES or \
+                        total_files > \
+                        MAX_TOTAL_PACKAGE_FILES or \
+                        total_bytes > \
+                        MAX_TOTAL_PACKAGE_BYTES:
+                    refuse(
+                        f'"{display}", which exceeds '
+                        f"the declared package limits",
+                        f'"{display}" وعدّى حدود الحزم '
+                        f"المعلنة")
+                entries.append(entry_fp)
+    return entries
+
+
+def _recover_orphan_staging(onx_dir, recovered=None):
+    """Remove killed installs' staging trees; warnings.
+
+    Runs under the inter-process project lock, so a
+    staging tree found here cannot belong to a live
+    concurrent install of this tool: it is an orphan of
+    a killed one, or planted content.  Only an exactly
+    staging-shaped tree (see _orphan_staging_entries) is
+    removed, item by item with identity re-verified,
+    and every removal is announced by name in the
+    returned warnings; anything else refuses the install
+    preserved, exactly as unknown .onx content always
+    has.  ``.previous-``/``.failed-`` trees are not
+    staging and are never touched here.  Each completed
+    removal is also appended to ``recovered`` (when
+    given) the moment it happens, so a later failure --
+    a second, malicious orphan refusing here, or any
+    early install failure after recovery -- can still
+    announce the removals already done instead of the
+    announcement dying with this call's local warnings.
+    """
+    if not os.path.lexists(onx_dir) or \
+            _is_link(onx_dir) or \
+            not os.path.isdir(onx_dir):
+        return []
+    names = _listdir_bounded(
+        onx_dir, "ONX-E7404", '".onx"', '".onx"')
+    orphans = [name for name in names
+               if _STAGING_ORPHAN_RE.match(name)]
+    if len(orphans) > _MAX_STAGING_ORPHANS:
+        _err("ONX-E7404",
+             f'".onx" contains {len(orphans)} staging '
+             f"trees, more than the declared "
+             f"{_MAX_STAGING_ORPHANS} one install "
+             f"recovers; they were left exactly as "
+             f"found -- remove them deliberately and "
+             f"run onx pkg install again",
+             f'".onx" فيه {len(orphans)} شجرة مرحلة، '
+             f"أكتر من الحد المعلن "
+             f"{_MAX_STAGING_ORPHANS} اللي تثبيت واحد "
+             f"بيستردها؛ اتسابوا زي ما اتلقوا بالضبط — "
+             f"شيلهم بقصد وشغّل onx pkg install تاني",
+             "remove the staging trees deliberately, "
+             "then run onx pkg install",
+             "شيل شجر المرحلة بقصد وبعدين شغّل onx pkg "
+             "install")
+    warnings = []
+    for name in orphans:
+        staging = os.path.join(onx_dir, name)
+        display = f".onx/{name}"
+        entries = _orphan_staging_entries(
+            staging, display)
+        if not _remove_bare_tree(
+                staging, entries, exact_files=True,
+                refuse_xattrs=True):
+            _err("ONX-E7404",
+                 f'orphan staging tree "{display}" '
+                 f"changed while it was being "
+                 f"recovered or could not be removed; "
+                 f"what remains was left in place and "
+                 f"named here -- remove it "
+                 f"deliberately and run onx pkg "
+                 f"install again",
+                 f'شجرة المرحلة اليتيمة "{display}" '
+                 f"اتغيّرت أثناء استردادها أو ما اتشالتش؛ "
+                 f"اللي فاضل اتساب في مكانه واتسمّى هنا "
+                 f"— شيله بقصد وشغّل onx pkg install "
+                 f"تاني",
+                 "remove the named staging tree "
+                 "deliberately, then run onx pkg "
+                 "install",
+                 "شيل شجرة المرحلة المسماة بقصد وبعدين "
+                 "شغّل onx pkg install")
+        warnings.append(
+            f'recovered: removed orphan staging tree '
+            f'"{display}" left by a killed install; '
+            f"nothing outside it was touched / "
+            f'استرداد: شال شجرة المرحلة اليتيمة '
+            f'"{display}" اللي سابها تثبيت اتقتل؛ مفيش '
+            f"حاجة برّاها اتلمست")
+        if recovered is not None:
+            recovered.append(display)
+    return warnings
+
+
+def _cmd_install(root, display_root=None, check_fn=None,
+                 allow_unchecked=False):
     """Install the locked packages into .onx/packages.
 
     The staged copy is hash-verified and language-checked
@@ -8483,6 +12102,8 @@ def _cmd_install(root, display_root=None, check_fn=None):
     replacing a previous package-shaped tree is reported
     by package name in the returned list, never silent.
     """
+    _require_check_fn(check_fn, allow_unchecked,
+                      "install", "تثبيت")
     root, display_root = _normalize_roots(root, display_root)
     root_manifest, root_raw, packages, lock_raw = \
         _verify_lock_full(root, display_root)
@@ -8524,6 +12145,19 @@ def _cmd_install(root, display_root=None, check_fn=None):
     onx_identity = None
     onx_xattrs = None
     staging_xattrs = None
+    recovered_warnings = []
+    # Orphan staging trees actually removed, recorded as
+    # each removal completes (see _recover_orphan_staging):
+    # any failure after that point announces them in the
+    # error itself, text and JSON alike.  Whether that
+    # announcement has been made is tracked by this
+    # internal flag, never by matching the announcement
+    # phrase inside an error's text -- a failure whose
+    # own message merely contains the phrase (a check
+    # error quoting it, planted content naming it) used
+    # to suppress the real announcement entirely.
+    recovered_names = []
+    recovery_announced = False
     # The previous packages base itself: its fingerprint
     # entry normalizes times away (the post-move inventory
     # must still match), so a chmod round-trip, utime or
@@ -8538,6 +12172,16 @@ def _cmd_install(root, display_root=None, check_fn=None):
     previous_base_xattrs = _xattrs_of(previous_base) \
         if previous_base_identity is not None else None
     try:
+        # Orphan staging recovery, before the previous
+        # tree is inventoried: under the inter-process
+        # project lock a staging tree found now is a
+        # killed install's orphan (or planted content,
+        # refused preserved), never a live concurrent
+        # install's.  Removals are announced in the
+        # result warnings, and in the error if this
+        # install then fails for another reason.
+        recovered_warnings = _recover_orphan_staging(
+            onx_dir, recovered_names)
         replaced, replaced_fingerprint = _previous_tree_state(
             onx_dir)
         # An existing but empty packages tree is reported as
@@ -8564,7 +12208,8 @@ def _cmd_install(root, display_root=None, check_fn=None):
             # resolve by creation time.
             root_fd, onx_fd = _pin_onx_dir(root, onx_dir)
             if onx_fd is None:
-                os.makedirs(onx_dir, exist_ok=True)
+                os.makedirs(onx_dir, mode=0o755,
+                            exist_ok=True)
             staging, staging_fd = _create_staging_dir(
                 onx_dir, onx_fd)
             # .onx itself (dev, ino, mode, ctime, mtime,
@@ -9076,7 +12721,10 @@ def _cmd_install(root, display_root=None, check_fn=None):
             result = (root_manifest, packages, totals,
                       replaced_report,
                       {"manifest_raw": root_raw,
-                       "lock_raw": lock_raw})
+                       "lock_raw": lock_raw,
+                       "warnings":
+                           _source_path_warnings(packages)
+                           + recovered_warnings})
         except BaseException as e:
             failure = e
             # Drop the resolved copy before re-raising: the
@@ -9179,6 +12827,10 @@ def _cmd_install(root, display_root=None, check_fn=None):
                 f'staging tree ".onx/{orphan}" could not be '
                 f"removed and was left in place")
         if failure is not None:
+            # The orphan-recovery announcement rides on
+            # this error through the outer handler below,
+            # which covers every failure after recovery,
+            # early ones included.
             raise failure
         # The .onx at the project root must still be the
         # directory pinned for the whole install, with the
@@ -9375,6 +13027,59 @@ def _cmd_install(root, display_root=None, check_fn=None):
                      "run onx pkg install again",
                      "شغّل onx pkg install تاني")
         return result
+    except BaseException as e:
+        # Orphan recovery already happened: its removals
+        # are announced in this error, always -- an early
+        # failure right after recovery (a .previous- tree
+        # refusing the inventory, a second malicious
+        # orphan refusing inside recovery itself, staging
+        # creation failing) used to delete the sound
+        # orphan with the announcement lost, in text and
+        # JSON alike.  The note is prepended, compactly
+        # naming every removed tree, so the diagnostic
+        # length cap cannot truncate it away, and the
+        # names ride in the API error data as well.
+        # The internal flag decides, not the error
+        # text: a message containing the announcement
+        # phrase does not count as this announcement.
+        if recovered_names and not recovery_announced:
+            recovery_announced = True
+            names = ", ".join(
+                f'"{name}"' for name in recovered_names)
+            note_en = (
+                f"recovered: removed orphan staging "
+                f"tree(s) {names} left by a killed "
+                f"install; nothing outside them was "
+                f"touched; also: ")
+            note_ar = (
+                f"استرداد: شال شجرة/شجر المرحلة "
+                f"اليتيمة {names} اللي سابها تثبيت "
+                f"اتقتل؛ مفيش حاجة برّاها اتلمست؛ "
+                f"وكمان: ")
+            if isinstance(e, PackageError):
+                fields = (e.code, e.message_en,
+                          e.message_ar, e.fix_en,
+                          e.fix_ar, e.file, dict(e.data))
+                code, detail_en, detail_ar, fix_en, \
+                    fix_ar, file, data = fields
+                already = data.get(
+                    "recovered_orphan_staging")
+                data["recovered_orphan_staging"] = \
+                    list(recovered_names) + [
+                        name for name in already
+                        if name not in recovered_names] \
+                    if isinstance(already, list) else \
+                    list(recovered_names)
+                raise PackageError(
+                    code, note_en + detail_en,
+                    note_ar + detail_ar,
+                    fix_en, fix_ar,
+                    file=file, data=data) from None
+            if isinstance(e, Exception):
+                e.args = (note_en + str(e),)
+            else:
+                e.add_note(note_en[:-len("; also: ")])
+        raise
     finally:
         for fd in (staging_fd, onx_fd, root_fd):
             if fd is not None:
@@ -9384,18 +13089,33 @@ def _cmd_install(root, display_root=None, check_fn=None):
                     pass
 
 
-def cmd_install(root, display_root=None, check_fn=None):
-    """_cmd_install, freeing package bytes on every error.
+def cmd_install(root, display_root=None, check_fn=None, *,
+                allow_unchecked=False, on_wait=None):
+    """_cmd_install under the project lock, freeing bytes.
 
     A verify failure, a check_fn failure, a staging/swap/
     cleanup failure and the final-verification failure
     alike leave with their traceback frames cleared (see
     _free_error_frames), so the diagnostic the caller
     holds retains no package bytes.  Success returns the
-    packages deliberately.
+    packages deliberately.  With no check_fn this refuses
+    before writing anything (see _require_check_fn)
+    unless allow_unchecked=True declares the skip.  The
+    whole operation holds the exclusive inter-process
+    project lock (see _project_operation_lock), which is
+    also what makes a staging tree found at install time
+    provably orphaned rather than a concurrent install's
+    live tree; ``on_wait`` announces a wait.
     """
+    _require_check_fn(check_fn, allow_unchecked,
+                      "install", "تثبيت")
     try:
-        return _cmd_install(root, display_root, check_fn)
+        with _project_operation_lock(
+                root, display_root, "install", "تثبيت",
+                on_wait=on_wait):
+            return _cmd_install(
+                root, display_root, check_fn,
+                allow_unchecked=allow_unchecked)
     except BaseException as e:
         _free_error_frames(e)
         raise
@@ -9416,4 +13136,8 @@ def cmd_verify(root, display_root=None):
         "manifest_raw": expected.get("root_manifest_raw"),
         "lock_raw": expected.get("lock_raw"),
         "protected_fingerprints":
-            context.get("protected_fingerprints")}
+            context.get("protected_fingerprints"),
+        # Source-path (.git/.venv) and deleted-source
+        # warnings, announced by the CLI (5.4-11/12).
+        "warnings": _source_path_warnings(packages)
+        + _missing_source_warnings(packages)}

@@ -622,6 +622,14 @@ def _report_error(text, message=None, code=None, hint=None, file=None,
 # later one.
 _success_guards = []
 
+# Package warnings already announced in this invocation
+# (a deleted source verified from its installed copy,
+# 5.4-12): one command may pass the package gate several
+# times, and the announcement is made once per warning
+# per invocation, cleared at each main() entry like the
+# guard registry above.
+_package_warnings_shown = set()
+
 
 def _register_success_guard(label, check):
     # The reported set dedupes one failure across the
@@ -6568,8 +6576,12 @@ class Compiler:
         # (root project and each package), the exact set of
         # packages that tree's manifest declares -- an import
         # of a locked package outside that set is a ghost
-        # dependency and is refused in _resolve_module.  It
-        # also carries the held, hash-verified package bytes
+        # dependency and is refused in _resolve_module; each
+        # tree also carries its own module scope (stem ->
+        # path, 5.4-13), so a package's modules import each
+        # other by unique stem across its directories and
+        # from nowhere else.  It also carries the held,
+        # hash-verified package bytes
         # as source_overrides (see below), so build/check
         # compile the verified bytes rather than re-reading
         # the installed tree by path after verification.
@@ -7246,11 +7258,32 @@ class Compiler:
                         importer_path=None):
         """Local .onx next to the importer first, then the stdlib.
 
-        With a package context, two refusals come first: a
-        package file shadowing a stdlib module, and a ghost
-        import -- a locked package the importer's own manifest
-        does not declare (transitive and sibling packages
-        included), however it was locked for someone else.
+        With a package context, the importer's own tree also
+        carries a module scope (5.4-13): every module of the
+        importer's package resolves by its unique stem across
+        that package's directories -- entry importing
+        ``sub/helper.onx``, a submodule importing a root or
+        sibling-directory module -- and from nowhere else, so
+        two packages may each own a ``helper`` and a local
+        module in another tree is never hijacked by, or
+        hijacks, a package's internal stem.  Scope priority
+        is explicit, never a silent pick: a sibling file that
+        is not the package's own module of that stem, an
+        internal stem colliding with a dependency the package
+        declares, and a repeated stem are ambiguous-import
+        refusals; an internal stem colliding only with a
+        package locked for someone else (not declared here)
+        resolves to the internal module, the one meaning this
+        manifest allows.  A library-shaped root project (see
+        packages._root_library_modules) carries the same
+        scope with ordinary local priority: a sibling file
+        wins, the unique stem elsewhere in the tree is the
+        fallback, a repeated stem with no sibling is refused.
+        Two further refusals come first: a package file
+        shadowing a stdlib module, and a ghost import -- a
+        locked package the importer's own manifest does not
+        declare (transitive and sibling packages included),
+        however it was locked for someone else.
         In package-check mode (resolve_only_held, lock and
         install) a local candidate whose real path is not
         among the held source overrides is refused outright
@@ -7322,18 +7355,49 @@ class Compiler:
                     self._resolve_cache[cache_key] = \
                         self.package_entry_path
                     return self.package_entry_path
+        importer = None
+        internal_path = None
+        internal_distinct = False
+        sibling_paths = list(candidates[:-1])
         if self.package_importers or \
                 self.package_entry_allowed is not None:
             importer = self._package_importer(importer_path,
                                               importer_dir)
-            local_regular = [p for p in candidates[:-1]
+            local_regular = [p for p in sibling_paths
                              if _is_regular_file(p)]
+            ambiguous_internal = []
+            if importer is not None:
+                internal_path = (importer.get("modules")
+                                 or {}).get(modname)
+                ambiguous_internal = \
+                    (importer.get("ambiguous_modules")
+                     or {}).get(modname) or []
+
+            def scope_display(path):
+                # Package-relative spelling only: an absolute
+                # path in a diagnostic would vary by machine
+                # (5.0 determinism), and the relative path is
+                # the name the package author edits.
+                root = importer.get("root") if importer \
+                    else None
+                if root and _path_within(
+                        self._cached_realpath(path), root):
+                    rel = os.path.relpath(
+                        self._cached_realpath(path), root)
+                    return rel.replace(os.sep, "/")
+                return os.path.basename(path)
+
             if importer is not None and \
-                    importer.get("is_package") and \
-                    _is_regular_file(stdlib) and local_regular:
-                # Inside a package, a sibling file named after
-                # a stdlib module would silently replace it
-                # for every import in that directory.
+                    _is_regular_file(stdlib) and \
+                    (local_regular or internal_path or
+                     ambiguous_internal) and \
+                    (importer.get("is_package") or
+                     internal_path or ambiguous_internal):
+                # Inside a package, a file named after a
+                # stdlib module -- beside the importer or
+                # anywhere in the package scope -- would
+                # silently replace it for every import of
+                # that name in the package.
                 raise err(
                     node,
                     f'import "{modname}" inside package '
@@ -7353,6 +7417,66 @@ class Compiler:
                     fix_ar=f"غيّر اسم {modname}.onx في الحزمة "
                            f"عشان import {modname} يعني وحدة "
                            f"المكتبة القياسية")
+            if ambiguous_internal and importer is not None \
+                    and (importer.get("is_package") or
+                         not local_regular):
+                # A repeated stem is refused whole at lock;
+                # a context carrying one anyway (or a library
+                # root inventoried directly) refuses the
+                # import naming both files, never resolving
+                # to whichever directory was searched first.
+                # A library root keeps ordinary local
+                # priority: a sibling file already names the
+                # module unambiguously from that directory.
+                shown = " and ".join(
+                    f'"{scope_display(path)}"'
+                    for path in ambiguous_internal[:2])
+                raise err(
+                    node,
+                    f'ambiguous import "{modname}": the '
+                    f'module stem "{modname}" is repeated '
+                    f'inside package "{importer["name"]}" '
+                    f'({shown}), so import {modname} would '
+                    f'be ambiguous; a stem is unique inside '
+                    f'its package, entry module included / '
+                    f'استيراد غامض "{modname}": جذع الوحدة '
+                    f'"{modname}" متكرر جوه الحزمة '
+                    f'"{importer["name"]}" ({shown})، '
+                    f'فـimport {modname} كان هيبقى غامضًا؛ '
+                    f'الجذع فريد جوه حزمته، وحدة الدخول '
+                    f'داخلة في القاعدة',
+                    fix_en="rename one module so every stem "
+                           "in the package is unique",
+                    fix_ar="غيّر اسم وحدة عشان كل جذع في "
+                           "الحزمة يبقى فريدًا",
+                    scrub_paths=list(ambiguous_internal))
+            if internal_path is not None and \
+                    importer.get("is_package") and \
+                    local_regular and \
+                    self._cached_realpath(internal_path) \
+                    not in [self._cached_realpath(p)
+                            for p in local_regular]:
+                # A sibling file carrying an internal stem
+                # but not the package's own module of that
+                # stem (planted beside the importer, or the
+                # .onyx spelling): silently picking either
+                # would run code that is not the locked
+                # package module, or hide the planted file.
+                raise err(
+                    node,
+                    f'ambiguous import "{modname}": both a '
+                    f'local {modname}.onx next to this file '
+                    f'and the module '
+                    f'"{scope_display(internal_path)}" of '
+                    f'package "{importer["name"]}" exist; '
+                    f'rename one so the imported module is '
+                    f'unambiguous / استيراد غامض '
+                    f'"{modname}": فيه ملف محلي '
+                    f'{modname}.onx جنب الملف ده ووحدة '
+                    f'"{scope_display(internal_path)}" في '
+                    f'الحزمة "{importer["name"]}" معًا؛ '
+                    f'غيّر اسم واحد منهم',
+                    scrub_paths=[internal_path])
             if package_entry is not None:
                 allowed = importer is not None and \
                     modname in importer["allowed"]
@@ -7376,8 +7500,38 @@ class Compiler:
                     self._cached_realpath(package_entry) not in [
                         self._cached_realpath(p)
                         for p in local_regular]
+                internal_distinct = internal_path is not None \
+                    and self._cached_realpath(internal_path) \
+                    != self._cached_realpath(package_entry)
+                if internal_distinct and allowed:
+                    # The importer's own module and a
+                    # dependency it declares share one name:
+                    # the sibling-spelling case of this
+                    # collision was already an ambiguous
+                    # refusal, and the package-wide stem
+                    # scope makes it one from every directory
+                    # of the package, never a silent pick of
+                    # the dependency (or of the internal
+                    # module) by directory.
+                    raise err(
+                        node,
+                        f'ambiguous import "{modname}": both '
+                        f'the module '
+                        f'"{scope_display(internal_path)}" '
+                        f'of package "{importer["name"]}" and '
+                        f'the declared dependency '
+                        f'"{modname}" exist; rename one so '
+                        f'the imported module is unambiguous '
+                        f'/ استيراد غامض "{modname}": فيه '
+                        f'وحدة '
+                        f'"{scope_display(internal_path)}" '
+                        f'في الحزمة "{importer["name"]}" '
+                        f'والاعتمادية المعلنة "{modname}" '
+                        f'معًا؛ غيّر اسم واحد منهم',
+                        scrub_paths=[internal_path])
                 if not allowed and not internal_self and \
-                        not ambiguous_local:
+                        not ambiguous_local and \
+                        not internal_distinct:
                     who = f'"{importer["name"]}"' \
                         if importer is not None else "this file"
                     raise err(
@@ -7406,16 +7560,30 @@ class Compiler:
                                f"بتاع المستورد بإصدار دقيق ومسار "
                                f"محلي، وبعدين شغّل onx pkg lock "
                                f"وonx pkg install")
+        if internal_path is not None:
+            # After the sibling spellings (a library root's
+            # sibling keeps local priority; a package's
+            # sibling is this same file or was refused
+            # above), before the stdlib.
+            candidates.insert(len(candidates) - 1,
+                              internal_path)
         if package_entry is not None:
-            local_exists = any(
-                _is_regular_file(p) for p in candidates[:-1])
-            if local_exists and self._cached_realpath(
+            sibling_regular = [p for p in sibling_paths
+                               if _is_regular_file(p)]
+            if sibling_regular and self._cached_realpath(
                     package_entry) not in [
-                    self._cached_realpath(p) for p in candidates[:-1]
-                    if _is_regular_file(p)]:
+                    self._cached_realpath(p)
+                    for p in sibling_regular] and not (
+                    internal_path is not None and
+                    [self._cached_realpath(p)
+                     for p in sibling_regular] ==
+                    [self._cached_realpath(internal_path)]):
                 # A local module and a locked package with one
                 # name: silently picking either would run code
-                # the programmer may not mean.
+                # the programmer may not mean.  The one
+                # exception is the importer's own internal
+                # module beside it, which is the internal
+                # import itself, not a local shadow.
                 raise err(node, f'ambiguous import "{modname}": '
                                 f'both a local {modname}.onx and '
                                 f'the locked package "{modname}" '
@@ -7425,7 +7593,11 @@ class Compiler:
                                 f'ملف محلي {modname}.onx وحزمة '
                                 f'مقفولة "{modname}" معًا؛ غيّر اسم '
                                 f'واحد منهم')
-            candidates.insert(len(candidates) - 1, package_entry)
+            if internal_path is None or \
+                    self._cached_realpath(internal_path) != \
+                    self._cached_realpath(package_entry):
+                candidates.insert(len(candidates) - 1,
+                                  package_entry)
         # A candidate that exists but is not a regular file
         # (FIFO, directory, device, broken symlink) is an
         # explicit rejection, never a silent fall-through to
@@ -7519,6 +7691,11 @@ class Compiler:
         package_hint = (
             f' and no locked package named "{modname}" in '
             f'onx.toml' if self.package_modules else '')
+        if importer is not None and \
+                importer.get("is_package"):
+            package_hint += (
+                f' and no module with that stem in package '
+                f'"{importer["name"]}"')
         raise err(node, f'cannot find module "{modname}": no {modname}.onx '
                         f'next to this file and no stdlib module with '
                         f'that name{package_hint} / مش لاقي وحدة "{modname}"؛ اعمل ملف '
@@ -26315,6 +26492,13 @@ def _verified_package_context(project, display_root,
     except (ValueError, UnicodeError):
         raise _package_error_to_onyx(_packages.PackageError(
             "ONX-E7402", "package lock/tree is malformed"))
+    # Announce a deleted source verified from its
+    # installed copy (5.4-12) once per invocation, on
+    # stderr so --format json stdout stays the envelope.
+    for warning in context.get("warnings") or []:
+        if warning not in _package_warnings_shown:
+            _package_warnings_shown.add(warning)
+            print(warning, file=sys.stderr)
     context = dict(context)
     context["entry_file"] = entry_file
     context["snapshot_source_path"] = \
@@ -26564,15 +26748,24 @@ def cmd_pkg(subcommand, root):
     # normalizes the same way at every entry point).
     root = root or "."
     replaced = []
+
+    def announce_wait(message):
+        # A concurrent pkg lock/install is waited for,
+        # announced on stderr (stdout stays the success
+        # summary / JSON envelope output).
+        print(message, file=sys.stderr)
+
     try:
         if subcommand == "lock":
             _manifest, pkgs, totals, replaced, bound = \
-                _packages.cmd_lock(root, root,
-                                   check_fn=_pkg_check_fn)
+                _packages.cmd_lock(
+                    root, root, check_fn=_pkg_check_fn,
+                    on_wait=announce_wait)
         elif subcommand == "install":
             _manifest, pkgs, totals, replaced, bound = \
-                _packages.cmd_install(root, root,
-                                      check_fn=_pkg_check_fn)
+                _packages.cmd_install(
+                    root, root, check_fn=_pkg_check_fn,
+                    on_wait=announce_wait)
         else:
             _manifest, pkgs, totals, replaced, bound = \
                 _packages.cmd_verify(root, root)
@@ -26708,6 +26901,14 @@ def cmd_pkg(subcommand, root):
     for pkg in pkgs:
         print(f"  {pkg['name']} {pkg['version']} "
               f"sha256:{pkg['digest'][:12]}")
+    # Declared warnings the operation announced: a source
+    # inside .git/.venv, a deleted source verified from
+    # the installed copy, a replaced onx.lock symlink, a
+    # recovered orphan staging tree.  Printed inside the
+    # guard window like every success line; in JSON mode
+    # they ride in the envelope's output field.
+    for warning in bound.get("warnings") or []:
+        print(warning)
     outcome = _run_success_guard(guard)
     if outcome:
         detail, scrub = outcome
@@ -29795,7 +29996,28 @@ usage:
       declared is an explicit ghost-dependency error, and a
       local module with the same name is an explicit
       ambiguity.  onx pkg verify re-checks manifest, lock,
-      sources and installed hashes and writes nothing.  LSP
+      sources and installed hashes and writes nothing.  A
+      package source whose path passes through a .git or
+      .venv directory is accepted with an explicit warning
+      naming the path at lock/install/verify.  Every .onx
+      stem is unique inside its package (entry included);
+      a repeated stem in another directory is refused by
+      name.  If a package source is deleted but the
+      installed copy still matches onx.lock byte for byte,
+      verify/check/build proceed from the installed copy
+      with an explicit warning naming the package; the
+      source is required again at lock/install.  An
+      onx.lock symlink is replaced itself by a regular
+      lock file, announced naming its target, never
+      written through.  pkg lock/install hold an exclusive
+      inter-process project lock: a concurrent one is
+      waited for with an announcement, up to a declared
+      300 seconds, then refused explicitly having written
+      nothing.  A staging tree orphaned by a killed
+      install is removed and announced by the next
+      install, only when it is exactly staging-shaped;
+      anything else in .onx still refuses by name,
+      preserved.  LSP
       does not resolve packages yet: a package import there
       reports the missing module explicitly until that slice
       wires it.
@@ -30638,8 +30860,9 @@ def main(argv):
     # Guards belong to this invocation only (see
     # _success_guards): a guard registered by an
     # earlier in-process command must not judge this
-    # one.
+    # one.  Announced package warnings likewise.
     _success_guards.clear()
+    _package_warnings_shown.clear()
     # Human output is UTF-8 whatever the locale says: under
     # LC_ALL=C with UTF-8 mode off, printing an Arabic fix to
     # stderr (or generated Rust with Arabic literals to stdout)

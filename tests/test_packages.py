@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Milestone 5 slice 5.4 preparation: local locked packages.
+"""Milestone 5 slice 5.4 (owner-approved 2027-01-02): local locked packages.
 
 Run: python3 tests/test_packages.py
 
@@ -38,6 +38,29 @@ sys.path.insert(0, ROOT)
 import packages
 import onyx
 import lsp as lsp_module
+
+
+def _cmd_lock(root, display_root=None, check_fn=None,
+              **kwargs):
+    # Most cases here judge lock/install mechanics, not
+    # the language check, and call without a checker.
+    # Since the API refuses that omission (see
+    # test_lock_install_require_check_fn_or_flag), the
+    # skip is declared here, once, instead of at every
+    # call site; a case passing check_fn is checked
+    # exactly as before.
+    if check_fn is None:
+        kwargs.setdefault("allow_unchecked", True)
+    return packages.cmd_lock(root, display_root, check_fn,
+                             **kwargs)
+
+
+def _cmd_install(root, display_root=None, check_fn=None,
+                 **kwargs):
+    if check_fn is None:
+        kwargs.setdefault("allow_unchecked", True)
+    return packages.cmd_install(root, display_root,
+                                check_fn, **kwargs)
 
 
 def write(path, text):
@@ -928,8 +951,8 @@ class PackageProject(unittest.TestCase):
     # --- lock semantics, orphans, hostile names, permission
 
     def direct_lock_install(self):
-        packages.cmd_lock(self.app, self.app)
-        packages.cmd_install(self.app, self.app)
+        _cmd_lock(self.app, self.app)
+        _cmd_install(self.app, self.app)
 
     def installed_greeter(self):
         with open(os.path.join(
@@ -955,7 +978,7 @@ class PackageProject(unittest.TestCase):
                     f.write("\n# evil\n")
             return None
         with self.assertRaises(packages.PackageError) as caught:
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app, check_fn=mutate_staging)
         self.assertIn("changed during the package check",
                       str(caught.exception))
@@ -970,7 +993,7 @@ class PackageProject(unittest.TestCase):
             write(notes, "mine\n")
             return None
         with self.assertRaises(packages.PackageError) as caught:
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app, check_fn=add_unknown)
         self.assertIn("notes.txt", str(caught.exception))
         self.assertIn("never silently deletes",
@@ -987,7 +1010,7 @@ class PackageProject(unittest.TestCase):
             write(extra, "def extra() -> int:\n    return 1\n")
             return None
         with self.assertRaises(packages.PackageError) as caught:
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app, check_fn=add_package_shaped)
         self.assertIn("previous installed tree changed",
                       str(caught.exception))
@@ -1004,7 +1027,7 @@ class PackageProject(unittest.TestCase):
                 '"hello "', '"changed "'))
             return None
         with self.assertRaises(packages.PackageError) as caught:
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app, check_fn=mutate_source)
         self.assertIn("changed during the package check",
                       str(caught.exception))
@@ -1017,11 +1040,11 @@ class PackageProject(unittest.TestCase):
                 f.write(b"\n")
             return None
         with self.assertRaises(packages.PackageError):
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app, check_fn=mutate_lock)
         self.assertEqual(self.installed_greeter(), before)
-        packages.cmd_lock(self.app, self.app)
-        packages.cmd_install(self.app, self.app)
+        _cmd_lock(self.app, self.app)
+        _cmd_install(self.app, self.app)
         self.assertEqual(self.staging_leftovers(), [])
 
     def test_lock_race_source_reverified_after_check(self):
@@ -1034,7 +1057,7 @@ class PackageProject(unittest.TestCase):
                 '"hello "', '"changed "'))
             return None
         with self.assertRaises(packages.PackageError) as caught:
-            packages.cmd_lock(
+            _cmd_lock(
                 self.app, self.app, check_fn=mutate_source)
         self.assertIn("changed during the package check",
                       str(caught.exception))
@@ -1056,7 +1079,7 @@ class PackageProject(unittest.TestCase):
                 packages, "MAX_TOTAL_PACKAGE_BYTES", 10):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
         self.assertIn("total", str(caught.exception))
         self.assertIn("across all packages",
                       str(caught.exception))
@@ -1067,7 +1090,7 @@ class PackageProject(unittest.TestCase):
                 packages, "MAX_TOTAL_PACKAGE_FILES", 3):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
         self.assertIn("across all packages",
                       str(caught.exception))
         # The lock validation binds the same total.
@@ -1106,7 +1129,7 @@ class PackageProject(unittest.TestCase):
                 packages, "MAX_DIRECTORY_ENTRIES", 4):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
         self.assertIn("entries in one directory",
                       str(caught.exception))
         self.assertIn("before sorting",
@@ -1276,7 +1299,7 @@ class PackageProject(unittest.TestCase):
                                staging_remove_fails):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(
+                _cmd_install(
                     self.app, self.app, check_fn=boom)
         leftovers = self.staging_leftovers()
         self.assertEqual(len(leftovers), 1)
@@ -1290,7 +1313,7 @@ class PackageProject(unittest.TestCase):
                                staging_remove_fails):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         leftovers = self.staging_leftovers()
         self.assertEqual(len(leftovers), 1)
         self.assertIn(leftovers[0], str(caught.exception))
@@ -1459,7 +1482,7 @@ class PackageProject(unittest.TestCase):
         # A normal reinstall still succeeds: renaming the
         # previous tree aside does not change the inode or
         # ctime of anything inside it.
-        packages.cmd_install(self.app, self.app)
+        _cmd_install(self.app, self.app)
         self.assertEqual(self.staging_leftovers(), [])
         # The same replacement during check_fn aborts the
         # install instead of being silently deleted.
@@ -1474,7 +1497,7 @@ class PackageProject(unittest.TestCase):
 
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app, check_fn=swap_previous)
         self.assertIn("previous installed tree changed",
                       str(caught.exception))
@@ -1595,7 +1618,7 @@ class PackageProject(unittest.TestCase):
 
         with mock.patch.object(packages, "resolve",
                                fake_resolve):
-            packages.cmd_lock(
+            _cmd_lock(
                 self.app, self.app,
                 check_fn=lambda path, context, name: None)
         self.assertEqual(freed_at_reresolve, [True])
@@ -1618,7 +1641,7 @@ class PackageProject(unittest.TestCase):
         with mock.patch.object(packages, "_verify_lock_full",
                                fake_verify):
             _manifest, pkgs, _totals, _replaced, _bound = \
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertEqual(freed_at_reresolve, [True])
         self.assertEqual([pkg["name"] for pkg in pkgs],
                          ["greeter"])
@@ -1677,7 +1700,7 @@ class PackageProject(unittest.TestCase):
                   "def helper() -> int:\n    return 1\n")
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
             self.assertIn("not portable",
                           str(caught.exception))
             shutil.rmtree(os.path.join(
@@ -1729,7 +1752,7 @@ class PackageProject(unittest.TestCase):
                   "def helper() -> int:\n    return 1\n")
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
             self.assertIn("not portable",
                           str(caught.exception))
             shutil.rmtree(os.path.join(
@@ -1975,7 +1998,7 @@ class PackageProject(unittest.TestCase):
             packages.package_files(greeter, "greeter")
         self.assertIn("hard link", str(caught.exception))
         with self.assertRaises(packages.PackageError):
-            packages.cmd_lock(self.app, self.app)
+            _cmd_lock(self.app, self.app)
         os.unlink(helper)
         # Direct read of a hard-linked package file.
         alias = os.path.join(self.tmp, "greeter-alias.onx")
@@ -2031,7 +2054,7 @@ class PackageProject(unittest.TestCase):
         # holding it, preserving both names.
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_install(self.app, self.app)
+            _cmd_install(self.app, self.app)
         self.assertIn("hard link", str(caught.exception))
         self.assertTrue(os.path.isfile(installed))
         with open(copy_path, "rb") as f:
@@ -2046,7 +2069,7 @@ class PackageProject(unittest.TestCase):
         with open(source, encoding="utf-8") as f:
             write(source, f.read().replace(
                 '"hello "', '"changed "'))
-        packages.cmd_lock(self.app, self.app)
+        _cmd_lock(self.app, self.app)
         real_replace = os.replace
 
         def tamper_after_swap(src, dst, **kwargs):
@@ -2066,7 +2089,7 @@ class PackageProject(unittest.TestCase):
         with mock.patch("os.replace", tamper_after_swap):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertIn("installed tree changed during "
                       "replacement", str(caught.exception))
         self.assertIn("previous tree was restored",
@@ -2088,7 +2111,7 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(self.staging_leftovers(), [])
         shutil.rmtree(os.path.join(onx_dir, failed[0]))
         # A clean install now lands the new version.
-        packages.cmd_install(self.app, self.app)
+        _cmd_install(self.app, self.app)
         self.assertIn('"changed "', self.installed_greeter())
         packages.verify_installed(self.app, self.app)
         # With no previous tree, a changed swap installs
@@ -2097,7 +2120,7 @@ class PackageProject(unittest.TestCase):
         with mock.patch("os.replace", tamper_after_swap):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertIn("nothing is installed",
                       str(caught.exception))
         self.assertFalse(os.path.lexists(
@@ -2106,7 +2129,7 @@ class PackageProject(unittest.TestCase):
                   if entry.startswith(".failed-")]
         self.assertEqual(len(failed), 1)
         shutil.rmtree(os.path.join(onx_dir, failed[0]))
-        packages.cmd_install(self.app, self.app)
+        _cmd_install(self.app, self.app)
         packages.verify_installed(self.app, self.app)
 
     def test_wrapped_errors_retain_no_traceback_chain(self):
@@ -2128,7 +2151,7 @@ class PackageProject(unittest.TestCase):
 
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_lock(
+            _cmd_lock(
                 self.app, self.app, check_fn=delete_source)
         self.assertIn("changed during the package check",
                       str(caught.exception))
@@ -2150,15 +2173,15 @@ class PackageProject(unittest.TestCase):
 
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app, check_fn=mutate_lock)
         self.assertIn("changed during the package check",
                       str(caught.exception))
         self.assertIsNone(caught.exception.__cause__)
         self.assertIsNone(caught.exception.__context__)
         self.assertEqual(self.installed_greeter(), before)
-        packages.cmd_lock(self.app, self.app)
-        packages.cmd_install(self.app, self.app)
+        _cmd_lock(self.app, self.app)
+        _cmd_install(self.app, self.app)
         # The staging-orphan combined error likewise.
         real_rmtree = shutil.rmtree
         real_remove = packages._remove_bare_tree
@@ -2177,7 +2200,7 @@ class PackageProject(unittest.TestCase):
                                staging_remove_fails):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(
+                _cmd_install(
                     self.app, self.app, check_fn=boom)
         self.assertIn("check exploded",
                       str(caught.exception))
@@ -2265,7 +2288,7 @@ class PackageProject(unittest.TestCase):
             try:
                 with self.assertRaises(
                         packages.PackageError) as caught:
-                    packages.cmd_lock(self.app, self.app)
+                    _cmd_lock(self.app, self.app)
                 self.assertIn("path-shape",
                               str(caught.exception))
             finally:
@@ -2339,14 +2362,14 @@ class PackageProject(unittest.TestCase):
                                stray_during_staging):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertIn("final verification after install "
                       "cleanup", str(caught.exception))
         self.assertIn("stray.txt", str(caught.exception))
         self.assertTrue(os.path.isfile(
             os.path.join(onx_dir, "stray.txt")))
         os.unlink(os.path.join(onx_dir, "stray.txt"))
-        packages.cmd_install(self.app, self.app)
+        _cmd_install(self.app, self.app)
         packages.verify_installed(self.app, self.app)
 
         # An installed file tampered during the previous
@@ -2367,11 +2390,11 @@ class PackageProject(unittest.TestCase):
                                tamper_during_previous):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertIn("final verification after install "
                       "cleanup", str(caught.exception))
         self.assertIn("greeter.onx", str(caught.exception))
-        packages.cmd_install(self.app, self.app)
+        _cmd_install(self.app, self.app)
         self.assertEqual(self.installed_greeter(), before)
 
         # An installed file deleted during staging cleanup
@@ -2390,11 +2413,11 @@ class PackageProject(unittest.TestCase):
                                delete_during_staging):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertIn("final verification after install "
                       "cleanup", str(caught.exception))
         self.assertIn("mathlib.onx", str(caught.exception))
-        packages.cmd_install(self.app, self.app)
+        _cmd_install(self.app, self.app)
         packages.verify_installed(self.app, self.app)
 
         # Zero locked packages: .onx itself deleted during
@@ -2403,8 +2426,8 @@ class PackageProject(unittest.TestCase):
         solo = os.path.join(self.tmp, "solo")
         write(os.path.join(solo, "onx.toml"),
               manifest("solo", "1.0.0"))
-        packages.cmd_lock(solo, solo)
-        packages.cmd_install(solo, solo)
+        _cmd_lock(solo, solo)
+        _cmd_install(solo, solo)
         solo_onx = os.path.join(solo, ".onx")
         self.assertEqual(os.listdir(solo_onx), ["packages"])
         self.assertEqual(
@@ -2424,11 +2447,11 @@ class PackageProject(unittest.TestCase):
                                delete_onx_during_staging):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(solo, solo)
+                _cmd_install(solo, solo)
         self.assertIn("final verification after install "
                       "cleanup", str(caught.exception))
         self.assertIn(".onx", str(caught.exception))
-        packages.cmd_install(solo, solo)
+        _cmd_install(solo, solo)
         self.assertEqual(os.listdir(solo_onx), ["packages"])
 
     def test_error_paths_free_package_bytes(self):
@@ -2485,7 +2508,7 @@ class PackageProject(unittest.TestCase):
         with mock.patch.object(packages, "resolve",
                                fake_resolve):
             with self.assertRaises(RuntimeError) as caught:
-                packages.cmd_lock(self.app, self.app,
+                _cmd_lock(self.app, self.app,
                                   check_fn=boom)
         assert_all_freed(caught.exception)
 
@@ -2501,7 +2524,7 @@ class PackageProject(unittest.TestCase):
                                failing_resolve):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
         assert_all_freed(caught.exception)
 
         # cmd_lock: lock-write failure (both resolved
@@ -2509,12 +2532,12 @@ class PackageProject(unittest.TestCase):
         with mock.patch.object(packages, "resolve",
                                fake_resolve), \
                 mock.patch(
-                    "os.replace",
+                    "os.link",
                     side_effect=PermissionError(
                         13, "Permission denied")):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(
+                _cmd_lock(
                     self.app, self.app,
                     check_fn=lambda path, context, name: None)
         self.assertIn("cannot write", str(caught.exception))
@@ -2524,14 +2547,15 @@ class PackageProject(unittest.TestCase):
         def fake_verify(root, display_root=None):
             return root_manifest, [fake_package()]
 
-        def fake_verify_full(root, display_root=None):
+        def fake_verify_full(root, display_root=None,
+                             **_kwargs):
             manifest, pkgs = fake_verify(root, display_root)
             return manifest, b"manifest", pkgs, b"lock"
 
         with mock.patch.object(packages, "_verify_lock_full",
                                fake_verify_full):
             with self.assertRaises(RuntimeError) as caught:
-                packages.cmd_install(self.app, self.app,
+                _cmd_install(self.app, self.app,
                                      check_fn=boom)
         assert_all_freed(caught.exception)
         self.assertEqual(self.staging_leftovers(), [])
@@ -2549,7 +2573,7 @@ class PackageProject(unittest.TestCase):
                 mock.patch("builtins.open", failing_open):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertIn("cannot write", str(caught.exception))
         assert_all_freed(caught.exception)
         self.assertEqual(self.staging_leftovers(), [])
@@ -2561,7 +2585,8 @@ class PackageProject(unittest.TestCase):
         # expected manifest/lock bytes for the snapshot).
         self.direct_lock_install()
 
-        def fake_verify_full(root, display_root=None):
+        def fake_verify_full(root, display_root=None,
+                             **_kwargs):
             manifest, pkgs = fake_verify(root, display_root)
             return manifest, b"manifest", pkgs, b"lock"
 
@@ -2643,7 +2668,7 @@ class PackageProject(unittest.TestCase):
                   "def helper() -> int:\n    return 1\n")
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
             self.assertIn("not portable",
                           str(caught.exception))
             self.assertIn("\\u00a0", str(caught.exception))
@@ -2681,7 +2706,7 @@ class PackageProject(unittest.TestCase):
             lock_before = f.read()
 
         # Lock write failures: creating the temp file and
-        # replacing the lock alike are PackageErrors, the
+        # linking the new lock in alike are PackageErrors, the
         # old lock is untouched, no temp file is orphaned.
         with mock.patch.object(
                 packages.tempfile, "mkstemp",
@@ -2689,17 +2714,17 @@ class PackageProject(unittest.TestCase):
                     13, "Permission denied")):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
         self.assertNotIsInstance(caught.exception, OSError)
         self.assertIn("cannot write", str(caught.exception))
         self.assertIn("onx.lock", str(caught.exception))
         with mock.patch(
-                "os.replace",
+                "os.link",
                 side_effect=PermissionError(
                     13, "Permission denied")):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
         self.assertNotIsInstance(caught.exception, OSError)
         self.assertIn("cannot write", str(caught.exception))
         with open(os.path.join(self.app, "onx.lock"),
@@ -2732,7 +2757,7 @@ class PackageProject(unittest.TestCase):
         with mock.patch("os.mkdir", staging_mkdir_fails):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertNotIsInstance(caught.exception, OSError)
         self.assertIn("cannot write", str(caught.exception))
         self.assertEqual(self.installed_greeter(), before)
@@ -2812,7 +2837,7 @@ class PackageProject(unittest.TestCase):
         with mock.patch("builtins.open", failing_open):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertNotIsInstance(caught.exception, OSError)
         self.assertIn("cannot write staged package",
                       str(caught.exception))
@@ -2836,7 +2861,7 @@ class PackageProject(unittest.TestCase):
         with mock.patch("os.replace", move_aside_fails):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertNotIsInstance(caught.exception, OSError)
         self.assertIn("cannot move the previous",
                       str(caught.exception))
@@ -2861,7 +2886,7 @@ class PackageProject(unittest.TestCase):
         with mock.patch("os.replace", swap_fails):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertNotIsInstance(caught.exception, OSError)
         self.assertIn("cannot write", str(caught.exception))
         # The previous tree was restored by the rollback.
@@ -2910,7 +2935,7 @@ class PackageProject(unittest.TestCase):
                   "def helper() -> int:\n    return 1\n")
             with self.assertRaises(
                     packages.PackageError, msg=name):
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
             os.unlink(os.path.join(self.tmp, "greeter",
                                    name + ".onx"))
 
@@ -3012,7 +3037,7 @@ class PackageProject(unittest.TestCase):
                                  dir_fd=dir_fd)
 
             with mock.patch("os.open", recording_open):
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
             self.assertTrue(create_flags)
             for flags, dir_fd in create_flags:
                 self.assertTrue(flags & os.O_EXCL)
@@ -3140,7 +3165,7 @@ class PackageProject(unittest.TestCase):
                 add_unknown_previous):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         self.assertIn("previous tree",
                       str(caught.exception))
         self.assertIn("could not be removed",
@@ -3172,7 +3197,7 @@ class PackageProject(unittest.TestCase):
 
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app,
                 check_fn=add_unknown_staging)
         leftovers = self.staging_leftovers()
@@ -3186,7 +3211,7 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(self.installed_greeter(), before)
         shutil.rmtree(os.path.join(
             self.app, ".onx", leftovers[0]))
-        packages.cmd_install(self.app, self.app)
+        _cmd_install(self.app, self.app)
         self.assertEqual(self.staging_leftovers(), [])
 
     def test_dependency_path_every_component_portable(self):
@@ -3303,7 +3328,7 @@ class PackageProject(unittest.TestCase):
             self.assertFalse(os.path.islink(base))
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
             self.assertIn("junction",
                           str(caught.exception))
             with self.assertRaises(packages.PackageError):
@@ -3328,7 +3353,7 @@ class PackageProject(unittest.TestCase):
         with junction_only(sub):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
             # Refused either by name at the parent
             # listing ("not allowed": the real Windows
             # enumeration stat carries the reparse bit,
@@ -3361,7 +3386,7 @@ class PackageProject(unittest.TestCase):
                   "rb") as f:
             self.assertEqual(f.read(), lock_before)
         shutil.rmtree(sub)
-        packages.cmd_lock(self.app, self.app)
+        _cmd_lock(self.app, self.app)
         if sys.platform == "win32":
             # A real junction, where the platform has them.
             outside = os.path.join(self.tmp, "junctioned")
@@ -3375,14 +3400,14 @@ class PackageProject(unittest.TestCase):
                 self.assertTrue(packages._is_link(base))
                 with self.assertRaises(
                         packages.PackageError):
-                    packages.cmd_install(
+                    _cmd_install(
                         self.app, self.app)
                 with open(os.path.join(
                         outside, "keep.txt"),
                         encoding="utf-8") as f:
                     self.assertEqual(f.read(), "keep\n")
                 os.rmdir(base)
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
 
     def test_reserved_names_unified_with_compiler(self):
         def literal_set(filename, name):
@@ -3455,7 +3480,7 @@ class PackageProject(unittest.TestCase):
               "def helper() -> int:\n    return 1\n")
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_lock(self.app, self.app)
+            _cmd_lock(self.app, self.app)
         self.assertIn("len.onx", str(caught.exception))
         os.unlink(os.path.join(
             self.tmp, "greeter", "len.onx"))
@@ -3482,7 +3507,7 @@ class PackageProject(unittest.TestCase):
                          dict(context["held_sources"])))
             return None
 
-        packages.cmd_lock(self.app, self.app,
+        _cmd_lock(self.app, self.app,
                           check_fn=recording_check)
         greeter_seen = [item for item in seen
                         if item[1] == "greeter"]
@@ -3523,7 +3548,7 @@ class PackageProject(unittest.TestCase):
         os.unlink(os.path.join(self.app, "onx.lock"))
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_lock(self.app, self.app,
+            _cmd_lock(self.app, self.app,
                               check_fn=swapping_check)
         self.assertIn("changed during the package check",
                       str(caught.exception))
@@ -3546,12 +3571,12 @@ class PackageProject(unittest.TestCase):
             return None
 
         with self.assertRaises(packages.PackageError):
-            packages.cmd_lock(
+            _cmd_lock(
                 self.app, self.app,
                 check_fn=legacy_swapping_check)
         self.assertFalse(os.path.exists(
             os.path.join(self.app, "onx.lock")))
-        packages.cmd_lock(self.app, self.app)
+        _cmd_lock(self.app, self.app)
 
     def test_hash_pinned_fd_chain_refuses_swapped_component(self):
         if not packages._supports_dir_fd():
@@ -3763,7 +3788,7 @@ class PackageProject(unittest.TestCase):
     def test_onx_pinned_and_staging_created_relative(self):
         if not packages._supports_dir_fd():
             self.skipTest("dir_fd/O_NOFOLLOW unavailable")
-        packages.cmd_lock(self.app, self.app)
+        _cmd_lock(self.app, self.app)
         mkdirs = []
         replaces = []
         real_mkdir = os.mkdir
@@ -3783,7 +3808,7 @@ class PackageProject(unittest.TestCase):
         with mock.patch("os.mkdir", recording_mkdir), \
                 mock.patch("os.replace",
                            recording_replace):
-            packages.cmd_install(self.app, self.app)
+            _cmd_install(self.app, self.app)
         staging_mkdirs = [(path, fd) for path, fd in mkdirs
                           if path.startswith(".staging-")]
         self.assertEqual(len(staging_mkdirs), 1)
@@ -3816,7 +3841,7 @@ class PackageProject(unittest.TestCase):
 
         try:
             with self.assertRaises(packages.PackageError):
-                packages.cmd_install(
+                _cmd_install(
                     self.app, self.app, check_fn=swap_onx)
             self.assertEqual(os.listdir(outside), [])
             self.assertEqual(
@@ -3831,11 +3856,11 @@ class PackageProject(unittest.TestCase):
         packages.verify_installed(self.app, self.app)
 
     def test_planted_empty_packages_not_silently_deleted(self):
-        packages.cmd_lock(self.app, self.app)
+        _cmd_lock(self.app, self.app)
         base = os.path.join(self.app, ".onx", "packages")
         os.makedirs(base)
         _manifest, _pkgs, _totals, replaced, _bound = \
-            packages.cmd_install(self.app, self.app)
+            _cmd_install(self.app, self.app)
         self.assertEqual(replaced,
                          ["(empty .onx/packages tree)"])
         packages.verify_installed(self.app, self.app)
@@ -3855,7 +3880,7 @@ class PackageProject(unittest.TestCase):
 
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_install(self.app, self.app,
+            _cmd_install(self.app, self.app,
                                  check_fn=plant_empty)
         self.assertIn("previous installed tree changed",
                       str(caught.exception))
@@ -3863,7 +3888,7 @@ class PackageProject(unittest.TestCase):
         self.assertEqual(os.listdir(base), [])
         self.assertEqual(self.staging_leftovers(), [])
         os.rmdir(base)
-        packages.cmd_install(self.app, self.app)
+        _cmd_install(self.app, self.app)
         packages.verify_installed(self.app, self.app)
 
     def test_u2065_hostile_and_lock_mode_by_umask(self):
@@ -3885,7 +3910,7 @@ class PackageProject(unittest.TestCase):
                 "def helper() -> int:\n    return 1\n")
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
             self.assertIn("not portable",
                           str(caught.exception))
             self.assertIn("\\u2065",
@@ -3901,7 +3926,7 @@ class PackageProject(unittest.TestCase):
                                        (0o077, 0o600),
                                        (0, 0o644)):
                     os.umask(mask)
-                    packages.cmd_lock(self.app, self.app)
+                    _cmd_lock(self.app, self.app)
                     self.assertEqual(
                         os.stat(lock_path).st_mode & 0o777,
                         expected, oct(mask))
@@ -3944,7 +3969,7 @@ class PackageProject(unittest.TestCase):
                     os.unlink(evil)
 
         with self.assertRaises(onyx.OnyxError) as caught:
-            packages.cmd_lock(
+            _cmd_lock(
                 self.app, self.app, check_fn=planting_check)
         self.assertIn("not in the held package bytes",
                       str(caught.exception))
@@ -3954,9 +3979,9 @@ class PackageProject(unittest.TestCase):
         # the language check (check_fn=None) still cannot
         # install by planting the missing module in the
         # staged tree during the install check.
-        packages.cmd_lock(self.app, self.app)
+        _cmd_lock(self.app, self.app)
         with self.assertRaises(onyx.OnyxError) as caught:
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app, check_fn=planting_check)
         self.assertIn("not in the held package bytes",
                       str(caught.exception))
@@ -3968,10 +3993,10 @@ class PackageProject(unittest.TestCase):
         # and installs cleanly.
         write(os.path.join(greeter, "evil.onx"),
               "def f() -> int:\n    return 42\n")
-        packages.cmd_lock(
+        _cmd_lock(
             self.app, self.app,
             check_fn=onyx._pkg_check_fn)
-        packages.cmd_install(
+        _cmd_install(
             self.app, self.app,
             check_fn=onyx._pkg_check_fn)
         packages.verify_installed(self.app, self.app)
@@ -4025,7 +4050,7 @@ class PackageProject(unittest.TestCase):
         # symlink to outside during its check, then
         # restored, aborts instead of blessing the check.
         with self.assertRaises(Exception) as caught:
-            packages.cmd_lock(
+            _cmd_lock(
                 self.app, self.app,
                 check_fn=swap_dir_once(
                     os.path.join(greeter, "sub")))
@@ -4055,7 +4080,7 @@ class PackageProject(unittest.TestCase):
 
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_lock(
+            _cmd_lock(
                 self.app, self.app, check_fn=legacy_swap)
         self.assertIn("directory", str(caught.exception))
         self.assertIn("changed during the package check",
@@ -4064,10 +4089,10 @@ class PackageProject(unittest.TestCase):
             os.path.join(self.app, "onx.lock")))
         # Install: the staged subdirectory swapped during
         # the check aborts, previous tree untouched.
-        packages.cmd_lock(
+        _cmd_lock(
             self.app, self.app,
             check_fn=onyx._pkg_check_fn)
-        packages.cmd_install(
+        _cmd_install(
             self.app, self.app,
             check_fn=onyx._pkg_check_fn)
         before = self.installed_greeter()
@@ -4088,7 +4113,7 @@ class PackageProject(unittest.TestCase):
 
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app,
                 check_fn=legacy_swap_staged)
         self.assertIn("changed during the package check",
@@ -4155,7 +4180,7 @@ class PackageProject(unittest.TestCase):
                     os.path.abspath(source_sub), outside)):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(
+                _cmd_lock(
                     self.app, self.app,
                     check_fn=onyx._pkg_check_fn)
         self.assertIn("changed during enumeration",
@@ -4163,10 +4188,10 @@ class PackageProject(unittest.TestCase):
         self.assertFalse(os.path.exists(
             os.path.join(self.app, "onx.lock")))
         os.unlink(os.path.join(greeter, "sub", "extra.sh"))
-        packages.cmd_lock(
+        _cmd_lock(
             self.app, self.app,
             check_fn=onyx._pkg_check_fn)
-        packages.cmd_install(
+        _cmd_install(
             self.app, self.app,
             check_fn=onyx._pkg_check_fn)
         before = self.installed_greeter()
@@ -4182,7 +4207,7 @@ class PackageProject(unittest.TestCase):
                     os.path.abspath(source_sub), outside)):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(
+                _cmd_install(
                     self.app, self.app,
                     check_fn=onyx._pkg_check_fn)
         self.assertIn("changed during enumeration",
@@ -4200,7 +4225,7 @@ class PackageProject(unittest.TestCase):
                         "packages/greeter/sub"), outside)):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(
+                _cmd_install(
                     self.app, self.app,
                     check_fn=onyx._pkg_check_fn)
         self.assertIn("changed during enumeration",
@@ -4234,28 +4259,49 @@ class PackageProject(unittest.TestCase):
         packages.verify_installed(self.app, self.app)
 
     def test_submodule_named_as_package_or_dependency(self):
-        # A submodule named after its own package or after
-        # a dependency is a real package file: checking it
-        # must not collide with that package's entry
-        # module.  A submodule importing its own package
-        # entry and a declared dependency by name is
-        # internal/declared, never a ghost.
+        # A submodule named after a dependency is a real
+        # package file: checking it must not collide with
+        # that package's entry module.  A submodule
+        # importing its own package entry by name is
+        # internal, never a ghost.  Importing the declared
+        # dependency by that same name from anywhere in
+        # the package is ambiguous under the package-wide
+        # stem scope (5.4-13) -- see
+        # test_same_stem_scope_collisions.  (A submodule
+        # named after its OWN package repeats the entry
+        # stem and is refused under the unique-stem rule
+        # -- see test_unique_stem_inside_package.)
         greeter = os.path.join(self.tmp, "greeter")
-        write(os.path.join(greeter, "sub", "greeter.onx"),
-              "def own() -> int:\n    return 1\n")
         write(os.path.join(greeter, "sub", "mathlib.onx"),
               "def dep() -> int:\n    return 2\n")
         write(os.path.join(greeter, "deep", "helper.onx"),
-              "import greeter\n"
-              "import mathlib\n\n"
+              "import greeter\n\n"
               "def helper() -> int:\n"
-              "    return mathlib.double(1)\n")
+              "    return 1\n")
+        # The entry module importing the declared
+        # dependency by that name is ambiguous too: the
+        # package-wide stem scope gives import mathlib
+        # two meanings inside greeter, from every
+        # directory, never a silent pick by directory.
+        proc = self.onx("pkg", "lock", "app")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("ambiguous import", proc.stderr)
+        self.assertIn("sub/mathlib.onx", proc.stderr)
+        # Without that import the submodule is a real
+        # package file and locks, installs and runs.
+        write(os.path.join(greeter, "greeter.onx"),
+              "def greet(name: str) -> str:\n"
+              '    return "hello " + name\n')
+        write(os.path.join(self.app, "main.onx"),
+              "import greeter\n\n"
+              "def main() -> None:\n"
+              '    print(greeter.greet("world"))\n')
         self.lock_install()
         proc = self.onx("pkg", "verify", "app")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = self.onx("run", "app/main.onx")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("hello world 42", proc.stdout)
+        self.assertIn("hello world", proc.stdout)
         # A real import of the sibling submodule by the
         # package/dependency name from its own directory
         # stays explicitly ambiguous, never silently one
@@ -4304,7 +4350,7 @@ class PackageProject(unittest.TestCase):
                   "def helper() -> int:\n    return 1\n")
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(
+                _cmd_lock(
                     self.app, self.app,
                     check_fn=onyx._pkg_check_fn)
             self.assertIn("not portable",
@@ -4318,10 +4364,10 @@ class PackageProject(unittest.TestCase):
         # Install: the same directory appearing in the
         # source after locking aborts the install, the
         # previous installed tree untouched.
-        packages.cmd_lock(
+        _cmd_lock(
             self.app, self.app,
             check_fn=onyx._pkg_check_fn)
-        packages.cmd_install(
+        _cmd_install(
             self.app, self.app,
             check_fn=onyx._pkg_check_fn)
         before = self.installed_greeter()
@@ -4332,7 +4378,7 @@ class PackageProject(unittest.TestCase):
                   "def helper() -> int:\n    return 1\n")
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(
+                _cmd_install(
                     self.app, self.app,
                     check_fn=onyx._pkg_check_fn)
             self.assertIn("not portable",
@@ -6540,13 +6586,13 @@ class PackageProject(unittest.TestCase):
             return None
 
         with self.assertRaises(packages.PackageError) as caught:
-            packages.cmd_lock(self.app, self.app,
+            _cmd_lock(self.app, self.app,
                               check_fn=swapping_check)
         self.assertIn("project root", str(caught.exception))
         swapped.clear()
         before = self.installed_greeter()
         with self.assertRaises(packages.PackageError) as caught:
-            packages.cmd_install(self.app, self.app,
+            _cmd_install(self.app, self.app,
                                  check_fn=swapping_check)
         self.assertIn("project root", str(caught.exception))
         self.assertEqual(self.installed_greeter(), before)
@@ -6718,7 +6764,7 @@ class PackageProject(unittest.TestCase):
             self.app, ".onx", "packages", "greeter",
             "greeter.onx"))
         _manifest, _pkgs, _totals, replaced, _bound = \
-            packages.cmd_install(self.app, self.app)
+            _cmd_install(self.app, self.app)
         self.assertIn("greeter", replaced)
         self.assertEqual(self.installed_greeter(), before)
         self.assertEqual(self.staging_leftovers(), [])
@@ -6730,9 +6776,9 @@ class PackageProject(unittest.TestCase):
         try:
             # "" is "." at every entry point: lock, install,
             # verify, manifest/lock reads and the context.
-            packages.cmd_lock("", "",
+            _cmd_lock("", "",
                               check_fn=onyx._pkg_check_fn)
-            packages.cmd_install("", "",
+            _cmd_install("", "",
                                  check_fn=onyx._pkg_check_fn)
             _manifest, context, pkgs = \
                 packages.verify_installed("", "")
@@ -7698,7 +7744,7 @@ class PackageProject(unittest.TestCase):
 
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(
+                _cmd_install(
                     self.app, self.app, check_fn=check_fn)
             self.assertIn(needle, str(caught.exception))
             self.assertEqual(self.installed_greeter(), before)
@@ -7723,7 +7769,7 @@ class PackageProject(unittest.TestCase):
                 '".onx/packages" was chmodded or replaced')
         # Untouched, the same install succeeds and the
         # recorded modes are the ones left behind.
-        packages.cmd_install(self.app, self.app)
+        _cmd_install(self.app, self.app)
         self.assertEqual(
             os.stat(onx_dir).st_mode & 0o777, 0o755)
         self.assertEqual(self.installed_greeter(), before)
@@ -8081,7 +8127,7 @@ class PackageProject(unittest.TestCase):
 
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_install(
+                _cmd_install(
                     self.app, self.app, check_fn=check_fn)
             self.assertIn(needle, str(caught.exception))
             self.assertEqual(self.installed_greeter(), before)
@@ -8115,7 +8161,7 @@ class PackageProject(unittest.TestCase):
                     onx_dir, "user.planted", b"1"),
                 '".onx" changed during the package check')
             os.removexattr(onx_dir, "user.planted")
-        packages.cmd_install(self.app, self.app)
+        _cmd_install(self.app, self.app)
         self.assertEqual(self.installed_greeter(), before)
 
     def test_misleading_package_messages_named(self):
@@ -8175,7 +8221,7 @@ class PackageProject(unittest.TestCase):
 
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app, check_fn=check_fn)
         message = str(caught.exception)
         self.assertIn("changed during install", message)
@@ -8491,7 +8537,7 @@ class PackageProject(unittest.TestCase):
         # the root's own ChangeTime -- the operation's
         # legitimate write, exactly as POSIX ctime
         # moves.  Simulate that move (root ChangeTime
-        # advances inside os.replace, nowhere else):
+        # advances inside the lock install, nowhere else):
         # first lock and re-lock both succeed.  The
         # allowance is only for our own write: a
         # ChangeTime move during the package check
@@ -8509,14 +8555,14 @@ class PackageProject(unittest.TestCase):
                 return state["root_change"]
             return 100
 
-        real_replace = os.replace
+        real_link = os.link
 
-        def replace_hook(action=None):
+        def link_hook(action=None):
             fired = []
 
             def hook(src, dst, *args, **kwargs):
-                result = real_replace(src, dst, *args,
-                                      **kwargs)
+                result = real_link(src, dst, *args,
+                                   **kwargs)
                 if not fired and os.path.basename(
                         str(dst)) == "onx.lock":
                     fired.append(True)
@@ -8540,7 +8586,7 @@ class PackageProject(unittest.TestCase):
 
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(
+                _cmd_lock(
                     self.app, self.app,
                     check_fn=flip_during_check)
             self.assertIn("refusing to write onx.lock",
@@ -8550,8 +8596,8 @@ class PackageProject(unittest.TestCase):
             # lock and re-lock succeed.
             for _ in range(2):
                 with mock.patch(
-                        "os.replace", replace_hook()):
-                    packages.cmd_lock(self.app, self.app)
+                        "os.link", link_hook()):
+                    _cmd_lock(self.app, self.app)
                 self.assertTrue(os.path.exists(lock_path))
             with open(lock_path, "rb") as f:
                 lock_bytes = f.read()
@@ -8564,17 +8610,17 @@ class PackageProject(unittest.TestCase):
                             "    return 1\n")
 
             with mock.patch(
-                    "os.replace",
-                    replace_hook(plant_evil)):
+                    "os.link",
+                    link_hook(plant_evil)):
                 with self.assertRaises(
                         packages.PackageError) as caught:
-                    packages.cmd_lock(self.app, self.app)
+                    _cmd_lock(self.app, self.app)
             self.assertIn("changed during the lock write",
                           str(caught.exception))
             with open(lock_path, "rb") as f:
                 self.assertEqual(f.read(), lock_bytes)
             os.unlink(evil)
-            packages.cmd_install(self.app, self.app)
+            _cmd_install(self.app, self.app)
             packages.cmd_verify(self.app, self.app)
 
     def test_gate_snapshot_binds_every_window(self):
@@ -9379,8 +9425,8 @@ class PackageProject(unittest.TestCase):
               manifest("solo", "0.1.0"))
         write(os.path.join(solo, "main.onx"),
               "def main() -> None:\n    print(1)\n")
-        packages.cmd_lock(solo, solo)
-        packages.cmd_install(solo, solo)
+        _cmd_lock(solo, solo)
+        _cmd_install(solo, solo)
         evil = os.path.join(
             solo, ".onx", "packages", "evil.onx")
         real_generate = onyx.Compiler.generate
@@ -9799,11 +9845,11 @@ class PackageProject(unittest.TestCase):
             return None
 
         with self.assertRaises(packages.PackageError):
-            packages.cmd_install(
+            _cmd_install(
                 self.app, self.app, check_fn=planting_check)
         os.unlink(greeter_lock)
         with self.assertRaises(packages.PackageError):
-            packages.cmd_lock(
+            _cmd_lock(
                 self.app, self.app, check_fn=planting_check)
         os.unlink(greeter_lock)
 
@@ -10274,7 +10320,7 @@ class PackageProject(unittest.TestCase):
                                corrupting_mkstemp):
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
         self.assertIn("during the lock write",
                       str(caught.exception))
         self.assertIn("previous onx.lock was restored",
@@ -10499,7 +10545,7 @@ class PackageProject(unittest.TestCase):
             lock_bytes = f.read()
         with open(manifest_path, "rb") as f:
             manifest_bytes = f.read()
-        _m, _pkgs, _t, _r, bound = packages.cmd_lock(
+        _m, _pkgs, _t, _r, bound = _cmd_lock(
             self.app, self.app)
         self.assertEqual(bound["lock_raw"], lock_bytes)
         self.assertEqual(bound["manifest_raw"],
@@ -10544,7 +10590,7 @@ class PackageProject(unittest.TestCase):
                 packages, "_source_fingerprints_unchanged",
                 corrupting_sources):
             with self.assertRaises(packages.PackageError):
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
         with open(lock, "rb") as f:
             self.assertEqual(f.read(), lock_bytes)
         # Lock corrupted during verify's root-identity
@@ -10576,7 +10622,7 @@ class PackageProject(unittest.TestCase):
                 packages, "_final_install_verify",
                 corrupting_final):
             with self.assertRaises(packages.PackageError):
-                packages.cmd_install(self.app, self.app)
+                _cmd_install(self.app, self.app)
         restore_lock()
         packages.cmd_verify(self.app, self.app)
 
@@ -10703,7 +10749,7 @@ class PackageProject(unittest.TestCase):
                        [("greeter", "1.0.0", "../greeter"),
                         ("mathlib", "2.0.0",
                          "../mathlib")]))
-        packages.cmd_lock(app_v2, app_v2)
+        _cmd_lock(app_v2, app_v2)
         new_toml = read_bytes(os.path.join(app_v2, "onx.toml"))
         new_lock = read_bytes(os.path.join(app_v2, "onx.lock"))
         shutil.rmtree(app_v2)
@@ -10822,11 +10868,11 @@ class PackageProject(unittest.TestCase):
     def test_bound_capture_window_root_lock_tamper_refused(
             self):
         # Bound-capture window: lock's bound fingerprints
-        # are taken after os.replace and the early
+        # are taken after the lock install and the early
         # comparison excluded project_root/root_lock, so
         # metadata planted in that window became bound
         # truth -- a chmod 777 / setxattr / utime of the
-        # new onx.lock inside os.replace, a chmod /
+        # new onx.lock inside the install, a chmod /
         # setxattr of the root, or a stranger planted in
         # the root returned rc=0 (and verify after
         # succeeded beside the 777 lock).  Install had
@@ -10859,14 +10905,14 @@ class PackageProject(unittest.TestCase):
                 rc = onyx.cmd_pkg(subcommand, self.app)
             return rc, err.getvalue()
 
-        real_replace = os.replace
+        real_link = os.link
 
-        def replace_hook(action):
+        def link_hook(action):
             fired = []
 
             def hook(src, dst, *args, **kwargs):
-                result = real_replace(src, dst, *args,
-                                      **kwargs)
+                result = real_link(src, dst, *args,
+                                   **kwargs)
                 if not fired and os.path.basename(
                         str(dst)) == "onx.lock":
                     fired.append(True)
@@ -10876,11 +10922,11 @@ class PackageProject(unittest.TestCase):
             return hook
 
         # First lock, no previous: a chmod of the new
-        # lock inside os.replace refuses and the new
+        # lock inside the install refuses and the new
         # lock is removed, never left at 777.
         with mock.patch(
-                "os.replace",
-                replace_hook(
+                "os.link",
+                link_hook(
                     lambda: os.chmod(lock, 0o777))):
             rc, err = run_pkg("lock")
         self.assertEqual(rc, 1, err)
@@ -10929,8 +10975,8 @@ class PackageProject(unittest.TestCase):
                      self.app, "user.planted")),
             ]
         for label, action, restore in lock_actions:
-            with mock.patch("os.replace",
-                            replace_hook(action)):
+            with mock.patch("os.link",
+                            link_hook(action)):
                 rc, err = run_pkg("lock")
             self.assertEqual(rc, 1, (label, err))
             self.assertIn("changed during the lock write",
@@ -11134,14 +11180,17 @@ class PackageProject(unittest.TestCase):
 
     def test_lock_write_preserves_non_regular_previous_lock(self):
         # Special-file family: a deliberate re-lock rewrites
-        # lock bytes, but an existing onx.lock that is a
-        # FIFO, symlink, directory or hard link is unknown
-        # content.  It is refused and left exactly as found,
-        # never silently unlinked by the replace (and a
-        # directory lock is not misreported as a permissions
-        # or disk-space failure).  One swapped in during
-        # mkstemp is preserved the same way.
-        packages.cmd_lock(self.app, self.app)
+        # lock bytes.  An existing onx.lock symlink is
+        # replaced itself, announced, target untouched
+        # (5.4-14, in full in
+        # test_lock_symlink_replaced_announced); a FIFO,
+        # directory or hard link is unknown content,
+        # refused and left exactly as found, never silently
+        # unlinked by the replace (and a directory lock is
+        # not misreported as a permissions or disk-space
+        # failure).  One swapped in during mkstemp is
+        # preserved the same way.
+        _cmd_lock(self.app, self.app)
         lock = os.path.join(self.app, "onx.lock")
         with open(lock, "rb") as f:
             lock_bytes = f.read()
@@ -11154,7 +11203,7 @@ class PackageProject(unittest.TestCase):
             before = identity(path)
             with self.assertRaises(
                     packages.PackageError) as caught:
-                packages.cmd_lock(self.app, self.app)
+                _cmd_lock(self.app, self.app)
             self.assertIn(needle, str(caught.exception))
             self.assertEqual(identity(path), before)
             self.assertEqual(
@@ -11177,27 +11226,21 @@ class PackageProject(unittest.TestCase):
             with open(lock, "wb") as f:
                 f.write(lock_bytes)
         else:
-            assert_refused_preserved(lock, "not a regular file")
-            # readlink spells the target long on Windows
-            # (runneradmin) where the temp path spelled it
-            # short (RUNNER~1, run 90), and run 110 showed
-            # it may also spell it extended-length
-            # (\\?\c:\users\... beside c:\users\...):
-            # same file, judged by the product's own
-            # canonical path key (extended prefix stripped
-            # before realpath resolves the short spelling,
-            # case folded where the platform folds it),
-            # never by raw spelling.
-            self.assertEqual(
-                onyx._path_key(os.path.realpath(
-                    onyx._canonical_path(
-                        os.readlink(lock)))),
-                onyx._path_key(os.path.realpath(victim)))
+            # 5.4-14: the link itself is replaced by a
+            # regular lock, announced naming the target;
+            # the target is never written through.
+            _m, _p, _t, _r, bound = _cmd_lock(
+                self.app, self.app)
+            self.assertFalse(os.path.islink(lock))
+            with open(lock, "rb") as f:
+                self.assertEqual(f.read(), lock_bytes)
             with open(victim, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "victim\n")
-            os.unlink(lock)
-            with open(lock, "wb") as f:
-                f.write(lock_bytes)
+            self.assertTrue(any(
+                "replaced the link itself" in warning
+                and "lock-victim" in warning
+                for warning in bound["warnings"]),
+                bound["warnings"])
         os.unlink(lock)
         os.makedirs(lock)
         write(os.path.join(lock, "keep.txt"), "keep\n")
@@ -11220,7 +11263,7 @@ class PackageProject(unittest.TestCase):
         # A regular lock with tampered bytes is still the
         # deliberate repair pkg lock exists for.
         write(lock, "JUNK\n")
-        packages.cmd_lock(self.app, self.app)
+        _cmd_lock(self.app, self.app)
         with open(lock, "rb") as f:
             self.assertEqual(f.read(), lock_bytes)
         if hasattr(os, "mkfifo"):
@@ -11246,7 +11289,7 @@ class PackageProject(unittest.TestCase):
                         swapping_mkstemp):
                     with self.assertRaises(
                             packages.PackageError) as caught:
-                        packages.cmd_lock(self.app, self.app)
+                        _cmd_lock(self.app, self.app)
                 self.assertIn("changed during the lock write",
                               str(caught.exception))
                 self.assertTrue(os.path.lexists(lock))
@@ -11257,7 +11300,7 @@ class PackageProject(unittest.TestCase):
                 os.unlink(lock)
                 with open(lock, "wb") as f:
                     f.write(lock_bytes)
-        packages.cmd_install(self.app, self.app)
+        _cmd_install(self.app, self.app)
         packages.cmd_verify(self.app, self.app)
         if hasattr(os, "mkfifo"):
             # An installed base / package root that exists
@@ -11276,7 +11319,7 @@ class PackageProject(unittest.TestCase):
             self.assertNotIn("is missing",
                              str(caught.exception))
             os.unlink(base)
-            packages.cmd_install(self.app, self.app)
+            _cmd_install(self.app, self.app)
             greeter_root = os.path.join(base, "greeter")
             shutil.rmtree(greeter_root)
             os.mkfifo(greeter_root)
@@ -11287,7 +11330,7 @@ class PackageProject(unittest.TestCase):
                           "or not a directory",
                           str(caught.exception))
             os.unlink(greeter_root)
-            packages.cmd_install(self.app, self.app)
+            _cmd_install(self.app, self.app)
             packages.cmd_verify(self.app, self.app)
 
     def test_bom_package_file_locks_installs_and_runs(self):
@@ -11457,10 +11500,10 @@ class PackageProject(unittest.TestCase):
         deep = os.path.join(self.tmp, "greeter", *parts)
         write(os.path.join(deep, "helper.onx"),
               "def f() -> int:\n    return 1\n")
-        packages.cmd_lock(self.app, self.app)
+        _cmd_lock(self.app, self.app)
         with self.assertRaises(
                 packages.PackageError) as caught:
-            packages.cmd_install(self.app, self.app)
+            _cmd_install(self.app, self.app)
         self.assertIn("path limit", str(caught.exception))
         self.assertNotIn("changed during install",
                          str(caught.exception))
@@ -11470,6 +11513,2459 @@ class PackageProject(unittest.TestCase):
                 packages.PackageError) as caught:
             packages.cmd_verify(self.app, self.app)
         self.assertIn("path limit", str(caught.exception))
+
+    # --- owner approval 2027-01-02: header, mandatory
+    # --- checker, installed-tree mode cap
+
+    def test_packages_header_records_owner_approval(self):
+        # The module header is the declared contract: it
+        # records Abdullah's 2027-01-02 approval and the
+        # settled decisions, and must never again claim
+        # the slice is mere preparation with the owner
+        # decisions unsettled.
+        with open(os.path.join(ROOT, "packages.py"),
+                  encoding="utf-8") as f:
+            header = ast.get_docstring(ast.parse(f.read()))
+        self.assertIsNotNone(header)
+        for phrase in ("2027-01-02", "IN_PROGRESS",
+                       "local sources only", "X.Y.Z",
+                       "SHA-256", "before install",
+                       "at verify", "conflicts",
+                       "cycles refused", "allowlist",
+                       "dangerous paths refused", "limits",
+                       "onx pkg", "onx.toml", "onx.lock",
+                       "ever executed", "allow_unchecked",
+                       "0o755", "0o644"):
+            self.assertIn(phrase, header)
+        for stale in ("NOT settled", "NOT_STARTED",
+                      "preparation", "not settled"):
+            self.assertNotIn(stale, header)
+
+    def test_lock_install_require_check_fn_or_flag(self):
+        # Omitting check_fn used to skip the language
+        # check silently, so the API locked/installed a
+        # broken package unchecked.  Now omission refuses
+        # before any write; only the declared
+        # allow_unchecked=True flag skips, and a real
+        # checker needs no flag.
+        lock_path = os.path.join(self.app, "onx.lock")
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            packages.cmd_lock(self.app, self.app)
+        self.assertEqual(caught.exception.code,
+                         "ONX-E7404")
+        self.assertIn("allow_unchecked",
+                      str(caught.exception))
+        self.assertFalse(os.path.exists(lock_path))
+        checked = []
+
+        def recording_check(path, context, name):
+            checked.append(name)
+            return None
+
+        packages.cmd_lock(self.app, self.app,
+                          check_fn=recording_check)
+        self.assertTrue(checked)
+        self.assertTrue(os.path.exists(lock_path))
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            packages.cmd_install(self.app, self.app)
+        self.assertIn("allow_unchecked",
+                      str(caught.exception))
+        self.assertFalse(os.path.lexists(
+            os.path.join(self.app, ".onx")))
+        _m, _pkgs, totals, _r, _b = packages.cmd_install(
+            self.app, self.app, allow_unchecked=True)
+        self.assertEqual(totals, {"proven": 0,
+                                  "unproven": 0,
+                                  "broken": 0})
+        before = self.installed_greeter()
+        # Refusal also leaves an installed tree untouched.
+        with self.assertRaises(packages.PackageError):
+            packages.cmd_install(self.app, self.app)
+        self.assertEqual(self.installed_greeter(), before)
+        self.assertEqual(self.staging_leftovers(), [])
+
+    def test_installed_tree_modes_capped_under_umask_0(self):
+        # Creation modes are capped (dirs 0o755, files
+        # 0o644): a umask of 0 must not leave the
+        # installed tree world-writable, and a stricter
+        # umask still wins over the cap.
+        if sys.platform == "win32":
+            self.skipTest("creation mode ignored on "
+                          "Windows")
+        original_umask = os.umask(0)
+        try:
+            _cmd_lock(self.app, self.app)
+            _cmd_install(self.app, self.app)
+        finally:
+            os.umask(original_umask)
+        base = os.path.join(self.app, ".onx", "packages")
+        for path, expected in (
+                (os.path.join(self.app, ".onx"), 0o755),
+                (base, 0o755),
+                (os.path.join(base, "greeter"), 0o755),
+                (os.path.join(base, "greeter",
+                              "greeter.onx"), 0o644),
+                (os.path.join(base, "greeter",
+                              "onx.toml"), 0o644),
+                (os.path.join(self.app, "onx.lock"),
+                 0o644)):
+            self.assertEqual(
+                os.stat(path).st_mode & 0o777, expected,
+                path)
+        for dirpath, dirnames, filenames in os.walk(
+                os.path.join(self.app, ".onx")):
+            for entry in dirnames + filenames:
+                mode = os.lstat(os.path.join(
+                    dirpath, entry)).st_mode & 0o777
+                self.assertEqual(mode & 0o022, 0,
+                                 (entry, oct(mode)))
+        original_umask = os.umask(0o077)
+        try:
+            _cmd_install(self.app, self.app)
+        finally:
+            os.umask(original_umask)
+        self.assertEqual(
+            os.stat(os.path.join(
+                base, "greeter")).st_mode & 0o777, 0o700)
+        self.assertEqual(
+            os.stat(os.path.join(
+                base, "greeter",
+                "greeter.onx")).st_mode & 0o777, 0o600)
+
+    # --- owner closure decisions 2027-01-02 (5.4-11..14,
+    # --- root tool dirs, concurrency, orphan staging)
+
+    def test_root_tool_dirs_ignored_formally(self):
+        # .git/__pycache__/.onx/.venv at a package ROOT
+        # (and the root's own onx.lock/.git file, covered
+        # by test_package_own_lock_and_git_file_ignored)
+        # are formally ignored: not copied, not hashed
+        # into the lock, never executed or checked --
+        # whatever hostile content they hold.  The same
+        # names nested inside the package are not ignored.
+        self.lock_install()
+        with open(os.path.join(self.app, "onx.lock"),
+                  "rb") as f:
+            lock_bytes = f.read()
+        greeter = os.path.join(self.tmp, "greeter")
+        write(os.path.join(greeter, ".git", "config"),
+              "[core]\n")
+        write(os.path.join(greeter, ".git", "hooks",
+                           "install.sh"),
+              "#!/bin/sh\ntouch pwned\n")
+        write(os.path.join(greeter, "__pycache__",
+                           "greeter.cpython.pyc"), "junk")
+        write(os.path.join(greeter, ".venv", "lib",
+                           "evil.onx"),
+              'print("side effect")\n')
+        write(os.path.join(greeter, ".venv",
+                           "install.sh"),
+              "#!/bin/sh\ntouch pwned\n")
+        write(os.path.join(greeter, ".onx", "packages",
+                           "junk.onx"),
+              'print("side effect")\n')
+        write(os.path.join(self.tmp, "mathlib", ".git",
+                           "HEAD"), "ref: refs/heads/x\n")
+        _m, _p, _t, _r, bound = _cmd_lock(
+            self.app, self.app,
+            check_fn=onyx._pkg_check_fn)
+        self.assertEqual(bound["warnings"], [])
+        with open(os.path.join(self.app, "onx.lock"),
+                  "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        _cmd_install(self.app, self.app,
+                     check_fn=onyx._pkg_check_fn)
+        installed = os.path.join(
+            self.app, ".onx", "packages", "greeter")
+        self.assertEqual(sorted(os.listdir(installed)),
+                         ["greeter.onx", "onx.toml"])
+        document = json.loads(lock_bytes)
+        for pkg in document["packages"]:
+            for rel in pkg["files"]:
+                self.assertNotIn(".git/", rel)
+                self.assertNotIn(".venv/", rel)
+                self.assertNotIn("__pycache__/", rel)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.tmp, "pwned")))
+        # Churn inside the ignored trees is not tamper.
+        write(os.path.join(greeter, ".git", "config"),
+              "[core]\nchanged\n")
+        packages.cmd_verify(self.app, self.app)
+        # A root tool name as a symlink is ignored too,
+        # never followed outside.
+        outside = os.path.join(self.tmp, "outside-venv")
+        write(os.path.join(outside, "evil.onx"),
+              'print("side effect")\n')
+        shutil.rmtree(os.path.join(greeter, ".venv"))
+        try:
+            os.symlink(outside,
+                       os.path.join(greeter, ".venv"))
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            _cmd_lock(self.app, self.app,
+                      check_fn=onyx._pkg_check_fn)
+            with open(os.path.join(self.app, "onx.lock"),
+                      "rb") as f:
+                self.assertEqual(f.read(), lock_bytes)
+            os.unlink(os.path.join(greeter, ".venv"))
+        # Nested, the same names are ordinary content:
+        # hidden dirs refused, a nested __pycache__ .pyc
+        # a foreign file.
+        write(os.path.join(greeter, "sub", ".venv",
+                           "helper.onx"),
+              "def helper() -> int:\n    return 1\n")
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            packages.package_files(greeter, "greeter")
+        self.assertIn(".venv", str(caught.exception))
+        shutil.rmtree(os.path.join(greeter, "sub"))
+        write(os.path.join(greeter, "sub",
+                           "__pycache__", "x.pyc"),
+              "junk")
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            packages.package_files(greeter, "greeter")
+        self.assertIn("x.pyc", str(caught.exception))
+
+    def test_source_inside_git_or_venv_warns_explicitly(self):
+        # 5.4-11: a source path through .git/.venv is
+        # accepted with an explicit warning naming the
+        # path at lock, install and verify -- never
+        # refused, never silent.
+        write(os.path.join(self.tmp, ".git", "mathlib",
+                           "onx.toml"),
+              manifest("mathlib", "2.0.0"))
+        write(os.path.join(self.tmp, ".git", "mathlib",
+                           "mathlib.onx"),
+              "def double(x: int) -> int:\n"
+              "    return x + x\n")
+        write(os.path.join(self.tmp, ".venv", "greeter",
+                           "onx.toml"),
+              manifest("greeter", "1.0.0",
+                       [("mathlib", "2.0.0",
+                         "../../.git/mathlib")]))
+        write(os.path.join(self.tmp, ".venv", "greeter",
+                           "greeter.onx"),
+              "import mathlib\n\n"
+              "def greet(name: str) -> str:\n"
+              '    return "hello " + name\n')
+        write(os.path.join(self.app, "onx.toml"),
+              manifest("app", "0.1.0",
+                       [("greeter", "1.0.0",
+                         "../.venv/greeter"),
+                        ("mathlib", "2.0.0",
+                         "../.git/mathlib")]))
+        proc = self.onx("pkg", "lock", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('warning: package "greeter" '
+                      'source "../.venv/greeter"',
+                      proc.stdout)
+        self.assertIn('warning: package "mathlib" '
+                      'source "../.git/mathlib"',
+                      proc.stdout)
+        proc = self.onx("pkg", "install", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('passes through a ".venv"',
+                      proc.stdout)
+        self.assertIn('passes through a ".git"',
+                      proc.stdout)
+        proc = self.onx("pkg", "verify", "--format",
+                        "json", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        envelope = json.loads(proc.stdout)
+        self.assertTrue(envelope["ok"])
+        self.assertEqual(envelope["diagnostics"], [])
+        self.assertIn('warning: package "greeter"',
+                      envelope["output"])
+        _m, _p, _t, _r, bound = packages.cmd_verify(
+            self.app, self.app)
+        self.assertEqual(len(bound["warnings"]), 2)
+
+    def test_deleted_source_verified_from_installed(self):
+        # 5.4-12: source deleted + installed copy matching
+        # the lock byte for byte -> verify/check/run
+        # proceed from the installed copy, announced;
+        # lock/install still require the source; a
+        # tampered installed copy or a present-but-changed
+        # source still refuses.
+        self.lock_install()
+        with open(os.path.join(self.app, "onx.lock"),
+                  "rb") as f:
+            lock_bytes = f.read()
+        before = self.installed_greeter()
+        shutil.rmtree(os.path.join(self.tmp, "greeter"))
+        # Mixed: mathlib present, greeter deleted.
+        proc = self.onx("pkg", "verify", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('package "greeter" source '
+                      '"../greeter" is deleted',
+                      proc.stdout)
+        shutil.rmtree(os.path.join(self.tmp, "mathlib"))
+        _manifest, pkgs = packages.verify_lock(
+            self.app, self.app)
+        self.assertEqual(
+            {pkg["name"]: pkg.get("source_missing")
+             for pkg in pkgs},
+            {"greeter": True, "mathlib": True})
+        proc = self.onx("pkg", "verify", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('package "mathlib" source '
+                      '"../mathlib" is deleted',
+                      proc.stdout)
+        proc = self.onx("check", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("is deleted", proc.stderr)
+        proc = self.onx("run", "app/main.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("hello world 42", proc.stdout)
+        self.assertIn("is deleted", proc.stderr)
+        # Lock/install require the source itself.
+        proc = self.onx("pkg", "install", "app")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("not found", proc.stderr)
+        self.assertEqual(self.installed_greeter(), before)
+        self.assertEqual(self.staging_leftovers(), [])
+        proc = self.onx("pkg", "lock", "app")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("not found", proc.stderr)
+        with open(os.path.join(self.app, "onx.lock"),
+                  "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        # Tampered installed copy: refused, named.
+        installed = os.path.join(
+            self.app, ".onx", "packages", "greeter",
+            "greeter.onx")
+        with open(installed, "ab") as f:
+            f.write(b" ")
+        proc = self.onx("pkg", "verify", "app")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("is deleted", proc.stderr)
+        self.assertIn("hash mismatch", proc.stderr)
+        proc = self.onx("check", "app")
+        self.assertEqual(proc.returncode, 1)
+        with open(installed, "wb") as f:
+            f.write(before.encode("utf-8"))
+        packages.cmd_verify(self.app, self.app)
+        # Missing installed file: refused, named.
+        os.unlink(os.path.join(
+            self.app, ".onx", "packages", "mathlib",
+            "mathlib.onx"))
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            packages.cmd_verify(self.app, self.app)
+        self.assertIn("mathlib", str(caught.exception))
+        # A present-but-changed source is judged as
+        # tampering, never papered over by the installed
+        # copy.
+        write(os.path.join(self.tmp, "greeter",
+                           "onx.toml"),
+              manifest("greeter", "1.0.0",
+                       [("mathlib", "2.0.0",
+                         "../mathlib")]))
+        write(os.path.join(self.tmp, "greeter",
+                           "greeter.onx"),
+              before + "\n")
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            packages.cmd_verify(self.app, self.app)
+        self.assertIn("does not match",
+                      str(caught.exception))
+
+    def test_unique_stem_inside_package(self):
+        # 5.4-13: subdirectory modules are named by stem,
+        # unique inside the package, entry included; a
+        # repeated stem is an explicit refusal naming
+        # both files, at lock and in lock validation.
+        greeter = os.path.join(self.tmp, "greeter")
+        write(os.path.join(greeter, "sub", "helper.onx"),
+              "def bang() -> str:\n"
+              '    return "!"\n')
+        write(os.path.join(greeter, "deep", "helper.onx"),
+              "def bang() -> str:\n"
+              '    return "?"\n')
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            _cmd_lock(self.app, self.app)
+        message = str(caught.exception)
+        self.assertIn("sub/helper.onx", message)
+        self.assertIn("deep/helper.onx", message)
+        self.assertIn('stem "helper" is repeated',
+                      message)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.app, "onx.lock")))
+        shutil.rmtree(os.path.join(greeter, "deep"))
+        # The entry stem counts too.
+        write(os.path.join(greeter, "sub", "greeter.onx"),
+              "def own() -> int:\n    return 1\n")
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            _cmd_lock(self.app, self.app)
+        self.assertIn('stem "greeter" is repeated',
+                      str(caught.exception))
+        os.unlink(os.path.join(greeter, "sub",
+                               "greeter.onx"))
+        # A sibling submodule imports by its unique stem.
+        write(os.path.join(greeter, "sub", "user.onx"),
+              "import helper\n\n"
+              "def user() -> str:\n"
+              "    return helper.bang()\n")
+        _cmd_lock(self.app, self.app,
+                  check_fn=onyx._pkg_check_fn)
+        _cmd_install(self.app, self.app,
+                     check_fn=onyx._pkg_check_fn)
+        packages.cmd_verify(self.app, self.app)
+        # A hand-written lock repeating a stem is
+        # malformed from the lock alone.
+        document = self.sample_lock_document(files={
+            "onx.toml": "0" * 64,
+            "greeter.onx": "1" * 64,
+            "sub/helper.onx": "2" * 64,
+            "deep/helper.onx": "3" * 64})
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            packages._validate_lock(document, "onx.lock")
+        self.assertIn("repeat the module stem",
+                      str(caught.exception))
+
+    def test_package_modules_import_by_stem_across_dirs(self):
+        # 5.4-13 scope: a package's modules import each
+        # other by unique stem across its directories --
+        # entry from sub/, a submodule from the package
+        # root and from another subdirectory, and a
+        # declared dependency from a submodule -- at lock
+        # and install check, in a consuming build, and
+        # when the package source is checked directly.
+        # The internal stem is not exported: the app
+        # cannot import it, and an app-local module of
+        # the same stem keeps its own meaning beside the
+        # package's.
+        greeter = os.path.join(self.tmp, "greeter")
+        write(os.path.join(greeter, "util.onx"),
+              'def mark() -> str:\n    return "U"\n')
+        write(os.path.join(greeter, "deep", "other.onx"),
+              "import util\n"
+              "import mathlib\n\n"
+              "def mark() -> str:\n"
+              '    return "O" + util.mark() + '
+              "str(mathlib.double(1))\n")
+        write(os.path.join(greeter, "sub", "helper.onx"),
+              "from util import mark\n"
+              "import other\n\n"
+              "def bang() -> str:\n"
+              '    return "H" + mark() + '
+              "other.mark()\n")
+        write(os.path.join(greeter, "greeter.onx"),
+              "import mathlib\n"
+              "import helper\n\n"
+              "def greet(name: str) -> str:\n"
+              '    return "hello " + name + " " + '
+              "str(mathlib.double(21)) + helper.bang()\n\n"
+              'test "greet":\n'
+              '    assert greet("x") == '
+              '"hello x 42HUOU2"\n')
+        write(os.path.join(self.app, "main.onx"),
+              "import greeter\n\n"
+              "def main() -> None:\n"
+              '    print(greeter.greet("world"))\n\n'
+              'test "smoke":\n'
+              '    assert greeter.greet("x") == '
+              '"hello x 42HUOU2"\n')
+        self.lock_install()
+        proc = self.onx("run", "app/main.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("hello world 42HUOU2", proc.stdout)
+        proc = self.onx("check", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # The context carries the scope per tree: the
+        # installed package's stems under its installed
+        # root, and no scope for the application root.
+        _manifest, context, _pkgs = \
+            packages.verify_installed(self.app, self.app)
+        by_name = {item["name"]: item
+                   for item in context["importers"]}
+        self.assertTrue(by_name["greeter"]["modules"]
+                        ["helper"].replace(os.sep, "/")
+                        .endswith(".onx/packages/greeter/"
+                                  "sub/helper.onx"))
+        self.assertEqual(by_name["app"]["modules"], {})
+        # A file inside the installed tree checked
+        # directly imports across the package the same
+        # way, and tampering with the installed internal
+        # module fails the gate before any build.
+        proc = self.onx(
+            "check",
+            "app/.onx/packages/greeter/sub/helper.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        installed_helper = os.path.join(
+            self.app, ".onx", "packages", "greeter",
+            "sub", "helper.onx")
+        with open(installed_helper, "ab") as f:
+            f.write(b" ")
+        proc = self.onx("check", "app")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("tampered", proc.stderr)
+        proc = self.onx("pkg", "install", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Not exported: no local helper in the app, so the
+        # package's internal stem does not resolve there.
+        write(os.path.join(self.app, "main.onx"),
+              "import helper\n\n"
+              "def main() -> None:\n"
+              "    print(helper.bang())\n")
+        proc = self.onx("check", "app/main.onx")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('cannot find module "helper"',
+                      proc.stderr)
+        # A local module of the same stem is not hijacked
+        # by the package's, nor the package's by it: both
+        # load, each import meaning its own tree's file.
+        write(os.path.join(self.app, "helper.onx"),
+              'def bang() -> str:\n    return "local"\n')
+        write(os.path.join(self.app, "main.onx"),
+              "import greeter\n"
+              "import helper\n\n"
+              "def main() -> None:\n"
+              '    print(greeter.greet("world") + " " + '
+              "helper.bang())\n")
+        proc = self.onx("run", "app/main.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("hello world 42HUOU2 local",
+                      proc.stdout)
+        os.unlink(os.path.join(self.app, "helper.onx"))
+        # The package source checked directly (its own
+        # lock, entry file and whole directory) judges
+        # the same cross-directory imports.
+        proc = self.onx("pkg", "lock", "greeter")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.onx("pkg", "install", "greeter")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.onx("check", "greeter/greeter.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.onx("check", "greeter")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # A repeated stem in the directly checked source
+        # is an ambiguous import naming both files, the
+        # same refusal the lock gives the whole package
+        # (test_unique_stem_inside_package).
+        write(os.path.join(greeter, "deep", "helper.onx"),
+              'def bang() -> str:\n    return "?"\n')
+        proc = self.onx("check", "greeter/greeter.onx")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("ambiguous import", proc.stderr)
+        self.assertIn("sub/helper.onx", proc.stderr)
+        self.assertIn("deep/helper.onx", proc.stderr)
+        os.unlink(os.path.join(greeter, "deep",
+                               "helper.onx"))
+
+    def test_same_stem_scope_collisions(self):
+        # Two packages may each own the same stem: each
+        # entry imports its own package's module, with no
+        # collision in one program.  An internal stem
+        # colliding with a package locked only for
+        # someone else resolves to the internal module
+        # (not a ghost); declaring that package makes the
+        # same import explicitly ambiguous from every
+        # directory.  A sibling file planted beside the
+        # importer during the lock check, carrying an
+        # internal stem but not the package's module, is
+        # refused instead of silently replacing it.
+        greeter = os.path.join(self.tmp, "greeter")
+        write(os.path.join(greeter, "sub", "helper.onx"),
+              'def bang() -> str:\n    return "G"\n')
+        write(os.path.join(greeter, "greeter.onx"),
+              "import mathlib\n"
+              "import helper\n\n"
+              "def greet(name: str) -> str:\n"
+              '    return "hello " + name + " " + '
+              "str(mathlib.double(21)) + helper.bang()\n")
+        shouter = os.path.join(self.tmp, "shouter")
+        write(os.path.join(shouter, "onx.toml"),
+              manifest("shouter", "1.0.0"))
+        write(os.path.join(shouter, "sub", "helper.onx"),
+              'def bang() -> str:\n    return "S"\n')
+        write(os.path.join(shouter, "shouter.onx"),
+              "import helper\n\n"
+              "def shout() -> str:\n"
+              "    return helper.bang()\n")
+        write(os.path.join(self.app, "onx.toml"),
+              manifest("app", "0.1.0",
+                       [("greeter", "1.0.0", "../greeter"),
+                        ("mathlib", "2.0.0", "../mathlib"),
+                        ("shouter", "1.0.0", "../shouter")]))
+        write(os.path.join(self.app, "main.onx"),
+              "import greeter\n"
+              "import shouter\n\n"
+              "def main() -> None:\n"
+              '    print(greeter.greet("world") + " " + '
+              "shouter.shout())\n")
+        self.lock_install()
+        proc = self.onx("run", "app/main.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("hello world 42G S", proc.stdout)
+        # Internal stem vs a package locked for the app
+        # alone: greeter does not declare extra, so its
+        # import extra is its own sub/extra.onx, while
+        # the app's import extra is the declared package.
+        extra = os.path.join(self.tmp, "extra")
+        write(os.path.join(extra, "onx.toml"),
+              manifest("extra", "1.0.0"))
+        write(os.path.join(extra, "extra.onx"),
+              'def mark() -> str:\n    return "pkg"\n')
+        write(os.path.join(greeter, "sub", "extra.onx"),
+              'def mark() -> str:\n    return "own"\n')
+        write(os.path.join(greeter, "greeter.onx"),
+              "import mathlib\n"
+              "import helper\n"
+              "import extra\n\n"
+              "def greet(name: str) -> str:\n"
+              '    return "hello " + name + " " + '
+              "str(mathlib.double(21)) + helper.bang() + "
+              "extra.mark()\n")
+        write(os.path.join(self.app, "onx.toml"),
+              manifest("app", "0.1.0",
+                       [("greeter", "1.0.0", "../greeter"),
+                        ("mathlib", "2.0.0", "../mathlib"),
+                        ("shouter", "1.0.0", "../shouter"),
+                        ("extra", "1.0.0", "../extra")]))
+        write(os.path.join(self.app, "main.onx"),
+              "import greeter\n"
+              "import extra\n\n"
+              "def main() -> None:\n"
+              '    print(greeter.greet("world") + " " + '
+              "extra.mark())\n")
+        self.lock_install()
+        proc = self.onx("run", "app/main.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("hello world 42Gown pkg", proc.stdout)
+        # Declaring extra in greeter makes its import
+        # extra ambiguous -- internal module and declared
+        # dependency under one name -- refused at lock
+        # naming the internal file.
+        write(os.path.join(greeter, "onx.toml"),
+              manifest("greeter", "1.0.0",
+                       [("mathlib", "2.0.0", "../mathlib"),
+                        ("extra", "1.0.0", "../extra")]))
+        proc = self.onx("pkg", "lock", "app")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("ambiguous import", proc.stderr)
+        self.assertIn("sub/extra.onx", proc.stderr)
+        write(os.path.join(greeter, "onx.toml"),
+              manifest("greeter", "1.0.0",
+                       [("mathlib", "2.0.0", "../mathlib")]))
+        # A sibling helper.onx planted beside the entry
+        # during the lock check is not the package's
+        # sub/helper.onx: ambiguous, never a silent
+        # replacement of the held module.
+        planted = os.path.join(greeter, "helper.onx")
+
+        def planting_check(path, context, name,
+                           held_bytes=None):
+            if os.path.basename(path) == "greeter.onx" \
+                    and not os.path.exists(planted):
+                write(planted,
+                      'def bang() -> str:\n'
+                      '    return "planted"\n')
+            try:
+                return onyx._pkg_check_fn(
+                    path, context, name, held_bytes)
+            finally:
+                if os.path.exists(planted):
+                    os.unlink(planted)
+
+        with self.assertRaises(onyx.OnyxError) as caught:
+            _cmd_lock(self.app, self.app,
+                      check_fn=planting_check)
+        self.assertIn("ambiguous import",
+                      str(caught.exception))
+        self.assertIn("sub/helper.onx",
+                      str(caught.exception))
+        self.assertFalse(os.path.exists(planted))
+
+    def test_lock_symlink_replaced_announced(self):
+        # 5.4-14: pkg lock replaces an onx.lock symlink
+        # itself, announced naming the target, never
+        # writing through it; a link swapped in during
+        # the write is preserved and refused instead.
+        _cmd_lock(self.app, self.app)
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        victim = os.path.join(self.tmp, "victim.txt")
+        write(victim, "victim\n")
+        victim_dir = os.path.join(self.tmp, "victim-dir")
+        write(os.path.join(victim_dir, "keep.txt"),
+              "keep\n")
+        cases = [(victim, "victim\n"),
+                 (os.path.join(self.tmp, "nowhere"),
+                  None),
+                 (victim_dir, None)]
+        for target, victim_text in cases:
+            os.unlink(lock)
+            try:
+                os.symlink(target, lock)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            proc = self.onx("pkg", "lock", "app")
+            self.assertEqual(proc.returncode, 0,
+                             proc.stderr)
+            self.assertIn("replaced the link itself",
+                          proc.stdout)
+            self.assertIn(os.path.basename(target),
+                          proc.stdout)
+            self.assertFalse(os.path.islink(lock))
+            with open(lock, "rb") as f:
+                self.assertEqual(f.read(), lock_bytes)
+            if victim_text is not None:
+                with open(target, encoding="utf-8") as f:
+                    self.assertEqual(f.read(),
+                                     victim_text)
+        with open(os.path.join(victim_dir, "keep.txt"),
+                  encoding="utf-8") as f:
+            self.assertEqual(f.read(), "keep\n")
+        # Swapped in during mkstemp over a regular lock:
+        # preserved, named, target untouched.
+        real_mkstemp = packages.tempfile.mkstemp
+        swapped = []
+
+        def swapping_mkstemp(*args, **kwargs):
+            if not swapped:
+                swapped.append(True)
+                os.unlink(lock)
+                os.symlink(victim, lock)
+            return real_mkstemp(*args, **kwargs)
+
+        with mock.patch.object(packages.tempfile,
+                               "mkstemp",
+                               swapping_mkstemp):
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_lock(self.app, self.app)
+        self.assertIn("changed during the lock write",
+                      str(caught.exception))
+        self.assertTrue(os.path.islink(lock))
+        with open(victim, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "victim\n")
+        self.assertEqual(
+            [entry for entry in os.listdir(self.app)
+             if entry.startswith(".onx-lock-")], [])
+
+    def test_concurrent_pkg_operations_serialized(self):
+        # lock/install hold one exclusive inter-process
+        # project lock: a concurrent operation waits,
+        # announced, and a bounded wait that expires is
+        # an explicit failure having written nothing.
+        self.direct_lock_install()
+        holder = (
+            "import sys, time\n"
+            f"sys.path.insert(0, {ROOT!r})\n"
+            "import packages\n"
+            "with packages._project_operation_lock("
+            f"{self.app!r}, {self.app!r}, 'install', "
+            "'x'):\n"
+            "    print('ready', flush=True)\n"
+            "    time.sleep(1.2)\n")
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(proc.stdout.readline().strip(),
+                             "ready")
+            waits = []
+            with mock.patch.object(
+                    packages,
+                    "_PKG_LOCK_TIMEOUT_SECONDS", 0.3):
+                with self.assertRaises(
+                        packages.PackageError) as caught:
+                    _cmd_install(
+                        self.app, self.app,
+                        on_wait=waits.append)
+            self.assertIn("still running",
+                          str(caught.exception))
+            self.assertTrue(any(
+                "waiting:" in wait for wait in waits),
+                waits)
+            self.assertEqual(self.staging_leftovers(), [])
+            # Waiting for the holder to finish succeeds,
+            # announced the same way.
+            waits = []
+            _cmd_lock(self.app, self.app,
+                      on_wait=waits.append)
+            self.assertTrue(any(
+                "waiting:" in wait for wait in waits),
+                waits)
+        finally:
+            proc.wait(timeout=30)
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertEqual(proc.returncode, 0)
+        packages.cmd_verify(self.app, self.app)
+        # Re-entering on the same project from inside an
+        # operation is refused by name, never a deadlock.
+        def nested(path, context, name):
+            return _cmd_lock(self.app, self.app)
+
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            _cmd_lock(self.app, self.app,
+                      check_fn=nested)
+        self.assertIn("from inside another pkg",
+                      str(caught.exception))
+
+    def test_orphan_staging_recovered_next_install(self):
+        # A staging tree orphaned by a killed install is
+        # removed and announced by the next install;
+        # anything not provably staging-shaped -- a
+        # symlink, foreign content, a .previous- tree --
+        # is preserved and refused by name.
+        self.direct_lock_install()
+        onx_dir = os.path.join(self.app, ".onx")
+        orphan_name = ".staging-0123456789abcdef"
+        orphan = os.path.join(onx_dir, orphan_name)
+        write(os.path.join(orphan, "packages",
+                           "greeter", "greeter.onx"),
+              "partial")
+        os.makedirs(os.path.join(
+            orphan, "packages", "greeter", "sub"))
+        if sys.platform != "win32":
+            os.chmod(orphan, 0o700)
+            for dirpath, dirnames, filenames in \
+                    os.walk(orphan):
+                for entry in dirnames:
+                    os.chmod(os.path.join(dirpath, entry),
+                             0o755)
+                for entry in filenames:
+                    os.chmod(os.path.join(dirpath, entry),
+                             0o644)
+        proc = self.onx("pkg", "install", "app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("recovered: removed orphan staging "
+                      f'tree ".onx/{orphan_name}"',
+                      proc.stdout)
+        self.assertFalse(os.path.lexists(orphan))
+        packages.cmd_verify(self.app, self.app)
+        # A staging-named symlink is never followed or
+        # deleted through.
+        outside = os.path.join(self.tmp, "outside-tree")
+        write(os.path.join(outside, "keep.txt"),
+              "keep\n")
+        try:
+            os.symlink(outside, orphan)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_install(self.app, self.app)
+            self.assertIn(orphan_name,
+                          str(caught.exception))
+            self.assertTrue(os.path.islink(orphan))
+            with open(os.path.join(outside, "keep.txt"),
+                      encoding="utf-8") as f:
+                self.assertEqual(f.read(), "keep\n")
+            os.unlink(orphan)
+        # Foreign content inside a staging-shaped name:
+        # preserved, refused by name.
+        write(os.path.join(orphan, "packages",
+                           "greeter", "evil.txt"),
+              "evil\n")
+        if sys.platform != "win32":
+            os.chmod(orphan, 0o700)
+            for dirpath, dirnames, filenames in \
+                    os.walk(orphan):
+                for entry in dirnames:
+                    os.chmod(os.path.join(dirpath, entry),
+                             0o755)
+                for entry in filenames:
+                    os.chmod(os.path.join(dirpath, entry),
+                             0o644)
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            _cmd_install(self.app, self.app)
+        self.assertIn("evil.txt", str(caught.exception))
+        with open(os.path.join(orphan, "packages",
+                               "greeter", "evil.txt"),
+                  encoding="utf-8") as f:
+            self.assertEqual(f.read(), "evil\n")
+        shutil.rmtree(orphan)
+        # A .previous- tree is not staging: untouched.
+        previous = os.path.join(
+            onx_dir, ".previous-0123456789abcdef")
+        write(os.path.join(previous, "greeter",
+                           "greeter.onx"), "old\n")
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            _cmd_install(self.app, self.app)
+        self.assertIn(".previous-", str(caught.exception))
+        self.assertTrue(os.path.exists(os.path.join(
+            previous, "greeter", "greeter.onx")))
+        shutil.rmtree(previous)
+        # Recovery is announced even when the install
+        # then fails for another reason.
+        write(os.path.join(orphan, "packages",
+                           "greeter", "greeter.onx"),
+              "partial")
+        if sys.platform != "win32":
+            os.chmod(orphan, 0o700)
+            for dirpath, dirnames, filenames in \
+                    os.walk(orphan):
+                for entry in dirnames:
+                    os.chmod(os.path.join(dirpath, entry),
+                             0o755)
+                for entry in filenames:
+                    os.chmod(os.path.join(dirpath, entry),
+                             0o644)
+
+        def boom(path, context, name):
+            raise RuntimeError("check exploded")
+
+        with self.assertRaises(RuntimeError) as caught:
+            _cmd_install(self.app, self.app,
+                         check_fn=boom)
+        self.assertIn("check exploded",
+                      str(caught.exception))
+        self.assertIn("recovered: removed orphan staging",
+                      str(caught.exception))
+        self.assertFalse(os.path.lexists(orphan))
+        _cmd_install(self.app, self.app)
+        packages.cmd_verify(self.app, self.app)
+
+    def make_orphan_staging(self, name, evil=False):
+        orphan = os.path.join(self.app, ".onx", name)
+        write(os.path.join(
+            orphan, "packages", "greeter",
+            "evil.txt" if evil else "greeter.onx"),
+            "evil\n" if evil else "partial")
+        if sys.platform != "win32":
+            os.chmod(orphan, 0o700)
+            for dirpath, dirnames, filenames in \
+                    os.walk(orphan):
+                for entry in dirnames:
+                    os.chmod(os.path.join(dirpath, entry),
+                             0o755)
+                for entry in filenames:
+                    os.chmod(os.path.join(dirpath, entry),
+                             0o644)
+        return orphan
+
+    def test_deleted_source_lock_source_tamper_refused(self):
+        # A tampered canonical ``source`` in onx.lock
+        # must not verify from the installed copy once
+        # the real source is deleted: the deleted
+        # target's location is judged lexically against
+        # the path the declaring manifest (bound by its
+        # locked hash) actually declares.
+        self.direct_lock_install()
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        shutil.rmtree(os.path.join(self.tmp, "greeter"))
+        shutil.rmtree(os.path.join(self.tmp, "mathlib"))
+        # Untampered: the declared paths name the locked
+        # sources, so deleted-source verify still works.
+        packages.cmd_verify(self.app, self.app)
+        document = json.loads(lock_bytes)
+        self.assertEqual(
+            document["packages"][0]["name"], "greeter")
+        document["packages"][0]["source"] = "../../etc"
+        with open(lock, "wb") as f:
+            f.write(packages._lock_bytes(document))
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            packages.cmd_verify(self.app, self.app)
+        message = str(caught.exception)
+        self.assertIn('"../../etc"', message)
+        self.assertIn('"../greeter"', message)
+        self.assertIn("lexically", message)
+        proc = self.onx("pkg", "verify", "--format",
+                        "json", "app")
+        self.assertEqual(proc.returncode, 1)
+        envelope = json.loads(proc.stdout)
+        self.assertIn(
+            "../../etc",
+            envelope["diagnostics"][0]["message"]["en"])
+
+    def test_inaccessible_source_is_not_deleted(self):
+        # A present-but-changed source behind a chmod 000
+        # parent is inaccessible, not deleted: verify
+        # refuses explicitly instead of blessing the
+        # installed copy as a deleted source.
+        if sys.platform == "win32":
+            self.skipTest("POSIX permissions")
+        wrap = os.path.join(self.tmp, "wrap")
+        write(os.path.join(wrap, "greeter", "onx.toml"),
+              manifest("greeter", "1.0.0",
+                       [("mathlib", "2.0.0",
+                         "../../mathlib")]))
+        write(os.path.join(wrap, "greeter", "greeter.onx"),
+              "import mathlib\n\n"
+              "def greet(name: str) -> str:\n"
+              "    return name\n")
+        app2 = os.path.join(self.tmp, "app2")
+        write(os.path.join(app2, "onx.toml"),
+              manifest("app", "0.1.0",
+                       [("greeter", "1.0.0",
+                         "../wrap/greeter"),
+                        ("mathlib", "2.0.0",
+                         "../mathlib")]))
+        write(os.path.join(app2, "main.onx"),
+              "import greeter\n\n"
+              "def main() -> None:\n"
+              "    print(greeter.greet('x'))\n")
+        _cmd_lock(app2, app2)
+        _cmd_install(app2, app2)
+        with open(os.path.join(
+                wrap, "greeter", "greeter.onx"),
+                "a", encoding="utf-8") as f:
+            f.write("\n# changed behind permissions\n")
+        # Readable by the verifying user everywhere
+        # except through the locked parent.
+        for dirpath, _dirnames, filenames in \
+                os.walk(self.tmp):
+            os.chmod(dirpath, 0o755)
+            for entry in filenames:
+                os.chmod(os.path.join(dirpath, entry),
+                         0o644)
+        os.chmod(wrap, 0o000)
+        self.addCleanup(
+            lambda: os.path.isdir(wrap)
+            and os.chmod(wrap, 0o755))
+        if hasattr(os, "getuid") and os.getuid() == 0:
+            # Root ignores the mode bits: verify as
+            # nobody, from copies nobody can read (the
+            # workspace itself is not traversable).
+            import pwd
+            try:
+                pwd.getpwnam("nobody")
+            except KeyError:
+                self.skipTest("no nobody user")
+            for module in ("packages.py",
+                           "fingerprint.py"):
+                shutil.copy(os.path.join(ROOT, module),
+                            os.path.join(self.tmp, module))
+                os.chmod(os.path.join(self.tmp, module),
+                         0o644)
+            code = (
+                "import sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import packages\n"
+                "try:\n"
+                "    packages.cmd_verify(sys.argv[2],"
+                " sys.argv[2])\n"
+                "except packages.PackageError as e:\n"
+                "    print(e.message_en)\n"
+                "    raise SystemExit(3)\n"
+                "print('verified')\n")
+            proc = subprocess.run(
+                [sys.executable, "-c", code, self.tmp,
+                 app2],
+                capture_output=True, text=True,
+                timeout=180, user="nobody")
+        else:
+            proc = self.onx("pkg", "verify", "app2")
+        output = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, output)
+        self.assertIn("inaccessible is not deleted",
+                      output)
+        self.assertNotIn("\nverified", output)
+
+    def test_orphan_recovery_announced_on_early_failure(self):
+        # The recovery announcement reaches the error
+        # even when the install fails immediately after
+        # recovery: a .previous- tree refusing the
+        # inventory, or a second malicious orphan
+        # refusing inside recovery itself.  Text and
+        # JSON alike; the sound orphan is gone either
+        # way, so its removal is never silent.
+        self.direct_lock_install()
+        onx_dir = os.path.join(self.app, ".onx")
+        name = ".staging-0123456789abcdef"
+        orphan = self.make_orphan_staging(name)
+        previous = os.path.join(
+            onx_dir, ".previous-0123456789abcdef")
+        write(os.path.join(previous, "greeter",
+                           "greeter.onx"), "old\n")
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            _cmd_install(self.app, self.app)
+        message = str(caught.exception)
+        self.assertFalse(os.path.lexists(orphan))
+        self.assertIn("recovered: removed orphan staging",
+                      message)
+        self.assertIn(name, message)
+        self.assertIn(".previous-", message)
+        self.assertEqual(
+            caught.exception.data.get(
+                "recovered_orphan_staging"),
+            [f".onx/{name}"])
+        # The same announcement in the JSON envelope.
+        orphan = self.make_orphan_staging(name)
+        proc = self.onx("pkg", "install", "--format",
+                        "json", "app")
+        self.assertEqual(proc.returncode, 1)
+        envelope = json.loads(proc.stdout)
+        diagnostic = envelope["diagnostics"][0]
+        self.assertIn("recovered: removed orphan staging",
+                      diagnostic["message"]["en"])
+        self.assertIn(name, diagnostic["message"]["en"])
+        # (The registry filters diagnostic data keys;
+        # the announcement itself rides in the JSON
+        # message above, and in the API error data
+        # asserted earlier.)
+        self.assertFalse(os.path.lexists(orphan))
+        shutil.rmtree(previous)
+        # A second, malicious orphan: the sound one
+        # (sorted first) is removed and announced, the
+        # malicious one preserved and named.
+        good_name = ".staging-aaaaaaaaaaaaaaaa"
+        evil_name = ".staging-ffffffffffffffff"
+        good = self.make_orphan_staging(good_name)
+        evil = self.make_orphan_staging(evil_name,
+                                        evil=True)
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            _cmd_install(self.app, self.app)
+        message = str(caught.exception)
+        self.assertFalse(os.path.lexists(good))
+        self.assertTrue(os.path.lexists(evil))
+        self.assertIn("recovered: removed orphan staging",
+                      message)
+        self.assertIn(good_name, message)
+        self.assertIn("evil.txt", message)
+        self.assertEqual(
+            caught.exception.data.get(
+                "recovered_orphan_staging"),
+            [f".onx/{good_name}"])
+        shutil.rmtree(evil)
+        _cmd_install(self.app, self.app)
+        packages.cmd_verify(self.app, self.app)
+
+    def test_orphan_staging_executable_file_refused(self):
+        # Staging files are written mode-capped at 0644:
+        # an orphan file carrying any execute or special
+        # bit (4755/755/711) is not provably this tool's
+        # tree -- preserved and refused, never deleted.
+        if sys.platform == "win32":
+            self.skipTest("POSIX modes")
+        self.direct_lock_install()
+        name = ".staging-0123456789abcdef"
+        for mode in (0o4755, 0o755, 0o711):
+            orphan = self.make_orphan_staging(name)
+            staged = os.path.join(
+                orphan, "packages", "greeter",
+                "greeter.onx")
+            os.chmod(staged, mode)
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_install(self.app, self.app)
+            self.assertIn("staging cap",
+                          str(caught.exception))
+            self.assertTrue(os.path.lexists(staged))
+            self.assertEqual(
+                os.lstat(staged).st_mode & 0o7777, mode)
+            with open(staged, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "partial")
+            shutil.rmtree(orphan)
+        _cmd_install(self.app, self.app)
+        packages.cmd_verify(self.app, self.app)
+
+    def test_lock_link_swapped_in_write_window_preserved(self):
+        # A lock link swapped in the re-check -> install
+        # window is never silently deleted and the
+        # warning never names the wrong link: the
+        # previous entry is moved aside and verified,
+        # the new lock linked in without overwriting.
+        _cmd_lock(self.app, self.app)
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        victim = os.path.join(self.tmp, "victim.txt")
+        write(victim, "victim\n")
+        other = os.path.join(self.tmp, "other.txt")
+        write(other, "other\n")
+
+        def leftovers():
+            return [entry for entry in os.listdir(self.app)
+                    if entry.startswith(".onx-lock-")]
+
+        def plant_link(target):
+            if os.path.lexists(lock):
+                os.unlink(lock)
+            try:
+                os.symlink(target, lock)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+
+        # Swapped inside os.replace: the lock install
+        # no longer overwrites by replace, so the
+        # captured link is the one replaced and named.
+        plant_link(victim)
+        real_replace = os.replace
+        swapped = []
+
+        def swapping_replace(src, dst, *args, **kwargs):
+            if not swapped and \
+                    os.path.basename(str(dst)) == "onx.lock":
+                swapped.append(True)
+                plant_link(other)
+            return real_replace(src, dst, *args, **kwargs)
+
+        with mock.patch.object(packages.os, "replace",
+                               swapping_replace):
+            result = _cmd_lock(self.app, self.app)
+        warnings = result[4]["warnings"]
+        self.assertTrue(any(
+            "victim.txt" in warning
+            for warning in warnings), warnings)
+        self.assertFalse(any(
+            "other.txt" in warning
+            for warning in warnings), warnings)
+        self.assertFalse(os.path.islink(lock))
+        with open(lock, "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        self.assertEqual(leftovers(), [])
+        # Swapped in the move-aside window itself: the
+        # swapped link is detected, restored in place
+        # and described as found; nothing is deleted.
+        for previous_target in (victim, None):
+            if previous_target is None:
+                pass  # regular lock from the case above
+            else:
+                plant_link(previous_target)
+            real_rename = os.rename
+            swapped = []
+
+            def swapping_rename(src, dst, *args,
+                                **kwargs):
+                if not swapped and \
+                        os.path.basename(str(src)) == \
+                        "onx.lock":
+                    swapped.append(True)
+                    plant_link(other)
+                return real_rename(src, dst, *args,
+                                   **kwargs)
+
+            with mock.patch.object(packages.os, "rename",
+                                   swapping_rename):
+                with self.assertRaises(
+                        packages.PackageError) as caught:
+                    _cmd_lock(self.app, self.app)
+            message = str(caught.exception)
+            self.assertIn("changed during the lock write",
+                          message)
+            self.assertIn("other.txt", message)
+            self.assertTrue(os.path.islink(lock))
+            self.assertEqual(os.readlink(lock), other)
+            self.assertEqual(leftovers(), [])
+            os.unlink(lock)
+            with open(lock, "wb") as f:
+                f.write(lock_bytes)
+        # Planted where no lock was, in the link-in
+        # window: preserved in place and named.
+        os.unlink(lock)
+        real_link = os.link
+        planted = []
+
+        def planting_link(src, dst, *args, **kwargs):
+            if not planted and \
+                    os.path.basename(str(dst)) == "onx.lock":
+                planted.append(True)
+                plant_link(other)
+            return real_link(src, dst, *args, **kwargs)
+
+        with mock.patch.object(packages.os, "link",
+                               planting_link):
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_lock(self.app, self.app)
+        self.assertIn("other.txt", str(caught.exception))
+        self.assertTrue(os.path.islink(lock))
+        self.assertEqual(os.readlink(lock), other)
+        self.assertEqual(leftovers(), [])
+        for target, text in ((victim, "victim\n"),
+                             (other, "other\n")):
+            with open(target, encoding="utf-8") as f:
+                self.assertEqual(f.read(), text)
+
+    def test_lock_restore_no_overwrite_third_entry(self):
+        # Re-review break A: restoring the moved-aside
+        # entry checked the lock name absent and then
+        # renamed back, overwriting a third entry
+        # planted in that window and deleting it
+        # silently.  Restore is no-replace now
+        # (os.link/os.symlink; a directory is left at
+        # its named backup), so the planted entry and
+        # the aside entry are both preserved and named.
+        _cmd_lock(self.app, self.app)
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        other = os.path.join(self.tmp, "other.txt")
+        write(other, "other\n")
+        third = os.path.join(self.tmp, "third.txt")
+        write(third, "third\n")
+
+        def leftovers():
+            return [entry for entry in os.listdir(self.app)
+                    if entry.startswith(".onx-lock-")]
+
+        def reset():
+            for entry in leftovers():
+                path = os.path.join(self.app, entry)
+                if os.path.isdir(path) and \
+                        not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.unlink(path)
+            if os.path.lexists(lock):
+                if os.path.isdir(lock) and \
+                        not os.path.islink(lock):
+                    shutil.rmtree(lock)
+                else:
+                    os.unlink(lock)
+            with open(lock, "wb") as f:
+                f.write(lock_bytes)
+
+        real_rename = os.rename
+        real_symlink = os.symlink
+
+        def plant_link(target):
+            if os.path.lexists(lock):
+                os.unlink(lock)
+            try:
+                real_symlink(target, lock)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+
+        # A symlink swapped in during the move-aside,
+        # then a third link planted in the restore
+        # window itself: neither is overwritten.
+        swapped = []
+
+        def swapping_rename(src, dst, *args, **kwargs):
+            if not swapped and \
+                    os.path.basename(str(src)) == "onx.lock":
+                swapped.append(True)
+                plant_link(other)
+            return real_rename(src, dst, *args, **kwargs)
+
+        def planting_symlink(src, dst, *args, **kwargs):
+            if os.path.basename(str(dst)) == "onx.lock" \
+                    and not os.path.lexists(lock):
+                real_symlink(third, lock)
+            return real_symlink(src, dst, *args, **kwargs)
+
+        with mock.patch.object(packages.os, "rename",
+                               swapping_rename), \
+                mock.patch.object(packages.os, "symlink",
+                                  planting_symlink):
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_lock(self.app, self.app)
+        message = str(caught.exception)
+        self.assertIn("other.txt", message)
+        self.assertIn("third.txt", message)
+        self.assertTrue(os.path.islink(lock))
+        self.assertEqual(os.readlink(lock), third)
+        backups = leftovers()
+        self.assertEqual(len(backups), 1)
+        self.assertIn(backups[0], message)
+        self.assertEqual(
+            os.readlink(os.path.join(self.app, backups[0])),
+            other)
+        reset()
+        # A regular stranger swapped in during the
+        # move-aside, third link planted in the restore
+        # os.link window: both preserved the same way.
+        real_link = os.link
+        swapped = []
+
+        def swapping_rename_regular(src, dst, *args,
+                                    **kwargs):
+            if not swapped and \
+                    os.path.basename(str(src)) == "onx.lock":
+                swapped.append(True)
+                write(lock, "stranger\n")
+            return real_rename(src, dst, *args, **kwargs)
+
+        def planting_link(src, dst, *args, **kwargs):
+            if os.path.basename(str(dst)) == "onx.lock" \
+                    and os.path.basename(
+                        str(src)).startswith(
+                            ".onx-lock-prev-") \
+                    and not os.path.lexists(lock):
+                real_symlink(third, lock)
+            return real_link(src, dst, *args, **kwargs)
+
+        with mock.patch.object(
+                packages.os, "rename",
+                swapping_rename_regular), \
+                mock.patch.object(packages.os, "link",
+                                  planting_link):
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_lock(self.app, self.app)
+        message = str(caught.exception)
+        self.assertIn("third.txt", message)
+        self.assertEqual(os.readlink(lock), third)
+        backups = leftovers()
+        self.assertEqual(len(backups), 1)
+        self.assertIn(backups[0], message)
+        with open(os.path.join(self.app, backups[0]),
+                  encoding="utf-8") as f:
+            self.assertEqual(f.read(), "stranger\n")
+        reset()
+        # A directory swapped in has no no-replace
+        # restore spelling: it is left at its named
+        # backup, contents intact, never renamed back
+        # over the lock name.
+        swapped = []
+
+        def swapping_rename_dir(src, dst, *args, **kwargs):
+            if not swapped and \
+                    os.path.basename(str(src)) == "onx.lock":
+                swapped.append(True)
+                os.unlink(lock)
+                write(os.path.join(lock, "keep.txt"),
+                      "keep\n")
+            return real_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.object(packages.os, "rename",
+                               swapping_rename_dir):
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_lock(self.app, self.app)
+        message = str(caught.exception)
+        self.assertFalse(os.path.lexists(lock))
+        backups = leftovers()
+        self.assertEqual(len(backups), 1)
+        self.assertIn(backups[0], message)
+        with open(os.path.join(self.app, backups[0],
+                               "keep.txt"),
+                  encoding="utf-8") as f:
+            self.assertEqual(f.read(), "keep\n")
+        reset()
+        _cmd_lock(self.app, self.app)
+        self.assertEqual(leftovers(), [])
+
+    def test_lock_restore_left_names_current_occupant(self):
+        # Third re-review, diagnostic break:
+        # restore_no_overwrite preserved a third entry
+        # occupying onx.lock but named/described it
+        # only in the FileExistsError branches.  In
+        # four other windows the aside entry was
+        # described while the entry actually sitting
+        # at onx.lock stayed invisible: swapped in
+        # after a successful restore symlink (1) or
+        # os.link (2) but before verification,
+        # planted before the rename_noreplace
+        # fallback after link/symlink failed with
+        # PermissionError (3, both spellings), and
+        # present while a moved-aside directory was
+        # judged (4).  left() describes the current
+        # occupant on every path now; each window
+        # below fails without that description.
+        _cmd_lock(self.app, self.app)
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        other = os.path.join(self.tmp, "other.txt")
+        write(other, "other\n")
+        third = os.path.join(self.tmp, "third.txt")
+        write(third, "third\n")
+        real_rename = os.rename
+        real_symlink = os.symlink
+        real_link = os.link
+
+        def leftovers():
+            return [entry for entry in os.listdir(self.app)
+                    if entry.startswith(".onx-lock-")]
+
+        def reset():
+            for entry in leftovers():
+                path = os.path.join(self.app, entry)
+                if os.path.isdir(path) and \
+                        not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.unlink(path)
+            if os.path.lexists(lock):
+                if os.path.isdir(lock) and \
+                        not os.path.islink(lock):
+                    shutil.rmtree(lock)
+                else:
+                    os.unlink(lock)
+            with open(lock, "wb") as f:
+                f.write(lock_bytes)
+
+        def plant_link(target):
+            if os.path.lexists(lock):
+                os.unlink(lock)
+            try:
+                real_symlink(target, lock)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+
+        def assert_third_named(message):
+            self.assertIn("third.txt", message)
+            self.assertIn("symlink/junction to", message)
+            self.assertTrue(os.path.islink(lock))
+            self.assertEqual(os.readlink(lock), third)
+            backups = leftovers()
+            self.assertEqual(len(backups), 1)
+            self.assertIn(backups[0], message)
+            return backups[0]
+
+        def swap_in_link_stranger():
+            swapped = []
+
+            def swapping_rename(src, dst, *args,
+                                **kwargs):
+                if not swapped and \
+                        os.path.basename(str(src)) == \
+                        "onx.lock":
+                    swapped.append(True)
+                    plant_link(other)
+                return real_rename(src, dst, *args,
+                                   **kwargs)
+            return swapping_rename
+
+        def swap_in_regular_stranger():
+            swapped = []
+
+            def swapping_rename(src, dst, *args,
+                                **kwargs):
+                if not swapped and \
+                        os.path.basename(str(src)) == \
+                        "onx.lock":
+                    swapped.append(True)
+                    write(lock, "stranger\n")
+                return real_rename(src, dst, *args,
+                                   **kwargs)
+            return swapping_rename
+
+        # (1) Third swapped in after the restore
+        # symlink succeeds, before its verification.
+        done = []
+
+        def swapping_symlink(src, dst, *args, **kwargs):
+            result = real_symlink(src, dst, *args,
+                                  **kwargs)
+            if not done and str(src) == other and \
+                    os.path.basename(str(dst)) == \
+                    "onx.lock":
+                done.append(True)
+                os.unlink(lock)
+                real_symlink(third, lock)
+            return result
+
+        with mock.patch.object(
+                packages.os, "rename",
+                swap_in_link_stranger()), \
+                mock.patch.object(packages.os, "symlink",
+                                  swapping_symlink):
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_lock(self.app, self.app)
+        message = str(caught.exception)
+        backup = assert_third_named(message)
+        self.assertIn("other.txt", message)
+        self.assertEqual(
+            os.readlink(os.path.join(self.app, backup)),
+            other)
+        reset()
+        # (2) The same after os.link restores a
+        # regular aside entry.
+        done = []
+
+        def swapping_link(src, dst, *args, **kwargs):
+            result = real_link(src, dst, *args, **kwargs)
+            if not done and \
+                    os.path.basename(str(dst)) == \
+                    "onx.lock" and \
+                    os.path.basename(
+                        str(src)).startswith(
+                            ".onx-lock-prev-"):
+                done.append(True)
+                os.unlink(lock)
+                real_symlink(third, lock)
+            return result
+
+        with mock.patch.object(
+                packages.os, "rename",
+                swap_in_regular_stranger()), \
+                mock.patch.object(packages.os, "link",
+                                  swapping_link):
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_lock(self.app, self.app)
+        backup = assert_third_named(str(caught.exception))
+        with open(os.path.join(self.app, backup),
+                  encoding="utf-8") as f:
+            self.assertEqual(f.read(), "stranger\n")
+        reset()
+        # (3) Restore symlink fails with
+        # PermissionError and a third entry is
+        # planted before the rename_noreplace
+        # fallback, which then refuses the occupied
+        # name: the occupant blocking it is named.
+        def failing_symlink(src, dst, *args, **kwargs):
+            if str(src) == other and \
+                    os.path.basename(str(dst)) == \
+                    "onx.lock" and \
+                    not os.path.lexists(lock):
+                real_symlink(third, lock)
+                raise PermissionError(
+                    13, "Permission denied")
+            return real_symlink(src, dst, *args,
+                                **kwargs)
+
+        with mock.patch.object(
+                packages.os, "rename",
+                swap_in_link_stranger()), \
+                mock.patch.object(packages.os, "symlink",
+                                  failing_symlink):
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_lock(self.app, self.app)
+        message = str(caught.exception)
+        backup = assert_third_named(message)
+        self.assertIn("restoring it failed", message)
+        self.assertEqual(
+            os.readlink(os.path.join(self.app, backup)),
+            other)
+        reset()
+        # (3, regular spelling) os.link fails the
+        # same way, third planted before the
+        # fallback rename.
+        def failing_link(src, dst, *args, **kwargs):
+            if os.path.basename(str(dst)) == \
+                    "onx.lock" and \
+                    os.path.basename(
+                        str(src)).startswith(
+                            ".onx-lock-prev-"):
+                if not os.path.lexists(lock):
+                    real_symlink(third, lock)
+                raise PermissionError(
+                    13, "Permission denied")
+            return real_link(src, dst, *args, **kwargs)
+
+        with mock.patch.object(
+                packages.os, "rename",
+                swap_in_regular_stranger()), \
+                mock.patch.object(packages.os, "link",
+                                  failing_link):
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_lock(self.app, self.app)
+        message = str(caught.exception)
+        backup = assert_third_named(message)
+        self.assertIn("restoring it failed", message)
+        with open(os.path.join(self.app, backup),
+                  encoding="utf-8") as f:
+            self.assertEqual(f.read(), "stranger\n")
+        reset()
+        # (4) A directory moved aside, third entry
+        # occupying onx.lock throughout the restore
+        # check: both are named, neither touched.
+        swapped = []
+
+        def swapping_rename_dir(src, dst, *args,
+                                **kwargs):
+            if not swapped and \
+                    os.path.basename(str(src)) == \
+                    "onx.lock":
+                swapped.append(True)
+                os.unlink(lock)
+                write(os.path.join(lock, "keep.txt"),
+                      "keep\n")
+                result = real_rename(src, dst, *args,
+                                     **kwargs)
+                real_symlink(third, lock)
+                return result
+            return real_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.object(packages.os, "rename",
+                               swapping_rename_dir):
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_lock(self.app, self.app)
+        message = str(caught.exception)
+        backup = assert_third_named(message)
+        self.assertIn("a directory", message)
+        with open(os.path.join(self.app, backup,
+                               "keep.txt"),
+                  encoding="utf-8") as f:
+            self.assertEqual(f.read(), "keep\n")
+        reset()
+        for target, text in ((other, "other\n"),
+                             (third, "third\n")):
+            with open(target, encoding="utf-8") as f:
+                self.assertEqual(f.read(), text)
+        _cmd_lock(self.app, self.app)
+        self.assertEqual(leftovers(), [])
+
+    def test_lock_restore_left_occupant_snapshot_races(self):
+        # Fourth re-review, diagnostic break in left()
+        # itself: the occupant description was a single
+        # stat -> describe with "now" wording, so an
+        # occupant swapped between the stat and the
+        # readlink was invented (a link swapped for a
+        # directory or removed described as a symlink
+        # to ""), a third link swapped for a fourth
+        # or an entry planted after an absent stat was
+        # described stale, and a PermissionError from
+        # the occupant stat escaped left() hiding the
+        # backup name and the occupant behind a
+        # generic message.  left() now re-stats and
+        # compares identity in a bounded loop,
+        # re-describing on change; on exhaustion or
+        # inspection failure it claims no occupant
+        # description and still names the lock path
+        # and the backup.  Each form below fails
+        # without that.  The moved-aside entry is a
+        # directory in every case, so left() is the
+        # path that must describe the occupant.
+        _cmd_lock(self.app, self.app)
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        third = os.path.join(self.tmp, "third.txt")
+        write(third, "third\n")
+        fourth = os.path.join(self.tmp, "fourth.txt")
+        write(fourth, "fourth\n")
+        real_rename = os.rename
+        real_symlink = os.symlink
+        real_readlink = os.readlink
+        real_stat = os.stat
+        real_lstat = os.lstat
+        armed = [False]
+
+        def leftovers():
+            return [entry for entry in os.listdir(self.app)
+                    if entry.startswith(".onx-lock-")]
+
+        def reset():
+            armed[0] = False
+            for entry in leftovers():
+                path = os.path.join(self.app, entry)
+                if os.path.isdir(path) and \
+                        not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.unlink(path)
+            if os.path.lexists(lock):
+                if os.path.isdir(lock) and \
+                        not os.path.islink(lock):
+                    shutil.rmtree(lock)
+                else:
+                    os.unlink(lock)
+            with open(lock, "wb") as f:
+                f.write(lock_bytes)
+
+        def backup_named(message):
+            backups = leftovers()
+            self.assertEqual(len(backups), 1)
+            self.assertIn(backups[0], message)
+            with open(os.path.join(
+                    self.app, backups[0], "keep.txt"),
+                    encoding="utf-8") as f:
+                self.assertEqual(f.read(), "keep\n")
+            return backups[0]
+
+        def swapping_rename_dir(plant):
+            swapped = []
+
+            def swapping_rename(src, dst, *args,
+                                **kwargs):
+                if not swapped and \
+                        os.path.basename(str(src)) == \
+                        "onx.lock":
+                    swapped.append(True)
+                    os.unlink(lock)
+                    write(os.path.join(lock, "keep.txt"),
+                          "keep\n")
+                    result = real_rename(src, dst, *args,
+                                         **kwargs)
+                    if plant:
+                        try:
+                            real_symlink(third, lock)
+                        except (OSError,
+                                NotImplementedError):
+                            self.skipTest(
+                                "symlinks unavailable")
+                    armed[0] = True
+                    return result
+                return real_rename(src, dst, *args,
+                                   **kwargs)
+            return swapping_rename
+
+        def stat_patches(mode):
+            state = {"count": 0, "done": False}
+
+            def wrap(real):
+                def wrapper(path, *args, **kwargs):
+                    if armed[0] and os.path.basename(
+                            str(path)) == "onx.lock":
+                        state["count"] += 1
+                        if mode == "plant_after_absent" \
+                                and not state["done"]:
+                            try:
+                                return real(path, *args,
+                                            **kwargs)
+                            except FileNotFoundError:
+                                state["done"] = True
+                                real_symlink(third, lock)
+                                raise
+                        if mode == "fail_first" and \
+                                state["count"] == 1:
+                            raise PermissionError(
+                                13, "Permission denied")
+                        if mode == "fail_recheck" and \
+                                state["count"] == 2:
+                            raise PermissionError(
+                                13, "Permission denied")
+                    return real(path, *args, **kwargs)
+                return wrapper
+            return [
+                mock.patch.object(packages.os, "stat",
+                                  wrap(real_stat)),
+                mock.patch.object(packages.os, "lstat",
+                                  wrap(real_lstat))]
+
+        def run_case(plant=True, readlink_hook=None,
+                     stat_mode=None):
+            reset()
+            patches = [mock.patch.object(
+                packages.os, "rename",
+                swapping_rename_dir(plant))]
+            if readlink_hook is not None:
+                patches.append(mock.patch.object(
+                    packages.os, "readlink",
+                    readlink_hook))
+            if stat_mode is not None:
+                patches.extend(stat_patches(stat_mode))
+            with contextlib.ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
+                with self.assertRaises(
+                        packages.PackageError) as caught:
+                    _cmd_lock(self.app, self.app)
+            return (str(caught.exception),
+                    caught.exception.message_ar)
+
+        def occupant_readlink(hook):
+            def wrapper(path, *args, **kwargs):
+                if armed[0] and os.path.basename(
+                        str(path)) == "onx.lock":
+                    return hook(path, args, kwargs)
+                return real_readlink(path, *args,
+                                     **kwargs)
+            return wrapper
+
+        # (A1) Link swapped for a directory between
+        # the occupant stat and its readlink: the
+        # directory is described, never a symlink
+        # to "".
+        with self.subTest(case="link swapped for dir"):
+            done = []
+
+            def swap_for_dir(path, args, kwargs):
+                if not done:
+                    done.append(True)
+                    os.unlink(lock)
+                    write(os.path.join(
+                        lock, "occupant.txt"),
+                        "occupant\n")
+                return real_readlink(path, *args,
+                                     **kwargs)
+
+            message, _ar = run_case(
+                readlink_hook=occupant_readlink(
+                    swap_for_dir))
+            backup_named(message)
+            self.assertIn("when inspected was a "
+                          "directory", message)
+            self.assertNotIn('symlink/junction to ""',
+                             message)
+            self.assertNotIn("third.txt", message)
+            with open(os.path.join(lock, "occupant.txt"),
+                      encoding="utf-8") as f:
+                self.assertEqual(f.read(), "occupant\n")
+        # (A2) Link removed in the same window: no
+        # entry at inspection, never a symlink to "".
+        with self.subTest(case="link removed"):
+            done = []
+
+            def remove_link(path, args, kwargs):
+                if not done:
+                    done.append(True)
+                    os.unlink(lock)
+                return real_readlink(path, *args,
+                                     **kwargs)
+
+            message, _ar = run_case(
+                readlink_hook=occupant_readlink(
+                    remove_link))
+            backup_named(message)
+            self.assertIn("no entry was at", message)
+            self.assertIn("when inspected", message)
+            self.assertNotIn('symlink/junction to ""',
+                             message)
+            self.assertNotIn("third.txt", message)
+            self.assertFalse(os.path.lexists(lock))
+        # (A3) Third link swapped for a fourth after
+        # its target was read: the fourth, the last
+        # stable snapshot, is described -- not the
+        # stale third under "now" wording.
+        with self.subTest(case="third swapped fourth"):
+            done = []
+
+            def swap_for_fourth(path, args, kwargs):
+                target = real_readlink(path, *args,
+                                       **kwargs)
+                if not done:
+                    done.append(True)
+                    os.unlink(lock)
+                    real_symlink(fourth, lock)
+                return target
+
+            message, message_ar = run_case(
+                readlink_hook=occupant_readlink(
+                    swap_for_fourth))
+            backup_named(message)
+            self.assertIn("fourth.txt", message)
+            self.assertNotIn("third.txt", message)
+            self.assertIn("when inspected", message)
+            self.assertIn("last stable inspection "
+                          "snapshot", message)
+            self.assertNotIn("now at", message)
+            self.assertIn("عند الفحص", message_ar)
+            self.assertEqual(os.readlink(lock), fourth)
+        # (A4) Entry planted after the occupant stat
+        # found nothing: the planted entry is
+        # described, not a stale "no entry now".
+        with self.subTest(case="planted after absent"):
+            message, _ar = run_case(
+                plant=False,
+                stat_mode="plant_after_absent")
+            backup_named(message)
+            self.assertIn("third.txt", message)
+            self.assertIn("symlink/junction to",
+                          message)
+            self.assertIn("when inspected", message)
+            self.assertEqual(os.readlink(lock), third)
+        # (A5) Readlink itself fails while the link
+        # identity is stable: an unreadable target
+        # is described, never "".
+        with self.subTest(case="readlink unreadable"):
+            done = []
+
+            def failing_readlink(path, args, kwargs):
+                if not done:
+                    done.append(True)
+                    raise PermissionError(
+                        13, "Permission denied")
+                return real_readlink(path, *args,
+                                     **kwargs)
+
+            message, _ar = run_case(
+                readlink_hook=occupant_readlink(
+                    failing_readlink))
+            backup_named(message)
+            self.assertIn("whose target could not be "
+                          "read", message)
+            self.assertNotIn('symlink/junction to ""',
+                             message)
+            self.assertNotIn("third.txt", message)
+            self.assertEqual(os.readlink(lock), third)
+        # (A6) Occupant changes on every inspection:
+        # the bounded loop gives up claiming a
+        # description, naming the path and backup.
+        with self.subTest(case="keeps changing"):
+            calls = []
+
+            def always_swap(path, args, kwargs):
+                target = real_readlink(path, *args,
+                                       **kwargs)
+                calls.append(target)
+                if len(calls) <= 10:
+                    os.unlink(lock)
+                    real_symlink(
+                        fourth if target == third
+                        else third, lock)
+                return target
+
+            message, message_ar = run_case(
+                readlink_hook=occupant_readlink(
+                    always_swap))
+            backup_named(message)
+            self.assertIn("kept changing while it was "
+                          "being inspected", message)
+            self.assertIn("could not be described "
+                          "stably", message)
+            self.assertIn("onx.lock", message)
+            self.assertNotIn("third.txt", message)
+            self.assertNotIn("fourth.txt", message)
+            self.assertIn("اتغيّر أثناء الفحص",
+                          message_ar)
+            self.assertGreaterEqual(len(calls), 2)
+            self.assertLessEqual(len(calls), 5)
+            self.assertIn(os.readlink(lock),
+                          (third, fourth))
+        # (B1) The occupant stat itself fails with
+        # PermissionError: a full diagnostic naming
+        # the backup and the lock path, claiming no
+        # occupant description, not a generic error.
+        with self.subTest(case="stat fails first"):
+            message, message_ar = run_case(
+                stat_mode="fail_first")
+            backup_named(message)
+            self.assertIn("could not be inspected",
+                          message)
+            self.assertIn("Permission denied", message)
+            self.assertIn("onx.lock", message)
+            self.assertNotIn("third.txt", message)
+            self.assertIn("ما اتفحصش", message_ar)
+            self.assertEqual(os.readlink(lock), third)
+        # (B2) The re-check stat fails the same way
+        # after a successful first inspection.
+        with self.subTest(case="stat fails recheck"):
+            message, _ar = run_case(
+                stat_mode="fail_recheck")
+            backup_named(message)
+            self.assertIn("could not be inspected",
+                          message)
+            self.assertIn("Permission denied", message)
+            self.assertIn("onx.lock", message)
+            self.assertNotIn("third.txt", message)
+            self.assertEqual(os.readlink(lock), third)
+        reset()
+        for target, text in ((third, "third\n"),
+                             (fourth, "fourth\n")):
+            with open(target, encoding="utf-8") as f:
+                self.assertEqual(f.read(), text)
+        _cmd_lock(self.app, self.app)
+        self.assertEqual(leftovers(), [])
+
+    def test_lock_tamper_during_link_recovers_previous(self):
+        # Re-review break B: tampering with the temp or
+        # the installed lock during os.link surfaced as
+        # a preserved-temp error that bypassed the
+        # post-write verification and recovery -- the
+        # polluted lock stayed installed and the
+        # previous lock was already deleted under a
+        # misleading message.  The installed inode and
+        # bytes are compared, the backup is not deleted
+        # before that verification, and preserved
+        # entries ride through recovery by name.
+        _cmd_lock(self.app, self.app)
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        stranger = os.path.join(self.tmp, "stranger.txt")
+        write(stranger, "stranger\n")
+        real_link = os.link
+
+        def leftovers():
+            return [entry for entry in os.listdir(self.app)
+                    if entry.startswith(".onx-lock-")]
+
+        def run_tampered(tamper):
+            done = []
+
+            def tampering_link(src, dst, *args, **kwargs):
+                result = real_link(src, dst, *args,
+                                   **kwargs)
+                if not done and os.path.basename(
+                        str(dst)) == "onx.lock":
+                    done.append(True)
+                    tamper(src, kwargs)
+                return result
+
+            with mock.patch.object(packages.os, "link",
+                                   tampering_link):
+                with self.assertRaises(
+                        packages.PackageError) as caught:
+                    _cmd_lock(self.app, self.app)
+            return str(caught.exception)
+
+        # Installed bytes polluted during the link:
+        # the exact previous lock is restored, the
+        # polluted temp copy preserved and named.
+        def pollute(src, kwargs):
+            with open(lock, "r+b") as f:
+                f.write(b"JUNK")
+
+        message = run_tampered(pollute)
+        self.assertIn("previous onx.lock was restored",
+                      message)
+        with open(lock, "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        left = leftovers()
+        self.assertEqual(len(left), 1)
+        self.assertIn(left[0], message)
+        with open(os.path.join(self.app, left[0]),
+                  "rb") as f:
+            self.assertTrue(f.read().startswith(b"JUNK"))
+        os.unlink(os.path.join(self.app, left[0]))
+        # Temp name swapped for a stranger during the
+        # link: previous restored, stranger preserved.
+        def swap_tmp(src, kwargs):
+            os.unlink(src, dir_fd=kwargs.get("src_dir_fd"))
+            try:
+                os.symlink(stranger, src,
+                           dir_fd=kwargs.get("src_dir_fd"))
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+
+        message = run_tampered(swap_tmp)
+        self.assertIn("previous onx.lock was restored",
+                      message)
+        with open(lock, "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        left = leftovers()
+        self.assertEqual(len(left), 1)
+        self.assertIn(left[0], message)
+        self.assertEqual(
+            os.readlink(os.path.join(self.app, left[0])),
+            stranger)
+        os.unlink(os.path.join(self.app, left[0]))
+        # Backup name swapped for a stranger during the
+        # link: cleanup preserves and names it, and
+        # recovery still restores the previous lock
+        # content instead of deleting the stranger or
+        # losing the previous lock silently.
+        def swap_backup(src, kwargs):
+            backups = [entry for entry in
+                       os.listdir(self.app)
+                       if entry.startswith(
+                           ".onx-lock-prev-")]
+            self.assertEqual(len(backups), 1)
+            os.unlink(os.path.join(self.app, backups[0]))
+            os.symlink(stranger,
+                       os.path.join(self.app, backups[0]))
+
+        message = run_tampered(swap_backup)
+        self.assertIn("previous onx.lock was restored",
+                      message)
+        with open(lock, "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        left = leftovers()
+        self.assertEqual(len(left), 1)
+        self.assertIn(left[0], message)
+        self.assertEqual(
+            os.readlink(os.path.join(self.app, left[0])),
+            stranger)
+        os.unlink(os.path.join(self.app, left[0]))
+        # A source corrupted during the link fails the
+        # post-write verification with the backup still
+        # held: exact previous restored, nothing left.
+        greeter_src = os.path.join(
+            self.tmp, "greeter", "greeter.onx")
+        with open(greeter_src, "rb") as f:
+            greeter_bytes = f.read()
+
+        def corrupt_source(src, kwargs):
+            write(greeter_src, "JUNK\n")
+
+        message = run_tampered(corrupt_source)
+        self.assertIn("previous onx.lock was restored",
+                      message)
+        with open(lock, "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        self.assertEqual(leftovers(), [])
+        with open(greeter_src, "wb") as f:
+            f.write(greeter_bytes)
+        # Installed lock name swapped for a stranger
+        # during the link: the stranger is preserved in
+        # place, the exact previous entry preserved at
+        # its named backup, neither silently deleted
+        # and no restored claim made.
+        def swap_lock(src, kwargs):
+            os.unlink(lock)
+            os.symlink(stranger, lock)
+
+        message = run_tampered(swap_lock)
+        self.assertNotIn("previous onx.lock was restored",
+                         message)
+        self.assertEqual(os.readlink(lock), stranger)
+        left = leftovers()
+        self.assertEqual(len(left), 1)
+        self.assertIn(left[0], message)
+        with open(os.path.join(self.app, left[0]),
+                  "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        os.unlink(os.path.join(self.app, left[0]))
+        os.unlink(lock)
+        with open(lock, "wb") as f:
+            f.write(lock_bytes)
+        # Installed lock deleted during the link: the
+        # exact previous entry installs back into the
+        # absent name, nothing left over.
+        def delete_lock(src, kwargs):
+            os.unlink(lock)
+
+        message = run_tampered(delete_lock)
+        self.assertIn("previous onx.lock was restored",
+                      message)
+        with open(lock, "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        self.assertEqual(leftovers(), [])
+        # No previous lock: the polluted install is
+        # removed, the polluted temp named, and a
+        # deliberate re-lock then succeeds cleanly.
+        os.unlink(lock)
+        message = run_tampered(pollute)
+        self.assertIn("new onx.lock was removed", message)
+        self.assertFalse(os.path.lexists(lock))
+        left = leftovers()
+        self.assertEqual(len(left), 1)
+        self.assertIn(left[0], message)
+        os.unlink(os.path.join(self.app, left[0]))
+        _cmd_lock(self.app, self.app)
+        with open(lock, "rb") as f:
+            self.assertEqual(f.read(), lock_bytes)
+        self.assertEqual(leftovers(), [])
+
+    def test_broken_link_source_verified_from_installed(self):
+        # Re-review break C: a broken link left where a
+        # deleted source was counted as deleted in the
+        # documentation, but the location judgement by
+        # realpath resolved it to its gone target and
+        # always refused.  The occupant name is judged
+        # as the locked location, so verify/check/run
+        # proceed from the installed copy, announced --
+        # while a tampered locked source still refuses.
+        self.direct_lock_install()
+        lock = os.path.join(self.app, "onx.lock")
+        with open(lock, "rb") as f:
+            lock_bytes = f.read()
+        for name in ("greeter", "mathlib"):
+            shutil.rmtree(os.path.join(self.tmp, name))
+            try:
+                os.symlink(
+                    os.path.join(self.tmp,
+                                 "nowhere-" + name),
+                    os.path.join(self.tmp, name))
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+        _manifest, pkgs = packages.verify_lock(
+            self.app, self.app)
+        self.assertEqual(
+            {pkg["name"]: pkg.get("source_missing")
+             for pkg in pkgs},
+            {"greeter": True, "mathlib": True})
+        _m, _p, _t, _r, bound = packages.cmd_verify(
+            self.app, self.app)
+        self.assertTrue(any(
+            'package "greeter" source "../greeter" '
+            "is deleted" in warning
+            for warning in bound["warnings"]),
+            bound["warnings"])
+        proc = self.onx("run", "app/main.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("hello world 42", proc.stdout)
+        self.assertIn("is deleted", proc.stderr)
+        # The broken link is not followed and does not
+        # bless a tampered locked source: the declared
+        # path must still name the locked location.
+        document = json.loads(lock_bytes)
+        document["packages"][0]["source"] = "../../etc"
+        with open(lock, "wb") as f:
+            f.write(packages._lock_bytes(document))
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            packages.cmd_verify(self.app, self.app)
+        message = str(caught.exception)
+        self.assertIn('"../../etc"', message)
+        self.assertIn('"../greeter"', message)
+        self.assertIn("lexically", message)
+        with open(lock, "wb") as f:
+            f.write(lock_bytes)
+        packages.cmd_verify(self.app, self.app)
+        # A declared path through a symlinked parent
+        # still locates the broken-link source: the
+        # existing ancestor resolves for real, the
+        # broken final component occupies its location.
+        os.unlink(os.path.join(self.tmp, "greeter"))
+        os.unlink(os.path.join(self.tmp, "mathlib"))
+        write(os.path.join(self.tmp, "greeter", "onx.toml"),
+              manifest("greeter", "1.0.0",
+                       [("mathlib", "2.0.0",
+                         "../mathlib")]))
+        write(os.path.join(self.tmp, "greeter",
+                           "greeter.onx"),
+              "import mathlib\n\n"
+              "def greet(name: str) -> str:\n"
+              '    return "hello " + name + " " + '
+              "str(mathlib.double(21))\n")
+        write(os.path.join(self.tmp, "mathlib", "onx.toml"),
+              manifest("mathlib", "2.0.0"))
+        write(os.path.join(self.tmp, "mathlib",
+                           "mathlib.onx"),
+              "def double(x: int) -> int:\n"
+              "    return x + x\n")
+        try:
+            os.symlink(self.tmp,
+                       os.path.join(self.tmp, "linkdir"))
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        app2 = os.path.join(self.tmp, "app2")
+        write(os.path.join(app2, "onx.toml"),
+              manifest("app", "0.1.0",
+                       [("greeter", "1.0.0",
+                         "../linkdir/greeter"),
+                        ("mathlib", "2.0.0",
+                         "../mathlib")]))
+        write(os.path.join(app2, "main.onx"),
+              "import greeter\n\n"
+              "def main() -> None:\n"
+              "    print(greeter.greet('world'))\n")
+        _cmd_lock(app2, app2)
+        _cmd_install(app2, app2)
+        shutil.rmtree(os.path.join(self.tmp, "greeter"))
+        os.symlink(os.path.join(self.tmp, "nowhere"),
+                   os.path.join(self.tmp, "greeter"))
+        packages.cmd_verify(app2, app2)
+
+    def test_orphan_announcement_not_suppressed_by_text(self):
+        # Re-review break D: the recovery announcement
+        # was suppressed whenever the failure's own
+        # text contained the announcement phrase.  An
+        # internal flag tracks it now, so a check error
+        # quoting the phrase still carries the real
+        # announcement, naming the removed tree.
+        self.direct_lock_install()
+        name = ".staging-0123456789abcdef"
+        orphan = self.make_orphan_staging(name)
+
+        def boom(path, context, pkg_name):
+            raise RuntimeError(
+                "recovered: removed orphan staging "
+                "tree (fake) check exploded")
+
+        with self.assertRaises(RuntimeError) as caught:
+            _cmd_install(self.app, self.app,
+                         check_fn=boom)
+        message = str(caught.exception)
+        self.assertFalse(os.path.lexists(orphan))
+        self.assertIn(
+            f'recovered: removed orphan staging '
+            f'tree(s) ".onx/{name}"', message)
+        self.assertIn("(fake) check exploded", message)
+        # The same for a PackageError quoting the
+        # phrase and carrying its own recovery data:
+        # the real names are announced and recorded
+        # alongside, never replaced by the fake ones.
+        orphan = self.make_orphan_staging(name)
+
+        def boom_pkg(path, context, pkg_name):
+            raise packages.PackageError(
+                "ONX-E7402",
+                "recovered: removed orphan staging "
+                "tree (fake)",
+                "fake", "fix", "fix",
+                data={"recovered_orphan_staging":
+                      [".onx/.staging-ffffffffffffffff"]})
+
+        with self.assertRaises(
+                packages.PackageError) as caught:
+            _cmd_install(self.app, self.app,
+                         check_fn=boom_pkg)
+        message = str(caught.exception)
+        self.assertFalse(os.path.lexists(orphan))
+        self.assertIn(name, message)
+        self.assertEqual(
+            caught.exception.data.get(
+                "recovered_orphan_staging"),
+            [f".onx/{name}",
+             ".onx/.staging-ffffffffffffffff"])
+        _cmd_install(self.app, self.app)
+        packages.cmd_verify(self.app, self.app)
+
+    def test_orphan_staging_xattr_refused_preserved(self):
+        # Re-review break E: an orphan staging entry
+        # carrying an extended attribute -- a user.*
+        # attribute or a security.capability -- was
+        # deleted as a proven orphan.  Staging this
+        # tool writes carries none, so any xattr on
+        # the root, a directory or a file refuses the
+        # install with the tree preserved and named.
+        if sys.platform == "win32" or \
+                not hasattr(os, "setxattr"):
+            self.skipTest("extended attributes unavailable")
+        self.direct_lock_install()
+        name = ".staging-0123456789abcdef"
+        cases = [
+            ("packages/greeter/greeter.onx", "user.evil"),
+            ("packages/greeter", "user.evil"),
+            ("", "user.evil"),
+            ("packages/greeter/greeter.onx",
+             "security.capability"),
+        ]
+        for rel, attr in cases:
+            orphan = self.make_orphan_staging(name)
+            target = os.path.join(orphan, rel) if rel \
+                else orphan
+            value = b"keepme"
+            if attr == "security.capability":
+                import struct
+                value = struct.pack(
+                    "<IIIII", 0x02000000, 0, 0, 0, 0)
+            try:
+                os.setxattr(target, attr, value)
+            except OSError:
+                shutil.rmtree(orphan)
+                continue
+            with self.assertRaises(
+                    packages.PackageError) as caught:
+                _cmd_install(self.app, self.app)
+            message = str(caught.exception)
+            self.assertIn("extended attribute", message)
+            self.assertIn(attr, message)
+            self.assertTrue(os.path.lexists(target))
+            self.assertEqual(
+                os.getxattr(target, attr), value)
+            shutil.rmtree(orphan)
+        _cmd_install(self.app, self.app)
+        packages.cmd_verify(self.app, self.app)
+
+    def test_deep_stem_65_directories_consistent(self):
+        # A module stem nested 65 directories deep locks
+        # and installs, and the package source checked
+        # directly judges the same import: no silent
+        # 64-directory cap in the root library scope.
+        greeter = os.path.join(self.tmp, "greeter")
+        deep = os.path.join(greeter, *(["d"] * 65))
+        write(os.path.join(deep, "helper.onx"),
+              'def bang() -> str:\n    return "!"\n')
+        write(os.path.join(greeter, "greeter.onx"),
+              "import mathlib\n"
+              "import helper\n\n"
+              "def greet(name: str) -> str:\n"
+              '    return "hello " + name + " " + '
+              "str(mathlib.double(21)) + helper.bang()\n")
+        write(os.path.join(self.app, "main.onx"),
+              "import greeter\n\n"
+              "def main() -> None:\n"
+              "    print(greeter.greet('world'))\n")
+        self.lock_install()
+        proc = self.onx("run", "app/main.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("hello world 42!", proc.stdout)
+        proc = self.onx("pkg", "lock", "greeter")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.onx("pkg", "install", "greeter")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.onx("check", "greeter/greeter.onx")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.onx("check", "greeter")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 
 # Run 102: this suite timed out at the bridge's 1200s on
