@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Windows CI bridge: milestone-4, 5.x slice tests, check
-timing, and benchmark raw numbers via the existing CI test steps.
+"""Windows CI bridge: milestone-4, 5.x slice tests, the 5.3
+Neovim editor proof, check timing, and benchmark raw numbers
+via the existing CI test steps.
 
 Why this exists: the GitHub identity used for pushes cannot modify
 .github/workflows/* (403, the Workflows privilege is separate from
@@ -24,9 +25,16 @@ explicit bridge, not a hidden side effect:
     test_speed_slice.py, and test_packages.py (a missing
     required slice fails the step; a missing test_lsp.py is an
     explicit printed skip, never silent; test_packages.py runs
-    in parallel queue workers -- run 114 below), (3)
-    tools/check_timing.py
-    publishing raw p50/p95/max per target, (4) the full benchmark
+    in parallel queue workers -- run 114 below), (3) the 5.3
+    editor proof: pinned Neovim v0.10.4 (downloaded, SHA-256
+    verified, safely extracted in a temp dir) driving the ONYX
+    LSP server headlessly through a manual Lua setup -- break
+    line 37 of a temp copy of examples/study_tasks/main.onx,
+    ONX-E1001 appears, fix it, it clears, hover and imported
+    definition answer (run_neovim_editor below; a download,
+    hash, extraction or editor failure fails the stage, never
+    a silent skip), (4) tools/check_timing.py
+    publishing raw p50/p95/max per target, (5) the full benchmark
     suite (benchmarks/run_suite.py, defaults: 7 timed runs per
     variant, Python variant included; only --out points at a temp
     file whose contents are printed to stdout between BEGIN/END
@@ -45,7 +53,8 @@ explicit bridge, not a hidden side effect:
     went green with its numbers locked in that log), annotations
     are readable through the public annotations API.  Exactly
     one aggregated ::notice/::error annotation per stage (slice
-    tests, check timing, benchmark), its message carrying every
+    tests, Neovim editor, check timing, benchmark), its message
+    carrying every
     slice result plus a tail excerpt of each failing slice's
     output (run 66: five slices failed and PASS/FAIL alone left
     the causes locked in the admin-only log), every raw
@@ -58,9 +67,15 @@ explicit bridge, not a hidden side effect:
     the step fails after printing the full raw output, rather
     than going green with numbers nobody can read.
   * Safety bounds: children are a fixed allowlist of in-tree
-    scripts run with sys.executable, no shell, and this hook does
-    no network access and downloads nothing.  Each child has a
-    timeout (milestone-4 and each slice 1200s, check timing 900s,
+    scripts run with sys.executable, no shell.  The one network
+    access in the whole hook is the editor stage's pinned
+    Neovim v0.10.4 zip from the official neovim/neovim GitHub
+    release, size-capped, deadline-bound, SHA-256-verified
+    against the release page value, and extracted with
+    zip-slip/symlink rejection into a temp dir that is always
+    cleaned up; any failure there fails the stage explicitly.
+    Each child has a timeout (milestone-4 and each slice 1200s,
+    editor download 180s + nvim 420s, check timing 900s,
     benchmark 3600s; worst case under the 6h job limit), a timeout
     is a failure (rc 124) with the partial output printed, and
     children inherit the environment with PYTHONUTF8 defaulted to
@@ -99,7 +114,8 @@ explicit bridge, not a hidden side effect:
     forced local run never claims to be Windows Server CI.
 
 Removal: once .github/workflows/windows.yml is pushed with its own
-milestone-4, 5.x slice, check-timing, and benchmark steps (owner
+milestone-4, 5.x slice, Neovim editor, check-timing, and
+benchmark steps (owner
 edit via the GitHub web UI, or a Workflows-scoped identity),
 delete the hook at the end of tests/test_ui_js.py and this file in
 the same change, otherwise every stage runs twice per CI run.
@@ -112,15 +128,19 @@ itself, so they can never silently change what was measured:
 Run directly:  python3 tests/test_windows_benchmark.py
   (gate/hook unit tests, then the stages if the gate is open)
 Force a mini local run (all stages; the closing line does not
-claim Windows Server):
+claim Windows Server; on a non-Windows machine the editor stage
+fails explicitly because nvim-win64 cannot run there -- it is
+never silently skipped):
   ONYX_WINDOWS_BENCH=1 ONYX_WINDOWS_BENCH_ONLY=compute \
       ONYX_WINDOWS_BENCH_RUNS=1 python3 tests/test_windows_benchmark.py
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -128,6 +148,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
+import zipfile
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -155,12 +177,31 @@ OPTIONAL_SLICE_TESTS = frozenset({"test_lsp.py"})
 # slices are tens of seconds each; 1200s leaves wide headroom
 # for a slower Windows runner while still bounding a hang.
 # Worst case total (1200 + 6*1200 + packages discovery 300 +
-# one parallel queue wave 1200 + 900 + 3600) stays under the
-# default 6h GitHub job limit.
+# one parallel queue wave 1200 + editor 180+60+420 + 900 +
+# 3600) stays under the default 6h GitHub job limit.
 MILESTONE4_TIMEOUT_S = 1200
 SLICE_TIMEOUT_S = 1200
 CHECK_TIMING_TIMEOUT_S = 900
 BENCHMARK_TIMEOUT_S = 3600
+
+# 5.3 editor stage: exactly one pinned external artifact.
+# The SHA-256 is the value published on the official
+# neovim/neovim v0.10.4 release page for nvim-win64.zip;
+# a mismatch (or any download/extraction failure) fails
+# the stage explicitly, never a silent skip.  The same
+# Neovim version carried the Linux editor proof, so the
+# Windows run is the same client, not a moving target.
+NEOVIM_VERSION = "0.10.4"
+NEOVIM_URL = ("https://github.com/neovim/neovim/releases/"
+              "download/v0.10.4/nvim-win64.zip")
+NEOVIM_SHA256 = ("dceeb8301f64e244e3e2dffaedbb153bd01c0c6ecb"
+                 "5024a90e3172dc8e65555c")
+NEOVIM_DOWNLOAD_TIMEOUT_S = 180
+NEOVIM_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024
+NEOVIM_EXTRACT_MAX_BYTES = 512 * 1024 * 1024
+NEOVIM_EXTRACT_MAX_ENTRIES = 20000
+NEOVIM_VERSION_TIMEOUT_S = 60
+NEOVIM_EDITOR_TIMEOUT_S = 420
 
 # Run 106/110/114: test_packages.py in parallel queue
 # workers (see the module docstring and
@@ -350,8 +391,8 @@ def _child_env(extra=None):
     defaulted to 1 exactly as the workflow sets it, so a forced
     local run matches CI and Arabic diagnostics cannot crash a
     child on a cp1252 Windows console.  ``extra`` carries only
-    the packages-worker label/watchdog the bridge itself sets;
-    the hook itself does no network access or downloads."""
+    values the bridge itself sets (the packages-worker
+    label/watchdog, the editor stage's temp paths)."""
     env = dict(os.environ)
     env.setdefault("PYTHONUTF8", "1")
     if extra:
@@ -1169,6 +1210,688 @@ def run_slice_tests():
     return 0
 
 
+# --- 5.3 editor stage: Neovim + ONYX LSP on Windows ---
+#
+# The Linux half of 5.3 ran Neovim 0.10.4's built-in LSP
+# client against a manual Lua setup on a copy of
+# examples/study_tasks.  This stage is the same proof on
+# the Windows runner: the pinned official nvim-win64.zip,
+# hash-verified, headless, same break/fix/hover/definition
+# script.  Declared limits ride in every annotation: the
+# machine is the windows-latest runner (Windows Server),
+# not Abdullah's device; the setup is manual Lua, not a
+# shipped plugin; edits go through the editor API, not
+# keystrokes.  Nothing here is optional: a network, hash,
+# extraction, version or editor failure fails the stage
+# with an ::error annotation, never a silent skip.
+
+_NEOVIM_REQUIRED_ITEMS = (
+    "lsp_initialized",
+    "initial_diagnostics",
+    "break_e1001",
+    "fix_clears_e1001",
+    "hover",
+    "definition",
+)
+
+
+def _neovim_declarations(forced):
+    """The honesty lines every editor annotation carries."""
+    if forced:
+        machine = ("machine: forced run on this machine; "
+                   "not Windows Server CI proof unless "
+                   "this machine is that runner, and not "
+                   "Abdullah's device by itself")
+    else:
+        machine = ("machine: Windows GitHub Actions runner "
+                   "(windows-latest is Windows Server; "
+                   "this gate also fires on a self-hosted "
+                   "Windows runner, so the CI log's runner "
+                   "label decides) -- not Abdullah's device")
+    return [
+        machine,
+        "setup: manual Lua vim.lsp.start with Neovim's "
+        "built-in LSP client; no shipped ONYX plugin",
+        "edits: editor API (nvim_buf_set_lines), not "
+        "keystrokes; example copied to a temp dir, the "
+        "tree is not modified",
+    ]
+
+
+def _fit_annotation(kind, title, mandatory, optional=()):
+    """One aggregated annotation inside the 4 KiB budget.
+
+    Mandatory lines (declarations, verdicts) always ride;
+    optional detail lines are appended while they fit and
+    any omission is declared, never silent.  If even the
+    mandatory block overflows it is cut with a marker --
+    the verdict lines are ordered first by the caller so
+    the cut eats detail, not results."""
+    def size(text):
+        return len(text.encode("utf-8", "replace"))
+
+    lines = list(mandatory)
+    omitted = 0
+    for line in optional:
+        if size("\n".join(lines + [line])) \
+                <= ANNOTATION_BUDGET_BYTES:
+            lines.append(line)
+        else:
+            omitted += 1
+    if omitted:
+        note = (f"... and {omitted} more detail line(s) "
+                "omitted (annotation budget); full output "
+                "is in the step log")
+        if size("\n".join(lines + [note])) \
+                <= ANNOTATION_BUDGET_BYTES:
+            lines.append(note)
+    message = "\n".join(lines)
+    if size(message) > ANNOTATION_BUDGET_BYTES:
+        marker = "\n...[truncated: annotation budget]"
+        keep = ANNOTATION_BUDGET_BYTES - size(marker)
+        message = message.encode(
+            "utf-8", "replace")[:keep].decode(
+                "utf-8", "replace") + marker
+    return (f"{kind} title={title}::"
+            + _annotation_escape(message))
+
+
+def _download_neovim(dest, opener=None,
+                     max_bytes=NEOVIM_DOWNLOAD_MAX_BYTES,
+                     timeout=NEOVIM_DOWNLOAD_TIMEOUT_S):
+    """Download the pinned Neovim zip to dest; return bytes.
+
+    Deadline- and size-bound: a slow drip or an oversized
+    body raises instead of filling the runner disk or the
+    job clock.  ``opener`` is injectable so unit tests run
+    with no network.  Any failure propagates -- the stage
+    turns it into an explicit failure, never a skip."""
+    if opener is None:
+        opener = urllib.request.urlopen
+    request = urllib.request.Request(
+        NEOVIM_URL,
+        headers={"User-Agent": "onyx-windows-ci-bridge"})
+    deadline = time.monotonic() + timeout
+    total = 0
+    # Per-read socket timeout capped well under the whole
+    # deadline, so a stalled read cannot overshoot it by
+    # the full timeout before the loop re-checks.
+    with opener(request,
+                timeout=min(timeout, 30)) as response, \
+            open(dest, "wb") as out:
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"Neovim download exceeded {timeout}s "
+                    f"after {total} bytes")
+            chunk = response.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"Neovim download exceeded the "
+                    f"{max_bytes}-byte cap")
+            out.write(chunk)
+    if total == 0:
+        raise ValueError("Neovim download was empty")
+    return total
+
+
+def _verify_sha256(path, expected):
+    """SHA-256 of path; ValueError naming both hashes on
+    mismatch, so a tampered or wrong artifact is a loud
+    stage failure with the evidence in the annotation."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest()
+    if actual != expected:
+        raise ValueError(
+            f"SHA-256 mismatch for {os.path.basename(path)}: "
+            f"got {actual}, expected {expected} (official "
+            "neovim v0.10.4 release page); refusing to run "
+            "an unverified binary")
+    return actual
+
+
+def _safe_extract_zip(zip_path, dest):
+    """Extract zip_path under dest, refusing zip-slip.
+
+    Every entry is validated before anything is written:
+    absolute paths, drive letters, ``..`` components
+    (after normalising backslashes, which a Windows-made
+    zip may legitimately carry) and symlink entries are
+    refused outright,
+    and entry-count / total-size caps bound a hostile or
+    corrupt archive even though the hash already pinned
+    the bytes.  Extraction is manual streaming, never
+    extractall, and each target is re-checked to stay
+    under dest after joining."""
+    dest = os.path.abspath(dest)
+    os.makedirs(dest, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as archive:
+        infos = archive.infolist()
+        if len(infos) > NEOVIM_EXTRACT_MAX_ENTRIES:
+            raise ValueError(
+                f"zip has {len(infos)} entries, over the "
+                f"{NEOVIM_EXTRACT_MAX_ENTRIES} cap")
+        total = sum(info.file_size for info in infos)
+        if total > NEOVIM_EXTRACT_MAX_BYTES:
+            raise ValueError(
+                f"zip expands to {total} bytes, over the "
+                f"{NEOVIM_EXTRACT_MAX_BYTES}-byte cap")
+        targets = []
+        for info in infos:
+            name = info.filename.replace("\\", "/")
+            mode = (info.external_attr >> 16) & 0o170000
+            if (not name
+                    or name.startswith("/")
+                    or re.match(r"[A-Za-z]:", name)
+                    or ".." in name.split("/")
+                    or mode == 0o120000):
+                raise ValueError(
+                    f"refusing unsafe zip entry: {name!r}")
+            target = os.path.abspath(
+                os.path.join(dest, *name.split("/")))
+            if target != dest and not target.startswith(
+                    dest + os.sep):
+                raise ValueError(
+                    f"zip entry escapes the destination: "
+                    f"{name!r}")
+            targets.append((info, target))
+        for info, target in targets:
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target),
+                        exist_ok=True)
+            with archive.open(info) as src, \
+                    open(target, "wb") as out:
+                shutil.copyfileobj(src, out, 1024 * 1024)
+    return dest
+
+
+def _check_study_tasks_example(main_path):
+    """The exact lines the Lua script edits and queries.
+
+    If the example drifts, the stage fails naming the
+    drift instead of editing the wrong line and reporting
+    a meaningless pass/fail."""
+    with open(main_path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    checks = (
+        (34, "def fail(", "hover target"),
+        (37, "return 1", "line the script breaks"),
+        (54, "store.save_tasks", "definition target"),
+    )
+    for number, needle, label in checks:
+        actual = lines[number - 1] if number <= len(lines) \
+            else "<missing>"
+        if needle not in actual:
+            raise ValueError(
+                f"examples/study_tasks/main.onx line "
+                f"{number} ({label}) no longer contains "
+                f"{needle!r}; it is {actual!r}. Update "
+                "the editor stage with the example, do "
+                "not let it edit blind.")
+
+
+def _parse_neovim_result(text):
+    """Parse the Lua script's JSON result strictly.
+
+    Exactly the required items, each once, each ok with a
+    detail string; a missing, duplicated, extra, failed
+    or malformed item raises ValueError naming it, so a
+    partial editor run can never read as a pass."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"editor result is not JSON: {exc}") from exc
+    items = data.get("items") if isinstance(data, dict) \
+        else None
+    if not isinstance(items, list):
+        raise ValueError(
+            "editor result has no 'items' list")
+    seen = {}
+    for item in items:
+        if not isinstance(item, dict) \
+                or not isinstance(item.get("name"), str) \
+                or not isinstance(item.get("ok"), bool) \
+                or not isinstance(item.get("detail"), str):
+            raise ValueError(
+                f"malformed editor result item: {item!r}")
+        if item["name"] in seen:
+            raise ValueError(
+                f"duplicate editor result item: "
+                f"{item['name']}")
+        seen[item["name"]] = item
+    missing = [name for name in _NEOVIM_REQUIRED_ITEMS
+               if name not in seen]
+    if missing:
+        raise ValueError(
+            "editor result is missing item(s): "
+            + ", ".join(missing))
+    extra = [name for name in seen
+             if name not in _NEOVIM_REQUIRED_ITEMS]
+    if extra:
+        raise ValueError(
+            "editor result has unknown item(s): "
+            + ", ".join(sorted(extra)))
+    failed = [name for name in _NEOVIM_REQUIRED_ITEMS
+              if not seen[name]["ok"]]
+    if failed:
+        raise ValueError(
+            "editor item(s) failed: " + ", ".join(
+                f"{name} ({seen[name]['detail']})"
+                for name in failed))
+    return seen
+
+
+_NEOVIM_LUA_SCRIPT = r"""
+-- ONYX 5.3 editor proof, Windows stage.  Manual Lua setup
+-- with Neovim's built-in LSP client; no shipped plugin.
+-- Edits go through the editor API, not keystrokes.
+-- Paths arrive via environment so no Windows path is ever
+-- escaped into Lua source.  Every required item is
+-- recorded exactly once; the JSON result is always
+-- written, and the exit code is non-zero on any failure.
+local required = {
+  "lsp_initialized", "initial_diagnostics", "break_e1001",
+  "fix_clears_e1001", "hover", "definition",
+}
+local items, recorded = {}, {}
+local client_id, server_exit, buf, main_uri = nil, nil, nil, nil
+local publish_count = 0
+local on_init_fired = false
+
+local function flatten(text)
+  return (tostring(text):gsub("%s+", " ")):sub(1, 300)
+end
+
+local function record(name, ok, detail)
+  if recorded[name] then return end
+  recorded[name] = true
+  items[#items + 1] = {
+    name = name, ok = ok and true or false,
+    detail = flatten(detail),
+  }
+end
+
+local function record_rest(reason)
+  for _, name in ipairs(required) do
+    record(name, false, "not run: " .. reason)
+  end
+end
+
+local function diag_codes()
+  local codes = {}
+  for _, d in ipairs(vim.diagnostic.get(buf)) do
+    codes[#codes + 1] = tostring(d.code or d.message)
+      .. "@" .. tostring(d.lnum + 1)
+  end
+  if #codes == 0 then return "none" end
+  return table.concat(codes, ",")
+end
+
+local function has_e1001(lnum)
+  for _, d in ipairs(vim.diagnostic.get(buf)) do
+    local code = tostring(d.code or "")
+    if (code == "ONX-E1001"
+        or tostring(d.message):find("ONX-E1001", 1, true))
+        and (lnum == nil or d.lnum == lnum) then
+      return true
+    end
+  end
+  return false
+end
+
+local function wait_for(pred, timeout_ms)
+  local function safe_pred()
+    local ok, value = pcall(pred)
+    return ok and value or false
+  end
+  vim.wait(timeout_ms, function()
+    return safe_pred() or server_exit ~= nil
+  end, 100)
+  return safe_pred()
+end
+
+local function request(method, line, character)
+  local params = {
+    textDocument = { uri = main_uri },
+    position = { line = line, character = character },
+  }
+  local res, err = vim.lsp.buf_request_sync(
+    buf, method, params, 60000)
+  if not res then return nil, tostring(err) end
+  for _, resp in pairs(res) do
+    if resp.error then
+      return nil, vim.inspect(resp.error)
+    end
+    if resp.result ~= nil then return resp.result end
+  end
+  return nil, "empty result"
+end
+
+local function hover_text(contents)
+  if type(contents) == "string" then return contents end
+  if type(contents) == "table" then
+    if contents.value then return contents.value end
+    local parts = {}
+    for _, part in ipairs(contents) do
+      parts[#parts + 1] = hover_text(part)
+    end
+    if #parts > 0 then return table.concat(parts, "\n") end
+  end
+  return vim.inspect(contents)
+end
+
+local function main()
+  local main_path = vim.env.ONYX_NVIM_MAIN
+  local root = vim.env.ONYX_NVIM_ROOT
+  vim.api.nvim_cmd({ cmd = "edit", args = { main_path } }, {})
+  buf = vim.api.nvim_get_current_buf()
+  vim.bo[buf].filetype = "onyx"
+  main_uri = vim.uri_from_bufnr(buf)
+  local orig = vim.lsp.handlers[
+    "textDocument/publishDiagnostics"]
+  vim.lsp.handlers["textDocument/publishDiagnostics"] =
+    function(err, result, ctx, config)
+      if result and result.uri == main_uri then
+        publish_count = publish_count + 1
+      end
+      return orig(err, result, ctx, config)
+    end
+  client_id = vim.lsp.start({
+    name = "onyx",
+    cmd = { vim.env.ONYX_NVIM_PYTHON,
+            vim.env.ONYX_NVIM_ONX, "lsp" },
+    root_dir = root,
+    cmd_cwd = root,
+    cmd_env = { PYTHONUTF8 = "1" },
+    on_init = function(_client, _result)
+      on_init_fired = true
+    end,
+    on_exit = function(code, signal)
+      server_exit = "code=" .. tostring(code)
+        .. " signal=" .. tostring(signal)
+    end,
+  }, { bufnr = buf })
+  if not client_id then
+    record("lsp_initialized", false,
+      "vim.lsp.start returned nil")
+    record_rest("LSP client did not start")
+    return
+  end
+  local client = vim.lsp.get_client_by_id(client_id)
+  local init_ok = wait_for(function()
+    return on_init_fired
+      or (client ~= nil and client.initialized)
+  end, 60000)
+  local caps = client and client.server_capabilities or {}
+  record("lsp_initialized", init_ok,
+    "initialized=" .. tostring(init_ok)
+    .. " hoverProvider=" .. tostring(caps.hoverProvider)
+    .. " definitionProvider="
+    .. tostring(caps.definitionProvider)
+    .. (server_exit and (" server_exit " .. server_exit)
+        or ""))
+  if not init_ok then
+    record_rest("LSP client never initialized")
+    return
+  end
+  local published = wait_for(function()
+    return publish_count >= 1
+  end, 60000)
+  local errors = 0
+  for _, d in ipairs(vim.diagnostic.get(buf)) do
+    if d.severity == vim.diagnostic.severity.ERROR then
+      errors = errors + 1
+    end
+  end
+  record("initial_diagnostics",
+    published and errors == 0 and not has_e1001(nil),
+    "publishes=" .. publish_count
+    .. " errors=" .. errors
+    .. " codes=" .. diag_codes())
+  -- Break line 37 (0-based 36): return 1 -> return "one"
+  -- inside fail, whose contract/return type is int.
+  vim.api.nvim_buf_set_lines(
+    buf, 36, 37, false, { '    return "one"' })
+  local broke = wait_for(function()
+    return has_e1001(36)
+  end, 60000)
+  record("break_e1001", broke,
+    "ONX-E1001 at line 37 after break=" .. tostring(broke)
+    .. " codes=" .. diag_codes())
+  local before_fix = publish_count
+  vim.api.nvim_buf_set_lines(
+    buf, 36, 37, false, { "    return 1" })
+  local fixed = wait_for(function()
+    return publish_count > before_fix
+      and not has_e1001(nil)
+  end, 60000)
+  record("fix_clears_e1001", fixed,
+    "E1001 gone after fix=" .. tostring(fixed)
+    .. " publishes=" .. publish_count
+    .. " codes=" .. diag_codes())
+  -- Hover on the fail definition name (line 34, 0-based 33).
+  local hover, hover_err = request(
+    "textDocument/hover", 33, 5)
+  local text = hover and hover_text(hover.contents) or ""
+  record("hover",
+    hover ~= nil and #text > 0
+      and text:find("fail", 1, true) ~= nil,
+    hover and text or ("error: " .. tostring(hover_err)))
+  -- Definition on store.save_tasks (line 54, 0-based 53)
+  -- must jump into the imported store.onx.
+  local defn, defn_err = request(
+    "textDocument/definition", 53, 18)
+  local loc = defn
+  if type(loc) == "table" and loc[1] then loc = loc[1] end
+  local uri = loc and (loc.uri or loc.targetUri)
+  local range = loc and (loc.range or loc.targetRange)
+  local fname = uri and vim.uri_to_fname(uri) or ""
+  local line = range and range.start
+    and range.start.line or -1
+  record("definition",
+    fname:match("store%.onx$") ~= nil and line == 55,
+    defn and (fname .. ":" .. tostring(line + 1))
+      or ("error: " .. tostring(defn_err)))
+end
+
+local ok, err = xpcall(main, debug.traceback)
+if not ok then
+  record_rest("script error: " .. tostring(err))
+end
+record_rest("stage ended before this item ran")
+local all_ok = true
+for _, item in ipairs(items) do
+  if not item.ok then all_ok = false end
+end
+local written = false
+local f = io.open(vim.env.ONYX_NVIM_RESULT, "w")
+if f then
+  f:write(vim.json.encode({ items = items }))
+  f:close()
+  written = true
+end
+if client_id then
+  -- pcall throughout: nothing here may stop the script
+  -- reaching qa!/cquit, or headless nvim would hang
+  -- until the stage timeout instead of reporting.
+  pcall(vim.lsp.stop_client, client_id)
+  pcall(vim.wait, 10000, function()
+    local c = vim.lsp.get_client_by_id(client_id)
+    return c == nil or c:is_stopped()
+  end, 100)
+end
+if all_ok and written then
+  vim.cmd("qa!")
+else
+  vim.cmd("cquit 1")
+end
+"""
+
+
+def run_neovim_editor(forced=False, platform=None):
+    """5.3 editor stage; return 0 only on full proof.
+
+    Downloads the pinned Neovim, verifies its hash,
+    extracts it safely in a temp dir, copies
+    examples/study_tasks there, and drives nvim headless
+    through the Lua proof script.  Exactly one aggregated
+    annotation carries the declarations, the nvim version,
+    the verified hash and every item verdict.  Every
+    failure -- wrong platform, network, hash, extraction,
+    version, drifted example, editor item -- is an
+    explicit ::error and rc 1, never a silent skip, and
+    the temp dir is cleaned up either way."""
+    platform = sys.platform if platform is None else platform
+    declarations = _neovim_declarations(forced)
+    evidence = [
+        f"neovim: v{NEOVIM_VERSION} pinned {NEOVIM_URL}",
+        f"sha256 expected: {NEOVIM_SHA256}",
+    ]
+
+    def fail(reason, details=()):
+        print(f"[windows-benchmark] FAILED: neovim editor "
+              f"stage: {reason}", flush=True)
+        print(_fit_annotation(
+            "::error", "ONYX Windows Neovim editor",
+            declarations + evidence
+            + [f"FAILED: {reason}"],
+            details), flush=True)
+        return 1
+
+    if platform != "win32":
+        return fail(
+            f"platform is {platform!r}, not win32; "
+            "nvim-win64 cannot run here. This stage is "
+            "Windows CI proof and is never silently "
+            "skipped when the bridge gate is open.")
+    print("[windows-benchmark] neovim editor: downloading "
+          f"pinned Neovim v{NEOVIM_VERSION} and driving "
+          "the ONYX LSP server headlessly.", flush=True)
+    tmp = tempfile.mkdtemp(prefix="onyx-neovim-editor-")
+    try:
+        example = os.path.join(
+            ROOT, "examples", "study_tasks")
+        _check_study_tasks_example(
+            os.path.join(example, "main.onx"))
+        zip_path = os.path.join(tmp, "nvim-win64.zip")
+        size = _download_neovim(zip_path)
+        actual = _verify_sha256(zip_path, NEOVIM_SHA256)
+        evidence.append(
+            f"downloaded {size} bytes; sha256 verified: "
+            f"{actual}")
+        extracted = _safe_extract_zip(
+            zip_path, os.path.join(tmp, "nvim"))
+        nvim = os.path.join(
+            extracted, "nvim-win64", "bin", "nvim.exe")
+        if not os.path.isfile(nvim):
+            found = []
+            for base, _dirs, files in os.walk(extracted):
+                if "nvim.exe" in files:
+                    found.append(os.path.join(base, "nvim.exe"))
+            if len(found) != 1:
+                raise ValueError(
+                    f"expected exactly one nvim.exe in the "
+                    f"verified zip, found {len(found)}")
+            nvim = found[0]
+        rc, version_out, _version_err = _run_child_captured(
+            [nvim, "--version"], "nvim --version",
+            timeout=NEOVIM_VERSION_TIMEOUT_S)
+        version_line = version_out.decode(
+            "utf-8", "replace").splitlines()[:1]
+        version_line = version_line[0].strip() \
+            if version_line else "<no output>"
+        evidence.append(f"nvim --version: {version_line}")
+        if rc != 0 or f"NVIM v{NEOVIM_VERSION}" \
+                not in version_line:
+            return fail(
+                f"nvim --version rc={rc} line="
+                f"{version_line!r}, expected NVIM "
+                f"v{NEOVIM_VERSION}")
+        work = os.path.join(tmp, "study_tasks")
+        shutil.copytree(example, work)
+        script = os.path.join(tmp, "editor_proof.lua")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(_NEOVIM_LUA_SCRIPT)
+        result_path = os.path.join(tmp, "result.json")
+        env_extra = {
+            "ONYX_NVIM_RESULT": result_path,
+            "ONYX_NVIM_MAIN": os.path.join(work, "main.onx"),
+            "ONYX_NVIM_ROOT": work,
+            # sys.executable + onyx.py lsp: the verified
+            # entry point (cmd_lsp in onyx.py), never the
+            # extensionless onx launcher on Windows.
+            "ONYX_NVIM_PYTHON": sys.executable,
+            "ONYX_NVIM_ONX": os.path.join(ROOT, "onyx.py"),
+            # Keep Neovim's own state inside the temp dir.
+            "LOCALAPPDATA": tmp,
+            "APPDATA": tmp,
+            "NVIM_LOG_FILE": os.path.join(tmp, "nvim.log"),
+        }
+        rc, child_out, child_err = _run_child_captured(
+            [nvim, "--headless", "-u", "NONE", "-i", "NONE",
+             "-n", "-S", script],
+            "nvim editor proof",
+            timeout=NEOVIM_EDITOR_TIMEOUT_S,
+            env_extra=env_extra)
+        tail = (child_out + child_err).decode(
+            "utf-8", "replace")[-1500:]
+        try:
+            with open(result_path, encoding="utf-8") as f:
+                result_text = f.read()
+        except OSError as exc:
+            return fail(
+                f"nvim exited {rc} and wrote no result "
+                f"file: {exc}",
+                [f"nvim output tail:\n{tail}"] if tail
+                else [])
+        try:
+            items = _parse_neovim_result(result_text)
+        except ValueError as exc:
+            return fail(
+                f"nvim exited {rc}; {exc}",
+                [f"result: {result_text[:1500]}",
+                 f"nvim output tail:\n{tail}"] if tail
+                else [f"result: {result_text[:1500]}"])
+        if rc != 0:
+            return fail(
+                f"nvim exited {rc} although every item "
+                "passed; refusing a green stage on a "
+                "non-zero editor exit",
+                [f"nvim output tail:\n{tail}"] if tail
+                else [])
+        verdicts = [
+            f"{name}: PASS ({items[name]['detail']})"
+            for name in _NEOVIM_REQUIRED_ITEMS]
+        print(_fit_annotation(
+            "::notice", "ONYX Windows Neovim editor",
+            declarations + evidence + verdicts), flush=True)
+        print("[windows-benchmark] neovim editor stage: "
+              "all items passed.", flush=True)
+        return 0
+    except Exception as exc:  # noqa: BLE001 - stage guard
+        # Download, hash, extraction, example drift, copy:
+        # every one is an explicit stage failure with the
+        # reason in the annotation, and later stages still
+        # run because maybe_run sees a plain rc.
+        return fail(f"{type(exc).__name__}: {exc}")
+    finally:
+        try:
+            shutil.rmtree(tmp)
+        except OSError as exc:
+            print(f"[windows-benchmark] WARNING: could "
+                  f"not fully clean editor temp dir "
+                  f"{tmp}: {exc}", flush=True)
+
+
 _TIMING_LINE_RE = re.compile(
     r"^(?P<label>.+): p50=(?P<p50>\d+)ms p95=(?P<p95>\d+)ms "
     r"max=(?P<max>\d+)ms target<=(?P<target>\d+)ms "
@@ -1382,9 +2105,9 @@ def maybe_run(env=None, platform=None):
     line stating whether the stages ran and why, so its state is
     never a silent difference between runs.  On Windows CI (or
     when forced) every stage runs in order -- milestone-4, the
-    5.x slice tests, check timing, then the benchmark -- even
-    when an earlier stage failed, and the return code is
-    non-zero if any stage failed."""
+    5.x slice tests, the Neovim editor proof, check timing,
+    then the benchmark -- even when an earlier stage failed,
+    and the return code is non-zero if any stage failed."""
     env = os.environ if env is None else env
     platform = sys.platform if platform is None else platform
     # The benchmark report and annotations carry non-ASCII
@@ -1404,7 +2127,8 @@ def maybe_run(env=None, platform=None):
     forced = env.get("ONYX_WINDOWS_BENCH", "").strip().lower() \
         in _TRUE
     print(f"[windows-benchmark] running milestone-4, the 5.x "
-          f"slice tests, check timing, then the benchmark suite "
+          f"slice tests, the Neovim editor proof, check "
+          f"timing, then the benchmark suite "
           f"({reason}); full raw output and annotations will be "
           "printed to this log. See "
           "tests/test_windows_benchmark.py for why this rides on a "
@@ -1412,6 +2136,8 @@ def maybe_run(env=None, platform=None):
     stages = (
         ("test_milestone4.py", run_milestone4),
         ("5.x slice tests", run_slice_tests),
+        ("neovim editor",
+         lambda: run_neovim_editor(forced=forced)),
         ("check_timing.py", run_check_timing),
         ("benchmark suite",
          lambda: run_benchmark(env, forced=forced)),
@@ -1433,7 +2159,8 @@ def maybe_run(env=None, platform=None):
               flush=True)
         return 1
     print("[windows-benchmark] all stages passed: milestone-4, "
-          "5.x slice tests, check timing, benchmark.",
+          "5.x slice tests, neovim editor, check timing, "
+          "benchmark.",
           flush=True)
     return 0
 
@@ -1517,6 +2244,8 @@ class Milestone4HookTest(unittest.TestCase):
                                stage("m4")), \
                 mock.patch.object(module, "run_slice_tests",
                                   stage("slices")), \
+                mock.patch.object(module, "run_neovim_editor",
+                                  stage("neovim")), \
                 mock.patch.object(module, "run_check_timing",
                                   stage("timing")), \
                 mock.patch.object(module, "run_benchmark",
@@ -1528,12 +2257,15 @@ class Milestone4HookTest(unittest.TestCase):
     def test_all_stages_run_in_order(self):
         rc, order = self._run_with_stages({})
         self.assertEqual(rc, 0)
-        self.assertEqual(order, ["m4", "slices", "timing", "bench"])
+        self.assertEqual(
+            order, ["m4", "slices", "neovim", "timing", "bench"])
 
     def test_early_failure_still_runs_every_stage_and_fails(self):
-        rc, order = self._run_with_stages({"m4": 3, "timing": 1})
+        rc, order = self._run_with_stages(
+            {"m4": 3, "neovim": 1, "timing": 1})
         self.assertEqual(rc, 1)
-        self.assertEqual(order, ["m4", "slices", "timing", "bench"])
+        self.assertEqual(
+            order, ["m4", "slices", "neovim", "timing", "bench"])
 
     def test_gate_closed_runs_no_stage(self):
         module = sys.modules[__name__]
@@ -1541,6 +2273,8 @@ class Milestone4HookTest(unittest.TestCase):
         with mock.patch.object(module, "run_milestone4",
                                side_effect=boom), \
                 mock.patch.object(module, "run_slice_tests",
+                                  side_effect=boom), \
+                mock.patch.object(module, "run_neovim_editor",
                                   side_effect=boom), \
                 mock.patch.object(module, "run_check_timing",
                                   side_effect=boom), \
@@ -2345,6 +3079,320 @@ class AnnotationLinesTest(unittest.TestCase):
                       text)
         self.assertIn("run_suite.py exited 1", text)
         self.assertIn("OUTPUT MISMATCH", text)
+
+
+class NeovimEditorStageTest(unittest.TestCase):
+    """5.3 editor stage guards that run on any platform
+    with no network: pinned hash, zip-slip refusal,
+    strict result parsing, and download/editor failure
+    as an explicit stage failure -- never a silent skip.
+    The real nvim run itself is Windows CI proof."""
+
+    def _result_text(self, omit=(), fail=()):
+        return json.dumps({"items": [
+            {"name": name, "ok": name not in fail,
+             "detail": f"{name} detail"}
+            for name in _NEOVIM_REQUIRED_ITEMS
+            if name not in omit]})
+
+    def test_pinned_artifact_identity(self):
+        self.assertEqual(NEOVIM_VERSION, "0.10.4")
+        self.assertEqual(
+            NEOVIM_URL,
+            "https://github.com/neovim/neovim/releases/"
+            "download/v0.10.4/nvim-win64.zip")
+        self.assertEqual(
+            NEOVIM_SHA256,
+            "dceeb8301f64e244e3e2dffaedbb153bd01c0c6ecb"
+            "5024a90e3172dc8e65555c")
+
+    def test_wrong_hash_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "nvim-win64.zip")
+            with open(path, "wb") as f:
+                f.write(b"not the real neovim")
+            with self.assertRaises(ValueError) as caught:
+                _verify_sha256(path, NEOVIM_SHA256)
+            self.assertIn("SHA-256 mismatch",
+                          str(caught.exception))
+            self.assertIn(NEOVIM_SHA256,
+                          str(caught.exception))
+            actual = hashlib.sha256(
+                b"not the real neovim").hexdigest()
+            self.assertEqual(
+                _verify_sha256(path, actual), actual)
+
+    def _make_zip(self, tmp, entries):
+        path = os.path.join(tmp, "evil.zip")
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, data in entries:
+                if isinstance(data, zipfile.ZipInfo):
+                    archive.writestr(data, b"target")
+                else:
+                    archive.writestr(name, data)
+        return path
+
+    def test_zip_slip_entries_are_refused(self):
+        symlink = zipfile.ZipInfo("nvim-win64/link")
+        symlink.external_attr = 0o120777 << 16
+        for entries in (
+                [("../evil.txt", b"x")],
+                [("nvim-win64/../../evil.txt", b"x")],
+                [("/abs/evil.txt", b"x")],
+                [("C:/evil.txt", b"x")],
+                [("..\\evil.txt", b"x")],
+                [(symlink.filename, symlink)],
+                # One good entry must not smuggle a bad
+                # one: validation precedes any write.
+                [("nvim-win64/bin/nvim.exe", b"x"),
+                 ("../evil.txt", b"x")]):
+            with self.subTest(entries=entries), \
+                    tempfile.TemporaryDirectory() as tmp:
+                dest = os.path.join(tmp, "out")
+                with self.assertRaises(ValueError):
+                    _safe_extract_zip(
+                        self._make_zip(tmp, entries), dest)
+                self.assertFalse(os.path.exists(
+                    os.path.join(tmp, "evil.txt")))
+                self.assertFalse(os.path.exists(
+                    os.path.join(
+                        dest, "nvim-win64", "bin",
+                        "nvim.exe")))
+
+    def test_safe_zip_extracts_nested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._make_zip(tmp, [
+                ("nvim-win64/bin/nvim.exe", b"MZ-fake"),
+                # A Windows-made zip may carry backslash
+                # separators; normalised, still contained.
+                ("nvim-win64\\share\\x.txt", b"runtime")])
+            dest = _safe_extract_zip(
+                path, os.path.join(tmp, "out"))
+            with open(os.path.join(
+                    dest, "nvim-win64", "bin", "nvim.exe"),
+                    "rb") as f:
+                self.assertEqual(f.read(), b"MZ-fake")
+
+    def test_result_parsing_is_strict(self):
+        items = _parse_neovim_result(self._result_text())
+        self.assertEqual(set(items),
+                         set(_NEOVIM_REQUIRED_ITEMS))
+        for bad in (
+                self._result_text(omit={"hover"}),
+                self._result_text(fail={"break_e1001"}),
+                "not json",
+                json.dumps({"items": []}),
+                json.dumps({"items": [
+                    {"name": "hover", "ok": True,
+                     "detail": "x"},
+                    {"name": "hover", "ok": True,
+                     "detail": "y"}]}),
+                json.dumps({"items": [
+                    {"name": name, "ok": True,
+                     "detail": "x"}
+                    for name in _NEOVIM_REQUIRED_ITEMS]
+                    + [{"name": "surprise", "ok": True,
+                        "detail": "x"}]})):
+            with self.subTest(bad=bad[:60]), \
+                    self.assertRaises(ValueError):
+                _parse_neovim_result(bad)
+        with self.assertRaises(ValueError) as caught:
+            _parse_neovim_result(
+                self._result_text(omit={"definition"}))
+        self.assertIn("definition", str(caught.exception))
+
+    def test_download_failure_fails_stage_not_skip(self):
+        stdout = io.StringIO()
+        with mock.patch.object(
+                sys.modules[__name__], "_download_neovim",
+                side_effect=OSError("network unreachable")), \
+                contextlib.redirect_stdout(stdout):
+            rc = run_neovim_editor(platform="win32")
+        text = stdout.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("::error title=ONYX Windows Neovim "
+                      "editor::", text)
+        self.assertIn("network unreachable", text)
+        self.assertNotIn("skipped", text)
+        # Declarations ride even on failure.
+        self.assertIn("not Abdullah's device", text)
+        self.assertIn("manual Lua", text)
+        self.assertIn("editor API", text)
+
+    def test_non_windows_platform_fails_explicitly(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = run_neovim_editor(platform="linux")
+        text = stdout.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("::error", text)
+        self.assertIn("never silently", text)
+        self.assertNotIn("skipped:", text)
+
+    def test_download_size_cap_and_empty_refused(self):
+        class FakeResponse:
+            def __init__(self, chunks):
+                self.chunks = list(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size):
+                return self.chunks.pop(0) if self.chunks \
+                    else b""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "nvim.zip")
+            with self.assertRaises(ValueError):
+                _download_neovim(
+                    dest,
+                    opener=lambda req, timeout:
+                        FakeResponse([b"x" * 10, b"y" * 10]),
+                    max_bytes=15)
+            with self.assertRaises(ValueError):
+                _download_neovim(
+                    dest,
+                    opener=lambda req, timeout:
+                        FakeResponse([]))
+            size = _download_neovim(
+                dest,
+                opener=lambda req, timeout:
+                    FakeResponse([b"abc", b"de"]))
+            self.assertEqual(size, 5)
+
+    def test_example_drift_is_named(self):
+        _check_study_tasks_example(os.path.join(
+            ROOT, "examples", "study_tasks", "main.onx"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "main.onx")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n" * 60)
+            with self.assertRaises(ValueError) as caught:
+                _check_study_tasks_example(path)
+            self.assertIn("line 34", str(caught.exception))
+
+    def test_lua_script_covers_every_required_item(self):
+        for name in _NEOVIM_REQUIRED_ITEMS:
+            self.assertIn(f'"{name}"', _NEOVIM_LUA_SCRIPT)
+        for needle in ("vim.lsp.start", "ONX-E1001",
+                       'return "one"', "store",
+                       "nvim_buf_set_lines",
+                       "textDocument/hover",
+                       "textDocument/definition"):
+            self.assertIn(needle, _NEOVIM_LUA_SCRIPT)
+
+    def test_annotation_budget_with_declarations(self):
+        line = _fit_annotation(
+            "::notice", "ONYX Windows Neovim editor",
+            _neovim_declarations(forced=False)
+            + [f"item {i}: PASS " + "x" * 400
+               for i in range(20)],
+            ["detail " + "y" * 2000])
+        self.assertEqual(line.count("\n"), 0)
+        message = line.split("::", 2)[-1].replace(
+            "%0A", "\n").replace("%0D", "\r").replace(
+                "%25", "%")
+        self.assertLessEqual(
+            len(message.encode("utf-8")),
+            ANNOTATION_BUDGET_BYTES)
+        self.assertIn("Windows Server", message)
+        self.assertIn("not Abdullah's device", message)
+
+    def _run_stage_with_fake_nvim(self, editor_rc=0,
+                                  result_text=None):
+        """Full stage orchestration with the download and
+        the nvim children faked: hash, extraction, version
+        check, result parsing, annotation, temp cleanup.
+        Only the real binary run is Windows-only."""
+        module = sys.modules[__name__]
+        seen = {}
+
+        with tempfile.TemporaryDirectory() as fixture:
+            zip_path = os.path.join(fixture, "nvim.zip")
+            with zipfile.ZipFile(zip_path, "w") as archive:
+                archive.writestr(
+                    "nvim-win64/bin/nvim.exe", b"MZ-fake")
+            with open(zip_path, "rb") as f:
+                fake_sha = hashlib.sha256(f.read()).hexdigest()
+
+            def fake_download(dest):
+                shutil.copyfile(zip_path, dest)
+                return os.path.getsize(dest)
+
+            def fake_child(cmd, label, out=None,
+                           timeout=None, env_extra=None):
+                seen.setdefault("cmds", []).append(cmd)
+                if "--version" in cmd:
+                    return 0, b"NVIM v0.10.4\n", b""
+                seen["env"] = env_extra
+                seen["tmp"] = os.path.dirname(
+                    env_extra["ONYX_NVIM_RESULT"])
+                # The example copy, not the tree, is edited.
+                self.assertIn("study_tasks",
+                              env_extra["ONYX_NVIM_MAIN"])
+                self.assertNotEqual(
+                    os.path.dirname(
+                        env_extra["ONYX_NVIM_MAIN"]),
+                    os.path.join(ROOT, "examples",
+                                 "study_tasks"))
+                self.assertEqual(
+                    env_extra["ONYX_NVIM_PYTHON"],
+                    sys.executable)
+                self.assertTrue(env_extra[
+                    "ONYX_NVIM_ONX"].endswith("onyx.py"))
+                with open(env_extra["ONYX_NVIM_RESULT"],
+                          "w", encoding="utf-8") as f:
+                    f.write(result_text
+                            or self._result_text())
+                return editor_rc, b"", b""
+
+            stdout = io.StringIO()
+            with mock.patch.object(
+                    module, "NEOVIM_SHA256", fake_sha), \
+                    mock.patch.object(
+                        module, "_download_neovim",
+                        fake_download), \
+                    mock.patch.object(
+                        module, "_run_child_captured",
+                        fake_child), \
+                    contextlib.redirect_stdout(stdout):
+                rc = run_neovim_editor(platform="win32")
+            return rc, stdout.getvalue(), seen
+
+    def test_stage_success_one_notice_and_cleanup(self):
+        rc, text, seen = self._run_stage_with_fake_nvim()
+        self.assertEqual(rc, 0)
+        self.assertEqual(text.count("::notice"), 1)
+        self.assertNotIn("::error", text)
+        for name in _NEOVIM_REQUIRED_ITEMS:
+            self.assertIn(f"{name}: PASS", text)
+        self.assertIn("NVIM v0.10.4", text)
+        self.assertIn("sha256 verified", text)
+        self.assertIn("Windows Server", text)
+        self.assertIn("not Abdullah's device", text)
+        self.assertIn("manual Lua", text)
+        self.assertIn("not keystrokes", text)
+        # Temp dir cleaned up after the stage.
+        self.assertFalse(os.path.exists(seen["tmp"]))
+
+    def test_stage_editor_failure_is_error(self):
+        rc, text, _seen = self._run_stage_with_fake_nvim(
+            editor_rc=1,
+            result_text=self._result_text(
+                fail={"definition"}))
+        self.assertEqual(rc, 1)
+        self.assertEqual(text.count("::error"), 1)
+        self.assertIn("definition", text)
+
+    def test_stage_missing_result_item_is_error(self):
+        rc, text, _seen = self._run_stage_with_fake_nvim(
+            editor_rc=0,
+            result_text=self._result_text(omit={"hover"}))
+        self.assertEqual(rc, 1)
+        self.assertIn("missing item(s): hover", text)
 
 
 class ChildOutputTest(unittest.TestCase):
